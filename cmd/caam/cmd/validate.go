@@ -17,7 +17,11 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/claude"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/codex"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/gemini"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/vaulttransfer"
 )
 
 var validateCmd = &cobra.Command{
@@ -30,44 +34,77 @@ By default, performs passive validation (no network calls):
   - Check token format/structure
   - Check expiry timestamps
 
-Provider probing is not supported for saved vault profiles. Requests with
---active fail explicitly; passive results do not prove provider acceptance.
-For saved Claude account and organization verification, use
-'caam verify identity claude <profile> --online'.
+Use --active to ask the provider whether the saved credential is accepted.
+Supported sources are stored Claude and Codex OAuth credentials/API keys,
+and Gemini OAuth credentials/API keys. Unsupported providers or credential
+layouts are reported explicitly, as are unavailable or inconclusive probes.
+An expired access token does not by itself establish that its refresh grant
+is invalid. Each probe is bounded by --timeout and can be canceled.
+
+Validation reads the selected vault snapshot; it never activates a profile,
+refreshes tokens, executes credential helpers, or changes saved credentials
+or health metadata. A credential changed during verification gets no verdict.
+To persist verified Claude account and organization metadata, use
+'caam verify identity claude <profile> --repair'.
 
 Examples:
   caam validate                    # Validate all profiles (passive)
   caam validate claude             # Validate all Claude profiles
   caam validate claude work        # Validate specific profile
-  caam validate claude work --json # JSON output`,
-	Args: cobra.MaximumNArgs(2),
-	RunE: runValidate,
+  caam validate claude work --json # JSON output
+  caam validate codex work --active --json # Verify saved credentials online`,
+	Args:              cobra.MaximumNArgs(2),
+	PersistentPreRunE: initializeValidationStores,
+	RunE:              runValidate,
 }
 
 var (
-	validateActive bool
-	validateJSON   bool
-	validateAll    bool
+	validateActive  bool
+	validateJSON    bool
+	validateAll     bool
+	validateTimeout time.Duration
 )
 
 func init() {
-	validateCmd.Flags().BoolVar(&validateActive, "active", false, "Request provider verification (unsupported for saved vault profiles)")
+	validateCmd.Flags().BoolVar(&validateActive, "active", false, "Verify the saved credential with its provider (read-only; unsupported sources fail)")
+	validateCmd.Flags().DurationVar(&validateTimeout, "timeout", 15*time.Second, "Maximum time for each active provider verification")
 	validateCmd.Flags().BoolVar(&validateJSON, "json", false, "Output in JSON format")
 	validateCmd.Flags().BoolVar(&validateAll, "all", false, "Validate all profiles (default behavior)")
 	rootCmd.AddCommand(validateCmd)
 }
 
+// initializeValidationStores overrides root initialization so inspection does
+// not migrate legacy data, emit startup warnings, or initialize writable stores.
+func initializeValidationStores(cmd *cobra.Command, args []string) error {
+	if ctx := cmd.Context(); ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	vault = authfile.NewVault(authfile.DefaultVaultPath())
+	healthStore = health.NewStorage("")
+	healthStore.SetVaultPath(vault.BasePath())
+	return nil
+}
+
 // ValidationOutput represents the JSON output for validation results.
 type ValidationOutput struct {
-	Provider       string    `json:"provider"`
-	Profile        string    `json:"profile"`
-	Valid          bool      `json:"valid"`
-	Method         string    `json:"method"`
-	ExpiresAt      string    `json:"expires_at,omitempty"`
-	Error          string    `json:"error,omitempty"`
-	CheckedAt      time.Time `json:"checked_at"`
-	Recommendation string    `json:"recommendation,omitempty"`
-	IdentityState  string    `json:"identity_state,omitempty"`
+	Provider        string    `json:"provider"`
+	Profile         string    `json:"profile"`
+	Valid           bool      `json:"valid"`
+	Method          string    `json:"method"`
+	ExpiresAt       string    `json:"expires_at,omitempty"`
+	Error           string    `json:"error,omitempty"`
+	CheckedAt       time.Time `json:"checked_at"`
+	Recommendation  string    `json:"recommendation,omitempty"`
+	IdentityState   string    `json:"identity_state,omitempty"`
+	Outcome         string    `json:"outcome,omitempty"`
+	Code            string    `json:"code,omitempty"`
+	HTTPStatus      int       `json:"http_status,omitempty"`
+	Attempts        int       `json:"attempts,omitempty"`
+	AuthMode        string    `json:"auth_mode,omitempty"`
+	AccessTokenOnly bool      `json:"access_token_only,omitempty"`
+	Source          string    `json:"source,omitempty"`
 	health.Signals
 }
 
@@ -97,9 +134,12 @@ func runValidate(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	// A passive result cannot satisfy a request to verify with the provider.
-	if validateActive {
-		return fmt.Errorf("active validation is not supported for saved vault profiles; omit --active for passive credential checks")
+	if validateActive && validateTimeout <= 0 {
+		return fmt.Errorf("--timeout must be greater than zero")
+	}
+	ctx := cmd.Context()
+	if ctx == nil {
+		ctx = context.Background()
 	}
 
 	results := []ValidationOutput{}
@@ -122,8 +162,19 @@ func runValidate(cmd *cobra.Command, args []string) error {
 			if profileFilter != "" && profileName != profileFilter {
 				continue
 			}
-			result, _ := validateVaultProfile(tool, profileName)
+			var result ValidationOutput
+			if validateActive {
+				result = validateVaultProfileActive(ctx, tool, profileName, validateTimeout)
+			} else {
+				result, _ = validateVaultProfile(tool, profileName)
+			}
 			results = append(results, result)
+			if ctx.Err() != nil {
+				break
+			}
+		}
+		if ctx.Err() != nil {
+			break
 		}
 	}
 	if profileFilter != "" && len(results) == 0 {
@@ -133,19 +184,125 @@ func runValidate(cmd *cobra.Command, args []string) error {
 	// Output results. Encode empty results as [] (not null) for agent parsing.
 	var outputErr error
 	if validateJSON {
-		outputErr = outputJSON(results)
+		outputErr = outputJSON(cmd.OutOrStdout(), results)
 	} else {
-		outputErr = outputHuman(results)
+		outputErr = outputHuman(cmd.OutOrStdout(), results)
 	}
 	if outputErr != nil {
 		return outputErr
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	for _, result := range results {
 		if !result.Valid {
+			if validateActive {
+				return fmt.Errorf("one or more saved profiles could not be verified with their provider; inspect each outcome")
+			}
 			return fmt.Errorf("one or more saved profiles failed passive validation")
 		}
 	}
 	return nil
+}
+
+// validateVaultProfileActive uses each provider's flattened-source verifier.
+// The surrounding capture binds its answer to the vault generation, including
+// directory replacement and changes to metadata that the provider may not use.
+// Neither a same-named isolated profile nor the ambient native login participates.
+func validateVaultProfileActive(ctx context.Context, tool, name string, timeout time.Duration) ValidationOutput {
+	out := ValidationOutput{
+		Provider: tool, Profile: name, Method: "active", Source: "vault",
+		CheckedAt: time.Now(), Outcome: provider.VerificationInconclusive,
+	}
+	if err := ctx.Err(); err != nil {
+		out.Code, out.Error = "verification_canceled", "provider verification was canceled"
+		return out
+	}
+
+	var probe func(context.Context, string) (*provider.CredentialVerification, error)
+	switch tool {
+	case "claude":
+		probe = claude.VerifyCredentialDirectory
+	case "codex":
+		probe = func(ctx context.Context, dir string) (*provider.CredentialVerification, error) {
+			return codex.VerifyCredentialFile(ctx, filepath.Join(dir, "auth.json"))
+		}
+	case "gemini":
+		probe = gemini.VerifyCredentialDirectory
+	default:
+		out.Outcome, out.Code = provider.VerificationUnsupported, "provider_unsupported"
+		out.Error = "read-only active verification is not supported for this provider"
+		out.Recommendation = "Use passive validation to inspect saved credential structure and expiry."
+		return out
+	}
+
+	dir, err := vaulttransfer.ProfilePath(vault.BasePath(), tool, name)
+	if err != nil {
+		out.Outcome, out.Code = provider.VerificationInvalid, "invalid_source"
+		out.Error = "saved profile must be a regular directory within the vault"
+		return out
+	}
+	source, err := vaulttransfer.Capture(dir)
+	if err != nil || !source.Exists() {
+		out.Outcome, out.Code = provider.VerificationInvalid, "invalid_source"
+		out.Error = "cannot capture the saved profile for verification"
+		return out
+	}
+	if err := source.Check(); err != nil {
+		out.Outcome, out.Code = provider.VerificationChanged, "credential_changed"
+		out.Error = "saved profile changed before verification; retry against the current snapshot"
+		return out
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	verification, probeErr := probe(probeCtx, dir)
+	if verification != nil {
+		out.Outcome, out.Code, out.Error = verification.Outcome, verification.Code, verification.Error
+		out.CheckedAt, out.HTTPStatus, out.Attempts = verification.CheckedAt, verification.StatusCode, verification.Attempts
+		out.AuthMode, out.AccessTokenOnly = string(verification.AuthMode), verification.AccessTokenOnly
+		out.IdentityState = verification.IdentityState
+	}
+	if probeErr != nil || probeCtx.Err() != nil || verification == nil {
+		out.Outcome = provider.VerificationInconclusive
+		out.Code, out.Error = "verification_unavailable", "provider verification did not complete"
+		if errors.Is(probeErr, context.DeadlineExceeded) || errors.Is(probeCtx.Err(), context.DeadlineExceeded) {
+			out.Code, out.Error = "verification_timeout", "provider verification exceeded its time limit"
+		} else if errors.Is(probeErr, context.Canceled) || errors.Is(probeCtx.Err(), context.Canceled) {
+			out.Code, out.Error = "verification_canceled", "provider verification was canceled"
+		}
+	}
+	if err := source.Check(); err != nil {
+		out.Outcome, out.Code = provider.VerificationChanged, "credential_changed"
+		out.Error = "saved profile changed during verification; no verdict applies to the current snapshot"
+	}
+	if out.Outcome == provider.VerificationChanged || out.Outcome == provider.VerificationInvalid || out.Outcome == provider.VerificationUnsupported {
+		out.Recommendation = "Inspect the saved profile and retry; no provider acceptance was established."
+		return out
+	}
+
+	out.Valid = out.Outcome == provider.VerificationAccepted
+	// Report captured provider evidence without inferring launch readiness or
+	// refresh-grant health from an access-token or API-key probe.
+	if verification != nil && !verification.ExpiresAt.IsZero() {
+		out.ExpiresAt = verification.ExpiresAt.UTC().Format(time.RFC3339)
+	}
+	switch out.Outcome {
+	case provider.VerificationAccepted:
+		if out.AccessTokenOnly {
+			out.Recommendation = "The provider accepted the saved access token; its refresh capability was not tested."
+		} else {
+			out.Recommendation = "The provider accepted the saved API key."
+		}
+	case provider.VerificationRejected:
+		out.Recommendation = "Replace the saved credential after authenticating again."
+		if verification != nil && verification.AccessTokenOnly && verification.HasRefreshToken {
+			out.Recommendation = "Renew the saved access token through the provider's supported flow, then retry; the refresh grant was not tested."
+		}
+	default:
+		out.Recommendation = "Retry active verification when the provider is available; credential acceptance remains unconfirmed."
+	}
+	return out
 }
 
 // readVaultProfileHealth checks the saved credential before reading its expiry.
@@ -350,24 +507,21 @@ func formatExpiryTime(t time.Time) string {
 	return fmt.Sprintf("in %d days", int(diff.Hours()/24))
 }
 
-func outputJSON(results []ValidationOutput) error {
-	data, err := json.MarshalIndent(results, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshal JSON: %w", err)
-	}
-	fmt.Println(string(data))
-	return nil
+func outputJSON(w io.Writer, results []ValidationOutput) error {
+	encoder := json.NewEncoder(w)
+	encoder.SetIndent("", "  ")
+	return encoder.Encode(results)
 }
 
-func outputHuman(results []ValidationOutput) error {
+func outputHuman(w io.Writer, results []ValidationOutput) error {
 	if len(results) == 0 {
-		fmt.Println("No profiles to validate.")
+		fmt.Fprintln(w, "No profiles to validate.")
 		return nil
 	}
 
-	fmt.Println("Token Validation Results")
-	fmt.Println("========================")
-	fmt.Println()
+	fmt.Fprintln(w, "Token Validation Results")
+	fmt.Fprintln(w, "========================")
+	fmt.Fprintln(w)
 
 	validCount := 0
 	invalidCount := 0
@@ -384,25 +538,36 @@ func outputHuman(results []ValidationOutput) error {
 		}
 
 		// Print result line
-		fmt.Printf("%s%s\033[0m %s/%s", statusColor, status, r.Provider, r.Profile)
+		fmt.Fprintf(w, "%s%s\033[0m %s/%s", statusColor, status, r.Provider, r.Profile)
 
-		if r.Valid {
+		if r.Method == "active" {
+			fmt.Fprintf(w, " - %s", r.Outcome)
+			if r.Error != "" {
+				fmt.Fprintf(w, ": %s", r.Error)
+			}
 			if r.ExpiresAt != "" {
-				fmt.Printf(" (expires %s)", r.ExpiresAt)
+				fmt.Fprintf(w, " (saved access expiry: %s)", r.ExpiresAt)
+			}
+		} else if r.Valid {
+			if r.ExpiresAt != "" {
+				fmt.Fprintf(w, " (expires %s)", r.ExpiresAt)
 			} else {
-				fmt.Print(" (valid)")
+				fmt.Fprint(w, " (valid)")
 			}
 		} else {
-			fmt.Printf(" - %s", r.Error)
+			fmt.Fprintf(w, " - %s", r.Error)
 		}
-		fmt.Println()
+		fmt.Fprintln(w)
+		if r.Method == "active" && r.Recommendation != "" {
+			fmt.Fprintf(w, "  %s\n", r.Recommendation)
+		}
 	}
 
-	fmt.Println()
-	fmt.Printf("Summary: %d valid, %d invalid (method: %s)\n", validCount, invalidCount, results[0].Method)
-
-	if invalidCount > 0 {
-		return fmt.Errorf("%d invalid token(s) found", invalidCount)
+	fmt.Fprintln(w)
+	if results[0].Method == "active" {
+		fmt.Fprintf(w, "Summary: %d provider accepted, %d not confirmed (method: active)\n", validCount, invalidCount)
+	} else {
+		fmt.Fprintf(w, "Summary: %d valid, %d invalid (method: passive)\n", validCount, invalidCount)
 	}
 	return nil
 }
