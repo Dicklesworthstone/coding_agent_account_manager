@@ -10,10 +10,27 @@ export interface Connection {
 export interface Identity {
   email?: string;
   organization?: string;
+  organization_id?: string;
+  identity_verified?: boolean;
   plan_type?: string;
   account_id?: string;
   expires_at?: string;
   provider?: string;
+}
+
+/** Claude binds a grant to both an account and an organization. Older API
+ * responses may contain descriptive labels without this proof. */
+export function claudeOwnership(identity?: Identity): string {
+  if (!identity?.account_id && !identity?.organization && !identity?.organization_id && !identity?.email) {
+    return "Account ownership unavailable";
+  }
+  const verified = identity.identity_verified === true && identity.account_id && identity.organization_id;
+  const organization = [identity.organization, identity.organization_id].filter(Boolean).join(" · ");
+  return [
+    verified ? "Verified ownership" : "Unverified ownership",
+    identity.account_id && `Account ${identity.account_id}`,
+    organization && `Organization ${organization}`,
+  ].filter(Boolean).join(" · ");
 }
 
 export interface HealthStatus {
@@ -242,7 +259,8 @@ function accountDetails(value: Record<string, unknown>) {
       (record(value.health) && typeof value.health.status === "string" &&
         optionalStrings(value.health, ["expires_at", "cooldown_remaining", "recommendation"]))) &&
     (value.identity === undefined || value.identity === null ||
-      (record(value.identity) && optionalStrings(value.identity, ["email", "organization", "account_id", "plan_type"])))
+      (record(value.identity) && optionalStrings(value.identity, ["email", "organization", "organization_id", "account_id", "plan_type"]) &&
+        (value.identity.identity_verified === undefined || typeof value.identity.identity_verified === "boolean")))
   );
 }
 

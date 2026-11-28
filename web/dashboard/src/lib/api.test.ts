@@ -3,6 +3,7 @@ import { describeEvent } from "./activity";
 import {
   ApiError,
   api,
+  claudeOwnership,
   connectionFromFragment,
   DEFAULT_API_BASE,
   normalizeBaseUrl,
@@ -10,6 +11,14 @@ import {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+describe("Claude account ownership", () => {
+  it("requires the verification flag and both stable IDs before claiming ownership", () => {
+    expect(claudeOwnership()).toBe("Account ownership unavailable");
+    expect(claudeOwnership({ email: "operator@example.test", identity_verified: true })).toBe("Unverified ownership");
+    expect(claudeOwnership({ account_id: "a", organization_id: "b" })).toContain("Unverified ownership");
+  });
 });
 
 describe("connectionFromFragment", () => {
@@ -104,6 +113,12 @@ describe("api requests", () => {
 
   it.each([null, {}, { profiles: [{}] }, { profiles: "not-an-array" }])("rejects malformed profile data %j", async (body) => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(body))));
+    await expect(api.profiles(conn)).rejects.toThrow("invalid profile data");
+  });
+
+  it.each([{ identity_verified: "true" }, { organization_id: ["org"] }])("rejects malformed ownership data %j", async (identity) => {
+    const profile = { tool: "claude", name: "work", active: false, system: false, identity };
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ profiles: [profile] }))));
     await expect(api.profiles(conn)).rejects.toThrow("invalid profile data");
   });
 

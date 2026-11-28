@@ -5,7 +5,7 @@ import { useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useRef, useState } from "react";
 import { DashboardLayout } from "@/components";
 import { EmptyState, ErrorBanner, Loading, PageHeader, Panel, RefreshButton, StatusChip } from "@/components/ui";
-import { ApiError, api, type ProfileInfo } from "@/lib/api";
+import { ApiError, api, claudeOwnership, type ProfileInfo } from "@/lib/api";
 import { isCurrentConnection, rejectConnection, useApi, useConnection } from "@/lib/connection";
 
 interface Notice {
@@ -16,7 +16,8 @@ interface Notice {
 
 function matches(profile: ProfileInfo, query: string): boolean {
   const needle = query.trim().toLowerCase();
-  return [profile.tool, profile.name, profile.identity?.email, profile.identity?.organization, profile.identity?.plan_type]
+  return [profile.tool, profile.name, profile.identity?.email, profile.identity?.account_id,
+    profile.identity?.organization, profile.identity?.organization_id, profile.identity?.plan_type]
     .filter(Boolean).some((field) => field!.toLowerCase().includes(needle));
 }
 
@@ -102,7 +103,8 @@ function Profiles() {
 
   function activate(profile: ProfileInfo) {
     if (!actionsAvailable || profile.active || profile.system) return;
-    if (!window.confirm(`Switch ${profile.tool} to profile "${profile.name}" on this machine? CAAM will preserve the previous live credentials according to your safety settings.`)) return;
+    const owner = profile.tool === "claude" ? `\n${claudeOwnership(profile.identity)}\n` : "";
+    if (!window.confirm(`Switch ${profile.tool} to profile "${profile.name}" on this machine? ${owner}CAAM will preserve the previous live credentials according to your safety settings.`)) return;
     void perform("activate", profile.tool, profile.name);
   }
 
@@ -159,7 +161,10 @@ function Profiles() {
             return <tr key={key}>
               <td className="px-6 py-3 capitalize">{profile.tool}</td>
               <td className="px-6 py-3 font-medium">{profile.name}{profile.system && <p className="text-xs text-muted">Recovery snapshot</p>}</td>
-              <td className="px-6 py-3 text-muted">{[profile.identity?.email || profile.identity?.account_id, profile.identity?.organization, profile.identity?.plan_type].filter(Boolean).join(" · ") || "Identity unavailable"}</td>
+              <td className="px-6 py-3 text-muted">{profile.tool === "claude" ? <>
+                {[profile.identity?.email, profile.identity?.plan_type].filter(Boolean).join(" · ")}
+                <p className="break-words text-xs">{claudeOwnership(profile.identity)}</p>
+              </> : [profile.identity?.email || profile.identity?.account_id, profile.identity?.organization, profile.identity?.plan_type].filter(Boolean).join(" · ") || "Identity unavailable"}</td>
               <td className="px-6 py-3"><StatusChip status={profile.health?.status} />
                 {profile.health?.cooldown_remaining && <p className="mt-1 text-xs text-warning">Cooldown: {profile.health.cooldown_remaining}</p>}
                 {profile.health?.expires_at && <p className="mt-1 text-xs text-muted">Expires {new Date(profile.health.expires_at).toLocaleString()}</p>}

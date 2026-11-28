@@ -76,6 +76,21 @@ async function loaded() {
 }
 
 describe("ProfilesPage", () => {
+  it("distinguishes Claude organizations with identical names and emails before switching", async () => {
+    const owner = { email: "same@example.test", account_id: "account-1", organization: "Team" };
+    saved[0].identity = { ...owner, organization_id: "org-legacy" };
+    saved[1].identity = { ...owner, organization_id: "org-verified", identity_verified: true };
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const table = await loaded();
+    expect(within(table).getByText(/Unverified ownership/)).toHaveTextContent("org-legacy");
+    expect(within(table).getByText(/Verified ownership/)).toHaveTextContent("org-verified");
+    fireEvent.change(screen.getByLabelText("Filter profiles"), { target: { value: "ORG-VERIFIED" } });
+    expect(within(table).queryByText("work")).not.toBeInTheDocument();
+    fireEvent.click(within(table).getByRole("button", { name: "Activate claude profile home" }));
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("Verified ownership · Account account-1 · Organization Team · org-verified"));
+    expect(posts).toHaveLength(0);
+  });
+
   it("preserves header search and adds provider/recovery filters with actual health", async () => {
     const table = await loaded();
     expect(screen.getByText("2 of 3 profiles")).toBeInTheDocument();

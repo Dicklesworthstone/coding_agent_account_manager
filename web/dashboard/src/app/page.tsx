@@ -5,7 +5,7 @@ import { HeartPulse, LogIn, Network, Users } from "lucide-react";
 import Link from "next/link";
 import { DashboardLayout } from "@/components";
 import { EmptyState, ErrorBanner, Loading, PageHeader, Panel, RefreshButton, StatusChip, timeAgo } from "@/components/ui";
-import { api } from "@/lib/api";
+import { api, claudeOwnership } from "@/lib/api";
 import { useApi } from "@/lib/connection";
 
 function StatCard({ title, value, detail, icon }: {
@@ -63,7 +63,10 @@ function Overview() {
             <div><p className="font-medium capitalize">{tool.tool}</p>
               <p className="text-sm text-muted">{tool.logged_in
                 ? [tool.active_profile, tool.identity?.email].filter(Boolean).join(" · ") || "logged in (unsaved login)"
-                : "not logged in"}</p></div>
+                : "not logged in"}</p>
+              {tool.tool === "claude" && tool.active_profile && <p className="mt-1 break-words text-xs text-muted">
+                {claudeOwnership(tool.identity)}
+              </p>}</div>
             {tool.logged_in ? <StatusChip status={tool.health?.status} /> : <StatusChip status="unknown" label="logged out" />}
           </li>)}</ul>}
       </Panel>
