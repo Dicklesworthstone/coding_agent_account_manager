@@ -26,7 +26,11 @@ func ExtractFromGrokAuth(path string) (*Identity, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read grok auth file: %w", err)
 	}
+	return ParseGrokAuth(data)
+}
 
+// ParseGrokAuth extracts display identity from a captured credential.
+func ParseGrokAuth(data []byte) (*Identity, error) {
 	var auth map[string]interface{}
 	if err := json.Unmarshal(data, &auth); err != nil {
 		return nil, fmt.Errorf("parse grok auth file: %w", err)

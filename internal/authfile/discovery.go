@@ -2,6 +2,7 @@ package authfile
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -53,6 +54,42 @@ func ValidateCredentialData(tool, filename string, data []byte) error {
 		return ErrNoCredentials
 	}
 	return nil
+}
+
+// ReadAuthJSON captures and checks a single-file native login. An explicit
+// import source may have any name; the provider consumes it as auth.json.
+func ReadAuthJSON(tool, path string) ([]byte, error) {
+	source, err := readIsolatedSourceFile(path, true, CredentialFileSizeLimit(tool, "auth.json"))
+	if err != nil {
+		return nil, err
+	}
+	if err := ValidateCredentialData(tool, "auth.json", source.data); err != nil {
+		return nil, err
+	}
+	return source.data, nil
+}
+
+// ImportAuthJSON publishes the captured bytes at the provider's canonical
+// filename, using a private temporary file in the destination directory.
+func ImportAuthJSON(ctx context.Context, tool, sourcePath, targetDir string) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	data, err := ReadAuthJSON(tool, sourcePath)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(targetDir, 0700); err != nil {
+		return nil, err
+	}
+	path := filepath.Join(targetDir, "auth.json")
+	if err := writeSwitchFile(path, data, false); err != nil {
+		return nil, err
+	}
+	return []string{path}, nil
 }
 
 // DiscoveryResult describes a native login captured without changing live

@@ -11,13 +11,14 @@ package opencode
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"time"
+	"strings"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
 )
@@ -128,8 +129,10 @@ func (p *Provider) Status(ctx context.Context, prof *profile.Profile) (*provider
 	}
 
 	authPath := filepath.Join(prof.HomePath(), ".local", "share", "opencode", "auth.json")
-	if _, err := os.Stat(authPath); err == nil {
+	if _, err := authfile.ReadAuthJSON(p.ID(), authPath); err == nil {
 		status.LoggedIn = true
+	} else if !errors.Is(err, os.ErrNotExist) {
+		status.Error = err.Error()
 	}
 
 	return status, nil
@@ -146,131 +149,23 @@ func (p *Provider) ValidateProfile(ctx context.Context, prof *profile.Profile) e
 
 // DetectExistingAuth detects existing OpenCode authentication files.
 func (p *Provider) DetectExistingAuth() (*provider.AuthDetection, error) {
-	detection := &provider.AuthDetection{
-		Provider:  p.ID(),
-		Locations: []provider.AuthLocation{},
-	}
-
-	authPath := filepath.Join(opencodeDataHome(), "auth.json")
-	authLoc := provider.AuthLocation{
-		Path:        authPath,
-		Description: "OpenCode auth credentials",
-	}
-
-	info, err := os.Stat(authPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			authLoc.Exists = false
-		} else {
-			authLoc.ValidationError = fmt.Sprintf("stat error: %v", err)
-		}
-		detection.Locations = append(detection.Locations, authLoc)
-		return detection, nil
-	}
-
-	authLoc.Exists = true
-	authLoc.LastModified = info.ModTime()
-	authLoc.FileSize = info.Size()
-
-	data, err := os.ReadFile(authPath)
-	if err != nil {
-		authLoc.ValidationError = fmt.Sprintf("read error: %v", err)
-	} else {
-		var parsed map[string]interface{}
-		if err := json.Unmarshal(data, &parsed); err != nil {
-			authLoc.ValidationError = fmt.Sprintf("invalid JSON: %v", err)
-		} else {
-			authLoc.IsValid = true
-		}
-	}
-
-	detection.Locations = append(detection.Locations, authLoc)
-	if authLoc.Exists && authLoc.IsValid {
-		detection.Found = true
-		locCopy := authLoc
-		detection.Primary = &locCopy
-	}
-
-	return detection, nil
+	spec := p.AuthFiles()[0]
+	return provider.DetectAuthJSON(p.ID(), spec.Path, spec.Description), nil
 }
 
 // ImportAuth imports detected auth files into a profile directory.
 func (p *Provider) ImportAuth(ctx context.Context, sourcePath string, prof *profile.Profile) ([]string, error) {
-	info, err := os.Stat(sourcePath)
-	if err != nil {
-		return nil, fmt.Errorf("source auth file not found: %w", err)
+	if prof == nil || prof.Provider != p.ID() || strings.TrimSpace(prof.BasePath) == "" {
+		return nil, fmt.Errorf("invalid OpenCode import profile")
 	}
-	if info.IsDir() {
-		return nil, fmt.Errorf("source path is a directory, not a file")
-	}
-
-	// OpenCode auth goes into the profile's data home
 	dataDir := filepath.Join(prof.HomePath(), ".local", "share", "opencode")
-	if err := os.MkdirAll(dataDir, 0700); err != nil {
-		return nil, fmt.Errorf("create opencode data dir: %w", err)
-	}
-
-	basename := filepath.Base(sourcePath)
-	targetPath := filepath.Join(dataDir, basename)
-	if err := copyFile(sourcePath, targetPath); err != nil {
-		return nil, fmt.Errorf("copy %s: %w", basename, err)
-	}
-
-	return []string{targetPath}, nil
+	return authfile.ImportAuthJSON(ctx, p.ID(), sourcePath, dataDir)
 }
 
-// ValidateToken validates that the authentication token works.
+// ValidateToken checks the saved credential locally.
 func (p *Provider) ValidateToken(ctx context.Context, prof *profile.Profile, passive bool) (*provider.ValidationResult, error) {
-	result := &provider.ValidationResult{
-		Provider:  p.ID(),
-		Profile:   prof.Name,
-		Method:    "passive",
-		CheckedAt: time.Now(),
-	}
-
 	authPath := filepath.Join(prof.HomePath(), ".local", "share", "opencode", "auth.json")
-	if _, err := os.Stat(authPath); os.IsNotExist(err) {
-		result.Valid = false
-		result.Error = "auth.json not found"
-		return result, nil
-	}
-
-	data, err := os.ReadFile(authPath)
-	if err != nil {
-		result.Valid = false
-		result.Error = fmt.Sprintf("cannot read auth.json: %v", err)
-		return result, nil
-	}
-
-	var authData map[string]interface{}
-	if err := json.Unmarshal(data, &authData); err != nil {
-		result.Valid = false
-		result.Error = fmt.Sprintf("invalid JSON in auth.json: %v", err)
-		return result, nil
-	}
-
-	result.Valid = true
-	return result, nil
-}
-
-// copyFile copies a file from src to dst atomically.
-func copyFile(src, dst string) error {
-	data, err := os.ReadFile(src)
-	if err != nil {
-		return err
-	}
-
-	dir := filepath.Dir(dst)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
-	}
-
-	tmpPath := dst + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0600); err != nil {
-		return err
-	}
-
-	return os.Rename(tmpPath, dst)
+	return provider.ValidateAuthJSON(ctx, p.ID(), prof.Name, authPath, passive)
 }
 
 // Ensure Provider implements the interface.

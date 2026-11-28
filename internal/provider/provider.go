@@ -3,11 +3,15 @@ package provider
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"os"
 	"runtime"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 )
 
@@ -175,6 +179,27 @@ type AuthDetection struct {
 	Warning   string         // Any issues (e.g., "multiple auth files found")
 }
 
+// DetectAuthJSON describes a native, single-file login, including an invalid
+// file so the caller can distinguish it from a missing login.
+func DetectAuthJSON(tool, path, description string) *AuthDetection {
+	detection := &AuthDetection{Provider: tool, Locations: []AuthLocation{{Path: path, Description: description}}}
+	location := &detection.Locations[0]
+	info, err := os.Lstat(path)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			location.ValidationError = err.Error()
+		}
+		return detection
+	}
+	location.Exists, location.LastModified, location.FileSize = true, info.ModTime(), info.Size()
+	if _, err := authfile.ReadAuthJSON(tool, path); err != nil {
+		location.ValidationError = err.Error()
+		return detection
+	}
+	location.IsValid, detection.Found, detection.Primary = true, true, location
+	return detection
+}
+
 // ValidationResult represents the result of token validation.
 type ValidationResult struct {
 	Provider  string    // Provider ID (e.g., "claude", "codex", "gemini")
@@ -184,6 +209,27 @@ type ValidationResult struct {
 	ExpiresAt time.Time // When token expires (if known)
 	Error     string    // If validation failed, the reason why
 	CheckedAt time.Time // When this validation was performed
+}
+
+// ValidateAuthJSON checks local credential material without a provider probe.
+func ValidateAuthJSON(ctx context.Context, tool, name, path string, passive bool) (*ValidationResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !passive {
+		return nil, fmt.Errorf("active %s validation is unsupported", tool)
+	}
+	result := &ValidationResult{Provider: tool, Profile: name, Method: "passive", CheckedAt: time.Now()}
+	_, err := authfile.ReadAuthJSON(tool, path)
+	switch {
+	case err == nil:
+		result.Valid = true
+	case errors.Is(err, os.ErrNotExist):
+		result.Error = "auth.json not found"
+	default:
+		result.Error = err.Error()
+	}
+	return result, nil
 }
 
 const (
