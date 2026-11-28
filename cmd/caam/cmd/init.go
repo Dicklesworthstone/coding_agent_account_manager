@@ -6,9 +6,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	osexec "os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -28,24 +30,34 @@ var initCmd = &cobra.Command{
 you through first-time setup.
 
 The wizard will:
-  1. Discover existing auth sessions (Claude, Codex, Gemini)
-  2. Save discovered sessions as profiles for instant switching
-  3. Optionally set up shell integration for seamless usage
+  1. Discover credentials for the selected providers (all by default)
+  2. Import each selected login into an isolated profile
+  3. Optionally set up shell integration
 
 This transforms a 10-minute manual setup into a 2-minute guided experience.
 
 Examples:
   caam init           # Interactive wizard (recommended)
-  caam init --quick   # Auto-save all discovered sessions, skip prompts
+  caam init --quick   # Import discovered sessions without prompts or shell edits
+  caam init --quick --provider codex --provider gemini
+  caam init --quick --install-shell  # Also add shell integration without prompting
   caam init --no-shell  # Skip shell integration step`,
 	RunE: runInitWizard,
 }
 
 func init() {
 	rootCmd.AddCommand(initCmd)
-	initCmd.Flags().Bool("quiet", false, "non-interactive mode, just create directories")
-	initCmd.Flags().Bool("quick", false, "auto-save all discovered sessions without prompts")
-	initCmd.Flags().Bool("no-shell", false, "skip shell integration step")
+	initFlags(initCmd)
+}
+
+func initFlags(cmd *cobra.Command) {
+	cmd.Flags().Bool("quiet", false, "non-interactive mode, just create directories")
+	cmd.Flags().Bool("quick", false, "import discovered sessions without reading input or configuring the browser")
+	cmd.Flags().StringSlice("provider", nil, "only discover and import these providers (repeatable or comma-separated)")
+	cmd.Flags().Bool("no-shell", false, "skip shell integration step")
+	cmd.Flags().Bool("install-shell", false, "add shell integration to the detected shell startup file without prompting")
+	cmd.MarkFlagsMutuallyExclusive("no-shell", "install-shell")
+	cmd.MarkFlagsMutuallyExclusive("quiet", "install-shell")
 }
 
 func runInitWizard(cmd *cobra.Command, args []string) error {
@@ -59,13 +71,19 @@ func runInitWizard(cmd *cobra.Command, args []string) error {
 	quiet, _ := cmd.Flags().GetBool("quiet")
 	quick, _ := cmd.Flags().GetBool("quick")
 	noShell, _ := cmd.Flags().GetBool("no-shell")
+	installShell, _ := cmd.Flags().GetBool("install-shell")
+	ids, _ := cmd.Flags().GetStringSlice("provider")
+	if cmd.Flags().Changed("provider") && len(ids) == 0 {
+		return fmt.Errorf("--provider requires a provider name")
+	}
+	providers, err := initProviders(ids)
+	if err != nil {
+		return err
+	}
 
 	// Quiet mode: just create directories
 	if quiet {
-		if err := createDirectories(true); err != nil {
-			return err
-		}
-		return nil
+		return createDirectories(true)
 	}
 
 	// Print welcome banner
@@ -77,28 +95,42 @@ func runInitWizard(cmd *cobra.Command, args []string) error {
 	}
 
 	// Phase 2: Detect tools
-	detectTools(false)
+	detectTools(providers)
 
 	// Phase 3: Provider-based auth detection
-	providerDetections := detectProviderAuth()
+	providerDetections := detectProviderAuth(providers)
 	printProviderDetectionResults(providerDetections)
 
 	// Phase 4: Every provider uses the same validated import transaction.
 	// A rejected native credential must never be resurrected by legacy backup.
-	importedCount, importErr := importDetectedAuth(ctx, providerDetections, quick)
+	var prompts *wizardPrompts
+	if !quick {
+		prompts = &wizardPrompts{reader: bufio.NewReader(cmd.InOrStdin())}
+	}
+	importedCount, importErr := importDetectedAuth(ctx, providerDetections, prompts)
 	if err := ctx.Err(); err != nil {
 		return errors.Join(importErr, err)
 	}
-
 	// Phase 5: Browser configuration (optional)
 	browserConfigured := false
 	if !quick {
-		browserConfigured = setupBrowserConfiguration()
+		if prompts.err != nil {
+			return errors.Join(importErr, prompts.err)
+		}
+		browserConfigured = setupBrowserConfiguration(prompts)
+		if prompts.err != nil {
+			return errors.Join(importErr, prompts.err)
+		}
 	}
 
 	// Phase 6: Shell integration (optional)
-	if !noShell && (quick || promptYesNo("Set up shell integration for seamless usage?", true)) {
-		setupShellIntegration()
+	if installShell || (!quick && !noShell && prompts.yesNo("Set up shell integration for seamless usage?", true)) {
+		if err := setupShellIntegration(prompts, installShell); err != nil {
+			return errors.Join(importErr, err)
+		}
+	}
+	if prompts != nil && prompts.err != nil {
+		return errors.Join(importErr, prompts.err)
 	}
 
 	// Phase 7: Print summary; successful imports remain available if another fails.
@@ -171,7 +203,7 @@ func getAuthFileSetForTool(tool string) *authfile.AuthFileSet {
 	return &set
 }
 
-func setupShellIntegration() {
+func setupShellIntegration(prompts *wizardPrompts, install bool) error {
 	fmt.Println()
 	fmt.Println("------------------------------------------------------------")
 	fmt.Println("  STEP 2: Shell Integration")
@@ -184,6 +216,9 @@ func setupShellIntegration() {
 
 	// Detect shell
 	shell := detectCurrentShell()
+	if shell == "" {
+		return fmt.Errorf("shell integration requires SHELL to identify bash, zsh, or fish")
+	}
 	fmt.Printf("  Detected shell: %s\n", shell)
 
 	// Get the init command
@@ -195,20 +230,20 @@ func setupShellIntegration() {
 	fmt.Printf("    %s\n", initLine)
 	fmt.Println()
 
-	if rcFile != "" {
-		if promptYesNo(fmt.Sprintf("  Add to %s now?", rcFile), true) {
-			if err := appendToShellRC(rcFile, initLine); err != nil {
-				fmt.Printf("  Error: %v\n", err)
-				fmt.Println("  Please add the line manually.")
-			} else {
-				fmt.Printf("  [OK] Added to %s\n", rcFile)
-				fmt.Println()
-				fmt.Println("  Run this to activate now:")
-				fmt.Printf("    source %s\n", rcFile)
-			}
+	if rcFile == "" {
+		return fmt.Errorf("could not locate startup file for %s", shell)
+	}
+	if install || prompts.yesNo(fmt.Sprintf("  Add to %s now?", rcFile), true) {
+		if err := appendToShellRC(rcFile, initLine); err != nil {
+			return fmt.Errorf("configure shell startup file %s: %w", rcFile, err)
 		}
+		fmt.Printf("  [OK] Configured %s\n", rcFile)
+		fmt.Println()
+		fmt.Println("  Run this to activate now:")
+		fmt.Printf("    source %s\n", rcFile)
 	}
 	fmt.Println()
+	return nil
 }
 
 func detectCurrentShell() string {
@@ -224,7 +259,7 @@ func detectCurrentShell() string {
 			return "bash"
 		}
 	}
-	return "bash"
+	return ""
 }
 
 func getShellInitLine(shell string) string {
@@ -244,8 +279,15 @@ func getShellRCFile(shell string) string {
 
 	switch shell {
 	case "fish":
-		return filepath.Join(homeDir, ".config", "fish", "config.fish")
+		configDir := os.Getenv("XDG_CONFIG_HOME")
+		if !filepath.IsAbs(configDir) {
+			configDir = filepath.Join(homeDir, ".config")
+		}
+		return filepath.Join(configDir, "fish", "config.fish")
 	case "zsh":
+		if zDotDir := os.Getenv("ZDOTDIR"); filepath.IsAbs(zDotDir) {
+			return filepath.Join(zDotDir, ".zshrc")
+		}
 		return filepath.Join(homeDir, ".zshrc")
 	case "bash":
 		// Check if .bashrc exists, otherwise .bash_profile
@@ -262,11 +304,17 @@ func getShellRCFile(shell string) string {
 func appendToShellRC(rcFile, line string) error {
 	// Check if line already exists
 	content, err := os.ReadFile(rcFile)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	if err == nil && strings.Contains(string(content), "caam shell init") {
 		// Already configured
 		return nil
 	}
 
+	if err := os.MkdirAll(filepath.Dir(rcFile), 0700); err != nil {
+		return err
+	}
 	// Append to file
 	f, err := os.OpenFile(rcFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
@@ -279,7 +327,7 @@ func appendToShellRC(rcFile, line string) error {
 	return err
 }
 
-func setupBrowserConfiguration() bool {
+func setupBrowserConfiguration(prompts *wizardPrompts) bool {
 	browsers := browser.DetectBrowsers()
 	if len(browsers) == 0 {
 		return false
@@ -303,7 +351,7 @@ func setupBrowserConfiguration() bool {
 	fmt.Println("    [0] Skip browser configuration")
 	fmt.Println()
 
-	if !promptYesNo("Would you like to configure browser profiles?", false) {
+	if !prompts.yesNo("Would you like to configure browser profiles?", false) {
 		fmt.Println("  Skipping browser configuration.")
 		fmt.Println()
 		return false
@@ -312,7 +360,7 @@ func setupBrowserConfiguration() bool {
 	fmt.Println()
 
 	// Let user select a browser
-	browserIdx := promptNumber("  Select browser number:", 0, len(browsers))
+	browserIdx := prompts.number("  Select browser number:", 0, len(browsers))
 	if browserIdx == 0 {
 		fmt.Println("  Skipping browser configuration.")
 		fmt.Println()
@@ -343,7 +391,7 @@ func setupBrowserConfiguration() bool {
 	fmt.Println("    [0] Cancel")
 	fmt.Println()
 
-	profileIdx := promptNumber("  Select profile number:", 0, len(selectedBrowser.Profiles))
+	profileIdx := prompts.number("  Select profile number:", 0, len(selectedBrowser.Profiles))
 	if profileIdx == 0 {
 		fmt.Println("  Cancelled.")
 		fmt.Println()
@@ -386,13 +434,9 @@ func setupBrowserConfiguration() bool {
 	return true
 }
 
-// promptNumber prompts for a number in range [min, max].
-func promptNumber(prompt string, min, max int) int {
+func (p *wizardPrompts) number(prompt string, min, max int) int {
 	for {
-		fmt.Print(prompt + " ")
-		reader := bufio.NewReader(os.Stdin)
-		input, _ := reader.ReadString('\n')
-		input = strings.TrimSpace(input)
+		input := p.read(prompt + " ")
 
 		if input == "" {
 			return min
@@ -468,24 +512,22 @@ func printSetupSummaryV2(detections []ProviderAuthDetection, savedCount int, bro
 	fmt.Println("  Quick commands:")
 	fmt.Println("    caam ls          - List all profiles")
 	fmt.Println("    caam status      - Show current status")
-	fmt.Println("    caam exec <tool> <profile> -- <command>  - Run with a profile")
-	fmt.Println()
-	fmt.Println("  Example:")
-	fmt.Println("    caam exec claude default -- --help")
+	fmt.Println("    caam exec <tool> <profile> -- [args...]  - Run the tool with its isolated profile")
 	fmt.Println()
 
 	// Show providers without auth
 	missingAuth := []string{}
 	for _, d := range detections {
 		if d.Error != nil || d.Detection == nil || !d.Detection.Found {
-			missingAuth = append(missingAuth, d.DisplayName)
+			missingAuth = append(missingAuth, d.ProviderID)
 		}
 	}
 
 	if len(missingAuth) > 0 {
 		fmt.Println("  To add more accounts:")
-		fmt.Println("    1. Log in to the AI tool (claude, codex, or gemini)")
-		fmt.Println("    2. Run: caam auth import <tool>")
+		for _, tool := range missingAuth {
+			fmt.Printf("    After logging in to %s, run: caam auth import %s\n", tool, tool)
+		}
 		fmt.Println()
 	}
 
@@ -538,68 +580,68 @@ func createDirectories(quiet bool) error {
 	return nil
 }
 
-// detectTools checks for installed CLI tools.
-func detectTools(quiet bool) {
-	if !quiet {
-		fmt.Println("Detecting CLI tools...")
+// initProviders resolves the entire selection before probing any native login.
+func initProviders(ids []string) ([]provider.Provider, error) {
+	if len(ids) == 0 {
+		ids = registry.IDs()
 	}
-
-	toolBinaries := map[string]string{
-		"codex":  "codex",
-		"claude": "claude",
-		"gemini": "gemini",
+	ids = slices.Clone(ids)
+	slices.Sort(ids)
+	var providers []provider.Provider
+	for _, id := range slices.Compact(ids) {
+		prov, ok := registry.Get(id)
+		if !ok {
+			available := registry.IDs()
+			slices.Sort(available)
+			return nil, fmt.Errorf("unknown provider %q (available: %s)", id, strings.Join(available, ", "))
+		}
+		providers = append(providers, prov)
 	}
+	return providers, nil
+}
 
-	foundCount := 0
-	for tool, binary := range toolBinaries {
-		path, err := osexec.LookPath(binary)
+// detectTools checks for installed CLI tools corresponding to selected providers.
+func detectTools(providers []provider.Provider) {
+	fmt.Println("Detecting CLI tools...")
+	for _, prov := range providers {
+		path, err := osexec.LookPath(prov.DefaultBin())
 		if err == nil {
-			if !quiet {
-				fmt.Printf("  [OK] %s found at %s\n", tool, path)
-			}
-			foundCount++
+			fmt.Printf("  [OK] %s found at %s\n", prov.ID(), path)
 		} else {
-			if !quiet {
-				fmt.Printf("  [--] %s not found\n", tool)
-			}
+			fmt.Printf("  [--] %s not found\n", prov.ID())
 		}
 	}
-
-	if !quiet {
-		fmt.Println()
-		if foundCount == 0 {
-			fmt.Println("  No CLI tools found. Install at least one:")
-			fmt.Println("    - Codex CLI: https://github.com/openai/codex-cli")
-			fmt.Println("    - Claude Code: https://github.com/anthropics/claude-code")
-			fmt.Println("    - Gemini CLI: https://github.com/google/gemini-cli")
-			fmt.Println()
-		}
-	}
+	fmt.Println()
 }
 
-// promptWithDefault prompts for input with a default value.
-func promptWithDefault(prompt, defaultVal string) string {
-	fmt.Print(prompt + " ")
-	reader := bufio.NewReader(os.Stdin)
-	input, _ := reader.ReadString('\n')
-	input = strings.TrimSpace(input)
-	if input == "" {
-		return defaultVal
-	}
-	return input
+type wizardPrompts struct {
+	reader *bufio.Reader
+	err    error
 }
 
-// promptYesNo prompts for a yes/no answer.
-func promptYesNo(prompt string, defaultYes bool) bool {
+func (p *wizardPrompts) read(prompt string) string {
+	if p.err != nil {
+		return ""
+	}
+	fmt.Print(prompt)
+	line, err := p.reader.ReadString('\n')
+	if err != nil && !(errors.Is(err, io.EOF) && len(line) > 0) {
+		p.err = fmt.Errorf("read setup response (use --quick for non-interactive import): %w", err)
+		return ""
+	}
+	return strings.TrimSpace(line)
+}
+
+func (p *wizardPrompts) yesNo(prompt string, defaultYes bool) bool {
 	suffix := " [Y/n]: "
 	if !defaultYes {
 		suffix = " [y/N]: "
 	}
 
-	fmt.Print(prompt + suffix)
-	reader := bufio.NewReader(os.Stdin)
-	input, _ := reader.ReadString('\n')
-	input = strings.TrimSpace(strings.ToLower(input))
+	input := strings.ToLower(p.read(prompt + suffix))
+	if p.err != nil {
+		return false
+	}
 
 	if input == "" {
 		return defaultYes
@@ -616,10 +658,10 @@ type ProviderAuthDetection struct {
 }
 
 // detectProviderAuth uses the new provider-based detection system.
-func detectProviderAuth() []ProviderAuthDetection {
+func detectProviderAuth(providers []provider.Provider) []ProviderAuthDetection {
 	var results []ProviderAuthDetection
 
-	for _, prov := range registry.All() {
+	for _, prov := range providers {
 		detection, err := prov.DetectExistingAuth()
 		results = append(results, ProviderAuthDetection{
 			ProviderID:  prov.ID(),
@@ -679,14 +721,14 @@ func printProviderDetectionResults(detections []ProviderAuthDetection) {
 		fmt.Println("  No existing auth credentials found.")
 		fmt.Println()
 		fmt.Println("  To get started:")
-		fmt.Println("    1. Log in to your AI tool (claude, codex, or gemini)")
-		fmt.Println("    2. Run: caam profile create <tool> <name>")
+		fmt.Println("    1. Log in to the provider CLI.")
+		fmt.Println("    2. Run: caam auth import <tool>")
 		fmt.Println()
 	}
 }
 
 // importDetectedAuth imports detected auth credentials into profiles.
-func importDetectedAuth(ctx context.Context, detections []ProviderAuthDetection, autoSave bool) (int, error) {
+func importDetectedAuth(ctx context.Context, detections []ProviderAuthDetection, prompts *wizardPrompts) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -733,24 +775,20 @@ func importDetectedAuth(ctx context.Context, detections []ProviderAuthDetection,
 
 		// Check if profile already exists
 		defaultName := "default"
-		if autoSave && profileStore.Exists(d.ProviderID, defaultName) {
-			fmt.Printf("  [--] %s: profile 'default' already exists, skipping\n", d.DisplayName)
-			continue
-		}
-
-		var profileName string
-		if autoSave {
-			profileName = defaultName
-			fmt.Printf("  Importing %s auth as '%s'...\n", d.DisplayName, profileName)
-		} else {
-			if !promptYesNo(fmt.Sprintf("  Import %s auth as a profile?", d.DisplayName), true) {
+		profileName := defaultName
+		if prompts != nil {
+			if !prompts.yesNo(fmt.Sprintf("  Import %s auth as a profile?", d.DisplayName), true) {
+				if prompts.err != nil {
+					break
+				}
 				fmt.Println("  Skipped.")
 				continue
 			}
-			profileName = promptWithDefault(fmt.Sprintf("  Profile name [%s]:", defaultName), defaultName)
-			if profileName == "" {
-				fmt.Println("  Skipped.")
-				continue
+			if answer := prompts.read(fmt.Sprintf("  Profile name [%s]: ", defaultName)); answer != "" {
+				profileName = answer
+			}
+			if prompts.err != nil {
+				break
 			}
 		}
 
@@ -758,6 +796,7 @@ func importDetectedAuth(ctx context.Context, detections []ProviderAuthDetection,
 			fmt.Printf("  [--] %s: profile '%s' already exists, skipping\n", d.DisplayName, profileName)
 			continue
 		}
+		fmt.Printf("  Importing %s auth as '%s'...\n", d.DisplayName, profileName)
 		_, err := importAuthProfile(ctx, prov, profileName, loc.Path, "Imported during caam init", false)
 		if err != nil {
 			fmt.Printf("  [!] Error importing auth: %v\n", err)

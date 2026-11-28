@@ -1523,6 +1523,19 @@ provide a transaction across machines or a crash-recovery guarantee.
 
 ### Profile Isolation (Advanced)
 
+To start with a login already on this machine, run `caam init`. Use
+`--provider` to select which native logins the wizard checks. For an
+unattended import of just Codex and Gemini, run the following command.
+
+```bash
+caam init --quick --provider codex --provider gemini
+```
+
+Each imported login becomes an isolated profile named `default`.
+Repeated quick imports preserve an existing profile of that name.
+`--quick` skips browser and shell setup. Add `--install-shell` to
+write the shell integration to the detected shell's startup file.
+
 | Command | Description |
 |---------|-------------|
 | `caam profile add <tool> <email>` | Create isolated profile directory |

@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -65,7 +67,7 @@ func seedInitCredentials(t *testing.T) []ProviderAuthDetection {
 	t.Helper()
 	writeInitCredential(t, filepath.Join(os.Getenv("CODEX_HOME"), "auth.json"), initCodexCredential)
 	writeInitCredential(t, filepath.Join(os.Getenv("GEMINI_HOME"), "oauth_creds.json"), initGeminiCredential)
-	detections := detectProviderAuth()
+	detections := detectProviderAuth(registry.All())
 	if len(detections) != 2 {
 		t.Fatalf("provider detection count = %d, want 2", len(detections))
 	}
@@ -87,7 +89,7 @@ func TestInitImportContinuesAfterAnotherProviderFails(t *testing.T) {
 			}
 			// A native CLI can change a credential between detection and import.
 			writeInitCredential(t, detections[0].Detection.Primary.Path, `{"access_token":null}`)
-			count, err := importDetectedAuth(context.Background(), detections, true)
+			count, err := importDetectedAuth(context.Background(), detections, nil)
 			if count != 1 || err == nil {
 				t.Fatalf("partial import = %d, %v; want one committed profile and an error", count, err)
 			}
@@ -120,7 +122,7 @@ func TestInitImportPersistsActualGeminiMode(t *testing.T) {
 				writeInitCredential(t, filepath.Join(os.Getenv("GEMINI_HOME"), "settings.json"), `{"security":{"auth":{"selectedType":"vertex-ai"}},"theme":"private"}`)
 				writeInitCredential(t, filepath.Join(os.Getenv("CLOUDSDK_CONFIG"), "application_default_credentials.json"), `{"type":"authorized_user","client_id":"synthetic-client","client_secret":"synthetic-secret","refresh_token":"synthetic-refresh"}`)
 			}
-			count, err := importDetectedAuth(context.Background(), detectProviderAuth(), true)
+			count, err := importDetectedAuth(context.Background(), detectProviderAuth(registry.All()), nil)
 			if err != nil || count != 2 {
 				t.Fatalf("mixed provider import = %d, %v", count, err)
 			}
@@ -145,7 +147,7 @@ func TestInitImportPersistsActualGeminiMode(t *testing.T) {
 func TestInitImportPreservesExistingProfilesOnRepeat(t *testing.T) {
 	setupInitImport(t)
 	detections := seedInitCredentials(t)
-	if count, err := importDetectedAuth(context.Background(), detections, true); err != nil || count != 2 {
+	if count, err := importDetectedAuth(context.Background(), detections, nil); err != nil || count != 2 {
 		t.Fatalf("first import = %d, %v", count, err)
 	}
 	snapshots := make(map[string][]byte)
@@ -168,7 +170,7 @@ func TestInitImportPreservesExistingProfilesOnRepeat(t *testing.T) {
 	for _, d := range detections {
 		writeInitCredential(t, d.Detection.Primary.Path, `{"access_token":"different-new-native-account"}`)
 	}
-	if count, err := importDetectedAuth(context.Background(), detectProviderAuth(), true); err != nil || count != 0 {
+	if count, err := importDetectedAuth(context.Background(), detectProviderAuth(registry.All()), nil); err != nil || count != 0 {
 		t.Fatalf("repeated import = %d, %v", count, err)
 	}
 	for path, want := range snapshots {
@@ -204,7 +206,7 @@ func TestInitImportRejectsInvalidDetectionWithoutBlockingOtherProvider(t *testin
 			// Both reporting paths must also tolerate incomplete adapter results.
 			printProviderDetectionResults(detections)
 			printSetupSummaryV2(detections, 0, false)
-			if count, err := importDetectedAuth(context.Background(), detections, true); err == nil || count != 1 {
+			if count, err := importDetectedAuth(context.Background(), detections, nil); err == nil || count != 1 {
 				t.Fatalf("invalid detection handling = %d, %v", count, err)
 			}
 			if profileStore.Exists("codex", "default") || !profileStore.Exists("gemini", "default") {
@@ -246,7 +248,7 @@ func TestInitImportCancellationLeavesNoPublishedProfiles(t *testing.T) {
 			} else {
 				cancel()
 			}
-			if count, err := importDetectedAuth(ctx, detections, true); count != 0 || !errors.Is(err, context.Canceled) {
+			if count, err := importDetectedAuth(ctx, detections, nil); count != 0 || !errors.Is(err, context.Canceled) {
 				t.Fatalf("canceled import = %d, %v", count, err)
 			}
 			if profileStore.Exists("codex", "default") || profileStore.Exists("gemini", "default") {
@@ -275,8 +277,107 @@ func (p *initCancelProvider) PrepareProfile(ctx context.Context, prof *profile.P
 func initImportCommand(ctx context.Context) *cobra.Command {
 	cmd := &cobra.Command{Use: "init"}
 	cmd.SetContext(ctx)
-	cmd.Flags().Bool("quiet", false, "")
-	cmd.Flags().Bool("quick", true, "")
-	cmd.Flags().Bool("no-shell", true, "")
+	initFlags(cmd)
+	_ = cmd.Flags().Set("quick", "true")
 	return cmd
+}
+
+type unexpectedInitInput struct{ t *testing.T }
+
+func (r unexpectedInitInput) Read([]byte) (int, error) {
+	r.t.Fatal("quick setup tried to read input")
+	return 0, io.EOF
+}
+
+type unselectedInitProvider struct {
+	provider.Provider
+	t *testing.T
+}
+
+func (p unselectedInitProvider) DetectExistingAuth() (*provider.AuthDetection, error) {
+	p.t.Fatal("init probed an unselected provider")
+	return nil, nil
+}
+
+func TestInitQuickImportsOnlySelectedLoginWithoutPrompts(t *testing.T) {
+	setupInitImport(t)
+	t.Setenv("SHELL", "/bin/bash")
+	registry.Register(unselectedInitProvider{gemini.New(), t})
+	writeInitCredential(t, filepath.Join(os.Getenv("CODEX_HOME"), "auth.json"), initCodexCredential)
+	cmd := initImportCommand(context.Background())
+	cmd.SetIn(unexpectedInitInput{t})
+	if err := cmd.ParseFlags([]string{"--provider", "codex", "--provider", "codex"}); err != nil {
+		t.Fatal(err)
+	}
+	output, err := captureStdout(t, func() error { return runInitWizard(cmd, nil) })
+	if err != nil || !profileStore.Exists("codex", "default") || profileStore.Exists("gemini", "default") {
+		t.Fatalf("selected import failed: %s, %v", output, err)
+	}
+	if strings.Count(output, "Created codex/default") != 1 || strings.Contains(output, "already exists, skipping") {
+		t.Fatalf("duplicate selection was processed twice: %s", output)
+	}
+	rcFile := getShellRCFile("bash")
+	if _, err := os.Stat(rcFile); !os.IsNotExist(err) {
+		t.Fatalf("default quick run edited startup file: %v", err)
+	}
+	if err := cmd.Flags().Set("install-shell", "true"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := captureStdout(t, func() error { return runInitWizard(cmd, nil) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	startup, err := os.ReadFile(rcFile)
+	if err != nil || strings.Count(string(startup), getShellInitLine("bash")) != 1 {
+		t.Fatalf("explicit shell configuration was not idempotent: %q, %v", startup, err)
+	}
+}
+
+func TestInitRejectsInvalidProviderBeforeDiscovery(t *testing.T) {
+	setupInitImport(t)
+	registry.Register(unselectedInitProvider{gemini.New(), t})
+	cmd := initImportCommand(context.Background())
+	if err := cmd.ParseFlags([]string{"--provider", "gemini,absent"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runInitWizard(cmd, nil); err == nil || !strings.Contains(err.Error(), "absent") {
+		t.Fatalf("invalid selection returned %v", err)
+	}
+	if _, err := os.Stat(os.Getenv("CAAM_HOME")); !os.IsNotExist(err) {
+		t.Fatalf("invalid selection created data directory: %v", err)
+	}
+}
+
+func TestInitUsesEachInteractiveAnswerAndStopsAtEOF(t *testing.T) {
+	for _, tc := range []struct {
+		name, input string
+		wantEOF     bool
+	}{
+		{"multiple buffered replies", "y\nwork\nn\n", false},
+		{"input ends before the profile name", "y\n", true},
+		{"no answers", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupInitImport(t)
+			seedInitCredentials(t)
+			cmd := initImportCommand(context.Background())
+			if err := cmd.ParseFlags([]string{"--quick=false", "--no-shell"}); err != nil {
+				t.Fatal(err)
+			}
+			// Decline optional browser setup if any browser is detected on this host.
+			input := tc.input
+			if !tc.wantEOF {
+				input += "n\n"
+			}
+			cmd.SetIn(strings.NewReader(input))
+			_, err := captureStdout(t, func() error { return runInitWizard(cmd, nil) })
+			if tc.wantEOF && !errors.Is(err, io.EOF) || !tc.wantEOF && err != nil {
+				t.Fatalf("wizard returned %v", err)
+			}
+			if profileStore.Exists("codex", "work") == tc.wantEOF || profileStore.Exists("codex", "default") || profileStore.Exists("gemini", "default") {
+				t.Fatal("wizard published a profile inconsistent with the supplied answers")
+			}
+		})
+	}
 }

@@ -235,6 +235,7 @@ func shouldShowWarnings(cmd *cobra.Command) bool {
 	}
 	// Skip for commands that don't benefit from warnings
 	skipCommands := map[string]bool{
+		"init":       true, // The wizard checks only the user's selected providers
 		"version":    true, // Quick info command
 		"paths":      true, // Quick info command
 		"validate":   true, // Already doing token validation

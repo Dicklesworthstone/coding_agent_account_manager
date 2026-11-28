@@ -369,14 +369,14 @@ func TestClaudeImportAcceptsLargeNativeSettings(t *testing.T) {
 				name := "large"
 				if flow == "init" {
 					name = "default"
-					detections := detectProviderAuth()
+					detections := detectProviderAuth(registry.All())
 					require.Len(t, detections, 1)
 					require.NoError(t, detections[0].Error)
 					require.True(t, detections[0].Detection.Found)
 					require.NotNil(t, detections[0].Detection.Primary)
 					require.Equal(t, source, detections[0].Detection.Primary.Path)
 					output, err := captureStdout(t, func() error {
-						count, err := importDetectedAuth(context.Background(), detections, true)
+						count, err := importDetectedAuth(context.Background(), detections, nil)
 						assert.Equal(t, 1, count)
 						return err
 					})
@@ -635,7 +635,7 @@ func TestClaudeNativeImportPreservesSourceAuthority(t *testing.T) {
 				prov := claude.New()
 				registry = provider.NewRegistry()
 				registry.Register(prov)
-				detections := detectProviderAuth()
+				detections := detectProviderAuth(registry.All())
 				require.Len(t, detections, 1)
 				require.NoError(t, detections[0].Error)
 				require.True(t, detections[0].Detection.Found)
@@ -645,7 +645,7 @@ func TestClaudeNativeImportPreservesSourceAuthority(t *testing.T) {
 				if flow == "init" {
 					name = "default"
 					_, err := captureStdout(t, func() error {
-						count, err := importDetectedAuth(context.Background(), detections, true)
+						count, err := importDetectedAuth(context.Background(), detections, nil)
 						assert.Equal(t, 1, count)
 						return err
 					})
