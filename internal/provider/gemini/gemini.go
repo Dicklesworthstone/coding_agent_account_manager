@@ -26,18 +26,22 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/browser"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/passthrough"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
@@ -1215,22 +1219,409 @@ func (p *Provider) validateTokenPassive(ctx context.Context, prof *profile.Profi
 
 // validateTokenActive performs active validation with network calls.
 func (p *Provider) validateTokenActive(ctx context.Context, prof *profile.Profile, result *provider.ValidationResult) (*provider.ValidationResult, error) {
-	result.Method = "active"
+	result.Method = "passive"
+	verification, err := p.VerifyCredential(ctx, prof)
+	if verification != nil {
+		if verification.Attempts > 0 {
+			result.Method = "active"
+		}
+		result.Valid = verification.Outcome == provider.VerificationAccepted
+		result.ExpiresAt = verification.ExpiresAt
+		result.CheckedAt = verification.CheckedAt
+		result.Error = verification.Error
+	}
+	return result, err
+}
 
-	// First do passive validation
-	passiveResult, err := p.validateTokenPassive(ctx, prof, result)
+// VerifyCredentialDirectory probes only a saved directory's selected credential.
+// OAuth uses the same read-only userinfo endpoint as Gemini CLI; stored API keys
+// use models.list, which neither generates content nor proves model entitlement.
+// Neither path exchanges refresh tokens, executes helpers, or reads ambient keys.
+func VerifyCredentialDirectory(ctx context.Context, dir string) (*provider.CredentialVerification, error) {
+	return verifyGeminiCredential(ctx, dir, nil)
+}
+
+// VerifyCredential probes the isolated profile without preparing or changing it.
+func (p *Provider) VerifyCredential(ctx context.Context, prof *profile.Profile) (*provider.CredentialVerification, error) {
+	if prof == nil || strings.TrimSpace(prof.BasePath) == "" || prof.Provider != p.ID() {
+		return geminiVerificationFailure(newGeminiVerification(), provider.VerificationInvalid, "invalid_source", "Gemini profile is required"), nil
+	}
+	return verifyGeminiCredential(ctx, filepath.Join(prof.HomePath(), ".gemini"), prof)
+}
+
+func newGeminiVerification() *provider.CredentialVerification {
+	return &provider.CredentialVerification{Outcome: provider.VerificationInvalid, Code: "invalid_credential", CheckedAt: time.Now()}
+}
+
+func geminiVerificationFailure(result *provider.CredentialVerification, outcome, code, message string) *provider.CredentialVerification {
+	result.Outcome, result.Code, result.Error = outcome, code, message
+	return result
+}
+
+type geminiVerificationFile struct {
+	info os.FileInfo
+	data []byte
+}
+
+type geminiVerificationCapture struct {
+	dirs  map[string]os.FileInfo
+	files map[string]geminiVerificationFile
+}
+
+// Capture absent selectors as well as existing files: installing a new current
+// cache or changing settings while an older token is in flight changes its owner.
+func captureGeminiVerification(dir string, prof *profile.Profile) (*geminiVerificationCapture, error) {
+	source := &geminiVerificationCapture{dirs: map[string]os.FileInfo{}, files: map[string]geminiVerificationFile{}}
+	paths := []string{}
+	for _, name := range []string{"settings.json", ".env", "oauth_creds.json", "oauth_credentials.json"} {
+		paths = append(paths, filepath.Join(dir, name))
+	}
+	if prof != nil {
+		paths = append(paths, prof.MetaPath())
+	}
+	for _, path := range paths {
+		parent := filepath.Dir(path)
+		if _, seen := source.dirs[parent]; !seen {
+			info, err := os.Lstat(parent)
+			if err != nil && !os.IsNotExist(err) {
+				return nil, errors.New("cannot inspect Gemini credential directory")
+			}
+			if info != nil && (!info.IsDir() || info.Mode()&os.ModeSymlink != 0) {
+				return nil, errors.New("Gemini credential directory must not be a symlink")
+			}
+			source.dirs[parent] = info
+		}
+		file, err := readGeminiVerificationFile(path)
+		if err != nil {
+			return nil, err
+		}
+		source.files[path] = file
+	}
+	return source, nil
+}
+
+func readGeminiVerificationFile(path string) (geminiVerificationFile, error) {
+	const limit = 16 << 20
+	var file geminiVerificationFile
+	before, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return file, nil
+	}
+	if err != nil || !before.Mode().IsRegular() || before.Size() > limit {
+		return file, errors.New("Gemini credential source must be a bounded regular file")
+	}
+	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return file, errors.New("cannot open Gemini credential source")
 	}
-	if !passiveResult.Valid {
-		return passiveResult, nil
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil || !sameGeminiVerificationFile(before, opened) {
+		return file, errors.New("Gemini credential source changed while opening")
 	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || len(data) > limit {
+		return file, errors.New("cannot read bounded Gemini credential source")
+	}
+	after, err := f.Stat()
+	current, pathErr := os.Lstat(path)
+	if err != nil || pathErr != nil || !sameGeminiVerificationFile(opened, after) || !sameGeminiVerificationFile(opened, current) || int64(len(data)) != opened.Size() {
+		return file, errors.New("Gemini credential source changed while reading")
+	}
+	return geminiVerificationFile{info: opened, data: data}, nil
+}
 
-	// For active validation, we would need to make an API call to Google
-	// to verify the token. For now, we rely on passive validation.
-	result.Valid = true
-	return result, nil
+func sameGeminiVerificationFile(a, b os.FileInfo) bool {
+	return a != nil && b != nil && a.Mode().IsRegular() && b.Mode().IsRegular() && os.SameFile(a, b) &&
+		a.Mode() == b.Mode() && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
+}
+
+func (s *geminiVerificationCapture) unchanged() bool {
+	for path, before := range s.dirs {
+		after, err := os.Lstat(path)
+		if before == nil && os.IsNotExist(err) {
+			continue
+		}
+		if err != nil || before == nil || !after.IsDir() || after.Mode()&os.ModeSymlink != 0 || !os.SameFile(before, after) {
+			return false
+		}
+	}
+	for path, before := range s.files {
+		after, err := readGeminiVerificationFile(path)
+		if err != nil {
+			return false
+		}
+		if before.info == nil && after.info == nil {
+			continue
+		}
+		if !sameGeminiVerificationFile(before.info, after.info) || !bytes.Equal(before.data, after.data) {
+			return false
+		}
+	}
+	return true
+}
+
+func verifyGeminiCredential(ctx context.Context, dir string, prof *profile.Profile) (*provider.CredentialVerification, error) {
+	result := newGeminiVerification()
+	if err := ctx.Err(); err != nil {
+		return geminiVerificationFailure(result, provider.VerificationInconclusive, "canceled", "Gemini verification was canceled"), err
+	}
+	if strings.TrimSpace(dir) == "" {
+		return geminiVerificationFailure(result, provider.VerificationInvalid, "invalid_source", "Gemini credential directory is required"), nil
+	}
+	source, err := captureGeminiVerification(dir, prof)
+	if err != nil {
+		return geminiVerificationFailure(result, provider.VerificationInvalid, "invalid_source", err.Error()), nil
+	}
+	var mode provider.AuthMode
+	if prof != nil {
+		mode = provider.AuthMode(prof.AuthMode)
+		if captured := source.files[prof.MetaPath()]; captured.info != nil {
+			var metadata struct {
+				Name     string `json:"name"`
+				Provider string `json:"provider"`
+				AuthMode string `json:"auth_mode"`
+				BasePath string `json:"base_path"`
+			}
+			if json.Unmarshal(captured.data, &metadata) != nil {
+				return geminiVerificationFailure(result, provider.VerificationInvalid, "invalid_source", "Gemini profile metadata is malformed"), nil
+			}
+			if metadata.Name != prof.Name || metadata.Provider != "gemini" || metadata.AuthMode != prof.AuthMode ||
+				(metadata.BasePath != "" && filepath.Clean(metadata.BasePath) != filepath.Clean(prof.BasePath)) {
+				return geminiVerificationFailure(result, provider.VerificationChanged, "credential_changed", "Gemini profile selection changed; reload it and retry"), nil
+			}
+		}
+	}
+	token := selectGeminiVerificationCredential(source, dir, mode, result)
+	if token == "" {
+		return result, nil
+	}
+	if !source.unchanged() {
+		return geminiVerificationFailure(result, provider.VerificationChanged, "credential_changed", "Gemini credential selection changed before verification; retry"), nil
+	}
+	result.CheckedAt = time.Now()
+	err = probeGeminiCredential(ctx, token, source.unchanged, result)
+	if ctx.Err() != nil {
+		return geminiVerificationFailure(result, provider.VerificationInconclusive, "canceled", "Gemini verification was canceled"), ctx.Err()
+	}
+	if !source.unchanged() {
+		return geminiVerificationFailure(result, provider.VerificationChanged, "credential_changed", "Gemini credential selection changed during verification; no verdict applies to the current login"), nil
+	}
+	return result, err
+}
+
+func selectGeminiVerificationCredential(source *geminiVerificationCapture, dir string, mode provider.AuthMode, result *provider.CredentialVerification) string {
+	invalid := func(message string) string {
+		geminiVerificationFailure(result, provider.VerificationInvalid, "invalid_selection", message)
+		return ""
+	}
+	if mode != "" && mode != provider.AuthModeOAuth && mode != provider.AuthModeAPIKey && mode != provider.AuthModeVertexADC {
+		geminiVerificationFailure(result, provider.VerificationUnsupported, "unsupported_auth_mode", "Gemini active verification does not support this authentication mode")
+		return ""
+	}
+	settings := source.files[filepath.Join(dir, "settings.json")].data
+	selected, err := authfile.GeminiSelectedAuthType(settings)
+	if err != nil {
+		return invalid("Gemini settings do not select a valid authentication method")
+	}
+	settingsMode := map[string]provider.AuthMode{"oauth-personal": provider.AuthModeOAuth, "gemini-api-key": provider.AuthModeAPIKey, "vertex-ai": provider.AuthModeVertexADC}[selected]
+	if mode != "" && settingsMode != "" && mode != settingsMode {
+		return invalid("Gemini profile and settings select different authentication methods")
+	}
+	if settingsMode != "" {
+		mode = settingsMode
+	}
+	envData := source.files[filepath.Join(dir, ".env")].data
+	if mode == "" {
+		values, err := parseGeminiEnv(envData)
+		if err != nil {
+			return invalid("Gemini saved environment is malformed")
+		}
+		switch {
+		case values["GOOGLE_GENAI_USE_GCA"] == "true":
+			mode = provider.AuthModeOAuth
+		case values["GOOGLE_GENAI_USE_VERTEXAI"] == "true":
+			mode = provider.AuthModeVertexADC
+		case values["GEMINI_API_KEY"] != "" || values["GOOGLE_API_KEY"] != "":
+			mode = provider.AuthModeAPIKey
+		case geminiEnvSelectsADC(values):
+			mode = provider.AuthModeVertexADC
+		default:
+			mode = provider.AuthModeOAuth
+		}
+	}
+	result.AuthMode = mode
+	if mode == provider.AuthModeVertexADC {
+		geminiVerificationFailure(result, provider.VerificationUnsupported, "adc_verification_unsupported", "Read-only Gemini verification does not exchange or mint Vertex ADC credentials")
+		return ""
+	}
+	var token, refresh string
+	if mode == provider.AuthModeAPIKey {
+		token, err = authfile.GeminiSelectedAPIKey(envData)
+		if err != nil {
+			return invalid("Gemini selected API key is missing, malformed, or conflicts with another authentication method")
+		}
+	} else {
+		_, embedded, settingsErr := parseGeminiSettings(settings)
+		if settingsErr != nil {
+			return invalid("Gemini settings contain malformed or conflicting OAuth credentials")
+		}
+		data := embedded
+		for _, name := range []string{"oauth_creds.json", "oauth_credentials.json"} {
+			if file := source.files[filepath.Join(dir, name)]; file.info != nil {
+				data = file.data
+				break // A present current cache cannot fall back to an older login.
+			}
+		}
+		grant, parseErr := parseGeminiOAuth(data)
+		if parseErr != nil {
+			return invalid("Gemini selected OAuth credential is missing or malformed")
+		}
+		if embedded != nil && !sameGeminiGrant(embedded, data) {
+			return invalid("Gemini settings and selected cache contain different OAuth grants")
+		}
+		token, _ = geminiCredentialString(grant, "access_token", "accessToken")
+		refresh, _ = geminiCredentialString(grant, "refresh_token", "refreshToken")
+		result.AccessTokenOnly, result.HasRefreshToken = true, refresh != ""
+		for _, key := range authfile.GeminiExpiryKeys {
+			if raw, present := grant[key]; present {
+				result.ExpiresAt, _ = authfile.GeminiCredentialExpiry(key, raw)
+				break
+			}
+		}
+	}
+	if strings.ContainsAny(token, " \t\r\n\x00") {
+		return invalid("Gemini selected credential contains invalid whitespace or control characters")
+	}
+	// Normalize aliases through the shared renewal-first fingerprint scheme so
+	// evidence matches health parsing without rereading any credential files.
+	normalized, _ := json.Marshal(map[string]string{"access_token": token, "refresh_token": refresh})
+	result.Fingerprint = health.CodexCredentialFingerprint(normalized)
+	if result.AccessTokenOnly && !result.ExpiresAt.IsZero() && !result.ExpiresAt.After(result.CheckedAt) {
+		geminiVerificationFailure(result, provider.VerificationInconclusive, "access_token_expired", "Gemini access token is expired; renew it through Gemini and retry verification; the refresh grant was not tested")
+		return ""
+	}
+	return token
+}
+
+func probeGeminiCredential(ctx context.Context, token string, unchanged func() bool, result *provider.CredentialVerification) error {
+	// Fixed HTTPS endpoints prevent profile settings or shell overrides from
+	// redirecting credentials. Google documents models.list at
+	// https://ai.google.dev/api/models; Gemini CLI itself calls this userinfo URL:
+	// https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/code_assist/oauth2.ts
+	endpoint := "https://www.googleapis.com/oauth2/v2/userinfo"
+	if result.AuthMode == provider.AuthModeAPIKey {
+		endpoint = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1"
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	client := &http.Client{Transport: http.DefaultTransport, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
+	for attempt := 1; attempt <= 2; attempt++ {
+		if err := probeCtx.Err(); err != nil {
+			geminiVerificationFailure(result, provider.VerificationInconclusive, "canceled", "Gemini verification did not complete")
+			return err
+		}
+		if !unchanged() {
+			geminiVerificationFailure(result, provider.VerificationChanged, "credential_changed", "Gemini credential selection changed before a verification request; retry")
+			return nil
+		}
+		req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("User-Agent", "coding_agent_account_manager (+https://github.com/Dicklesworthstone/coding_agent_account_manager)")
+		if result.AuthMode == provider.AuthModeAPIKey {
+			req.Header.Set("x-goog-api-key", token)
+		} else {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		result.Attempts, result.StatusCode = attempt, 0
+		resp, requestErr := client.Do(req)
+		if requestErr != nil {
+			geminiVerificationFailure(result, provider.VerificationInconclusive, "provider_unavailable", "Gemini provider verification could not complete")
+			return probeCtx.Err()
+		}
+		result.StatusCode = resp.StatusCode
+		const maxBody = 64 << 10
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
+		_ = resp.Body.Close()
+		if readErr != nil || len(body) > maxBody {
+			geminiVerificationFailure(result, provider.VerificationInconclusive, "invalid_response", "Gemini provider returned an unreadable or oversized verification response")
+			return probeCtx.Err()
+		}
+		if (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500) && attempt < 2 {
+			delay := 750 * time.Millisecond
+			if seconds, err := strconv.ParseInt(strings.TrimSpace(resp.Header.Get("Retry-After")), 10, 64); err == nil && seconds >= 0 {
+				delay = time.Duration(min(seconds, 3)) * time.Second
+			}
+			timer := time.NewTimer(delay)
+			select {
+			case <-probeCtx.Done():
+				timer.Stop()
+				geminiVerificationFailure(result, provider.VerificationInconclusive, "provider_unavailable", "Gemini verification did not complete its bounded retry")
+				return probeCtx.Err()
+			case <-timer.C:
+			}
+			continue
+		}
+		classifyGeminiVerification(result, body)
+		return nil
+	}
+	return nil
+}
+
+func classifyGeminiVerification(result *provider.CredentialVerification, body []byte) {
+	geminiVerificationFailure(result, provider.VerificationInconclusive, "provider_unavailable", "Gemini provider acceptance could not be established")
+	if result.StatusCode == http.StatusOK {
+		var response struct {
+			ID     string            `json:"id"`
+			Models []json.RawMessage `json:"models"`
+			Error  json.RawMessage   `json:"error"`
+		}
+		if json.Unmarshal(body, &response) != nil || response.Error != nil || (result.AuthMode != provider.AuthModeAPIKey && strings.TrimSpace(response.ID) == "") ||
+			(result.AuthMode == provider.AuthModeAPIKey && response.Models == nil) {
+			geminiVerificationFailure(result, provider.VerificationInconclusive, "invalid_response", "Gemini provider returned an unexpected verification response")
+			return
+		}
+		result.Outcome, result.Code, result.Error = provider.VerificationAccepted, "accepted", ""
+		return
+	}
+	if result.StatusCode >= 300 && result.StatusCode < 400 {
+		geminiVerificationFailure(result, provider.VerificationInconclusive, "redirect_refused", "Gemini provider redirected verification; credentials were not forwarded")
+		return
+	}
+	if result.AuthMode == provider.AuthModeAPIKey {
+		// Google may use 400 for an invalid key. A generic 400/401/403 also
+		// describes API restrictions or unavailable authentication methods, so
+		// only the structured invalid/expired-key reasons prove rejection.
+		var response struct {
+			Error struct {
+				Details []struct {
+					Type   string `json:"@type"`
+					Reason string `json:"reason"`
+					Domain string `json:"domain"`
+				} `json:"details"`
+			} `json:"error"`
+		}
+		if (result.StatusCode == http.StatusBadRequest || result.StatusCode == http.StatusUnauthorized || result.StatusCode == http.StatusForbidden) && json.Unmarshal(body, &response) == nil {
+			for _, detail := range response.Error.Details {
+				if detail.Type == "type.googleapis.com/google.rpc.ErrorInfo" && detail.Domain == "googleapis.com" &&
+					(detail.Reason == "API_KEY_INVALID" || detail.Reason == "API_KEY_EXPIRED") {
+					geminiVerificationFailure(result, provider.VerificationRejected, "api_key_rejected", "Google rejected the selected Gemini API key")
+					return
+				}
+			}
+		}
+	} else if result.StatusCode == http.StatusUnauthorized {
+		geminiVerificationFailure(result, provider.VerificationRejected, "access_token_rejected", "Google rejected the selected Gemini access token; the refresh grant was not tested")
+		return
+	}
+	if result.StatusCode == http.StatusForbidden || result.StatusCode == http.StatusUnauthorized {
+		geminiVerificationFailure(result, provider.VerificationInconclusive, "permission_denied", "Google refused the verification request; credential validity is unconfirmed")
+	}
 }
 
 // Ensure Provider implements the interface.
 var _ provider.Provider = (*Provider)(nil)
+var _ provider.CredentialVerifier = (*Provider)(nil)

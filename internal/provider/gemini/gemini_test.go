@@ -9,6 +9,9 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -17,9 +20,373 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
 )
+
+type geminiVerificationRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f geminiVerificationRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func setGeminiVerificationTransport(t *testing.T, run func(*http.Request) (*http.Response, error)) {
+	t.Helper()
+	previous := http.DefaultTransport
+	http.DefaultTransport = geminiVerificationRoundTripper(run)
+	t.Cleanup(func() { http.DefaultTransport = previous })
+}
+
+func geminiVerificationResponse(req *http.Request, status int, body string) *http.Response {
+	return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: req}
+}
+
+func TestGeminiActiveVerificationUsesCapturedSelectedCredential(t *testing.T) {
+	expiry := time.Now().Add(time.Hour).UnixMilli()
+	for _, tc := range []struct {
+		name, settings, current, legacy, env, token, path string
+		mode                                              provider.AuthMode
+	}{
+		{"current OAuth", `{"security":{"auth":{"selectedType":"oauth-personal"}}}`, fmt.Sprintf(`{"access_token":"selected-access","refresh_token":"selected-refresh","expiry_date":%d}`, expiry), `{"access_token":"ignored-legacy"}`, "GEMINI_API_KEY=ignored-key", "selected-access", "https://www.googleapis.com/oauth2/v2/userinfo", provider.AuthModeOAuth},
+		{"legacy aliases", `{"selectedAuthType":"oauth-personal"}`, "", fmt.Sprintf(`{"accessToken":"selected-access","refreshToken":"selected-refresh","expiry_date":%d}`, expiry), "", "selected-access", "https://www.googleapis.com/oauth2/v2/userinfo", provider.AuthModeOAuth},
+		{"embedded OAuth", fmt.Sprintf(`{"oauth":{"access_token":"selected-access","refresh_token":"selected-refresh","expiry_date":%d}}`, expiry), "", "", "", "selected-access", "https://www.googleapis.com/oauth2/v2/userinfo", provider.AuthModeOAuth},
+		{"selected API key ignores unused OAuth", `{"selectedAuthType":"gemini-api-key","oauth":false}`, "malformed ignored OAuth", "", "GEMINI_API_KEY='selected-key'", "selected-key", "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1", provider.AuthModeAPIKey},
+		{"implicit stored API key", "{}", `{"access_token":"ignored-access"}`, "", "export GEMINI_API_KEY=selected-key", "selected-key", "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1", provider.AuthModeAPIKey},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			files := map[string]string{"settings.json": tc.settings, "oauth_creds.json": tc.current, "oauth_credentials.json": tc.legacy, ".env": tc.env}
+			for name, data := range files {
+				if data != "" {
+					writeGeminiFixture(t, filepath.Join(dir, name), data)
+				}
+			}
+			for _, key := range []string{"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "GEMINI_HOME", "GEMINI_CLI_HOME", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA"} {
+				t.Setenv(key, "ambient-must-not-be-used")
+			}
+			calls := 0
+			var requestTime time.Time
+			setGeminiVerificationTransport(t, func(req *http.Request) (*http.Response, error) {
+				calls++
+				requestTime = time.Now()
+				if req.Method != http.MethodGet || req.URL.String() != tc.path || !strings.Contains(req.Header.Get("User-Agent"), "coding_agent_account_manager") {
+					t.Error("probe did not use the fixed read-only provider endpoint and honest user agent")
+				}
+				if _, ok := req.Context().Deadline(); !ok {
+					t.Error("probe has no deadline")
+				}
+				if tc.mode == provider.AuthModeAPIKey {
+					if req.Header.Get("x-goog-api-key") != tc.token || req.Header.Get("Authorization") != "" || strings.Contains(req.URL.String(), tc.token) {
+						t.Error("key was not confined to its provider header")
+					}
+					return geminiVerificationResponse(req, 200, `{"models":[{"name":"models/synthetic"}]}`), nil
+				}
+				if req.Header.Get("Authorization") != "Bearer "+tc.token || req.Header.Get("x-goog-api-key") != "" {
+					t.Error("wrong OAuth credential selected")
+				}
+				return geminiVerificationResponse(req, 200, `{"id":"synthetic-user","email":"private-response@example.test"}`), nil
+			})
+			before := time.Now()
+			result, err := VerifyCredentialDirectory(context.Background(), dir)
+			if err != nil || result.Outcome != provider.VerificationAccepted || result.AuthMode != tc.mode || calls != 1 || result.Attempts != 1 || result.StatusCode != 200 {
+				t.Fatalf("incorrect provider result: %+v, %v, calls=%d", result, err, calls)
+			}
+			if result.Fingerprint == "" || result.CheckedAt.Before(before) || result.CheckedAt.After(requestTime) || result.AccessTokenOnly != (tc.mode == provider.AuthModeOAuth) {
+				t.Fatalf("verification lost source metadata: %+v", result)
+			}
+			if tc.mode == provider.AuthModeOAuth && (!result.HasRefreshToken || result.ExpiresAt.UnixMilli() != expiry) {
+				t.Fatalf("verification lost refresh/expiry metadata: %+v", result)
+			}
+			if tc.mode == provider.AuthModeAPIKey && (!result.ExpiresAt.IsZero() || result.HasRefreshToken) {
+				t.Fatalf("key inherited ignored OAuth state: %+v", result)
+			}
+			fingerprintSource := map[string]string{"access_token": tc.token}
+			if tc.mode == provider.AuthModeOAuth {
+				fingerprintSource["refresh_token"] = "selected-refresh"
+			}
+			canonical, _ := json.Marshal(fingerprintSource)
+			if result.Fingerprint != health.CodexCredentialFingerprint(canonical) {
+				t.Fatal("verification fingerprint does not identify the captured credential")
+			}
+			// Health currently reports no fingerprint for nested legacy settings
+			// or a key without its selector; canonical stored formats must agree.
+			if tc.name != "implicit stored API key" && tc.name != "embedded OAuth" {
+				info, healthErr := health.ParseGeminiExpiry(dir)
+				if healthErr != nil || info == nil || info.Fingerprint != result.Fingerprint {
+					t.Fatalf("health and verification fingerprint disagree: %+v, %v", info, healthErr)
+				}
+			}
+			encoded, _ := json.Marshal(result)
+			for _, secret := range []string{tc.token, "selected-refresh", "ambient-must-not-be-used", "private-response@example.test"} {
+				if bytes.Contains(encoded, []byte(secret)) {
+					t.Fatal("verification disclosed credentials or response contents")
+				}
+			}
+			for name, expected := range files {
+				data, err := os.ReadFile(filepath.Join(dir, name))
+				if expected == "" && os.IsNotExist(err) {
+					continue
+				}
+				if err != nil || string(data) != expected {
+					t.Fatalf("read-only verification changed %s: %v", name, err)
+				}
+			}
+		})
+	}
+}
+
+func TestGeminiActiveVerificationOutcomes(t *testing.T) {
+	invalidKey := `{"error":{"message":"sensitive-provider-body","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"API_KEY_INVALID","domain":"googleapis.com"}]}}`
+	for _, tc := range []struct {
+		name, mode, body, outcome, code string
+		status                          int
+	}{
+		{"OAuth refused", "oauth", "sensitive-provider-body", provider.VerificationRejected, "access_token_rejected", 401},
+		{"OAuth forbidden", "oauth", "sensitive-provider-body", provider.VerificationInconclusive, "permission_denied", 403},
+		{"OAuth invalid success", "oauth", "{}", provider.VerificationInconclusive, "invalid_response", 200},
+		{"key invalid", "api-key", invalidKey, provider.VerificationRejected, "api_key_rejected", 400},
+		{"key forbidden", "api-key", invalidKey, provider.VerificationRejected, "api_key_rejected", 403},
+		{"key permission", "api-key", `{"error":{"message":"sensitive-provider-body"}}`, provider.VerificationInconclusive, "permission_denied", 403},
+		{"key auth method unavailable", "api-key", `{"error":{"details":[{"reason":"ACCESS_TOKEN_TYPE_UNSUPPORTED"}]}}`, provider.VerificationInconclusive, "permission_denied", 401},
+		{"key empty models", "api-key", `{"models":[]}`, provider.VerificationAccepted, "accepted", 200},
+		{"key invalid success", "api-key", `{"error":{}}`, provider.VerificationInconclusive, "invalid_response", 200},
+		{"redirect", "oauth", "sensitive-provider-body", provider.VerificationInconclusive, "redirect_refused", 302},
+		{"oversized response", "oauth", strings.Repeat("x", (64<<10)+1), provider.VerificationInconclusive, "invalid_response", 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prof := &profile.Profile{Name: "selected", Provider: "gemini", AuthMode: tc.mode, BasePath: t.TempDir()}
+			dir := filepath.Join(prof.HomePath(), ".gemini")
+			writeGeminiFixture(t, filepath.Join(dir, "oauth_creds.json"), `{"access_token":"synthetic-access","refresh_token":"synthetic-refresh"}`)
+			writeGeminiFixture(t, filepath.Join(dir, ".env"), "GEMINI_API_KEY=synthetic-key")
+			calls := 0
+			setGeminiVerificationTransport(t, func(req *http.Request) (*http.Response, error) {
+				calls++
+				resp := geminiVerificationResponse(req, tc.status, tc.body)
+				resp.Header.Set("Location", "https://must-not-follow.example/credentials")
+				return resp, nil
+			})
+			result, err := New().VerifyCredential(context.Background(), prof)
+			if err != nil || result.Outcome != tc.outcome || result.Code != tc.code || result.StatusCode != tc.status || calls != 1 {
+				t.Fatalf("wrong provider failure classification: %+v, %v, calls=%d", result, err, calls)
+			}
+			encoded, _ := json.Marshal(result)
+			if bytes.Contains(encoded, []byte("sensitive-provider-body")) || bytes.Contains(encoded, []byte("synthetic-access")) || bytes.Contains(encoded, []byte("synthetic-key")) {
+				t.Fatal("provider failure exposed secret data")
+			}
+		})
+	}
+}
+
+func TestGeminiVerificationRefusesInvalidOrUnsupportedSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, settings, current, legacy, env, outcome, code string
+	}{
+		{"no credential", "oauth", "{}", "", "", "", provider.VerificationInvalid, "invalid_selection"},
+		{"current malformed", "oauth", "{}", "{}", `{"access_token":"older-valid"}`, "", provider.VerificationInvalid, "invalid_selection"},
+		{"conflicting selector", "oauth", `{"selectedAuthType":"gemini-api-key"}`, `{"access_token":"unused"}`, "", "GEMINI_API_KEY=key", provider.VerificationInvalid, "invalid_selection"},
+		{"bad settings", "oauth", `{"security":false}`, `{"access_token":"unused"}`, "", "", provider.VerificationInvalid, "invalid_selection"},
+		{"ambiguous grants", "oauth", `{"oauth":{"access_token":"other"}}`, `{"access_token":"selected"}`, "", "", provider.VerificationInvalid, "invalid_selection"},
+		{"key from ambient only", "api-key", "{}", `{"access_token":"unused"}`, "", "", provider.VerificationInvalid, "invalid_selection"},
+		{"conflicting key env", "api-key", "{}", "", "", "GEMINI_API_KEY=key\nGOOGLE_GENAI_USE_VERTEXAI=true", provider.VerificationInvalid, "invalid_selection"},
+		{"token header injection", "oauth", "{}", `{"access_token":"secret\r\nHeader: injected"}`, "", "", provider.VerificationInvalid, "invalid_selection"},
+		{"expired renewable token", "oauth", "{}", `{"access_token":"expired","refresh_token":"renewable","expiry_date":1}`, "", "", provider.VerificationInconclusive, "access_token_expired"},
+		{"Vertex ADC", "vertex-adc", `{"selectedAuthType":"vertex-ai"}`, `{"access_token":"unused"}`, "", "", provider.VerificationUnsupported, "adc_verification_unsupported"},
+		{"unknown mode", "unimplemented", "{}", `{"access_token":"unused"}`, "", "", provider.VerificationUnsupported, "unsupported_auth_mode"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prof := &profile.Profile{Name: "selected", Provider: "gemini", AuthMode: tc.mode, BasePath: t.TempDir()}
+			dir := filepath.Join(prof.HomePath(), ".gemini")
+			for name, data := range map[string]string{"settings.json": tc.settings, "oauth_creds.json": tc.current, "oauth_credentials.json": tc.legacy, ".env": tc.env} {
+				if data != "" {
+					writeGeminiFixture(t, filepath.Join(dir, name), data)
+				}
+			}
+			t.Setenv("GEMINI_API_KEY", "ambient-key")
+			setGeminiVerificationTransport(t, func(*http.Request) (*http.Response, error) {
+				t.Error("invalid or unsupported source reached the network")
+				return nil, errors.New("unexpected network")
+			})
+			result, err := New().VerifyCredential(context.Background(), prof)
+			if err != nil || result.Outcome != tc.outcome || result.Code != tc.code || result.Attempts != 0 {
+				t.Fatalf("incorrect local selection failure: %+v, %v", result, err)
+			}
+		})
+	}
+}
+
+func TestGeminiVerificationDiscardsChangedCredentials(t *testing.T) {
+	for _, change := range []string{"access", "refresh", "settings", "new current cache", "profile metadata", "same bytes replacement"} {
+		for _, status := range []int{200, 401} {
+			t.Run(fmt.Sprintf("%s/%d", change, status), func(t *testing.T) {
+				prof := &profile.Profile{Name: "selected", Provider: "gemini", AuthMode: "oauth", BasePath: t.TempDir()}
+				dir := filepath.Join(prof.HomePath(), ".gemini")
+				name := "oauth_creds.json"
+				if change == "new current cache" {
+					name = "oauth_credentials.json"
+				}
+				path := filepath.Join(dir, name)
+				before := `{"access_token":"selected-access","refresh_token":"selected-refresh"}`
+				writeGeminiFixture(t, path, before)
+				setGeminiVerificationTransport(t, func(req *http.Request) (*http.Response, error) {
+					if req.Header.Get("Authorization") != "Bearer selected-access" {
+						t.Error("request did not use the captured generation")
+					}
+					switch change {
+					case "access":
+						writeGeminiFixture(t, path, `{"access_token":"new-access","refresh_token":"selected-refresh"}`)
+					case "refresh":
+						writeGeminiFixture(t, path, `{"access_token":"selected-access","refresh_token":"new-refresh"}`)
+					case "settings":
+						writeGeminiFixture(t, filepath.Join(dir, "settings.json"), `{"selectedAuthType":"gemini-api-key"}`)
+					case "new current cache":
+						writeGeminiFixture(t, filepath.Join(dir, "oauth_creds.json"), `{"access_token":"new-current"}`)
+					case "profile metadata":
+						writeGeminiFixture(t, prof.MetaPath(), `{"name":"other","provider":"gemini","auth_mode":"api-key"}`)
+					case "same bytes replacement":
+						replacement := filepath.Join(dir, "replacement.json")
+						writeGeminiFixture(t, replacement, before)
+						if err := os.Rename(replacement, path); err != nil {
+							t.Fatal(err)
+						}
+					}
+					return geminiVerificationResponse(req, status, `{"id":"synthetic-user"}`), nil
+				})
+				result, err := New().VerifyCredential(context.Background(), prof)
+				if err != nil || result.Outcome != provider.VerificationChanged || result.Code != "credential_changed" || result.Attempts != 1 {
+					t.Fatalf("stale provider result survived a source change: %+v, %v", result, err)
+				}
+			})
+		}
+	}
+}
+
+func TestGeminiVerificationCancellationRetryAndTransportFailure(t *testing.T) {
+	dir := t.TempDir()
+	writeGeminiFixture(t, filepath.Join(dir, "oauth_creds.json"), `{"access_token":"selected-access"}`)
+	for _, scenario := range []string{"pre-canceled", "in-flight cancellation", "retry cancellation", "retry success", "retry exhausted", "transport error"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if scenario == "pre-canceled" {
+				cancel()
+			}
+			calls := 0
+			setGeminiVerificationTransport(t, func(req *http.Request) (*http.Response, error) {
+				calls++
+				switch scenario {
+				case "in-flight cancellation":
+					cancel()
+					<-req.Context().Done()
+					return nil, req.Context().Err()
+				case "transport error":
+					return nil, errors.New("sensitive-transport-content selected-access")
+				}
+				resp := geminiVerificationResponse(req, 503, "sensitive-provider-body")
+				resp.Header.Set("Retry-After", "0")
+				if scenario == "retry cancellation" {
+					cancel()
+				} else if scenario == "retry success" && calls == 2 {
+					resp = geminiVerificationResponse(req, 200, `{"id":"synthetic-user"}`)
+				}
+				return resp, nil
+			})
+			result, err := VerifyCredentialDirectory(ctx, dir)
+			wantCalls := 1
+			wantOutcome := provider.VerificationInconclusive
+			switch scenario {
+			case "pre-canceled":
+				wantCalls = 0
+			case "retry success":
+				wantCalls, wantOutcome = 2, provider.VerificationAccepted
+			case "retry exhausted":
+				wantCalls = 2
+			}
+			if calls != wantCalls || result.Attempts != calls || result.Outcome != wantOutcome {
+				t.Fatalf("unbounded or incorrect probe: %+v, %v, calls=%d", result, err, calls)
+			}
+			if strings.Contains(scenario, "cancel") && !errors.Is(err, context.Canceled) {
+				t.Fatalf("cancellation was lost: %v", err)
+			}
+			if !strings.Contains(scenario, "cancel") && err != nil {
+				t.Fatal(err)
+			}
+			encoded, _ := json.Marshal(result)
+			if strings.Contains(string(encoded), "sensitive-") || strings.Contains(string(encoded), "selected-access") {
+				t.Fatal("failure leaked a provider or transport secret")
+			}
+		})
+	}
+}
+
+func TestGeminiActiveValidationRequiresProviderAcceptance(t *testing.T) {
+	prof := &profile.Profile{Name: "selected", Provider: "gemini", AuthMode: "oauth", BasePath: t.TempDir()}
+	writeGeminiFixture(t, filepath.Join(prof.HomePath(), ".gemini", "oauth_creds.json"), `{"access_token":"selected-access","refresh_token":"selected-refresh"}`)
+	calls := 0
+	setGeminiVerificationTransport(t, func(req *http.Request) (*http.Response, error) {
+		calls++
+		return geminiVerificationResponse(req, 401, ""), nil
+	})
+	passive, err := New().ValidateToken(context.Background(), prof, true)
+	if err != nil || !passive.Valid || passive.Method != "passive" || calls != 0 {
+		t.Fatalf("passive validation changed: %+v, %v", passive, err)
+	}
+	active, err := New().ValidateToken(context.Background(), prof, false)
+	if err != nil || active.Valid || active.Method != "active" || calls != 1 || !strings.Contains(active.Error, "refresh grant was not tested") {
+		t.Fatalf("active validation promoted passive success: %+v, %v", active, err)
+	}
+}
+
+func TestGeminiVerificationBoundsSourcesAndRejectsStaleMetadata(t *testing.T) {
+	for _, scenario := range []string{"directory credential", "symlink credential", "oversized credential", "stale metadata", "malformed metadata"} {
+		t.Run(scenario, func(t *testing.T) {
+			prof := &profile.Profile{Name: "selected", Provider: "gemini", AuthMode: "oauth", BasePath: t.TempDir()}
+			dir := filepath.Join(prof.HomePath(), ".gemini")
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "oauth_creds.json")
+			outcome := provider.VerificationInvalid
+			switch scenario {
+			case "directory credential":
+				if err := os.Mkdir(path, 0700); err != nil {
+					t.Fatal(err)
+				}
+			case "symlink credential":
+				target := filepath.Join(t.TempDir(), "other.json")
+				writeGeminiFixture(t, target, `{"access_token":"other-account"}`)
+				if err := os.Symlink(target, path); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+			case "oversized credential":
+				f, err := os.Create(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = f.Truncate((16 << 20) + 1)
+				_ = f.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+			case "stale metadata":
+				writeGeminiFixture(t, path, `{"access_token":"selected-access"}`)
+				writeGeminiFixture(t, prof.MetaPath(), `{"name":"selected","provider":"gemini","auth_mode":"api-key"}`)
+				outcome = provider.VerificationChanged
+			case "malformed metadata":
+				writeGeminiFixture(t, path, `{"access_token":"selected-access"}`)
+				writeGeminiFixture(t, prof.MetaPath(), `{"auth_mode":false}`)
+			}
+			setGeminiVerificationTransport(t, func(*http.Request) (*http.Response, error) {
+				t.Error("unsafe or superseded source reached the network")
+				return nil, errors.New("unexpected network")
+			})
+			result, err := New().VerifyCredential(context.Background(), prof)
+			if err != nil || result.Outcome != outcome || result.Attempts != 0 {
+				t.Fatalf("unsafe source admitted: %+v, %v", result, err)
+			}
+		})
+	}
+}
 
 func TestNativeLoginUsesSelectedGeminiSourceWithoutAmbientCredential(t *testing.T) {
 	if runtime.GOOS == "windows" {
