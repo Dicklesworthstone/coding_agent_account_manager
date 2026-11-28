@@ -33,11 +33,13 @@ package claude
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -47,6 +49,7 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/browser"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/claudesettings"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/passthrough"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
@@ -1206,7 +1209,8 @@ func copyFile(src, dst string) error {
 
 // ValidateToken validates that the authentication token works.
 // For passive validation: checks file existence, format, and expiry timestamps.
-// For active validation: attempts minimal API call (API key mode) or checks OAuth validity.
+// Active validation uses a read-only provider request for a supported stored
+// credential. It never refreshes a grant, runs a helper, or borrows ambient auth.
 func (p *Provider) ValidateToken(ctx context.Context, prof *profile.Profile, passive bool) (*provider.ValidationResult, error) {
 	result := &provider.ValidationResult{
 		Provider:  p.ID(),
@@ -1390,31 +1394,616 @@ func (p *Provider) validateTokenPassive(ctx context.Context, prof *profile.Profi
 
 // validateTokenActive performs active validation with network calls.
 func (p *Provider) validateTokenActive(ctx context.Context, prof *profile.Profile, result *provider.ValidationResult) (*provider.ValidationResult, error) {
-	result.Method = "active"
+	verification, err := p.VerifyCredential(ctx, prof)
+	result.Method = "passive"
+	if verification.Attempts > 0 {
+		result.Method = "active"
+	}
+	result.Valid = verification.Outcome == provider.VerificationAccepted
+	result.Error = verification.Error
+	result.CheckedAt, result.ExpiresAt = verification.CheckedAt, verification.ExpiresAt
+	return result, err
+}
 
-	// First do passive validation
-	passiveResult, err := p.validateTokenPassive(ctx, prof, result)
+// VerifyCredentialDirectory verifies one flattened saved Claude profile. Every
+// credential, selector, and identity document is captured before the request and
+// checked again afterward, including files that were absent. No live settings,
+// keychain, helpers, native CLI, or refresh endpoint participate.
+func VerifyCredentialDirectory(ctx context.Context, dir string) (*provider.CredentialVerification, error) {
+	result := newClaudeVerification()
+	if err := ctx.Err(); err != nil {
+		return failClaudeVerification(result, provider.VerificationInconclusive, "canceled", "Claude verification was canceled"), err
+	}
+	if strings.TrimSpace(dir) == "" {
+		return failClaudeVerification(result, provider.VerificationInvalid, "invalid_source", "Claude credential directory is required"), nil
+	}
+	source, err := captureClaudeVerification([]string{dir})
 	if err != nil {
-		return nil, err
+		return failClaudeVerification(result, provider.VerificationInvalid, "invalid_source", err.Error()), nil
 	}
-	if !passiveResult.Valid {
-		return passiveResult, nil
-	}
+	return verifyClaudeDocuments(ctx, source.documents(dir, filepath.Join(dir, ".claude.json")), "", source.unchanged, result)
+}
 
-	// For API key mode, we could make an actual API call
-	if provider.AuthMode(prof.AuthMode) == provider.AuthModeAPIKey {
-		// Try to call the Anthropic API to verify the key
-		// For now, we skip active validation for API keys as it requires
-		// the key to be available in the environment
-		result.Valid = true
-		result.Error = "" // Clear any passive error
+// VerifyCredential applies the same probe to the directory native execution
+// selects for an isolated profile. The other native layout is guarded so a new
+// XDG login cannot turn a legacy token's answer into evidence for another login.
+func (p *Provider) VerifyCredential(ctx context.Context, prof *profile.Profile) (*provider.CredentialVerification, error) {
+	result := newClaudeVerification()
+	if err := ctx.Err(); err != nil {
+		return failClaudeVerification(result, provider.VerificationInconclusive, "canceled", "Claude verification was canceled"), err
+	}
+	if prof == nil {
+		return failClaudeVerification(result, provider.VerificationInvalid, "invalid_source", "Claude profile is required"), nil
+	}
+	profilePath := filepath.Join(prof.BasePath, "profile.json")
+	legacyState := filepath.Join(prof.HomePath(), ".claude.json")
+	source, err := captureClaudeVerification(claudeConfigDirsForProfile(prof), legacyState, profilePath)
+	if err != nil {
+		return failClaudeVerification(result, provider.VerificationInvalid, "invalid_source", err.Error()), nil
+	}
+	if captured := source.files[profilePath]; captured.info != nil {
+		var metadata struct {
+			Name     string `json:"name"`
+			Provider string `json:"provider"`
+			AuthMode string `json:"auth_mode"`
+			BasePath string `json:"base_path"`
+		}
+		if json.Unmarshal(captured.data, &metadata) != nil {
+			return failClaudeVerification(result, provider.VerificationInvalid, "invalid_source", "Claude profile metadata is malformed"), nil
+		}
+		if metadata.Name != prof.Name || metadata.Provider != p.ID() || metadata.AuthMode != prof.AuthMode ||
+			(metadata.BasePath != "" && filepath.Clean(metadata.BasePath) != filepath.Clean(prof.BasePath)) {
+			return failClaudeVerification(result, provider.VerificationChanged, "credential_changed", "Claude profile selection changed; reload it and retry"), nil
+		}
+	}
+	// Select from the bounded capture instead of Env, whose ordinary shell
+	// inspection reads native files directly. Every path that could change
+	// this choice is already included in the capture's generation guard.
+	legacyDir, xdgDir := claudeLegacyDirForProfile(prof), claudeConfigDirForProfile(prof)
+	legacyStatePath := filepath.Join(legacyDir, ".claude.json")
+	if source.files[legacyStatePath].info == nil {
+		legacyStatePath = legacyState
+	}
+	legacy := source.documents(legacyDir, legacyStatePath)
+	xdg := source.documents(xdgDir, filepath.Join(xdgDir, ".claude.json"))
+	for path, captured := range source.files {
+		if name := filepath.Base(path); name == "settings.json" || name == ".claude.json" {
+			if err := claudesettings.CheckCredentialStoreOverride(captured.data); err != nil {
+				return failClaudeVerification(result, provider.VerificationInvalid, "invalid_selection", "Claude profile settings redirect the selected credential store"), nil
+			}
+		}
+	}
+	xdgAuth, legacyAuth := claudeVerificationHasAuth(xdg), claudeVerificationHasAuth(legacy)
+	if xdgAuth && legacyAuth {
+		xdgID, legacyID := claudeVerificationAccountID(xdg), claudeVerificationAccountID(legacy)
+		if xdgID != "" && legacyID != "" && xdgID != legacyID {
+			return failClaudeVerification(result, provider.VerificationInvalid, "invalid_selection", "Claude profile contains conflicting accounts in legacy and XDG stores"), nil
+		}
+	}
+	selected := xdg
+	if !xdgAuth && legacyAuth {
+		selected = legacy
+	}
+	mode := provider.AuthMode(prof.AuthMode)
+	if mode == "" {
+		mode = provider.AuthModeOAuth
+	}
+	if mode == provider.AuthModeOAuth {
+		if data, present := selected[".claude.json"]; present {
+			if err := authfile.ValidateClaudeOAuthSettings(data); err != nil {
+				return failClaudeVerification(result, provider.VerificationUnsupported, "unsupported_auth_selection", err.Error()), nil
+			}
+		}
+	}
+	return verifyClaudeDocuments(ctx, selected, mode, source.unchanged, result)
+}
+
+// Presence, including malformed selected documents, owns native source
+// selection. A usable legacy login cannot hide a broken XDG login. This is
+// Profile.ClaudeDirectoryHasAuth applied to already bounded captured bytes.
+func claudeVerificationHasAuth(files map[string][]byte) bool {
+	for _, name := range []string{".credentials.json", "auth.json"} {
+		if _, present := files[name]; present {
+			return true
+		}
+	}
+	for _, name := range []string{"settings.json", ".claude.json"} {
+		data, present := files[name]
+		if !present {
+			continue
+		}
+		if err := authfile.ValidateCredentialData("claude", name, data); !errors.Is(err, authfile.ErrNoCredentials) {
+			return true
+		}
+		trimmed := bytes.TrimSpace(data)
+		if len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {
+			return true
+		}
+	}
+	return false
+}
+
+// The account is only a conflict hint for native layout selection. Metadata
+// that no longer binds this grant must not revive an old descriptive label.
+func claudeVerificationAccountID(files map[string][]byte) string {
+	if credentials, present := files[".credentials.json"]; present {
+		if parsed, err := identity.ParseClaudeIdentity(credentials, files[".claude.json"]); err == nil {
+			assessment, err := identity.InspectClaudeIdentitySources(files["meta.json"], files[identity.ClaudeIdentityCacheFile], credentials)
+			if err != nil || assessment.State == identity.ClaudeIdentityCredentialChanged {
+				return ""
+			}
+			if assessment.Binding != nil {
+				return assessment.Binding.Identity.AccountID
+			}
+			return parsed.AccountID
+		}
+	}
+	var state struct {
+		Account struct {
+			ID string `json:"accountUuid"`
+		} `json:"oauthAccount"`
+	}
+	if json.Unmarshal(files[".claude.json"], &state) != nil {
+		return ""
+	}
+	return strings.TrimSpace(state.Account.ID)
+}
+
+func newClaudeVerification() *provider.CredentialVerification {
+	return &provider.CredentialVerification{CheckedAt: timeNow().UTC(), IdentityState: identity.ClaudeIdentityUnknown}
+}
+
+func failClaudeVerification(result *provider.CredentialVerification, outcome, code, message string) *provider.CredentialVerification {
+	result.Outcome, result.Code, result.Error = outcome, code, message
+	return result
+}
+
+var claudeVerificationNames = []string{".credentials.json", "auth.json", "settings.json", ".claude.json", "meta.json", identity.ClaudeIdentityCacheFile}
+
+type claudeVerificationFile struct {
+	info os.FileInfo
+	data []byte
+}
+
+type claudeVerificationCapture struct {
+	dirs  map[string]os.FileInfo
+	files map[string]claudeVerificationFile
+}
+
+func captureClaudeVerification(dirs []string, extraPaths ...string) (*claudeVerificationCapture, error) {
+	source := &claudeVerificationCapture{dirs: make(map[string]os.FileInfo), files: make(map[string]claudeVerificationFile)}
+	paths := append([]string(nil), extraPaths...)
+	for _, dir := range dirs {
+		for _, name := range claudeVerificationNames {
+			paths = append(paths, filepath.Join(dir, name))
+		}
+	}
+	for _, path := range paths {
+		dir := filepath.Dir(path)
+		if _, seen := source.dirs[dir]; !seen {
+			info, err := os.Lstat(dir)
+			if err != nil && !os.IsNotExist(err) {
+				return nil, errors.New("cannot inspect Claude credential directory")
+			}
+			if info != nil && (!info.IsDir() || info.Mode()&os.ModeSymlink != 0) {
+				return nil, errors.New("Claude credential directory must not be a symlink")
+			}
+			source.dirs[dir] = info
+		}
+		file, err := readClaudeVerificationFile(path)
+		if err != nil {
+			return nil, err
+		}
+		source.files[path] = file
+	}
+	return source, nil
+}
+
+func readClaudeVerificationFile(path string) (claudeVerificationFile, error) {
+	var file claudeVerificationFile
+	before, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return file, nil
+	}
+	if err != nil {
+		return file, errors.New("cannot read Claude credential source")
+	}
+	limit := authfile.CredentialFileSizeLimit("claude", filepath.Base(path))
+	if name := filepath.Base(path); name == "meta.json" || name == identity.ClaudeIdentityCacheFile || name == "profile.json" {
+		limit = identity.MaxClaudeIdentityBytes
+	}
+	if !before.Mode().IsRegular() || before.Size() > limit {
+		return file, errors.New("Claude credential source must be a bounded regular file")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return file, errors.New("cannot open Claude credential source")
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil || !sameClaudeVerificationFile(before, opened) {
+		return file, errors.New("Claude credential source changed while opening")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || int64(len(data)) > limit {
+		return file, errors.New("cannot read bounded Claude credential source")
+	}
+	after, err := f.Stat()
+	current, pathErr := os.Lstat(path)
+	if err != nil || pathErr != nil || !sameClaudeVerificationFile(opened, after) || !sameClaudeVerificationFile(opened, current) || int64(len(data)) != opened.Size() {
+		return file, errors.New("Claude credential source changed while reading")
+	}
+	return claudeVerificationFile{info: opened, data: data}, nil
+}
+
+func sameClaudeVerificationFile(a, b os.FileInfo) bool {
+	return a != nil && b != nil && a.Mode().IsRegular() && b.Mode().IsRegular() && os.SameFile(a, b) &&
+		a.Mode() == b.Mode() && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
+}
+
+func (s *claudeVerificationCapture) unchanged() bool {
+	for path, before := range s.dirs {
+		after, err := os.Lstat(path)
+		if before == nil && os.IsNotExist(err) {
+			continue
+		}
+		if err != nil || before == nil || !after.IsDir() || after.Mode()&os.ModeSymlink != 0 || !os.SameFile(before, after) {
+			return false
+		}
+	}
+	for path, before := range s.files {
+		after, err := readClaudeVerificationFile(path)
+		if err != nil {
+			return false
+		}
+		if before.info == nil && after.info == nil {
+			continue
+		}
+		if !sameClaudeVerificationFile(before.info, after.info) || !bytes.Equal(before.data, after.data) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *claudeVerificationCapture) documents(dir, statePath string) map[string][]byte {
+	files := make(map[string][]byte)
+	for _, name := range claudeVerificationNames {
+		path := filepath.Join(dir, name)
+		if name == ".claude.json" {
+			path = statePath
+		}
+		if file := s.files[path]; file.info != nil {
+			files[name] = file.data
+		}
+	}
+	return files
+}
+
+type claudeVerificationCredential struct {
+	oauth   []byte
+	apiKey  string
+	binding *identity.ClaudeIdentityBinding
+}
+
+func verifyClaudeDocuments(ctx context.Context, files map[string][]byte, mode provider.AuthMode, unchanged func() bool, result *provider.CredentialVerification) (*provider.CredentialVerification, error) {
+	selected := selectClaudeVerificationCredential(files, mode, result)
+	if selected == nil {
 		return result, nil
 	}
-
-	// For OAuth mode, active validation would require running the CLI
-	// which is too heavy. Mark as valid based on passive checks.
-	result.Valid = true
+	if err := ctx.Err(); err != nil {
+		return failClaudeVerification(result, provider.VerificationInconclusive, "canceled", "Claude verification was canceled"), err
+	}
+	if !unchanged() {
+		return failClaudeVerification(result, provider.VerificationChanged, "credential_changed", "Claude credential selection changed before verification; retry"), nil
+	}
+	transport := &claudeVerificationTransport{base: http.DefaultTransport}
+	var probeErr error
+	if selected.apiKey != "" {
+		probeErr = probeClaudeAPIKey(ctx, selected.apiKey, transport, result)
+	} else {
+		var verified *identity.ClaudeIdentityBinding
+		verified, probeErr = identity.VerifyClaudeCredentials(ctx, selected.oauth, &http.Client{Transport: transport})
+		switch {
+		case probeErr == nil && verified != nil:
+			if selected.binding != nil && !identity.ClaudeSameAccount(&selected.binding.Identity, &verified.Identity) {
+				result.IdentityState = "conflict"
+				failClaudeVerification(result, provider.VerificationInvalid, "identity_conflict", "Claude provider identity does not match the saved account and organization")
+			} else {
+				result.Outcome, result.Code, result.Error = provider.VerificationAccepted, "accepted", ""
+			}
+		case errors.Is(probeErr, identity.ErrClaudeTokenRejected):
+			failClaudeVerification(result, provider.VerificationRejected, "access_token_rejected", "Claude rejected the captured access token; its refresh capability was not checked")
+		case errors.Is(probeErr, identity.ErrClaudeTokenExpired):
+			failClaudeVerification(result, provider.VerificationInconclusive, "access_token_expired", "Claude access token is expired; renew it through Claude and retry verification")
+		default:
+			failClaudeVerification(result, provider.VerificationInconclusive, "provider_unavailable", "Claude provider acceptance could not be established")
+		}
+	}
+	result.Attempts, result.StatusCode = transport.attempts, transport.status
+	if ctx.Err() != nil {
+		return failClaudeVerification(result, provider.VerificationInconclusive, "canceled", "Claude verification was canceled"), ctx.Err()
+	}
+	if errors.Is(probeErr, context.Canceled) || errors.Is(probeErr, context.DeadlineExceeded) {
+		cause := context.Canceled
+		if errors.Is(probeErr, context.DeadlineExceeded) {
+			cause = context.DeadlineExceeded
+		}
+		return failClaudeVerification(result, provider.VerificationInconclusive, "request_interrupted", "Claude verification did not complete"), cause
+	}
+	if !unchanged() {
+		return failClaudeVerification(result, provider.VerificationChanged, "credential_changed", "Claude credential selection changed during verification; no verdict applies to the current login"), nil
+	}
 	return result, nil
+}
+
+func selectClaudeVerificationCredential(files map[string][]byte, mode provider.AuthMode, result *provider.CredentialVerification) *claudeVerificationCredential {
+	if mode != "" && mode != provider.AuthModeOAuth && mode != provider.AuthModeAPIKey {
+		failClaudeVerification(result, provider.VerificationUnsupported, "unsupported_auth_mode", "Claude active verification does not support this authentication mode")
+		return nil
+	}
+	key, helper, err := claudeStoredAPIKey(files)
+	if err != nil {
+		failClaudeVerification(result, provider.VerificationInvalid, "invalid_selection", err.Error())
+		return nil
+	}
+	if mode == provider.AuthModeAPIKey || key != "" || helper {
+		result.AuthMode = provider.AuthModeAPIKey
+		if helper || key == "" {
+			failClaudeVerification(result, provider.VerificationUnsupported, "credential_helper_unsupported", "Active verification requires a stored API key; helpers and ambient credentials are not executed or read")
+			return nil
+		}
+		if _, hasOAuth := files[".credentials.json"]; hasOAuth || mode == provider.AuthModeOAuth {
+			failClaudeVerification(result, provider.VerificationUnsupported, "ambiguous_auth_selection", "Claude settings and stored credentials do not select one unambiguous authentication mode")
+			return nil
+		}
+		if err := validateClaudeAPIKeySelection(files); err != nil {
+			failClaudeVerification(result, provider.VerificationUnsupported, "unsupported_auth_selection", err.Error())
+			return nil
+		}
+		digest := sha256.Sum256([]byte("caam:claude-api-key:v1:" + key))
+		result.Fingerprint = fmt.Sprintf("%x", digest)
+		return &claudeVerificationCredential{apiKey: key}
+	}
+	result.AuthMode, result.AccessTokenOnly = provider.AuthModeOAuth, true
+	for _, name := range []string{"settings.json", "auth.json", ".claude.json"} {
+		data, present := files[name]
+		if !present {
+			continue
+		}
+		validate := authfile.ValidateClaudeOAuthSettings
+		if name == ".claude.json" {
+			validate = authfile.ValidateClaudeOAuthState
+		}
+		if err := validate(data); err != nil {
+			failClaudeVerification(result, provider.VerificationUnsupported, "unsupported_auth_selection", err.Error())
+			return nil
+		}
+	}
+	data, present := files[".credentials.json"]
+	if !present {
+		failClaudeVerification(result, provider.VerificationUnsupported, "unsupported_credential_layout", "Active Claude OAuth verification requires a stored .credentials.json grant; legacy and keychain-only logins are not probed")
+		return nil
+	}
+	credentials, err := parseClaudeCredentials(data)
+	if err != nil || credentials.ClaudeAiOauth == nil || strings.TrimSpace(credentials.ClaudeAiOauth.AccessToken) == "" ||
+		strings.ContainsAny(credentials.ClaudeAiOauth.AccessToken, "\r\n") {
+		failClaudeVerification(result, provider.VerificationInvalid, "invalid_credential", "Claude credentials contain no valid OAuth access token")
+		return nil
+	}
+	info, err := health.ParseClaudeCredentialExpiry(".credentials.json", data)
+	if err != nil || info == nil || info.Fingerprint == "" {
+		failClaudeVerification(result, provider.VerificationInvalid, "invalid_credential", "Claude credential expiry or renewal metadata is invalid")
+		return nil
+	}
+	result.ExpiresAt, result.HasRefreshToken, result.Fingerprint = info.ExpiresAt, info.HasRefreshToken, info.Fingerprint
+	assessment, err := identity.InspectClaudeIdentitySources(files["meta.json"], files[identity.ClaudeIdentityCacheFile], data)
+	result.IdentityState = assessment.State
+	if err != nil {
+		failClaudeVerification(result, provider.VerificationInvalid, "identity_invalid_metadata", "Claude saved identity metadata is invalid or conflicts; repair it before verification")
+		return nil
+	}
+	if assessment.State == identity.ClaudeIdentityCredentialChanged {
+		failClaudeVerification(result, provider.VerificationChanged, "identity_credential_changed", "Claude saved identity belongs to another credential; verify the intended account before retrying")
+		return nil
+	}
+	if !result.ExpiresAt.IsZero() && !result.ExpiresAt.After(timeNow()) {
+		failClaudeVerification(result, provider.VerificationInconclusive, "access_token_expired", "Claude access token is expired; renew it through Claude and retry verification")
+		return nil
+	}
+	return &claudeVerificationCredential{oauth: data, binding: assessment.Binding}
+}
+
+// A direct key must be explicitly stored in the selected documents. Recognize
+// the same key fields as passive validation, but never execute apiKeyHelper or
+// resolve a key from the process environment. Disagreeing declarations are not
+// resolved by guessing which native Claude version would prefer them.
+func claudeStoredAPIKey(files map[string][]byte) (key string, helper bool, err error) {
+	add := func(raw json.RawMessage) error {
+		var value *string
+		if json.Unmarshal(raw, &value) != nil || value == nil {
+			return errors.New("Claude stored API-key selector must be a string")
+		}
+		if *value == "" {
+			return nil
+		}
+		if strings.TrimSpace(*value) != *value || strings.ContainsAny(*value, "\r\n") {
+			return errors.New("Claude stored API key has an invalid format")
+		}
+		if key != "" && key != *value {
+			return errors.New("Claude documents contain conflicting stored API keys")
+		}
+		key = *value
+		return nil
+	}
+	for _, name := range []string{"settings.json", "auth.json", ".claude.json"} {
+		data, present := files[name]
+		if !present {
+			continue
+		}
+		var object map[string]json.RawMessage
+		if json.Unmarshal(data, &object) != nil || object == nil {
+			return "", false, errors.New("Claude credential settings must contain JSON objects")
+		}
+		if raw, exists := object["apiKeyHelper"]; exists {
+			var command *string
+			if json.Unmarshal(raw, &command) != nil || command == nil {
+				return "", false, errors.New("Claude apiKeyHelper must be a string")
+			}
+			helper = helper || strings.TrimSpace(*command) != ""
+		}
+		for _, field := range []string{"apiKey", "api_key", "primaryApiKey"} {
+			if field == "primaryApiKey" && name != ".claude.json" {
+				continue
+			}
+			if raw, exists := object[field]; exists {
+				if err := add(raw); err != nil {
+					return "", false, err
+				}
+			}
+		}
+		if raw, exists := object["env"]; exists {
+			var env map[string]json.RawMessage
+			if json.Unmarshal(raw, &env) != nil || env == nil {
+				return "", false, errors.New("Claude settings env must contain a JSON object")
+			}
+			for field, raw := range env {
+				if strings.EqualFold(field, "ANTHROPIC_API_KEY") {
+					if field != "ANTHROPIC_API_KEY" {
+						return "", false, errors.New("Claude stored API-key selector must use its canonical spelling")
+					}
+					if err := add(raw); err != nil {
+						return "", false, err
+					}
+				}
+			}
+		}
+	}
+	return key, helper, nil
+}
+
+func validateClaudeAPIKeySelection(files map[string][]byte) error {
+	for _, name := range []string{"settings.json", "auth.json", ".claude.json"} {
+		data, present := files[name]
+		if !present {
+			continue
+		}
+		var object map[string]json.RawMessage
+		if json.Unmarshal(data, &object) != nil || object == nil {
+			return errors.New("Claude credential settings must contain JSON objects")
+		}
+		for _, field := range []string{"accessToken", "access_token", "oauthToken", "sessionKey", "claudeAiOauth"} {
+			if raw, exists := object[field]; exists && string(bytes.TrimSpace(raw)) != `""` && string(bytes.TrimSpace(raw)) != "null" {
+				return errors.New("Claude API-key selection also declares another authentication source")
+			}
+		}
+		for _, field := range []string{"apiKey", "api_key", "primaryApiKey"} {
+			if field == "primaryApiKey" && name != ".claude.json" {
+				continue
+			}
+			delete(object, field)
+		}
+		if raw, exists := object["forceLoginMethod"]; exists {
+			var method string
+			if json.Unmarshal(raw, &method) != nil || (method != "" && method != "console") {
+				return errors.New("Claude forceLoginMethod does not select a direct API key")
+			}
+			delete(object, "forceLoginMethod")
+		}
+		if raw, exists := object["env"]; exists {
+			var env map[string]json.RawMessage
+			if json.Unmarshal(raw, &env) != nil || env == nil {
+				return errors.New("Claude settings env must contain a JSON object")
+			}
+			for field := range env {
+				if strings.EqualFold(field, "ANTHROPIC_WORKSPACE_ID") {
+					return errors.New("Claude workspace overrides are not supported by stored-key verification")
+				}
+			}
+			delete(env, "ANTHROPIC_API_KEY")
+			object["env"], _ = json.Marshal(env)
+		}
+		// Only the positively selected key fields are removed from this
+		// in-memory view. Reuse the existing routing/secure-storage guard for
+		// everything else; the original saved files remain byte-for-byte intact.
+		filtered, _ := json.Marshal(object)
+		if err := authfile.ValidateClaudeOAuthSettings(filtered); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type claudeVerificationTransport struct {
+	base     http.RoundTripper
+	status   int
+	attempts int
+}
+
+func (t *claudeVerificationTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	t.attempts++
+	resp, err := t.base.RoundTrip(req)
+	if resp != nil {
+		t.status = resp.StatusCode
+	}
+	return resp, err
+}
+
+func probeClaudeAPIKey(ctx context.Context, key string, transport http.RoundTripper, result *provider.CredentialVerification) error {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	// Models listing is read-only and does not send a billable inference.
+	// The fixed endpoint and disabled redirects keep the selected key from
+	// following settings-provided URLs, redirect targets, or ambient auth.
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.anthropic.com/v1/models?limit=1", nil)
+	if err != nil {
+		failClaudeVerification(result, provider.VerificationInconclusive, "request_failed", "Claude verification request could not be created")
+		return nil
+	}
+	req.Header.Set("X-Api-Key", key)
+	req.Header.Set("anthropic-version", "2023-06-01")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "coding_agent_account_manager (+https://github.com/Dicklesworthstone/coding_agent_account_manager)")
+	client := &http.Client{Transport: transport, Timeout: 3 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
+	if err != nil {
+		failClaudeVerification(result, provider.VerificationInconclusive, "request_failed", "Claude provider acceptance could not be established")
+		return ctx.Err()
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		failClaudeVerification(result, provider.VerificationRejected, "api_key_rejected", "Claude rejected the captured API key")
+		return nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		failClaudeVerification(result, provider.VerificationInconclusive, "provider_unavailable", "Claude provider acceptance could not be established")
+		return nil
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, identity.MaxClaudeIdentityBytes+1))
+	if err != nil || len(data) > identity.MaxClaudeIdentityBytes {
+		failClaudeVerification(result, provider.VerificationInconclusive, "invalid_response", "Claude verification response could not be read")
+		return ctx.Err()
+	}
+	var models struct {
+		Data *[]struct {
+			ID   string `json:"id"`
+			Type string `json:"type"`
+		} `json:"data"`
+		HasMore *bool `json:"has_more"`
+	}
+	if json.Unmarshal(data, &models) != nil || models.Data == nil || models.HasMore == nil {
+		failClaudeVerification(result, provider.VerificationInconclusive, "invalid_response", "Claude models response did not establish provider acceptance")
+		return nil
+	}
+	for _, model := range *models.Data {
+		if model.ID == "" || model.Type != "model" {
+			failClaudeVerification(result, provider.VerificationInconclusive, "invalid_response", "Claude models response did not establish provider acceptance")
+			return nil
+		}
+	}
+	result.Outcome, result.Code, result.Error = provider.VerificationAccepted, "accepted", ""
+	return nil
 }
 
 // Helper functions

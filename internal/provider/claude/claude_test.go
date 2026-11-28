@@ -5,6 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,12 +18,507 @@ import (
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/claudesettings"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/keychain"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/testutil"
 )
+
+type claudeVerificationTestTransport func(*http.Request) (*http.Response, error)
+
+func (f claudeVerificationTestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func setClaudeVerificationTestTransport(t *testing.T, f claudeVerificationTestTransport) {
+	t.Helper()
+	original := http.DefaultTransport
+	http.DefaultTransport = f
+	t.Cleanup(func() { http.DefaultTransport = original })
+}
+
+func claudeVerificationTestGrant(t *testing.T, expires time.Time) []byte {
+	t.Helper()
+	data, err := json.Marshal(map[string]any{"claudeAiOauth": map[string]any{
+		"accessToken": "synthetic-selected-access", "refreshToken": "synthetic-selected-refresh", "expiresAt": expires.UnixMilli(),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+const claudeVerificationProfileResponse = `{"account":{"uuid":"test-account","email":"verified@example.invalid"},"organization":{"uuid":"test-org","name":"Test"}}`
+const claudeVerificationModelsResponse = `{"data":[{"id":"test-model","type":"model"}],"has_more":false,"first_id":"test-model","last_id":"test-model"}`
+
+func TestClaudeVerificationUsesReadOnlyProviderResponses(t *testing.T) {
+	for _, mode := range []provider.AuthMode{provider.AuthModeOAuth, provider.AuthModeAPIKey} {
+		for _, tc := range []struct {
+			name    string
+			status  int
+			body    string
+			outcome string
+		}{
+			{"accepted", http.StatusOK, "", provider.VerificationAccepted},
+			{"rejected", http.StatusUnauthorized, "synthetic-provider-secret", provider.VerificationRejected},
+			{"forbidden", http.StatusForbidden, "synthetic-provider-secret", provider.VerificationInconclusive},
+			{"rate limited", http.StatusTooManyRequests, "synthetic-provider-secret", provider.VerificationInconclusive},
+			{"unavailable", http.StatusServiceUnavailable, "synthetic-provider-secret", provider.VerificationInconclusive},
+			{"redirect", http.StatusFound, "", provider.VerificationInconclusive},
+			{"malformed response", http.StatusOK, `{}`, provider.VerificationInconclusive},
+			{"oversized response", http.StatusOK, strings.Repeat("x", identity.MaxClaudeIdentityBytes+1), provider.VerificationInconclusive},
+			{"transport failure", 0, "", provider.VerificationInconclusive},
+		} {
+			t.Run(string(mode)+"/"+tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				filename := ".credentials.json"
+				data := claudeVerificationTestGrant(t, time.Now().Add(time.Hour))
+				if mode == provider.AuthModeAPIKey {
+					filename = "settings.json"
+					data = []byte(`{"env":{"ANTHROPIC_API_KEY":"synthetic-selected-key"}}`)
+				}
+				path := filepath.Join(dir, filename)
+				writeClaudeLifecycleJSON(t, path, string(data))
+				before, err := os.Stat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, key := range []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_SECURESTORAGE_CONFIG_DIR"} {
+					t.Setenv(key, "synthetic-ambient-secret")
+				}
+				requests := 0
+				setClaudeVerificationTestTransport(t, func(req *http.Request) (*http.Response, error) {
+					requests++
+					if req.Method != http.MethodGet || req.Body != nil || req.URL.Scheme != "https" || req.URL.Host != "api.anthropic.com" || !strings.Contains(req.UserAgent(), "coding_agent_account_manager") {
+						t.Errorf("verification did not use the fixed read-only endpoint")
+					}
+					if mode == provider.AuthModeOAuth {
+						if req.URL.Path != "/api/oauth/profile" || req.Header.Get("Authorization") != "Bearer synthetic-selected-access" || req.Header.Get("anthropic-beta") != "oauth-2025-04-20" || req.Header.Get("X-Api-Key") != "" {
+							t.Error("OAuth verification used an unselected credential or endpoint")
+						}
+					} else if req.URL.Path != "/v1/models" || req.URL.Query().Get("limit") != "1" || req.Header.Get("X-Api-Key") != "synthetic-selected-key" || req.Header.Get("Authorization") != "" || req.Header.Get("anthropic-version") == "" {
+						t.Error("API-key verification used an unselected credential or inference endpoint")
+					}
+					if tc.status == 0 {
+						return nil, errors.New("transport diagnostic containing synthetic-selected-access and synthetic-ambient-secret")
+					}
+					body := tc.body
+					if tc.name == "accepted" {
+						body = claudeVerificationProfileResponse
+						if mode == provider.AuthModeAPIKey {
+							body = claudeVerificationModelsResponse
+						}
+					}
+					return &http.Response{StatusCode: tc.status, Header: http.Header{"Location": []string{"https://untrusted.invalid/credential"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+				})
+				result, err := VerifyCredentialDirectory(context.Background(), dir)
+				if err != nil || result == nil || result.Outcome != tc.outcome || result.Attempts != 1 || requests != 1 || result.StatusCode != tc.status || result.AuthMode != mode || result.CheckedAt.IsZero() {
+					t.Fatalf("active verification = %+v, %v, requests=%d", result, err, requests)
+				}
+				if mode == provider.AuthModeOAuth {
+					info, err := health.ParseClaudeCredentialExpiry(path, data)
+					if err != nil || result.Fingerprint != info.Fingerprint || !result.HasRefreshToken || !result.AccessTokenOnly || result.ExpiresAt.IsZero() {
+						t.Fatalf("verification lost captured OAuth evidence: %+v, %v", result, err)
+					}
+				} else if len(result.Fingerprint) != 64 || result.AccessTokenOnly || result.HasRefreshToken || !result.ExpiresAt.IsZero() {
+					t.Fatalf("API key inherited OAuth evidence: %+v", result)
+				}
+				encoded, _ := json.Marshal(result)
+				if strings.Contains(string(encoded), "synthetic-") {
+					t.Fatalf("verification exposed credential or provider data: %s", encoded)
+				}
+				after, statErr := os.Stat(path)
+				got, readErr := os.ReadFile(path)
+				entries, listErr := os.ReadDir(dir)
+				if statErr != nil || readErr != nil || listErr != nil || len(entries) != 1 || !bytes.Equal(got, data) || !os.SameFile(before, after) || !before.ModTime().Equal(after.ModTime()) {
+					t.Fatal("read-only verification changed or supplemented the saved source")
+				}
+			})
+		}
+	}
+}
+
+func TestClaudeVerificationRefusesUnsupportedSourcesBeforeNetwork(t *testing.T) {
+	grant := string(claudeVerificationTestGrant(t, time.Now().Add(time.Hour)))
+	expired := string(claudeVerificationTestGrant(t, time.Now().Add(-time.Hour)))
+	for _, tc := range []struct {
+		name    string
+		files   map[string]string
+		outcome string
+	}{
+		{"expired renewable grant", map[string]string{".credentials.json": expired}, provider.VerificationInconclusive},
+		{"malformed primary", map[string]string{".credentials.json": `{`, ".claude.json": `{"oauthToken":"ignored-access"}`}, provider.VerificationInvalid},
+		{"helper", map[string]string{"settings.json": `{"apiKeyHelper":"synthetic-helper-command"}`}, provider.VerificationUnsupported},
+		{"ambient key only", map[string]string{"settings.json": `{}`}, provider.VerificationUnsupported},
+		{"legacy OAuth", map[string]string{"auth.json": `{"access_token":"synthetic-legacy"}`}, provider.VerificationUnsupported},
+		{"securestorage empty", map[string]string{".credentials.json": grant, "settings.json": `{"env":{"CLAUDE_SECURESTORAGE_CONFIG_DIR":""}}`}, provider.VerificationUnsupported},
+		{"securestorage legacy", map[string]string{".credentials.json": grant, ".claude.json": `{"env":{"claude_securestorage_config_dir":"synthetic-other-store"}}`}, provider.VerificationUnsupported},
+		{"custom OAuth endpoint", map[string]string{".credentials.json": grant, "settings.json": `{"env":{"ANTHROPIC_BASE_URL":"https://untrusted.invalid"}}`}, provider.VerificationUnsupported},
+		{"cloud backend", map[string]string{".credentials.json": grant, "settings.json": `{"env":{"CLAUDE_CODE_USE_BEDROCK":"true"}}`}, provider.VerificationUnsupported},
+		{"stored bearer override", map[string]string{".credentials.json": grant, "settings.json": `{"env":{"ANTHROPIC_AUTH_TOKEN":"synthetic-other-access"}}`}, provider.VerificationUnsupported},
+		{"key plus OAuth cache", map[string]string{".credentials.json": grant, "settings.json": `{"env":{"ANTHROPIC_API_KEY":"synthetic-key"}}`}, provider.VerificationUnsupported},
+		{"custom API endpoint", map[string]string{"settings.json": `{"env":{"ANTHROPIC_API_KEY":"synthetic-key","ANTHROPIC_BASE_URL":"https://untrusted.invalid"}}`}, provider.VerificationUnsupported},
+		{"API securestorage override", map[string]string{"settings.json": `{"env":{"ANTHROPIC_API_KEY":"synthetic-key","CLAUDE_SECURESTORAGE_CONFIG_DIR":""}}`}, provider.VerificationUnsupported},
+		{"API workspace override", map[string]string{"settings.json": `{"env":{"ANTHROPIC_API_KEY":"synthetic-key","ANTHROPIC_WORKSPACE_ID":"synthetic-workspace"}}`}, provider.VerificationUnsupported},
+		{"conflicting keys", map[string]string{"settings.json": `{"apiKey":"synthetic-one","env":{"ANTHROPIC_API_KEY":"synthetic-two"}}`}, provider.VerificationInvalid},
+		{"malformed metadata", map[string]string{".credentials.json": grant, "meta.json": `{`}, provider.VerificationInvalid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for name, body := range tc.files {
+				writeClaudeLifecycleJSON(t, filepath.Join(dir, name), body)
+			}
+			t.Setenv("ANTHROPIC_API_KEY", "synthetic-ambient-key")
+			t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "synthetic-ambient-access")
+			requests := 0
+			setClaudeVerificationTestTransport(t, func(*http.Request) (*http.Response, error) {
+				requests++
+				return nil, errors.New("unexpected provider request")
+			})
+			result, err := VerifyCredentialDirectory(context.Background(), dir)
+			if err != nil || result == nil || result.Outcome != tc.outcome || result.Attempts != 0 || requests != 0 || result.Error == "" {
+				t.Fatalf("unsafe preflight = %+v, %v, requests=%d", result, err, requests)
+			}
+			for name, body := range tc.files {
+				if after, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(after) != body {
+					t.Fatalf("preflight changed %s: %v", name, err)
+				}
+			}
+			encoded, _ := json.Marshal(result)
+			if strings.Contains(string(encoded), "synthetic-") {
+				t.Fatalf("preflight exposed a selector or credential: %s", encoded)
+			}
+		})
+	}
+}
+
+func TestClaudeVerificationRejectsSourceChanges(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusUnauthorized} {
+		for _, change := range []string{"token", "settings", "metadata", "directory"} {
+			t.Run(fmt.Sprintf("%d/%s", status, change), func(t *testing.T) {
+				dir := filepath.Join(t.TempDir(), "selected")
+				data := claudeVerificationTestGrant(t, time.Now().Add(time.Hour))
+				path := filepath.Join(dir, ".credentials.json")
+				writeClaudeLifecycleJSON(t, path, string(data))
+				setClaudeVerificationTestTransport(t, func(req *http.Request) (*http.Response, error) {
+					switch change {
+					case "token":
+						writeClaudeLifecycleJSON(t, path, `{"claudeAiOauth":{"accessToken":"synthetic-selected-access","refreshToken":"synthetic-new-refresh"}}`)
+					case "settings":
+						writeClaudeLifecycleJSON(t, filepath.Join(dir, "settings.json"), `{"env":{"CLAUDE_SECURESTORAGE_CONFIG_DIR":""}}`)
+					case "metadata":
+						writeClaudeLifecycleJSON(t, filepath.Join(dir, "meta.json"), `{}`)
+					case "directory":
+						if err := os.Rename(dir, dir+"-previous"); err != nil {
+							t.Fatal(err)
+						}
+						writeClaudeLifecycleJSON(t, path, string(data))
+					}
+					return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(claudeVerificationProfileResponse))}, nil
+				})
+				result, err := VerifyCredentialDirectory(context.Background(), dir)
+				if err != nil || result == nil || result.Outcome != provider.VerificationChanged || result.Attempts != 1 || result.Code != "credential_changed" {
+					t.Fatalf("old response became current credential evidence: %+v, %v", result, err)
+				}
+			})
+		}
+	}
+}
+
+func TestClaudeVerificationPreservesRecordedIdentity(t *testing.T) {
+	for _, scenario := range []string{"same owner", "provider owner conflict", "replaced grant", "conflicting caches"} {
+		t.Run(scenario, func(t *testing.T) {
+			dir := t.TempDir()
+			data := claudeVerificationTestGrant(t, time.Now().Add(time.Hour))
+			writeClaudeLifecycleJSON(t, filepath.Join(dir, ".credentials.json"), string(data))
+			fingerprint, err := identity.ClaudeCredentialFingerprint(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			binding := identity.ClaudeIdentityBinding{
+				Identity:              identity.Identity{Provider: "claude", AccountID: "test-account", OrganizationID: "test-org", Verified: true},
+				CredentialFingerprint: fingerprint, VerifiedAt: time.Now().Add(-time.Minute),
+			}
+			if scenario == "replaced grant" {
+				binding.CredentialFingerprint = strings.Repeat("a", 64)
+			}
+			metadata, err := json.Marshal(map[string]any{"claude_identity": binding})
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeClaudeLifecycleJSON(t, filepath.Join(dir, "meta.json"), string(metadata))
+			if scenario == "conflicting caches" {
+				binding.Identity.OrganizationID = "different-org"
+				cache, err := json.Marshal(map[string]any{"claude_identity": binding})
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeClaudeLifecycleJSON(t, filepath.Join(dir, identity.ClaudeIdentityCacheFile), string(cache))
+			}
+			requests := 0
+			setClaudeVerificationTestTransport(t, func(*http.Request) (*http.Response, error) {
+				requests++
+				body := claudeVerificationProfileResponse
+				if scenario == "provider owner conflict" {
+					body = `{"account":{"uuid":"test-account"},"organization":{"uuid":"different-org"}}`
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
+			result, err := VerifyCredentialDirectory(context.Background(), dir)
+			want, attempts := provider.VerificationAccepted, 1
+			switch scenario {
+			case "provider owner conflict":
+				want = provider.VerificationInvalid
+			case "replaced grant":
+				want, attempts = provider.VerificationChanged, 0
+			case "conflicting caches":
+				want, attempts = provider.VerificationInvalid, 0
+			}
+			if err != nil || result == nil || result.Outcome != want || result.Attempts != attempts || requests != attempts {
+				t.Fatalf("saved ownership boundary = %+v, %v, requests=%d", result, err, requests)
+			}
+			if got, err := os.ReadFile(filepath.Join(dir, "meta.json")); err != nil || !bytes.Equal(got, metadata) {
+				t.Fatal("active verification repaired or relabeled saved ownership")
+			}
+		})
+	}
+}
+
+func TestClaudeVerificationRejectsOversizedAndAliasedFiles(t *testing.T) {
+	for _, name := range []string{".credentials.json", "settings.json", "meta.json"} {
+		t.Run("oversized/"+name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeClaudeLifecycleJSON(t, filepath.Join(dir, ".credentials.json"), string(claudeVerificationTestGrant(t, time.Now().Add(time.Hour))))
+			path := filepath.Join(dir, name)
+			f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			limit := authfile.CredentialFileSizeLimit("claude", name)
+			if name == "meta.json" {
+				limit = identity.MaxClaudeIdentityBytes
+			}
+			if err := f.Truncate(limit + 1); err != nil {
+				f.Close()
+				t.Fatal(err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+			requests := 0
+			setClaudeVerificationTestTransport(t, func(*http.Request) (*http.Response, error) {
+				requests++
+				return nil, errors.New("unexpected provider request")
+			})
+			result, err := VerifyCredentialDirectory(context.Background(), dir)
+			if err != nil || result == nil || result.Outcome != provider.VerificationInvalid || requests != 0 {
+				t.Fatalf("oversized source was probed: %+v, %v", result, err)
+			}
+		})
+	}
+	t.Run("symlink", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink creation requires additional Windows permissions")
+		}
+		dir := t.TempDir()
+		other := filepath.Join(t.TempDir(), ".credentials.json")
+		writeClaudeLifecycleJSON(t, other, string(claudeVerificationTestGrant(t, time.Now().Add(time.Hour))))
+		if err := os.Symlink(other, filepath.Join(dir, ".credentials.json")); err != nil {
+			t.Fatal(err)
+		}
+		setClaudeVerificationTestTransport(t, func(*http.Request) (*http.Response, error) {
+			t.Error("verification sent an aliased credential")
+			return nil, errors.New("unexpected provider request")
+		})
+		result, err := VerifyCredentialDirectory(context.Background(), dir)
+		if err != nil || result == nil || result.Outcome != provider.VerificationInvalid || result.Attempts != 0 {
+			t.Fatalf("aliased credential accepted: %+v, %v", result, err)
+		}
+	})
+}
+
+func TestClaudeVerificationCancellationRetainsAttemptEvidence(t *testing.T) {
+	for _, apiKey := range []bool{false, true} {
+		for _, beforeRequest := range []bool{false, true} {
+			t.Run(fmt.Sprintf("key=%t/before=%t", apiKey, beforeRequest), func(t *testing.T) {
+				dir := t.TempDir()
+				if apiKey {
+					writeClaudeLifecycleJSON(t, filepath.Join(dir, "settings.json"), `{"env":{"ANTHROPIC_API_KEY":"synthetic-key"}}`)
+				} else {
+					writeClaudeLifecycleJSON(t, filepath.Join(dir, ".credentials.json"), string(claudeVerificationTestGrant(t, time.Now().Add(time.Hour))))
+				}
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				if beforeRequest {
+					cancel()
+				}
+				setClaudeVerificationTestTransport(t, func(req *http.Request) (*http.Response, error) {
+					cancel()
+					<-req.Context().Done()
+					return nil, req.Context().Err()
+				})
+				result, err := VerifyCredentialDirectory(ctx, dir)
+				attempts := 1
+				if beforeRequest {
+					attempts = 0
+				}
+				if !errors.Is(err, context.Canceled) || result == nil || result.Outcome != provider.VerificationInconclusive || result.Attempts != attempts {
+					t.Fatalf("cancellation lost attempt evidence: %+v, %v", result, err)
+				}
+			})
+		}
+	}
+}
+
+func TestClaudeActiveValidationUsesSelectedProfileWithoutLaunching(t *testing.T) {
+	for _, scenario := range []string{"XDG", "legacy", "expired XDG", "malformed XDG", "API profile with OAuth cache", "layout replaced", "profile metadata replaced"} {
+		t.Run(scenario, func(t *testing.T) {
+			_, prof := claudeLifecycleFixture(t)
+			selected := claudeXDGCredentialsPathForProfile(prof)
+			grant := claudeVerificationTestGrant(t, time.Now().Add(time.Hour))
+			want, attempts := provider.VerificationAccepted, 1
+			if scenario == "legacy" || scenario == "layout replaced" {
+				selected = filepath.Join(claudeLegacyDirForProfile(prof), ".credentials.json")
+			} else {
+				writeClaudeLifecycleJSON(t, filepath.Join(claudeLegacyDirForProfile(prof), ".credentials.json"), `{"claudeAiOauth":{"accessToken":"synthetic-ignored-access","refreshToken":"synthetic-ignored-refresh"}}`)
+			}
+			switch scenario {
+			case "expired XDG":
+				grant = claudeVerificationTestGrant(t, time.Now().Add(-time.Hour))
+				want, attempts = provider.VerificationInconclusive, 0
+			case "malformed XDG":
+				grant = []byte(`{`)
+				want, attempts = provider.VerificationInvalid, 0
+			case "API profile with OAuth cache":
+				prof.AuthMode = string(provider.AuthModeAPIKey)
+				want, attempts = provider.VerificationUnsupported, 0
+			case "layout replaced":
+				want = provider.VerificationChanged
+			case "profile metadata replaced":
+				writeClaudeLifecycleJSON(t, filepath.Join(prof.BasePath, "profile.json"), `{"provider":"claude","name":"isolated","auth_mode":"api-key"}`)
+				want, attempts = provider.VerificationChanged, 0
+			}
+			writeClaudeLifecycleJSON(t, selected, string(grant))
+			t.Setenv("ANTHROPIC_API_KEY", "synthetic-ambient-key")
+			t.Setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", "synthetic-ambient-store")
+			requests := 0
+			setClaudeVerificationTestTransport(t, func(req *http.Request) (*http.Response, error) {
+				requests++
+				if req.Header.Get("Authorization") != "Bearer synthetic-selected-access" {
+					t.Error("active validation borrowed an ignored or ambient login")
+				}
+				if scenario == "layout replaced" {
+					writeClaudeLifecycleJSON(t, claudeXDGCredentialsPathForProfile(prof), `{"claudeAiOauth":{"accessToken":"synthetic-new-access","refreshToken":"synthetic-new-refresh"}}`)
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(claudeVerificationProfileResponse))}, nil
+			})
+			verification, err := New().VerifyCredential(context.Background(), prof)
+			if err != nil || verification == nil || verification.Outcome != want || verification.Attempts != attempts || requests != attempts {
+				t.Fatalf("profile verification = %+v, %v, requests=%d", verification, err, requests)
+			}
+			if after, err := os.ReadFile(selected); err != nil || !bytes.Equal(after, grant) {
+				t.Fatal("active validation refreshed or rewrote selected credentials")
+			}
+			if os.Getenv("ANTHROPIC_API_KEY") != "synthetic-ambient-key" || os.Getenv("CLAUDE_SECURESTORAGE_CONFIG_DIR") != "synthetic-ambient-store" {
+				t.Fatal("active validation changed the caller environment")
+			}
+		})
+	}
+}
+
+func TestClaudeValidateTokenActiveRequiresProviderAcceptance(t *testing.T) {
+	for _, scenario := range []string{"accepted", "unavailable", "expired", "helper"} {
+		t.Run(scenario, func(t *testing.T) {
+			_, prof := claudeLifecycleFixture(t)
+			path := claudeXDGCredentialsPathForProfile(prof)
+			if scenario == "helper" {
+				prof.AuthMode = string(provider.AuthModeAPIKey)
+				writeClaudeLifecycleJSON(t, filepath.Join(claudeConfigDirForProfile(prof), "settings.json"), `{"apiKeyHelper":"synthetic-helper-command"}`)
+			} else {
+				expires := time.Now().Add(time.Hour)
+				if scenario == "expired" {
+					expires = time.Now().Add(-time.Hour)
+				}
+				writeClaudeLifecycleJSON(t, path, string(claudeVerificationTestGrant(t, expires)))
+			}
+			requests := 0
+			setClaudeVerificationTestTransport(t, func(*http.Request) (*http.Response, error) {
+				requests++
+				status := http.StatusOK
+				if scenario == "unavailable" {
+					status = http.StatusTooManyRequests
+				}
+				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(claudeVerificationProfileResponse))}, nil
+			})
+			result, err := New().ValidateToken(context.Background(), prof, false)
+			method, attempts := "active", 1
+			if scenario == "expired" || scenario == "helper" {
+				method, attempts = "passive", 0
+			}
+			if err != nil || result == nil || result.Valid != (scenario == "accepted") || result.Method != method || requests != attempts {
+				t.Fatalf("active request falsely claimed validation: %+v, %v, requests=%d", result, err, requests)
+			}
+		})
+	}
+}
+
+func TestClaudeActiveVerificationBoundsAndGuardsNativeSelection(t *testing.T) {
+	for _, scenario := range []string{"oversized selected settings", "oversized ignored settings", "ignored securestorage override", "conflicting accounts", "legacy token selector", "API key XDG", "API key legacy"} {
+		t.Run(scenario, func(t *testing.T) {
+			_, prof := claudeLifecycleFixture(t)
+			xdg, legacy := claudeConfigDirForProfile(prof), claudeLegacyDirForProfile(prof)
+			grant := claudeVerificationTestGrant(t, time.Now().Add(time.Hour))
+			want, attempts := provider.VerificationInvalid, 0
+			apiKey := strings.HasPrefix(scenario, "API key")
+			if apiKey {
+				prof.AuthMode = string(provider.AuthModeAPIKey)
+				dir := xdg
+				if scenario == "API key legacy" {
+					dir = legacy
+				}
+				writeClaudeLifecycleJSON(t, filepath.Join(dir, "settings.json"), `{"env":{"ANTHROPIC_API_KEY":"synthetic-selected-key"}}`)
+				want, attempts = provider.VerificationAccepted, 1
+			} else {
+				writeClaudeLifecycleJSON(t, filepath.Join(xdg, ".credentials.json"), string(grant))
+			}
+			switch scenario {
+			case "oversized selected settings", "oversized ignored settings":
+				dir := xdg
+				if scenario == "oversized ignored settings" {
+					dir = legacy
+				}
+				path := filepath.Join(dir, "settings.json")
+				writeClaudeLifecycleJSON(t, path, `{}`)
+				if err := os.Truncate(path, authfile.CredentialFileSizeLimit("claude", "settings.json")+1); err != nil {
+					t.Fatal(err)
+				}
+			case "ignored securestorage override":
+				writeClaudeLifecycleJSON(t, filepath.Join(legacy, "settings.json"), `{"env":{"CLAUDE_SECURESTORAGE_CONFIG_DIR":""}}`)
+			case "conflicting accounts":
+				writeClaudeLifecycleJSON(t, filepath.Join(legacy, ".credentials.json"), string(grant))
+				writeClaudeLifecycleJSON(t, filepath.Join(xdg, ".claude.json"), `{"oauthAccount":{"accountUuid":"xdg-account"}}`)
+				writeClaudeLifecycleJSON(t, filepath.Join(legacy, ".claude.json"), `{"oauthAccount":{"accountUuid":"legacy-account"}}`)
+			case "legacy token selector":
+				writeClaudeLifecycleJSON(t, filepath.Join(xdg, ".claude.json"), `{"oauthToken":"synthetic-other-token"}`)
+				want = provider.VerificationUnsupported
+			}
+			requests := 0
+			setClaudeVerificationTestTransport(t, func(req *http.Request) (*http.Response, error) {
+				requests++
+				if !apiKey || req.Header.Get("X-Api-Key") != "synthetic-selected-key" || req.Header.Get("Authorization") != "" {
+					t.Error("native selection used an unsupported or different credential")
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(claudeVerificationModelsResponse))}, nil
+			})
+			result, err := New().VerifyCredential(context.Background(), prof)
+			if err != nil || result == nil || result.Outcome != want || result.Attempts != attempts || requests != attempts {
+				t.Fatalf("bounded native selection = %+v, %v, requests=%d", result, err, requests)
+			}
+		})
+	}
+}
 
 // =============================================================================
 // Provider Factory Tests
