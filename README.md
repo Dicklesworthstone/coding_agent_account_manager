@@ -92,11 +92,14 @@ and omits depletion timing; shared machine logs cannot supply a saved account's
 rate. `resets_in` is informational and does not promise that all restrictions
 will lift then. Refresh measurements before making a later selection.
 
-Passive validation does not prove provider acceptance. `--active` explicitly
-fails for saved vault profiles. Robot refresh reports `REFRESH_UNSUPPORTED`
-when renewal belongs to the native CLI or requires a new login, and
-`REFRESH_SKIPPED` when a stale snapshot cannot safely be refreshed. Neither
-outcome claims that credentials were renewed.
+Passive validation does not prove provider acceptance. Use
+`caam validate [tool] [profile] --active` to probe saved Claude, Codex, or Gemini
+credentials without activating or refreshing them. Active results distinguish
+accepted, rejected, inconclusive, unsupported, changed, and invalid credentials;
+unsupported providers fail explicitly. See [saved credential validation](#validate-saved-credentials).
+Robot refresh reports `REFRESH_UNSUPPORTED` when renewal belongs to the native
+CLI or requires a new login, and `REFRESH_SKIPPED` when a stale snapshot cannot
+safely be refreshed. Neither outcome claims that credentials were renewed.
 
 ---
 
@@ -1879,6 +1882,52 @@ next provider check succeeds.
 
 `expires_at` is unchanged. It reports when the access token expires and does
 not claim that the account is live.
+
+### Validate saved credentials
+
+`caam validate` reads the same vault snapshots used by `backup`, `activate`,
+and `ls`. Its default checks credential structure, known expiry, and saved
+identity bindings without contacting the provider. Add `--active` to test the
+selected saved credential with Claude, Codex, or Gemini:
+
+```bash
+caam validate claude work --active
+caam validate codex work --active --timeout 10s --json
+caam validate gemini --active --json
+```
+
+Active validation never activates a profile, exchanges a refresh token,
+executes an API-key helper, or changes credential and health files. It does not
+borrow a live login, an ambient API key, or a same-named isolated profile. The
+command initializes its stores without migrating legacy data or running token
+warnings. Each profile has a bounded timeout (default `15s`); provider probes
+may impose a shorter bound.
+
+JSON results include `source: "vault"`, `method: "active"`, `outcome`, a safe
+`code`, request `attempts`, and `http_status` when available. Outcomes have
+separate meanings:
+
+| Outcome | Meaning |
+|---------|---------|
+| `accepted` | The provider accepted the captured access token or API key. |
+| `rejected` | The provider explicitly refused that credential. |
+| `inconclusive` | Timeout, network failure, rate limiting, permission restrictions, or another response prevented a verdict. |
+| `unsupported` | That provider or selected authentication method has no read-only verification path. |
+| `changed` | The saved credential, selector, metadata, or directory changed during the check; the response does not validate the current snapshot. |
+| `invalid` | The selected saved source could not be safely read or did not contain a supported credential. |
+
+`valid` is true only for `accepted`. The command emits the complete report and
+returns a failing exit status if any inspected profile was not accepted.
+OAuth acceptance is marked `access_token_only: true`: it does not prove the
+refresh grant works, and an expired access token does not itself prove the
+refresh grant was revoked. Active results do not infer launch eligibility or
+renewal capability from that response and do not clear saved health evidence.
+Acceptance does not establish subscription entitlement or remaining quota;
+use `caam limits` for quota.
+
+Gemini OAuth uses Google's read-only userinfo endpoint, and saved Gemini API
+keys use `models.list`. These checks do not generate content. Vertex ADC and
+executable credential helpers remain unsupported by this read-only path.
 
 ### Smart Rotation Algorithms
 
