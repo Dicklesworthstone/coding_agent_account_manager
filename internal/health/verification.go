@@ -153,7 +153,9 @@ func (s *Storage) RecordProviderVerification(provider, name string, v ProviderVe
 		if v.AccessTokenOnly && sameCredential && !h.ProviderRejectedAt.IsZero() && isRefreshTokenRejection(h.ProviderRejection) {
 			return nil
 		}
-		staleForRejection := !h.ProviderRejectedAt.IsZero() && at.Before(h.ProviderRejectedAt) && sameCredential
+		// A different fingerprint is not evidence that this response came
+		// from a newer login: an older in-flight request may finish last.
+		staleForRejection := !h.ProviderRejectedAt.IsZero() && at.Before(h.ProviderRejectedAt)
 		if at.After(h.LastVerifiedAt) {
 			h.LastVerifiedAt = at
 			h.VerifiedFingerprint = v.Fingerprint
@@ -164,6 +166,9 @@ func (s *Storage) RecordProviderVerification(provider, name string, v ProviderVe
 			h.RejectedFingerprint = ""
 		}
 	} else {
+		if at.Before(h.ProviderRejectedAt) {
+			return nil // Do not replace a newer rejection with a delayed one.
+		}
 		h.ProviderRejectedAt = at
 		h.ProviderRejection = sanitizeRejectionReason(v.Reason)
 		h.RejectedFingerprint = v.Fingerprint

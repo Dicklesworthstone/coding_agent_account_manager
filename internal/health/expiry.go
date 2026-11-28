@@ -591,11 +591,22 @@ func ParseCodexExpiry(authPath string) (*ExpiryInfo, error) {
 		return nil, err
 	}
 
+	info, err := ParseCodexCredentialExpiry(data)
+	if info != nil {
+		info.Source = authPath
+	}
+	return info, err
+}
+
+// ParseCodexCredentialExpiry derives health from one captured auth document.
+// A network probe must classify the access token it sent, not a replacement
+// login that happens to occupy the same path when the provider replies.
+func ParseCodexCredentialExpiry(data []byte) (*ExpiryInfo, error) {
 	if key, selected, err := authfile.CodexSelectedAPIKey(data); err != nil {
 		return nil, fmt.Errorf("%w: %v", authfile.ErrInvalidCredentials, err)
 	} else if selected {
 		return &ExpiryInfo{
-			Renewable: true, SelfRefreshing: true, Source: authPath,
+			Renewable: true, SelfRefreshing: true,
 			Fingerprint: credentialFingerprint("codex-api-key\x00" + key),
 		}, nil
 	}
@@ -613,7 +624,6 @@ func ParseCodexExpiry(authPath string) (*ExpiryInfo, error) {
 	info.Renewable = info.HasRefreshToken
 	info.Fingerprint = CodexCredentialFingerprint(data)
 
-	info.Source = authPath
 	return info, nil
 }
 

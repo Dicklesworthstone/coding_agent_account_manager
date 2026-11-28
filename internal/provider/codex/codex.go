@@ -30,6 +30,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/browser"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/passthrough"
@@ -783,6 +784,16 @@ type codexCredential struct {
 	hasRefresh bool
 }
 
+// ValidateCredentialData checks a saved native credential without changing it
+// or contacting the provider. It uses the same rules as isolated validation.
+func ValidateCredentialData(data []byte) error {
+	if int64(len(data)) > maxCodexCredentialBytes {
+		return fmt.Errorf("Codex credential exceeds %d bytes", maxCodexCredentialBytes)
+	}
+	_, err := parseCodexCredential(data)
+	return err
+}
+
 // parseCodexCredential recognizes native ChatGPT and API-key records as well
 // as flat OAuth records. Optional native API-key/tokens slots can be null, but
 // a present malformed credential field cannot be treated as a usable login.
@@ -791,6 +802,15 @@ func parseCodexCredential(data []byte) (codexCredential, error) {
 	var root map[string]json.RawMessage
 	if err := json.Unmarshal(data, &root); err != nil || root == nil {
 		return result, fmt.Errorf("expected a JSON object")
+	}
+	// An explicitly selected API key is independent of unused OAuth fields.
+	// A stale token or malformed leftover OAuth slot must not invalidate it.
+	selectedKey, selected, err := authfile.CodexSelectedAPIKey(data)
+	if err != nil {
+		return result, err
+	}
+	if selected {
+		return codexCredential{mode: provider.AuthModeAPIKey, apiKey: selectedKey}, nil
 	}
 	apiKey, err := codexCredentialAliases(root, true, "OPENAI_API_KEY", "api_key", "apiKey")
 	if err != nil {

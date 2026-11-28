@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"path/filepath"
 	"sort"
 	"time"
@@ -15,6 +17,7 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/codex"
 )
 
 var validateCmd = &cobra.Command{
@@ -172,6 +175,20 @@ func readVaultProfileHealth(tool, profileName string) (*health.ProfileHealth, er
 	}
 
 	dir := vault.ProfilePath(tool, profileName)
+	// These providers' legacy presence checks accept arbitrary JSON or any
+	// nonempty file. Check the selected native credential's actual material.
+	credentialFile := ""
+	switch tool {
+	case "agy":
+		credentialFile = "antigravity-oauth-token"
+	case "codex", "grok", "opencode":
+		credentialFile = "auth.json"
+	}
+	if credentialFile != "" {
+		if err := validateCredentialFile(tool, filepath.Join(dir, credentialFile)); err != nil {
+			return ph, err
+		}
+	}
 	var info *health.ExpiryInfo
 	var err error
 	switch tool {
@@ -195,6 +212,42 @@ func readVaultProfileHealth(tool, profileName string) (*health.ProfileHealth, er
 		applyExpiryInfo(ph, info)
 	}
 	return ph, nil
+}
+
+// validateCredentialFile reads only a bounded regular native credential file.
+// It never runs helpers, writes credentials, or performs a provider request.
+func validateCredentialFile(tool, path string) error {
+	limit := authfile.CredentialFileSizeLimit(tool, path)
+	before, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !before.Mode().IsRegular() || before.Size() > limit {
+		return fmt.Errorf("credential must be a regular file no larger than %d bytes", limit)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	after, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !after.Mode().IsRegular() || after.Size() > limit || !os.SameFile(before, after) {
+		return fmt.Errorf("credential changed while opening it or exceeds its size limit")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(data)) > limit {
+		return fmt.Errorf("credential exceeds %d bytes", limit)
+	}
+	if tool == "codex" {
+		return codex.ValidateCredentialData(data)
+	}
+	return authfile.ValidateCredentialData(tool, filepath.Base(path), data)
 }
 
 func invalidCredentialSignals() health.Signals {

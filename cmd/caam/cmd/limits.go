@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -265,7 +266,7 @@ func runLimitsWithFetcher(cmd *cobra.Command, args []string, fetcher *usage.Mult
 			if cached {
 				results = []usage.ProfileUsage{cachedProfileUsage(provider, profileArg, res.Selected.ClaudeJSON, now)}
 			} else {
-				results = fetcher.FetchAllProfiles(ctx, provider, map[string]string{profileArg: res.Selected.Token})
+				results = fetchLimitsUsage(ctx, fetcher, vaultDir, provider, res.Selected.Namespace, map[string]string{profileArg: res.Selected.Token})
 			}
 			report := res.report()
 			for i := range results {
@@ -306,7 +307,7 @@ func runLimitsWithFetcher(cmd *cobra.Command, args []string, fetcher *usage.Mult
 			if len(credentials) > 0 {
 				// Fetch the namespace as one batch so every profile shares the
 				// provider's burn-rate log scan (issue #139).
-				allResults = append(allResults, fetcher.FetchAllProfiles(ctx, provider, credentials)...)
+				allResults = append(allResults, fetchLimitsUsage(ctx, fetcher, vaultDir, provider, ns, credentials)...)
 			}
 			continue
 		}
@@ -324,8 +325,7 @@ func runLimitsWithFetcher(cmd *cobra.Command, args []string, fetcher *usage.Mult
 			continue
 		}
 
-		results := fetcher.FetchAllProfiles(ctx, provider, credentials)
-		recordCodexUsageVerdicts(vaultDir, provider, results)
+		results := fetchLimitsUsage(ctx, fetcher, vaultDir, provider, credNamespaceVault, credentials)
 		allResults = append(allResults, results...)
 	}
 
@@ -1118,6 +1118,73 @@ func generateForecasts(results []usage.ProfileUsage, model string) []Forecast {
 	return forecasts
 }
 
+// codexUsageCredential binds verification to the document selected before the
+// request. An access token alone cannot identify a later credential generation:
+// a refresh or native login can replace its renewal token while a read is pending.
+type codexUsageCredential struct {
+	data        []byte
+	accessToken string
+	fingerprint string
+	expiresAt   time.Time
+}
+
+func captureCodexUsageCredentials(vaultDir string, credentials map[string]string) map[string]codexUsageCredential {
+	captured := make(map[string]codexUsageCredential, len(credentials))
+	for name, requestedToken := range credentials {
+		data, err := os.ReadFile(filepath.Join(vaultDir, "codex", name, "auth.json"))
+		if err != nil {
+			continue
+		}
+		token, _, err := usage.ParseCodexCredentials(data)
+		if err != nil || token == "" || token != requestedToken {
+			continue // The namespace changed after credential selection.
+		}
+		fingerprint := health.CodexCredentialFingerprint(data)
+		if fingerprint == "" {
+			continue
+		}
+		snapshot := codexUsageCredential{data: data, accessToken: token, fingerprint: fingerprint}
+		if info, err := health.ParseCodexCredentialExpiry(data); err == nil && info != nil {
+			snapshot.expiresAt = info.ExpiresAt
+		}
+		captured[name] = snapshot
+	}
+	return captured
+}
+
+// Only a vault read may update vault health. Capture evidence before the batch
+// starts, including for a named profile or an explicit --source vault request.
+func fetchLimitsUsage(ctx context.Context, fetcher *usage.MultiProfileFetcher, vaultDir, provider, namespace string, credentials map[string]string) []usage.ProfileUsage {
+	var captured map[string]codexUsageCredential
+	var changed []usage.ProfileUsage
+	if provider == "codex" && namespace == credNamespaceVault {
+		captured = captureCodexUsageCredentials(vaultDir, credentials)
+		bound := make(map[string]string, len(captured))
+		for name, token := range credentials {
+			if _, ok := captured[name]; ok {
+				bound[name] = token
+				continue
+			}
+			// Do not present a token after discovering that the selected
+			// namespace no longer holds it. Retain an explicit diagnostic.
+			changed = append(changed, usage.ProfileUsage{
+				Provider: provider, ProfileName: name,
+				Usage: &usage.UsageInfo{
+					Provider: provider, ProfileName: name, FetchedAt: time.Now(),
+					QuotaStatus: usage.QuotaUnavailable,
+					Error:       "credential changed before quota fetch; query the current login again",
+				},
+			})
+		}
+		credentials = bound
+	}
+	results := fetcher.FetchAllProfiles(ctx, provider, credentials)
+	if captured != nil {
+		recordCodexUsageVerdicts(vaultDir, results, captured)
+	}
+	return append(results, changed...)
+}
+
 // recordCodexUsageVerdicts stores what the provider said about each vault
 // Codex credential during a live usage read, so ls/status reflect it (issue
 // #108). An answered usage request is an acceptance. A 401 is recorded as a
@@ -1125,37 +1192,40 @@ func generateForecasts(results []usage.ProfileUsage, model string) []Forecast {
 // expired access token beside a working refresh token is routine, and the
 // 401 then says nothing about the account. Anything else (403, which an edge
 // proxy can send, network, 5xx, decode errors) is not a verdict and records
-// nothing. Best-effort.
-func recordCodexUsageVerdicts(vaultDir, provider string, results []usage.ProfileUsage) {
-	if provider != "codex" || len(results) == 0 {
-		return
-	}
+// nothing. A changed source receives no verdict from the old request. Best-effort.
+func recordCodexUsageVerdicts(vaultDir string, results []usage.ProfileUsage, captured map[string]codexUsageCredential) {
 	store := healthStore
 	if store == nil {
 		store = health.NewStorage("")
 	}
-	for _, r := range results {
-		if r.Usage == nil || r.ProfileName == "" {
+	for i := range results {
+		r := &results[i]
+		snapshot, ok := captured[r.ProfileName]
+		if r.Provider != "codex" || r.Usage == nil {
 			continue
 		}
-		authPath := filepath.Join(vaultDir, provider, r.ProfileName, "auth.json")
+		authPath := filepath.Join(vaultDir, "codex", r.ProfileName, "auth.json")
 		data, err := os.ReadFile(authPath)
-		if err != nil {
+		if !ok || r.AccessToken != snapshot.accessToken || err != nil || !bytes.Equal(data, snapshot.data) {
+			// The profile name now selects another generation. Keep the
+			// diagnostic row but do not route new work using its old quota.
+			r.Usage.QuotaStatus = usage.QuotaUnavailable
+			r.Usage.Error = "credential changed during quota fetch; query the current login again"
+			r.Usage.QuotaNote = r.Usage.Error
 			continue
 		}
-		fingerprint := health.CodexCredentialFingerprint(data)
 		switch {
 		case r.Usage.Error == "":
-			_ = store.RecordProviderVerification(provider, r.ProfileName, health.ProviderVerification{
-				Accepted: true, Fingerprint: fingerprint, At: r.Usage.FetchedAt,
+			_ = store.RecordProviderVerification("codex", r.ProfileName, health.ProviderVerification{
+				Accepted: true, Fingerprint: snapshot.fingerprint, At: r.Usage.FetchedAt,
 				AccessTokenOnly: true,
 			})
 		case r.Usage.Error == usage.ErrorUnauthorized && r.Usage.HTTPStatus == http.StatusUnauthorized:
-			if !codexAccessTokenLive(authPath) {
+			if !health.AccessTokenRejectionIsEvidence(snapshot.expiresAt, time.Now()) {
 				continue
 			}
-			_ = store.RecordProviderVerification(provider, r.ProfileName, health.ProviderVerification{
-				Reason: "access_token_rejected", Fingerprint: fingerprint, At: r.Usage.FetchedAt,
+			_ = store.RecordProviderVerification("codex", r.ProfileName, health.ProviderVerification{
+				Reason: "access_token_rejected", Fingerprint: snapshot.fingerprint, At: r.Usage.FetchedAt,
 			})
 		}
 	}

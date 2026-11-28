@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -513,17 +514,27 @@ func TestRecordCodexUsageVerdicts(t *testing.T) {
 	writeCodexVaultAuth(t, vaultDir, "edge403", "rt-403", future)
 
 	now := time.Now()
-	recordCodexUsageVerdicts(vaultDir, "codex", []usage.ProfileUsage{
+	credentials, err := usage.LoadProfileCredentials(vaultDir, "codex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	captured := captureCodexUsageCredentials(vaultDir, credentials)
+	results := []usage.ProfileUsage{
 		{ProfileName: "ok", Usage: &usage.UsageInfo{FetchedAt: now}},
 		{ProfileName: "rejected", Usage: &usage.UsageInfo{FetchedAt: now, Error: usage.ErrorUnauthorized, HTTPStatus: 401}},
 		{ProfileName: "lapsed", Usage: &usage.UsageInfo{FetchedAt: now, Error: usage.ErrorUnauthorized, HTTPStatus: 401}},
 		{ProfileName: "edge403", Usage: &usage.UsageInfo{FetchedAt: now, Error: usage.ErrorUnauthorized, HTTPStatus: 403}},
 		{ProfileName: "offline", Usage: &usage.UsageInfo{FetchedAt: now, Error: "request failed: dial tcp"}},
-	})
+	}
+	for i := range results {
+		results[i].Provider = "codex"
+		results[i].AccessToken = credentials[results[i].ProfileName]
+	}
+	recordCodexUsageVerdicts(vaultDir, results, captured)
 	// Other providers are left alone.
-	recordCodexUsageVerdicts(vaultDir, "claude", []usage.ProfileUsage{
-		{ProfileName: "ok", Usage: &usage.UsageInfo{FetchedAt: now, Error: usage.ErrorUnauthorized}},
-	})
+	recordCodexUsageVerdicts(vaultDir, []usage.ProfileUsage{
+		{Provider: "claude", ProfileName: "ok", Usage: &usage.UsageInfo{FetchedAt: now, Error: usage.ErrorUnauthorized}},
+	}, captured)
 
 	get := func(name string) *health.ProfileHealth {
 		h, err := store.GetProfile("codex", name)
@@ -558,6 +569,206 @@ func TestRecordCodexUsageVerdicts(t *testing.T) {
 	}
 	if h, exists := persisted.Profiles["claude/ok"]; exists {
 		t.Errorf("claude row recorded: %+v", h)
+	}
+}
+
+// A native login or daemon refresh can finish while a quota request is in
+// flight. The old response must neither select the replacement account for new
+// work nor change provider evidence that belongs to its replacement credential.
+func TestLimitsCodexVerdictsStayWithRequestedCredential(t *testing.T) {
+	for _, mode := range []string{"default batch", "explicit vault batch", "named vault"} {
+		for _, change := range []string{"unchanged", "refresh token", "account"} {
+			for _, status := range []int{http.StatusOK, http.StatusUnauthorized} {
+				t.Run(fmt.Sprintf("%s/%s/%d", mode, change, status), func(t *testing.T) {
+					_, store := setupCodexVerificationVault(t)
+					t.Setenv("CAAM_HOME", t.TempDir())
+					vaultDir := getVaultDir()
+					vault = authfile.NewVault(vaultDir)
+					store.SetVaultPath(vaultDir)
+					original := writeCodexVaultAuth(t, vaultDir, "work", "synthetic-original-refresh", time.Now().Add(time.Hour))
+					replacementToken := "at-work"
+					if change == "account" {
+						replacementToken = "synthetic-replacement-access"
+					}
+					replacement := []byte(fmt.Sprintf(`{"access_token":%q,"refresh_token":"synthetic-replacement-refresh","expires_at":%d}`,
+						replacementToken, time.Now().Add(2*time.Hour).Unix()))
+					marker := time.Now()
+					var requests atomic.Int32
+					handlerErrors := make(chan error, 2)
+					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						requests.Add(1)
+						if r.Header.Get("Authorization") != "Bearer at-work" {
+							handlerErrors <- fmt.Errorf("request used another credential")
+						}
+						if change != "unchanged" {
+							if err := os.WriteFile(filepath.Join(vaultDir, "codex", "work", "auth.json"), replacement, 0600); err != nil {
+								handlerErrors <- err
+							}
+							// Install the opposite verdict for the new generation:
+							// a stale success must not erase its rejection, and a
+							// stale failure must not poison its acceptance.
+							verdict := health.ProviderVerification{Fingerprint: health.CodexCredentialFingerprint(replacement), At: marker}
+							if status == http.StatusOK {
+								verdict.Reason = "refresh_token_invalidated"
+							} else {
+								verdict.Accepted = true
+							}
+							if err := store.RecordProviderVerification("codex", "work", verdict); err != nil {
+								handlerErrors <- err
+							}
+						}
+						w.WriteHeader(status)
+						if status == http.StatusOK {
+							_, _ = fmt.Fprint(w, subscriptionQuotaResponse("codex", 10))
+						}
+					}))
+					defer server.Close()
+					codexHome := t.TempDir()
+					t.Setenv("CODEX_HOME", codexHome)
+					if err := os.WriteFile(filepath.Join(codexHome, "config.toml"), []byte(fmt.Sprintf("chatgpt_base_url = %q\n", server.URL)), 0600); err != nil {
+						t.Fatal(err)
+					}
+					cmd := quotaAdviceCommand("", "", false)
+					if mode == "default batch" {
+						_ = cmd.Flags().Set("source", "")
+					} else if mode == "named vault" {
+						_ = cmd.Flags().Set("profile", "work")
+					}
+					var output bytes.Buffer
+					cmd.SetOut(&output)
+					if err := runLimitsWithFetcher(cmd, []string{"codex"}, usage.NewMultiProfileFetcher()); err != nil {
+						t.Fatal(err)
+					}
+					if requests.Load() != 1 {
+						t.Fatalf("requests = %d, want one", requests.Load())
+					}
+					select {
+					case err := <-handlerErrors:
+						t.Fatal(err)
+					default:
+					}
+					var rows []usage.ProfileUsage
+					if err := json.Unmarshal(output.Bytes(), &rows); err != nil || len(rows) != 1 {
+						t.Fatalf("quota output: %s, error: %v", output.String(), err)
+					}
+					h, err := store.GetProfile("codex", "work")
+					if err != nil || h == nil {
+						t.Fatalf("health: %+v, error: %v", h, err)
+					}
+					if change != "unchanged" {
+						if rows[0].Usage.NumericQuotaKnown() || !strings.Contains(rows[0].Usage.Error, "credential changed") {
+							t.Fatalf("old quota became routing evidence: %+v", rows[0].Usage)
+						}
+						if status == http.StatusOK {
+							if !h.ProviderRejected() || h.RejectedFingerprint != health.CodexCredentialFingerprint(replacement) || !h.ProviderRejectedAt.Equal(marker) || !h.LastVerifiedAt.IsZero() {
+								t.Fatalf("stale success erased replacement rejection: %+v", h)
+							}
+						} else if h.ProviderRejected() || !h.ProviderRejectedAt.IsZero() || !h.LastVerifiedAt.Equal(marker) || h.VerifiedFingerprint != health.CodexCredentialFingerprint(replacement) {
+							t.Fatalf("stale failure poisoned replacement acceptance: %+v", h)
+						}
+					} else if status == http.StatusOK {
+						if !rows[0].Usage.NumericQuotaKnown() || h.ProviderVerifiedAt().IsZero() || h.VerifiedFingerprint != health.CodexCredentialFingerprint(original) {
+							t.Fatalf("unchanged accepted credential lost evidence: %+v", h)
+						}
+					} else if !h.ProviderRejected() || h.RejectedFingerprint != health.CodexCredentialFingerprint(original) {
+						t.Fatalf("unchanged rejected credential lost evidence: %+v", h)
+					}
+					want := original
+					if change != "unchanged" {
+						want = replacement
+					}
+					got, err := os.ReadFile(filepath.Join(vaultDir, "codex", "work", "auth.json"))
+					if err != nil || !bytes.Equal(got, want) {
+						t.Fatal("quota verification changed the selected credential")
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestLimitsNonVaultReadDoesNotChangeVaultVerification(t *testing.T) {
+	for _, source := range []string{credNamespaceIsolated, credNamespaceShallow} {
+		t.Run(source, func(t *testing.T) {
+			setupSubscriptionQuotaProfiles(t, "codex", map[string]string{"work": subscriptionQuotaResponse("codex", 10)})
+			f := limitsSourceFixture(t)
+			store := health.NewStorage(filepath.Join(t.TempDir(), "health.json"))
+			store.SetVaultPath(f.vaultDir)
+			healthStore = store
+			for _, namespace := range []string{source, credNamespaceVault} {
+				path := limitsSourceCredentialPath(t, f, "codex", namespace, "work")
+				writeQuotaSelectionFile(t, path, `{"access_token":"work","refresh_token":"synthetic-same-token"}`)
+			}
+			cmd := quotaAdviceCommand("", "", false)
+			_ = cmd.Flags().Set("source", source)
+			_ = cmd.Flags().Set("profile", "work")
+			var output bytes.Buffer
+			cmd.SetOut(&output)
+			if err := runLimitsWithFetcher(cmd, []string{"codex"}, usage.NewMultiProfileFetcher()); err != nil {
+				t.Fatal(err)
+			}
+			stored, err := store.Load()
+			if err != nil || len(stored.Profiles) != 0 {
+				t.Fatalf("%s read wrote vault provider evidence: %+v, %v", source, stored, err)
+			}
+		})
+	}
+}
+
+func TestLimitsDoesNotSendCredentialsChangedBeforeRequest(t *testing.T) {
+	vaultDir, store := setupCodexVerificationVault(t)
+	replacement := writeCodexVaultAuth(t, vaultDir, "work", "synthetic-new-refresh", time.Now().Add(time.Hour))
+	var requests atomic.Int32
+	oldTransport := http.DefaultTransport
+	http.DefaultTransport = quotaTestTransport(func(*http.Request) (*http.Response, error) {
+		requests.Add(1)
+		return nil, fmt.Errorf("unexpected request with an unselected credential")
+	})
+	t.Cleanup(func() { http.DefaultTransport = oldTransport })
+	rows := fetchLimitsUsage(context.Background(), usage.NewMultiProfileFetcher(), vaultDir, "codex", credNamespaceVault, map[string]string{"work": "synthetic-previous-access"})
+	if requests.Load() != 0 || len(rows) != 1 || rows[0].Usage.NumericQuotaKnown() || !strings.Contains(rows[0].Usage.Error, "credential changed before") {
+		t.Fatalf("unbound request was not refused: requests=%d, rows=%+v", requests.Load(), rows)
+	}
+	stored, err := store.Load()
+	if err != nil || len(stored.Profiles) != 0 {
+		t.Fatalf("unbound request wrote provider evidence: %+v, %v", stored, err)
+	}
+	got, err := os.ReadFile(filepath.Join(vaultDir, "codex", "work", "auth.json"))
+	if err != nil || !bytes.Equal(got, replacement) {
+		t.Fatal("unbound request changed the replacement credential")
+	}
+}
+
+func TestLimitsBestExcludesRecoverySnapshots(t *testing.T) {
+	for _, source := range []string{"", credNamespaceVault} {
+		t.Run("source="+source, func(t *testing.T) {
+			responses := map[string]string{}
+			for _, name := range []string{"_original", "_backup_saved", "_caam-vault-backup~recovery", ".staged-profile"} {
+				responses[name] = subscriptionQuotaResponse("codex", 0)
+			}
+			responses["work"] = subscriptionQuotaResponse("codex", 70)
+			setupSubscriptionQuotaProfiles(t, "codex", responses)
+			for name := range responses {
+				writeQuotaSelectionFile(t, filepath.Join(getVaultDir(), "codex", name, "auth.json"), fmt.Sprintf(`{"access_token":%q}`, name))
+			}
+			var requests atomic.Int32
+			transport := http.DefaultTransport
+			http.DefaultTransport = quotaTestTransport(func(req *http.Request) (*http.Response, error) {
+				requests.Add(1)
+				return transport.RoundTrip(req)
+			})
+			cmd := quotaAdviceCommand("best", "", false)
+			_ = cmd.Flags().Set("source", source)
+			var output bytes.Buffer
+			cmd.SetOut(&output)
+			if err := runLimitsWithFetcher(cmd, []string{"codex"}, usage.NewMultiProfileFetcher()); err != nil {
+				t.Fatal(err)
+			}
+			var best usage.ProfileUsage
+			if err := json.Unmarshal(output.Bytes(), &best); err != nil || best.ProfileName != "work" || requests.Load() != 1 {
+				t.Fatalf("recovery credential was queried or selected: requests=%d, output=%s, error=%v", requests.Load(), output.String(), err)
+			}
+		})
 	}
 }
 
@@ -605,6 +816,46 @@ func TestProbeVaultTokenRecordsVerdict(t *testing.T) {
 	after, _ := store.GetProfile("codex", "work")
 	if !after.LastVerifiedAt.Equal(before.LastVerifiedAt) || !after.ProviderRejectedAt.IsZero() {
 		t.Errorf("a 5xx changed the record: before %+v after %+v", before, after)
+	}
+}
+
+func TestProbeVaultTokenDoesNotAttributeChangedCredentials(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusUnauthorized} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			vaultDir, store := setupCodexVerificationVault(t)
+			writeCodexVaultAuth(t, vaultDir, "work", "synthetic-old-refresh", time.Now().Add(-time.Hour))
+			replacement := []byte(fmt.Sprintf(`{"access_token":"synthetic-new-access","refresh_token":"synthetic-new-refresh","expires_at":%d}`, time.Now().Add(time.Hour).Unix()))
+			marker := time.Now()
+			handlerErrors := make(chan error, 2)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if err := os.WriteFile(filepath.Join(vaultDir, "codex", "work", "auth.json"), replacement, 0600); err != nil {
+					handlerErrors <- err
+				}
+				if err := store.RecordProviderVerification("codex", "work", health.ProviderVerification{
+					Reason: "refresh_token_invalidated", Fingerprint: health.CodexCredentialFingerprint(replacement), At: marker,
+				}); err != nil {
+					handlerErrors <- err
+				}
+				w.WriteHeader(status)
+			}))
+			defer server.Close()
+			oldURL := refresh.CodexVerifyURL
+			refresh.CodexVerifyURL = server.URL
+			t.Cleanup(func() { refresh.CodexVerifyURL = oldURL })
+			result := probeVaultToken("codex", "work")
+			if result == nil || result.Status != "warn" || !strings.Contains(result.Message, "credential changed") {
+				t.Fatalf("replacement credential received the old probe's result: %+v", result)
+			}
+			select {
+			case err := <-handlerErrors:
+				t.Fatal(err)
+			default:
+			}
+			h, err := store.GetProfile("codex", "work")
+			if err != nil || h == nil || !h.ProviderRejected() || !h.ProviderRejectedAt.Equal(marker) || h.RejectedFingerprint != health.CodexCredentialFingerprint(replacement) || !h.LastVerifiedAt.IsZero() {
+				t.Fatalf("old probe changed replacement evidence: %+v, %v", h, err)
+			}
+		})
 	}
 }
 
@@ -683,9 +934,10 @@ func TestAccessTokenAcceptanceKeepsRefreshTokenRejection(t *testing.T) {
 	if res := probeVaultToken("codex", "work"); res != nil {
 		t.Fatalf("200 probe: %+v, want no finding", res)
 	}
-	recordCodexUsageVerdicts(vaultDir, "codex", []usage.ProfileUsage{
-		{ProfileName: "work", Usage: &usage.UsageInfo{FetchedAt: time.Now()}},
-	})
+	credentials := map[string]string{"work": "at-work"}
+	recordCodexUsageVerdicts(vaultDir, []usage.ProfileUsage{
+		{Provider: "codex", ProfileName: "work", AccessToken: "at-work", Usage: &usage.UsageInfo{FetchedAt: time.Now()}},
+	}, captureCodexUsageCredentials(vaultDir, credentials))
 	h, _ := store.GetProfile("codex", "work")
 	if !h.ProviderRejected() || h.ProviderRejection != "refresh_token_invalidated" {
 		t.Fatalf("access-token acceptance cleared a refresh-token rejection: %+v", h)

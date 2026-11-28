@@ -537,7 +537,13 @@ func ReadCodexCredentials(path string) (accessToken string, accountID string, er
 	if err != nil {
 		return "", "", err
 	}
+	return ParseCodexCredentials(data)
+}
 
+// ParseCodexCredentials selects an OAuth access token from one captured auth
+// document. Callers can bind a provider request and its verdict to these same
+// bytes even when a native login replaces the file during the request.
+func ParseCodexCredentials(data []byte) (accessToken string, accountID string, err error) {
 	if _, selectedKey, err := authfile.CodexSelectedAPIKey(data); err != nil {
 		return "", "", fmt.Errorf("invalid Codex credential selection")
 	} else if selectedKey {
@@ -585,11 +591,11 @@ func LoadProfileCredentials(vaultDir, provider string) (map[string]string, error
 	credentials := make(map[string]string)
 
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		profileName := entry.Name()
+		if !entry.IsDir() || strings.HasPrefix(profileName, ".") || authfile.IsSystemProfile(profileName) {
 			continue
 		}
 
-		profileName := entry.Name()
 		profileDir := filepath.Join(providerDir, profileName)
 
 		var token string

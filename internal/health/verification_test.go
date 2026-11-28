@@ -280,15 +280,49 @@ func TestOlderAcceptanceDoesNotEraseNewerRejection(t *testing.T) {
 		t.Fatalf("older acceptance erased a newer rejection: %+v", h)
 	}
 
-	// An acceptance of a different (newer) credential still clears it.
+	// A different fingerprint does not prove that an older request belongs
+	// to a newer login. Its delayed acceptance must preserve the rejection.
 	if err := s.RecordProviderVerification("codex", "work", ProviderVerification{
 		Accepted: true, Fingerprint: "fp2", At: t0,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	h, _ = s.GetProfile("codex", "work")
+	h.CredentialFingerprint = "fp"
+	if !h.ProviderRejected() || h.RejectedFingerprint != "fp" {
+		t.Fatalf("older acceptance of another credential erased a newer rejection: %+v", h)
+	}
+
+	// A genuinely later acceptance of a new login still clears it.
+	if err := s.RecordProviderVerification("codex", "work", ProviderVerification{
+		Accepted: true, Fingerprint: "fp2", At: t0.Add(time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h, _ = s.GetProfile("codex", "work")
 	if !h.ProviderRejectedAt.IsZero() {
 		t.Errorf("acceptance of a new credential did not clear the rejection: %+v", h)
+	}
+}
+
+func TestOlderRejectionDoesNotReplaceNewerRejection(t *testing.T) {
+	s := NewStorage(filepath.Join(t.TempDir(), "health.json"))
+	now := time.Now()
+	for _, verdict := range []ProviderVerification{
+		{Reason: "refresh_token_invalidated", Fingerprint: "current-login", At: now},
+		{Reason: "access_token_rejected", Fingerprint: "previous-login", At: now.Add(-time.Minute)},
+	} {
+		if err := s.RecordProviderVerification("codex", "work", verdict); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h, err := s.GetProfile("codex", "work")
+	if err != nil || h == nil {
+		t.Fatalf("GetProfile: %v, %v", h, err)
+	}
+	h.CredentialFingerprint = "current-login"
+	if !h.ProviderRejected() || h.RejectedFingerprint != "current-login" || !h.ProviderRejectedAt.Equal(now) || h.ProviderRejection != "refresh_token_invalidated" {
+		t.Fatalf("delayed rejection displaced current provider evidence: %+v", h)
 	}
 }
 

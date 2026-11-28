@@ -62,7 +62,7 @@ func TestDoctorValidatesIsolatedCursorCredentials(t *testing.T) {
 			writeNativeTestCredential(t, filepath.Join(paths.ConfigDir, "cli-config.json"), `{"authInfo":{"email":"stale@example.invalid"}}`)
 			found := false
 			for _, result := range checkTokenValidation() {
-				if result.Name != "cursor/"+tc.name {
+				if result.Name != "cursor/"+tc.name+" (isolated)" {
 					continue
 				}
 				found = true
@@ -96,6 +96,243 @@ func TestDoctorValidatesIsolatedCursorCredentials(t *testing.T) {
 			}
 		})
 	}
+}
+
+func setupDoctorValidationStores(t *testing.T) string {
+	t.Helper()
+	vaultDir, store := setupCodexVerificationVault(t)
+	root := filepath.Dir(vaultDir)
+	t.Setenv("CAAM_HOME", root)
+	store.SetVaultPath(vaultDir)
+	profileStore = profile.NewStore(filepath.Join(root, "profiles"))
+	tools = map[string]func() authfile.AuthFileSet{
+		"agy": authfile.AntigravityAuthFiles, "claude": authfile.ClaudeAuthFiles,
+		"codex": authfile.CodexAuthFiles, "cursor": authfile.CursorAuthFiles,
+		"gemini": authfile.GeminiAuthFiles, "grok": authfile.GrokAuthFiles,
+		"opencode": authfile.OpenCodeAuthFiles,
+	}
+	return root
+}
+
+func doctorTokenChecksByName(t *testing.T) map[string]CheckResult {
+	t.Helper()
+	checks := checkTokenValidation()
+	byName := make(map[string]CheckResult, len(checks))
+	previous := ""
+	for _, check := range checks {
+		if _, exists := byName[check.Name]; exists {
+			t.Fatalf("duplicate diagnostic name: %q", check.Name)
+		}
+		if check.Name < previous {
+			t.Fatalf("diagnostics are not sorted: %+v", checks)
+		}
+		previous = check.Name
+		byName[check.Name] = check
+	}
+	return byName
+}
+
+func TestDoctorTokenValidationCoversVaultOnlyProvidersWithoutNetwork(t *testing.T) {
+	root := setupDoctorValidationStores(t)
+	fixtures := map[string]struct{ file, body string }{
+		"agy":      {"antigravity-oauth-token", "SYNTHETIC-AGY-TOKEN"},
+		"claude":   {".credentials.json", `{"claudeAiOauth":{"accessToken":"SYNTHETIC-CLAUDE","refreshToken":"SYNTHETIC-REFRESH"}}`},
+		"codex":    {"auth.json", `{"auth_mode":"apikey","OPENAI_API_KEY":"SYNTHETIC-CODEX"}`},
+		"cursor":   {"auth.json", `{"apiKey":"SYNTHETIC-CURSOR"}`},
+		"gemini":   {"oauth_creds.json", `{"access_token":"SYNTHETIC-GEMINI","refresh_token":"SYNTHETIC-REFRESH"}`},
+		"grok":     {"auth.json", `{"api_key":"SYNTHETIC-GROK"}`},
+		"opencode": {"auth.json", `{"openai":{"type":"api","key":"SYNTHETIC-OPENCODE"}}`},
+	}
+	for tool, fixture := range fixtures {
+		writeNativeTestCredential(t, vault.BackupPath(tool, "work", fixture.file), fixture.body)
+	}
+	writeNativeTestCredential(t, vault.BackupPath("codex", "_original", "auth.json"), `{}`)
+	before, err := captureBackupTree(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldTransport := http.DefaultTransport
+	requests := 0
+	http.DefaultTransport = quotaTestTransport(func(*http.Request) (*http.Response, error) {
+		requests++
+		return nil, fmt.Errorf("unexpected network request during passive validation")
+	})
+	t.Cleanup(func() { http.DefaultTransport = oldTransport })
+	checks := doctorTokenChecksByName(t)
+	if len(checks) != len(fixtures) {
+		t.Fatalf("doctor omitted profiles or included system profiles: %+v", checks)
+	}
+	for tool := range fixtures {
+		check := checks[tool+"/work (vault)"]
+		if check.Status != "pass" || !strings.Contains(check.Details, "Provider acceptance was not checked") {
+			t.Errorf("%s passive validation = %+v", tool, check)
+		}
+	}
+	if requests != 0 {
+		t.Fatalf("passive validation made %d network requests", requests)
+	}
+	assertBackupTreeUnchanged(t, root, before)
+}
+
+func TestDoctorTokenValidationKeepsSameNameStoresSeparate(t *testing.T) {
+	for _, invalidStore := range []string{"vault", "isolated"} {
+		t.Run(invalidStore, func(t *testing.T) {
+			root := setupDoctorValidationStores(t)
+			prof, err := profileStore.Create("codex", "work", "api-key")
+			if err != nil {
+				t.Fatal(err)
+			}
+			paths := map[string]string{
+				"vault":    vault.BackupPath("codex", "work", "auth.json"),
+				"isolated": filepath.Join(prof.CodexHomePath(), "auth.json"),
+			}
+			for store, path := range paths {
+				body := `{"auth_mode":"apikey","OPENAI_API_KEY":"SYNTHETIC-SELECTED"}`
+				if store == invalidStore {
+					body = `{"auth_mode":"apikey","OPENAI_API_KEY":""}`
+				}
+				writeNativeTestCredential(t, path, body)
+			}
+			before, err := captureBackupTree(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checks := doctorTokenChecksByName(t)
+			if len(checks) != 2 {
+				t.Fatalf("expected both profile namespaces: %+v", checks)
+			}
+			for store := range paths {
+				want := "pass"
+				if store == invalidStore {
+					want = "fail"
+				}
+				if got := checks["codex/work ("+store+")"]; got.Status != want {
+					t.Errorf("%s validation = %+v, want %s", store, got, want)
+				}
+			}
+			assertBackupTreeUnchanged(t, root, before)
+		})
+	}
+}
+
+func TestDoctorTokenValidationContinuesAfterOneStoreFails(t *testing.T) {
+	for _, failedStore := range []string{"vault", "isolated"} {
+		t.Run(failedStore, func(t *testing.T) {
+			root := setupDoctorValidationStores(t)
+			body := `{"auth_mode":"apikey","OPENAI_API_KEY":"SYNTHETIC-SELECTED"}`
+			wantProfile, wantWarning := "codex/work (vault)", "token validation (isolated)"
+			if failedStore == "vault" {
+				writeNativeTestCredential(t, filepath.Join(vault.BasePath(), "codex"), "not a directory")
+				prof, err := profileStore.Create("codex", "work", "api-key")
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeNativeTestCredential(t, filepath.Join(prof.CodexHomePath(), "auth.json"), body)
+				wantProfile, wantWarning = "codex/work (isolated)", "codex profiles (vault)"
+			} else {
+				writeNativeTestCredential(t, filepath.Join(root, "profiles"), "not a directory")
+				writeNativeTestCredential(t, vault.BackupPath("codex", "work", "auth.json"), body)
+			}
+			checks := doctorTokenChecksByName(t)
+			if checks[wantProfile].Status != "pass" || checks[wantWarning].Status != "warn" {
+				t.Fatalf("one store failure hid the other store: %+v", checks)
+			}
+		})
+	}
+}
+
+func TestDoctorValidationChecksAdditionalProviderMaterial(t *testing.T) {
+	for _, tool := range []string{"agy", "grok", "opencode"} {
+		for _, tc := range []struct {
+			name, body string
+			valid      bool
+		}{
+			{"empty object", `{}`, false},
+			{"null", `null`, false},
+			{"malformed", `{`, false},
+			{"wrong type", `{"token":123,"key":123}`, false},
+			{"valid", "", true},
+		} {
+			t.Run(tool+"/"+tc.name, func(t *testing.T) {
+				root := setupDoctorValidationStores(t)
+				prof, err := profileStore.Create(tool, "work", "oauth")
+				if err != nil {
+					t.Fatal(err)
+				}
+				filename, isolatedPath, body := "auth.json", "", tc.body
+				switch tool {
+				case "agy":
+					filename = "antigravity-oauth-token"
+					isolatedPath = filepath.Join(prof.HomePath(), ".gemini", "antigravity-cli", filename)
+					if tc.valid {
+						body = `{"token":"SYNTHETIC-AGY"}`
+					}
+				case "grok":
+					isolatedPath = filepath.Join(prof.HomePath(), ".grok", filename)
+					if tc.valid {
+						body = `{"xai":{"key":"SYNTHETIC-GROK"}}`
+					}
+				case "opencode":
+					isolatedPath = filepath.Join(prof.HomePath(), ".local", "share", "opencode", filename)
+					if tc.valid {
+						body = `{"openai":{"type":"api","key":"SYNTHETIC-OPENCODE"}}`
+					}
+				}
+				writeNativeTestCredential(t, isolatedPath, body)
+				writeNativeTestCredential(t, vault.BackupPath(tool, "work", filename), body)
+				before, err := captureBackupTree(root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				checks := doctorTokenChecksByName(t)
+				want := "fail"
+				if tc.valid {
+					want = "pass"
+				}
+				for _, store := range []string{"vault", "isolated"} {
+					if got := checks[tool+"/work ("+store+")"]; got.Status != want {
+						t.Errorf("%s validation = %+v, want %s", store, got, want)
+					}
+				}
+				results, err := runValidateJSON(t, tool)
+				if len(results) != 1 || results[0].Valid != tc.valid || (err == nil) != tc.valid {
+					t.Errorf("saved validate = %+v, %v, want valid=%v", results, err, tc.valid)
+				}
+				assertBackupTreeUnchanged(t, root, before)
+			})
+		}
+	}
+}
+
+func TestDoctorTokenValidationRetainsSavedRenewalAndRejectionSemantics(t *testing.T) {
+	root := setupDoctorValidationStores(t)
+	writeClaudeVaultProfile(t, "renewable", -time.Hour, true)
+	writeClaudeVaultProfile(t, "expired", -time.Hour, false)
+	data := writeCodexVaultAuth(t, vault.BasePath(), "rejected", "SYNTHETIC-REFRESH", time.Now().Add(time.Hour))
+	if err := healthStore.RecordProviderVerification("codex", "rejected", health.ProviderVerification{
+		Accepted: false, Reason: "access_token_rejected", At: time.Now(), Fingerprint: health.CodexCredentialFingerprint(data),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	writeNativeTestCredential(t, vault.BackupPath("cursor", "near", "auth.json"), string(cursorHealthCredential(t, time.Now().Add(3*24*time.Hour), false)))
+	writeNativeTestCredential(t, vault.BackupPath("cursor", "renewable", "auth.json"), string(cursorHealthCredential(t, time.Now().Add(-time.Hour), true)))
+	before, err := captureBackupTree(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checks := doctorTokenChecksByName(t)
+	for name, want := range map[string]string{
+		"claude/renewable (vault)": "pass", "claude/expired (vault)": "fail",
+		"codex/rejected (vault)": "fail", "cursor/near (vault)": "warn", "cursor/renewable (vault)": "pass",
+	} {
+		if got := checks[name]; got.Status != want {
+			t.Errorf("%s = %+v, want %s", name, got, want)
+		}
+	}
+	if got := checks["cursor/near (vault)"]; !strings.Contains(got.Details, "caam backup cursor near") || strings.Contains(got.Details, "caam login cursor") {
+		t.Errorf("saved Cursor warning has wrong namespace advice: %+v", got)
+	}
+	assertBackupTreeUnchanged(t, root, before)
 }
 
 // Issue #78: doctor used to report every non-200 probe answer as "access token

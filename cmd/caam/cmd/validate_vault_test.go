@@ -182,3 +182,43 @@ func TestValidate_EmptyEncodesAsArray(t *testing.T) {
 		t.Errorf("empty validate result should encode as [], got %q", out)
 	}
 }
+
+func TestValidateCodexSavedCredentialMaterial(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		valid      bool
+	}{
+		{"empty object", `{}`, false},
+		{"null", `null`, false},
+		{"unknown mode", `{"auth_mode":"unknown","access_token":"SYNTHETIC"}`, false},
+		{"refresh only", `{"refresh_token":"SYNTHETIC"}`, false},
+		{"identity only", `{"tokens":{"id_token":"SYNTHETIC","account_id":"account"}}`, false},
+		{"malformed", `{`, false},
+		{"native oauth null optional fields", `{"auth_mode":"chatgpt","OPENAI_API_KEY":null,"tokens":{"access_token":"SYNTHETIC-ACCESS","refresh_token":"SYNTHETIC-REFRESH","id_token":null,"account_id":null},"last_refresh":null}`, true},
+		{"native key null optional fields", `{"auth_mode":"apikey","OPENAI_API_KEY":"SYNTHETIC-KEY","tokens":null,"last_refresh":null}`, true},
+		{"selected key expired oauth", `{"auth_mode":"apikey","OPENAI_API_KEY":"SYNTHETIC-KEY","tokens":{"access_token":"SYNTHETIC-OLD","expires_at":1}}`, true},
+		{"selected key malformed oauth", `{"auth_mode":"apikey","OPENAI_API_KEY":"SYNTHETIC-KEY","tokens":123,"last_refresh":false}`, true},
+		{"selected oauth leftover key", `{"auth_mode":"chatgpt","OPENAI_API_KEY":"SYNTHETIC-KEY","tokens":null}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := setupDoctorValidationStores(t)
+			writeNativeTestCredential(t, vault.BackupPath("codex", "work", "auth.json"), tc.body)
+			before, err := captureBackupTree(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			results, err := runValidateJSON(t, "codex")
+			if len(results) != 1 || results[0].Valid != tc.valid || (err == nil) != tc.valid {
+				t.Fatalf("saved Codex validation = %+v, %v; want valid=%v", results, err, tc.valid)
+			}
+			want := "fail"
+			if tc.valid {
+				want = "pass"
+			}
+			if check := doctorTokenChecksByName(t)["codex/work (vault)"]; check.Status != want {
+				t.Errorf("doctor = %+v, want %s", check, want)
+			}
+			assertBackupTreeUnchanged(t, root, before)
+		})
+	}
+}

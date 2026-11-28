@@ -17,6 +17,41 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
 )
 
+func TestCodexSelectedCredentialValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		valid      bool
+	}{
+		{"empty object", `{}`, false},
+		{"null", `null`, false},
+		{"unknown mode", `{"auth_mode":"unknown","access_token":"SYNTHETIC"}`, false},
+		{"refresh only", `{"refresh_token":"SYNTHETIC"}`, false},
+		{"identity only", `{"tokens":{"id_token":"SYNTHETIC","account_id":"account"}}`, false},
+		{"native oauth null optional fields", `{"auth_mode":"chatgpt","OPENAI_API_KEY":null,"tokens":{"access_token":"SYNTHETIC-ACCESS","refresh_token":"SYNTHETIC-REFRESH","id_token":null,"account_id":null},"last_refresh":null}`, true},
+		{"native key null optional fields", `{"auth_mode":"apikey","OPENAI_API_KEY":"SYNTHETIC-KEY","tokens":null,"last_refresh":null}`, true},
+		{"selected key expired oauth", `{"auth_mode":"apikey","OPENAI_API_KEY":"SYNTHETIC-KEY","tokens":{"access_token":"SYNTHETIC-OLD","expires_at":1}}`, true},
+		{"selected key malformed oauth", `{"auth_mode":"apikey","OPENAI_API_KEY":"SYNTHETIC-KEY","tokens":123,"last_refresh":false}`, true},
+		{"selected oauth leftover key", `{"auth_mode":"chatgpt","OPENAI_API_KEY":"SYNTHETIC-KEY","tokens":null}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := ValidateCredentialData([]byte(tc.body)); (err == nil) != tc.valid {
+				t.Fatalf("credential validation = %v, want valid=%v", err, tc.valid)
+			}
+			prof := &profile.Profile{Name: "work", Provider: "codex", AuthMode: "oauth", BasePath: t.TempDir()}
+			if err := os.MkdirAll(prof.CodexHomePath(), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(prof.CodexHomePath(), "auth.json"), []byte(tc.body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			result, err := New().ValidateToken(context.Background(), prof, true)
+			if err != nil || result.Valid != tc.valid {
+				t.Fatalf("isolated validation = %+v, %v, want valid=%v", result, err, tc.valid)
+			}
+		})
+	}
+}
+
 func TestLoginNativeEnvironmentHonorsSelectedProfile(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell fixture; Windows environment merging is tested in provider")

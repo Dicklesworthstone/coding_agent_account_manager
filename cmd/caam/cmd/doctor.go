@@ -2,6 +2,7 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	osexec "os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -25,11 +27,15 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/keychain"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/agy"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/claude"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/codex"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/cursor"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/gemini"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/grok"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/opencode"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/refresh"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/usage"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/version"
 )
 
@@ -103,12 +109,12 @@ Checks performed:
   - Profiles: Are all isolated profiles valid? Any broken symlinks?
   - Locks: Are there any stale lock files from crashed processes?
   - Auth files: Do auth files exist for each provider?
-  - Token validation (with --validate): Are auth tokens actually valid?
+  - Token validation (with --validate): Check saved vault and isolated credentials and known expiry
 
 Flags:
   --fix       Attempt to fix issues (create directories, clean stale locks)
   --json      Output results in JSON format for scripting
-  --validate  Validate that auth tokens actually work (passive check, no API calls)
+  --validate  Add passive checks of saved vault and isolated credentials (does not prove provider acceptance)
   --auto      Automatically install missing optional dependencies (prompts for confirmation unless --yes)
   --yes       Skip confirmation prompts when using --auto`,
 	RunE: func(cmd *cobra.Command, args []string) error {
@@ -143,7 +149,7 @@ func init() {
 	rootCmd.AddCommand(doctorCmd)
 	doctorCmd.Flags().Bool("fix", false, "attempt to fix issues")
 	doctorCmd.Flags().Bool("json", false, "output in JSON format")
-	doctorCmd.Flags().Bool("validate", false, "validate that auth tokens actually work")
+	doctorCmd.Flags().Bool("validate", false, "passively validate saved vault and isolated credentials")
 	doctorCmd.Flags().Bool("auto", false, "automatically install missing optional dependencies")
 	doctorCmd.Flags().BoolP("yes", "y", false, "skip confirmation prompts when using --auto")
 }
@@ -1265,32 +1271,30 @@ func probeVaultToken(tool, profileName string) *CheckResult {
 		return nil
 	}
 
-	var auth map[string]interface{}
-	if err := json.Unmarshal(data, &auth); err != nil {
-		return nil
-	}
-
-	// Extract access token (try nested tokens first, then root)
-	accessToken := ""
-	if tokens, ok := auth["tokens"].(map[string]interface{}); ok {
-		if t, ok := tokens["access_token"].(string); ok {
-			accessToken = t
-		}
-	}
-	if accessToken == "" {
-		if t, ok := auth["access_token"].(string); ok {
-			accessToken = t
-		}
-	}
-	if accessToken == "" {
+	accessToken, _, err := usage.ParseCodexCredentials(data)
+	if err != nil || accessToken == "" {
 		return nil // No access token to probe
+	}
+	var expiresAt time.Time
+	if info, err := health.ParseCodexCredentialExpiry(data); err == nil && info != nil {
+		expiresAt = info.ExpiresAt
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
 	fingerprint := health.CodexCredentialFingerprint(data)
-	if err := refresh.VerifyCodexToken(ctx, accessToken); err != nil {
+	probeErr := refresh.VerifyCodexToken(ctx, accessToken)
+	current, readErr := os.ReadFile(authPath)
+	if readErr != nil || !bytes.Equal(data, current) {
+		return &CheckResult{
+			Name:    fmt.Sprintf("%s/%s token", tool, profileName),
+			Status:  "warn",
+			Message: "could not verify current token (credential changed during probe)",
+			Details: "The saved login changed while its previous token was being checked. No provider verdict was recorded for the replacement login; run doctor again to check it.",
+		}
+	}
+	if probeErr != nil {
 		// Only a definitive refusal (401) is recorded (issue #108). Rate
 		// limiting, 5xx and transport failures say nothing about the
 		// credential, and a 403 can come from an edge proxy. A 401 counts
@@ -1299,10 +1303,10 @@ func probeVaultToken(tool, profileName string) *CheckResult {
 		// working refresh token, and that 401 says nothing about the
 		// account.
 		var verifyErr *refresh.TokenVerifyError
-		if errors.As(err, &verifyErr) && verifyErr.StatusCode == http.StatusUnauthorized {
-			if codexAccessTokenLive(authPath) {
+		if errors.As(probeErr, &verifyErr) && verifyErr.StatusCode == http.StatusUnauthorized {
+			if health.AccessTokenRejectionIsEvidence(expiresAt, time.Now()) {
 				recordProbeVerdict(tool, profileName, false, fmt.Sprintf("access_token_rejected_http_%d", verifyErr.StatusCode), fingerprint)
-			} else if expiresAt, lapsed := codexAccessTokenLapsed(authPath); lapsed {
+			} else if !expiresAt.IsZero() {
 				// The same rule decides the check: this 401 is the expected
 				// answer for a lapsed token, not a rejected login. It is
 				// typically the active profile's snapshot, which goes stale
@@ -1311,34 +1315,11 @@ func probeVaultToken(tool, profileName string) *CheckResult {
 				return lapsedCodexSnapshotResult(tool, profileName, expiresAt)
 			}
 		}
-		return classifyCodexProbeError(tool, profileName, err)
+		return classifyCodexProbeError(tool, profileName, probeErr)
 	}
 
 	recordProbeVerdict(tool, profileName, true, "", fingerprint)
 	return nil // Token is valid
-}
-
-// codexAccessTokenLive reports whether the Codex credential at authPath has
-// an access token that is comfortably unexpired, so a 401 for it is evidence
-// against the account (issue #108).
-func codexAccessTokenLive(authPath string) bool {
-	info, err := health.ParseCodexExpiry(authPath)
-	if err != nil || info == nil {
-		return false
-	}
-	return health.AccessTokenRejectionIsEvidence(info.ExpiresAt, time.Now())
-}
-
-// codexAccessTokenLapsed reports whether the Codex credential at authPath
-// claims an access token expiry that has passed or falls within the rejection
-// skew, and returns that expiry. An unknown expiry is not lapsed: a 401 for
-// such a token keeps its usual meaning.
-func codexAccessTokenLapsed(authPath string) (time.Time, bool) {
-	info, err := health.ParseCodexExpiry(authPath)
-	if err != nil || info == nil || info.ExpiresAt.IsZero() {
-		return time.Time{}, false
-	}
-	return info.ExpiresAt, !health.AccessTokenRejectionIsEvidence(info.ExpiresAt, time.Now())
 }
 
 // lapsedCodexSnapshotResult reports a probe that could not judge the login
@@ -1440,58 +1421,94 @@ func classifyCodexProbeError(tool, profileName string, err error) *CheckResult {
 	}
 }
 
-// checkTokenValidation validates auth tokens for all profiles.
-// This performs passive validation (no API calls) by checking token format and expiry.
+// checkTokenValidation checks both profile stores without network calls or
+// credential changes. Namespace labels keep same-named profiles distinct.
 func checkTokenValidation() []CheckResult {
 	var results []CheckResult
 	ctx := context.Background()
 
-	// Guard against nil profileStore (e.g., in tests)
-	if profileStore == nil {
+	if vault == nil {
 		results = append(results, CheckResult{
-			Name:    "token validation",
+			Name:    "token validation (vault)",
 			Status:  "warn",
-			Message: "profile store not initialized",
+			Message: "vault not initialized",
 		})
-		return results
+	} else {
+		for _, tool := range supportedTools() {
+			profiles, err := vault.List(tool)
+			if err != nil {
+				results = append(results, CheckResult{
+					Name: tool + " profiles (vault)", Status: "warn",
+					Message: "could not list saved profiles", Details: err.Error(),
+				})
+				continue
+			}
+			for _, name := range profiles {
+				if authfile.IsSystemProfile(name) {
+					continue
+				}
+				validation, ph := validateVaultProfile(tool, name)
+				check := CheckResult{
+					Name: fmt.Sprintf("%s/%s (vault)", tool, name), Status: "pass",
+					Message: "saved credential passes passive checks",
+					Details: "Provider acceptance was not checked.",
+				}
+				if !validation.Valid {
+					check.Status = "fail"
+					check.Message = "saved credential failed passive validation"
+					check.Details = strings.TrimSpace(validation.Error + ". " + validation.Recommendation)
+				} else if tool == "cursor" && !ph.CredentialRenewable() && !ph.TokenExpiresAt.IsZero() && time.Until(ph.TokenExpiresAt) <= health.CursorReloginLead {
+					check.Status = "warn"
+					check.Message = fmt.Sprintf("session expires %s; cannot auto-refresh", formatExpiryDuration(ph.TokenExpiresAt))
+					check.Details = fmt.Sprintf("Log in again with Cursor, then run 'caam backup cursor %s' before the saved session expires. Provider acceptance was not checked.", name)
+				} else if validation.ExpiresAt != "" {
+					check.Message += " (" + validation.ExpiresAt + ")"
+				}
+				results = append(results, check)
+			}
+		}
 	}
 
 	// Build provider registry for validation
 	reg := provider.NewRegistry()
+	reg.Register(agy.New())
 	reg.Register(claude.New())
 	reg.Register(codex.New())
 	reg.Register(cursor.New())
 	reg.Register(gemini.New())
+	reg.Register(grok.New())
+	reg.Register(opencode.New())
 
-	// Get all profiles and validate tokens
-	allProfiles, err := profileStore.ListAll()
-	if err != nil {
+	var allProfiles map[string][]*profile.Profile
+	if profileStore == nil {
 		results = append(results, CheckResult{
-			Name:    "token validation",
+			Name:    "token validation (isolated)",
 			Status:  "warn",
-			Message: "could not list profiles",
-			Details: err.Error(),
+			Message: "profile store not initialized",
 		})
-		return results
-	}
-
-	if len(allProfiles) == 0 {
-		results = append(results, CheckResult{
-			Name:    "token validation",
-			Status:  "pass",
-			Message: "no profiles to validate",
-		})
-		return results
+	} else {
+		var err error
+		allProfiles, err = profileStore.ListAll()
+		if err != nil {
+			results = append(results, CheckResult{
+				Name: "token validation (isolated)", Status: "warn",
+				Message: "could not list isolated profiles", Details: err.Error(),
+			})
+		}
 	}
 
 	for providerID, profiles := range allProfiles {
 		prov, ok := reg.Get(providerID)
 		if !ok {
+			results = append(results, CheckResult{
+				Name: providerID + " profiles (isolated)", Status: "warn",
+				Message: "no credential validator registered for provider",
+			})
 			continue
 		}
 
 		for _, prof := range profiles {
-			name := fmt.Sprintf("%s/%s", providerID, prof.Name)
+			name := fmt.Sprintf("%s/%s (isolated)", providerID, prof.Name)
 
 			// Perform passive validation (no API calls)
 			result, err := prov.ValidateToken(ctx, prof, true)
@@ -1505,6 +1522,26 @@ func checkTokenValidation() []CheckResult {
 				continue
 			}
 
+			// These providers' adapters historically checked only file presence
+			// or JSON syntax. Require usable material in the selected file too.
+			if result.Valid {
+				credentialPath := ""
+				switch providerID {
+				case "agy":
+					credentialPath = filepath.Join(prof.HomePath(), ".gemini", "antigravity-cli", "antigravity-oauth-token")
+				case "grok":
+					credentialPath = filepath.Join(prof.HomePath(), ".grok", "auth.json")
+				case "opencode":
+					credentialPath = filepath.Join(prof.HomePath(), ".local", "share", "opencode", "auth.json")
+				}
+				if credentialPath != "" {
+					if err := validateCredentialFile(providerID, credentialPath); err != nil {
+						result.Valid = false
+						result.Error = err.Error()
+					}
+				}
+			}
+
 			if result.Valid {
 				if providerID == "cursor" && !result.ExpiresAt.IsZero() && time.Until(result.ExpiresAt) <= health.CursorReloginLead {
 					results = append(results, CheckResult{
@@ -1514,14 +1551,15 @@ func checkTokenValidation() []CheckResult {
 					})
 					continue
 				}
-				msg := "valid"
+				msg := "credential passes passive checks"
 				if !result.ExpiresAt.IsZero() {
-					msg = fmt.Sprintf("valid (expires %s)", formatExpiryDuration(result.ExpiresAt))
+					msg += fmt.Sprintf(" (expires %s)", formatExpiryDuration(result.ExpiresAt))
 				}
 				results = append(results, CheckResult{
 					Name:    name,
 					Status:  "pass",
 					Message: msg,
+					Details: "Provider acceptance was not checked.",
 				})
 			} else {
 				results = append(results, CheckResult{
@@ -1534,6 +1572,12 @@ func checkTokenValidation() []CheckResult {
 		}
 	}
 
+	if len(results) == 0 {
+		results = append(results, CheckResult{
+			Name: "token validation", Status: "pass", Message: "no saved or isolated profiles to validate",
+		})
+	}
+	sort.Slice(results, func(i, j int) bool { return results[i].Name < results[j].Name })
 	return results
 }
 
