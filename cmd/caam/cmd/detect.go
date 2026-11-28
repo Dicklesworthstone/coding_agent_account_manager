@@ -9,9 +9,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
 	"github.com/spf13/cobra"
 )
 
@@ -34,6 +36,7 @@ type DetectedPath struct {
 	Path        string `json:"path"`
 	Exists      bool   `json:"exists"`
 	Readable    bool   `json:"readable"`
+	Valid       *bool  `json:"valid,omitempty"`
 	Description string `json:"description,omitempty"`
 }
 
@@ -41,10 +44,11 @@ type DetectedPath struct {
 type DetectedAgentStatus string
 
 const (
-	StatusReady       DetectedAgentStatus = "ready"       // Binary installed, auth present
-	StatusNeedsAuth   DetectedAgentStatus = "needs_auth"  // Binary installed, no auth
-	StatusNotFound    DetectedAgentStatus = "not_found"   // Binary not found in PATH
-	StatusUnavailable DetectedAgentStatus = "unavailable" // Error checking status
+	StatusReady       DetectedAgentStatus = "ready"        // Binary installed, auth present
+	StatusNeedsAuth   DetectedAgentStatus = "needs_auth"   // Binary installed, no auth
+	StatusNotFound    DetectedAgentStatus = "not_found"    // Binary not found in PATH
+	StatusUnavailable DetectedAgentStatus = "unavailable"  // Error checking status
+	StatusUnknownAuth DetectedAgentStatus = "auth_unknown" // Installed CLI without a credential detector
 )
 
 // DetectReport contains the full detection results.
@@ -61,17 +65,20 @@ type DetectSummary struct {
 	Ready       int `json:"ready"`
 	NeedAuth    int `json:"need_auth"`
 	NotFound    int `json:"not_found"`
+	UnknownAuth int `json:"auth_unknown,omitempty"`
+	Unavailable int `json:"unavailable,omitempty"`
 }
 
 // AgentSpec defines how to detect a specific AI coding agent.
 type AgentSpec struct {
-	Name         string            // e.g., "claude", "codex", "gemini"
-	DisplayName  string            // e.g., "Claude Code (Anthropic)"
-	BinaryNames  []string          // Binary names to search in PATH
-	VersionArgs  []string          // Arguments to get version (e.g., ["--version"])
-	VersionRegex string            // Regex to extract version from output
-	ConfigPaths  func() []PathSpec // Function to get config paths (uses home dir)
-	AuthPaths    func() []PathSpec // Function to get auth paths (uses home dir)
+	Name         string   // e.g., "claude", "codex", "gemini"
+	DisplayName  string   // e.g., "Claude Code (Anthropic)"
+	BinaryNames  []string // Binary names to search in PATH
+	VersionArgs  []string // Arguments to get version (e.g., ["--version"])
+	VersionRegex string   // Regex to extract version from output
+	ConfigPaths  []PathSpec
+	AuthPaths    []PathSpec
+	DetectAuth   func() (*provider.AuthDetection, error)
 }
 
 // PathSpec describes a path to check.
@@ -94,7 +101,8 @@ The detection is read-only and never modifies any files or makes network calls.
 Output includes:
   - Binary path and version for each detected agent
   - Config and auth file locations with readability status
-  - Overall status: ready (has auth), needs_auth, or not_found
+  - Local credential status for managed providers (ready, needs_auth, unavailable)
+  - Installation status for additional CLIs whose credentials CAAM cannot verify
 
 Examples:
   caam detect              # Detect all supported agents
@@ -115,191 +123,73 @@ func init() {
 }
 
 // getAgentSpecs returns the specifications for all known AI coding agents.
-func getAgentSpecs() []AgentSpec {
+func getAgentSpecs(providers []provider.Provider) []AgentSpec {
 	homeDir, _ := os.UserHomeDir()
 	xdgConfigHome := os.Getenv("XDG_CONFIG_HOME")
 	if xdgConfigHome == "" {
 		xdgConfigHome = filepath.Join(homeDir, ".config")
 	}
-	claudeConfigDir := os.Getenv("CLAUDE_CONFIG_DIR")
-	if claudeConfigDir == "" {
-		claudeConfigDir = filepath.Join(xdgConfigHome, "claude-code")
+	configPaths := map[string][]PathSpec{
+		"opencode": {
+			{filepath.Join(homeDir, ".opencode"), "OpenCode home directory"},
+			{filepath.Join(xdgConfigHome, "opencode"), "OpenCode XDG config"},
+		},
+		"cursor": {{filepath.Join(xdgConfigHome, "Cursor"), "Cursor editor config"}},
+	}
+	var specs []AgentSpec
+	for _, p := range providers {
+		spec := AgentSpec{
+			Name: p.ID(), DisplayName: p.DisplayName(), BinaryNames: []string{p.DefaultBin()},
+			DetectAuth:  p.DetectExistingAuth,
+			ConfigPaths: configPaths[p.ID()],
+		}
+		if p.ID() == "cursor" {
+			spec.BinaryNames = []string{"cursor-agent", p.DefaultBin()}
+		}
+		dirs := map[string]bool{homeDir: true}
+		for _, path := range spec.ConfigPaths {
+			dirs[path.Path] = true
+		}
+		for _, file := range p.AuthFiles() {
+			spec.AuthPaths = append(spec.AuthPaths, PathSpec{file.Path, file.Description})
+			dir := filepath.Dir(file.Path)
+			if !dirs[dir] {
+				dirs[dir] = true
+				spec.ConfigPaths = append(spec.ConfigPaths, PathSpec{dir, p.DisplayName() + " configuration directory"})
+			}
+		}
+		specs = append(specs, spec)
 	}
 
-	return []AgentSpec{
-		{
-			Name:         "claude",
-			DisplayName:  "Claude Code (Anthropic)",
-			BinaryNames:  []string{"claude"},
-			VersionArgs:  []string{"--version"},
-			VersionRegex: `(?:claude[- ]?code[- ]?|v?)(\d+\.\d+(?:\.\d+)?)`,
-			ConfigPaths: func() []PathSpec {
-				return []PathSpec{
-					{filepath.Join(homeDir, ".claude"), "Claude Code home directory"},
-					{claudeConfigDir, "Claude Code XDG config"},
-				}
-			},
-			AuthPaths: func() []PathSpec {
-				return []PathSpec{
-					{filepath.Join(homeDir, ".claude", ".credentials.json"), "OAuth credentials (primary)"},
-					{filepath.Join(homeDir, ".claude.json"), "OAuth session state (legacy)"},
-					{filepath.Join(claudeConfigDir, "auth.json"), "Auth credentials (XDG)"},
-					{filepath.Join(homeDir, ".claude", "settings.json"), "Settings (API key mode)"},
-				}
-			},
-		},
-		{
-			Name:         "codex",
-			DisplayName:  "Codex CLI (OpenAI)",
-			BinaryNames:  []string{"codex"},
-			VersionArgs:  []string{"--version"},
-			VersionRegex: `(?:codex[- ]?|v?)(\d+\.\d+(?:\.\d+)?)`,
-			ConfigPaths: func() []PathSpec {
-				codexHome := os.Getenv("CODEX_HOME")
-				if codexHome == "" {
-					codexHome = filepath.Join(homeDir, ".codex")
-				}
-				return []PathSpec{
-					{codexHome, "Codex home directory"},
-				}
-			},
-			AuthPaths: func() []PathSpec {
-				codexHome := os.Getenv("CODEX_HOME")
-				if codexHome == "" {
-					codexHome = filepath.Join(homeDir, ".codex")
-				}
-				return []PathSpec{
-					{filepath.Join(codexHome, "auth.json"), "OAuth credentials"},
-					{filepath.Join(codexHome, "config.toml"), "Codex configuration"},
-				}
-			},
-		},
-		{
-			Name:         "gemini",
-			DisplayName:  "Gemini CLI (Google)",
-			BinaryNames:  []string{"gemini"},
-			VersionArgs:  []string{"--version"},
-			VersionRegex: `(?:gemini[- ]?|v?)(\d+\.\d+(?:\.\d+)?)`,
-			ConfigPaths: func() []PathSpec {
-				return []PathSpec{
-					{filepath.Join(homeDir, ".gemini"), "Gemini home directory"},
-				}
-			},
-			AuthPaths: func() []PathSpec {
-				return []PathSpec{
-					{filepath.Join(homeDir, ".gemini", "settings.json"), "OAuth/settings"},
-					{filepath.Join(homeDir, ".gemini", "oauth_creds.json"), "OAuth credentials"},
-					{filepath.Join(homeDir, ".gemini", ".env"), "API key (env mode)"},
-				}
-			},
-		},
-		{
-			Name:         "aider",
-			DisplayName:  "Aider (AI Pair Programming)",
-			BinaryNames:  []string{"aider"},
-			VersionArgs:  []string{"--version"},
-			VersionRegex: `(?:aider[- ]?|v?)(\d+\.\d+(?:\.\d+)?)`,
-			ConfigPaths: func() []PathSpec {
-				return []PathSpec{
-					{filepath.Join(homeDir, ".aider"), "Aider home directory"},
-					{filepath.Join(xdgConfigHome, "aider"), "Aider XDG config"},
-				}
-			},
-			AuthPaths: func() []PathSpec {
-				return []PathSpec{
-					{filepath.Join(homeDir, ".aider.conf.yml"), "Aider config (API keys)"},
-					{filepath.Join(xdgConfigHome, "aider", "aider.conf.yml"), "Aider XDG config"},
-				}
-			},
-		},
-		{
-			Name:         "grok",
-			DisplayName:  "Grok Build (xAI)",
-			BinaryNames:  []string{"grok"},
-			VersionArgs:  []string{"--version"},
-			VersionRegex: `(?:grok[- ]?|v?)(\d+\.\d+(?:\.\d+)?)`,
-			ConfigPaths: func() []PathSpec {
-				grokHome := os.Getenv("GROK_HOME")
-				if grokHome == "" {
-					grokHome = filepath.Join(homeDir, ".grok")
-				}
-				return []PathSpec{
-					{grokHome, "Grok home directory"},
-				}
-			},
-			AuthPaths: func() []PathSpec {
-				grokHome := os.Getenv("GROK_HOME")
-				if grokHome == "" {
-					grokHome = filepath.Join(homeDir, ".grok")
-				}
-				return []PathSpec{
-					{filepath.Join(grokHome, "auth.json"), "Login credential (grok login)"},
-					{filepath.Join(grokHome, "config.toml"), "Grok configuration"},
-				}
-			},
-		},
-		{
-			Name:         "opencode",
-			DisplayName:  "OpenCode",
-			BinaryNames:  []string{"opencode"},
-			VersionArgs:  []string{"--version"},
-			VersionRegex: `(?:opencode[- ]?|v?)(\d+\.\d+(?:\.\d+)?)`,
-			ConfigPaths: func() []PathSpec {
-				return []PathSpec{
-					{filepath.Join(homeDir, ".opencode"), "OpenCode home directory"},
-					{filepath.Join(xdgConfigHome, "opencode"), "OpenCode XDG config"},
-				}
-			},
-			AuthPaths: func() []PathSpec {
-				return []PathSpec{
-					{filepath.Join(homeDir, ".opencode", "config.json"), "OpenCode config"},
-					{filepath.Join(xdgConfigHome, "opencode", "config.json"), "OpenCode XDG config"},
-				}
-			},
-		},
-		{
-			Name:         "cursor",
-			DisplayName:  "Cursor",
-			BinaryNames:  []string{"cursor"},
-			VersionArgs:  []string{"--version"},
-			VersionRegex: `(\d+\.\d+(?:\.\d+)?)`,
-			ConfigPaths: func() []PathSpec {
-				return []PathSpec{
-					{filepath.Join(homeDir, ".cursor"), "Cursor home directory"},
-					{filepath.Join(xdgConfigHome, "Cursor"), "Cursor XDG config"},
-				}
-			},
-			AuthPaths: func() []PathSpec {
-				return []PathSpec{
-					{filepath.Join(xdgConfigHome, "Cursor", "User", "globalStorage", "state.vscdb"), "Cursor state DB"},
-				}
-			},
-		},
-		{
-			Name:         "continue",
-			DisplayName:  "Continue.dev",
-			BinaryNames:  []string{"continue"},
-			VersionArgs:  []string{"--version"},
-			VersionRegex: `(\d+\.\d+(?:\.\d+)?)`,
-			ConfigPaths: func() []PathSpec {
-				return []PathSpec{
-					{filepath.Join(homeDir, ".continue"), "Continue home directory"},
-				}
-			},
-			AuthPaths: func() []PathSpec {
-				return []PathSpec{
-					{filepath.Join(homeDir, ".continue", "config.json"), "Continue config"},
-				}
-			},
-		},
+	// These CLIs have an installation inventory, but no native credential
+	// reader registered with CAAM. A config file alone cannot establish login.
+	specs = append(specs,
+		AgentSpec{Name: "aider", DisplayName: "Aider (AI Pair Programming)", BinaryNames: []string{"aider"},
+			ConfigPaths: []PathSpec{
+				{filepath.Join(homeDir, ".aider"), "Aider home directory"},
+				{filepath.Join(homeDir, ".aider.conf.yml"), "Aider config"},
+				{filepath.Join(xdgConfigHome, "aider"), "Aider XDG config directory"},
+				{filepath.Join(xdgConfigHome, "aider", "aider.conf.yml"), "Aider XDG config"},
+			}},
+		AgentSpec{Name: "continue", DisplayName: "Continue.dev", BinaryNames: []string{"continue"},
+			ConfigPaths: []PathSpec{
+				{filepath.Join(homeDir, ".continue"), "Continue home directory"},
+				{filepath.Join(homeDir, ".continue", "config.json"), "Continue config"},
+			}},
+	)
+	sort.Slice(specs, func(i, j int) bool { return specs[i].Name < specs[j].Name })
+	for i := range specs {
+		specs[i].VersionArgs = []string{"--version"}
+		specs[i].VersionRegex = `(\d+\.\d+(?:\.\d+)?)`
 	}
+	return specs
 }
 
 func runDetect(cmd *cobra.Command, args []string) error {
 	jsonOutput, _ := cmd.Flags().GetBool("json")
 	verbose, _ := cmd.Flags().GetBool("verbose")
 
-	specs := getAgentSpecs()
+	specs := getAgentSpecs(registry.All())
 
 	// Filter to requested agents if specified
 	if len(args) > 0 {
@@ -351,10 +241,15 @@ func runDetection(ctx context.Context, specs []AgentSpec, verbose bool) *DetectR
 		report.Summary.TotalAgents++
 		if agent.Installed {
 			report.Summary.Installed++
-			if agent.Status == StatusReady {
+			switch agent.Status {
+			case StatusReady:
 				report.Summary.Ready++
-			} else if agent.Status == StatusNeedsAuth {
+			case StatusNeedsAuth:
 				report.Summary.NeedAuth++
+			case StatusUnknownAuth:
+				report.Summary.UnknownAuth++
+			case StatusUnavailable:
+				report.Summary.Unavailable++
 			}
 		} else {
 			report.Summary.NotFound++
@@ -378,8 +273,8 @@ func detectAgent(ctx context.Context, spec AgentSpec, verbose bool) DetectedAgen
 
 		// Still check config/auth paths if verbose
 		if verbose {
-			agent.ConfigPaths = checkPaths(spec.ConfigPaths())
-			agent.AuthPaths = checkPaths(spec.AuthPaths())
+			agent.ConfigPaths = checkPaths(spec.ConfigPaths)
+			agent.AuthPaths = checkPaths(spec.AuthPaths)
 		}
 		return agent
 	}
@@ -394,13 +289,31 @@ func detectAgent(ctx context.Context, spec AgentSpec, verbose bool) DetectedAgen
 	}
 
 	// Check config paths
-	agent.ConfigPaths = checkPaths(spec.ConfigPaths())
+	agent.ConfigPaths = checkPaths(spec.ConfigPaths)
 
-	// Check auth paths
-	agent.AuthPaths = checkPaths(spec.AuthPaths())
-
-	// Determine if we have auth
-	agent.HasAuth = hasValidAuth(agent.AuthPaths)
+	if spec.DetectAuth == nil {
+		agent.Status = StatusUnknownAuth
+		return agent
+	}
+	detection, err := spec.DetectAuth()
+	if err != nil || detection == nil || (detection.Found &&
+		(detection.Primary == nil || !detection.Primary.IsValid || detection.Primary.Path == "")) {
+		agent.Status = StatusUnavailable
+		agent.Error = fmt.Sprintf("Could not inspect the native credential store. Run 'caam auth detect %s' for details.", spec.Name)
+		return agent
+	}
+	for _, loc := range detection.Locations {
+		// Native stores can supply a credential without an on-disk file.
+		// Preserve that observation instead of probing a hypothetical mirror.
+		path := DetectedPath{Path: loc.Path, Description: loc.Description, Exists: loc.Exists, Valid: &loc.IsValid}
+		if loc.IsValid {
+			path.Readable = true
+		} else if loc.Exists {
+			path.Readable = checkPath(PathSpec{loc.Path, loc.Description}).Readable
+		}
+		agent.AuthPaths = append(agent.AuthPaths, path)
+	}
+	agent.HasAuth = detection.Found
 
 	// Set status
 	if agent.HasAuth {
@@ -466,45 +379,27 @@ func getVersion(ctx context.Context, binaryPath string, args []string, versionRe
 func checkPaths(specs []PathSpec) []DetectedPath {
 	paths := make([]DetectedPath, 0, len(specs))
 	for _, spec := range specs {
-		dp := DetectedPath{
-			Path:        spec.Path,
-			Description: spec.Description,
-		}
-
-		info, err := os.Stat(spec.Path)
-		if err != nil {
-			dp.Exists = false
-			dp.Readable = false
-		} else {
-			dp.Exists = true
-			// Check if readable (for files, try to open; for dirs, check permissions)
-			if info.IsDir() {
-				// Try to list directory
-				_, err := os.ReadDir(spec.Path)
-				dp.Readable = err == nil
-			} else {
-				// Try to open file
-				f, err := os.Open(spec.Path)
-				if err == nil {
-					f.Close()
-					dp.Readable = true
-				}
-			}
-		}
-
-		paths = append(paths, dp)
+		paths = append(paths, checkPath(spec))
 	}
 	return paths
 }
 
-// hasValidAuth checks if any auth path exists and is readable.
-func hasValidAuth(paths []DetectedPath) bool {
-	for _, p := range paths {
-		if p.Exists && p.Readable {
-			return true
-		}
+func checkPath(spec PathSpec) DetectedPath {
+	path := DetectedPath{Path: spec.Path, Description: spec.Description}
+	info, err := os.Stat(spec.Path)
+	if err != nil {
+		return path
 	}
-	return false
+	path.Exists = true
+	if !info.IsDir() && !info.Mode().IsRegular() {
+		return path
+	}
+	f, err := os.Open(spec.Path)
+	if err == nil {
+		path.Readable = true
+		f.Close()
+	}
+	return path
 }
 
 func printDetectReport(report *DetectReport, verbose bool) {
@@ -555,6 +450,10 @@ func printDetectReport(report *DetectReport, verbose bool) {
 			fmt.Println("  Status: Ready (auth configured)")
 		case StatusNeedsAuth:
 			fmt.Println("  Status: Needs authentication")
+		case StatusUnknownAuth:
+			fmt.Println("  Status: Installed (credential detection unavailable for this CLI)")
+		case StatusUnavailable:
+			fmt.Printf("  Status: %s\n", agent.Error)
 		}
 
 		// Show auth paths (existing ones, or all if verbose)
@@ -574,7 +473,9 @@ func printDetectReport(report *DetectReport, verbose bool) {
 						continue
 					}
 					var status string
-					if p.Exists && p.Readable {
+					if p.Exists && p.Readable && p.Valid != nil && !*p.Valid {
+						status = "found (no usable credential)"
+					} else if p.Exists && p.Readable {
 						status = "✓ found"
 					} else if p.Exists {
 						status = "⚠ not readable"
@@ -588,7 +489,7 @@ func printDetectReport(report *DetectReport, verbose bool) {
 
 		// Show config paths if verbose
 		if verbose && len(agent.ConfigPaths) > 0 {
-			fmt.Println("  Config directories:")
+			fmt.Println("  Config paths:")
 			for _, p := range agent.ConfigPaths {
 				var status string
 				if p.Exists && p.Readable {
@@ -610,6 +511,9 @@ func printDetectReport(report *DetectReport, verbose bool) {
 	fmt.Printf("  - %d installed (%d ready, %d need auth)\n",
 		report.Summary.Installed, report.Summary.Ready, report.Summary.NeedAuth)
 	fmt.Printf("  - %d not found\n", report.Summary.NotFound)
+	if report.Summary.UnknownAuth+report.Summary.Unavailable > 0 {
+		fmt.Printf("  - %d with unknown authentication, %d credential checks unavailable\n", report.Summary.UnknownAuth, report.Summary.Unavailable)
+	}
 
 	// Actionable suggestions
 	if report.Summary.NeedAuth > 0 {

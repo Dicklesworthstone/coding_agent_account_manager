@@ -1,11 +1,18 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"regexp"
 	"testing"
+
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/claude"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/codex"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/gemini"
 )
 
 func TestCheckPaths(t *testing.T) {
@@ -64,62 +71,91 @@ func TestCheckPaths(t *testing.T) {
 	}
 }
 
-func TestHasValidAuth(t *testing.T) {
-	tests := []struct {
-		name     string
-		paths    []DetectedPath
-		expected bool
-	}{
-		{
-			name:     "no paths",
-			paths:    []DetectedPath{},
-			expected: false,
-		},
-		{
-			name: "all missing",
-			paths: []DetectedPath{
-				{Path: "/nonexistent1", Exists: false, Readable: false},
-				{Path: "/nonexistent2", Exists: false, Readable: false},
-			},
-			expected: false,
-		},
-		{
-			name: "exists but not readable",
-			paths: []DetectedPath{
-				{Path: "/exists", Exists: true, Readable: false},
-			},
-			expected: false,
-		},
-		{
-			name: "exists and readable",
-			paths: []DetectedPath{
-				{Path: "/valid", Exists: true, Readable: true},
-			},
-			expected: true,
-		},
-		{
-			name: "mixed - one valid",
-			paths: []DetectedPath{
-				{Path: "/missing", Exists: false, Readable: false},
-				{Path: "/valid", Exists: true, Readable: true},
-				{Path: "/unreadable", Exists: true, Readable: false},
-			},
-			expected: true,
-		},
-	}
+func detectionTestProviders() []provider.Provider {
+	return []provider.Provider{codex.New(), claude.New(), gemini.New()}
+}
 
-	for _, tc := range tests {
+func TestDetectAgentUsesNativeCredentialStore(t *testing.T) {
+	selected := t.TempDir()
+	t.Setenv("CODEX_HOME", selected)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if err := os.MkdirAll(filepath.Join(home, ".codex"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(path, content string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const credential = `{"OPENAI_API_KEY":"synthetic-test-value"}`
+	write(filepath.Join(home, ".codex", "auth.json"), credential)
+	write(filepath.Join(selected, "config.toml"), "model = \"local\"\n")
+
+	var codexSpec AgentSpec
+	for _, spec := range getAgentSpecs(detectionTestProviders()) {
+		if spec.Name == "codex" {
+			codexSpec = spec
+		}
+	}
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	codexSpec.BinaryNames, codexSpec.VersionArgs = []string{bin}, nil
+	for _, tc := range []struct {
+		name   string
+		data   string
+		status DetectedAgentStatus
+	}{{"configuration only", "", StatusNeedsAuth}, {"metadata only", `{}`, StatusNeedsAuth}, {"selected login", credential, StatusReady}} {
 		t.Run(tc.name, func(t *testing.T) {
-			result := hasValidAuth(tc.paths)
-			if result != tc.expected {
-				t.Errorf("hasValidAuth() = %v, expected %v", result, tc.expected)
+			if tc.data != "" {
+				write(filepath.Join(selected, "auth.json"), tc.data)
+			}
+			report := runDetection(context.Background(), []AgentSpec{codexSpec}, false)
+			got := report.Agents[0]
+			if got.Status != tc.status || got.HasAuth != (tc.status == StatusReady) ||
+				len(got.AuthPaths) != 1 || got.AuthPaths[0].Path != filepath.Join(selected, "auth.json") {
+				t.Fatalf("unexpected detection: %+v", got)
+			}
+			data, err := json.Marshal(report)
+			if err != nil || bytes.Contains(data, []byte("synthetic-test-value")) {
+				t.Fatal("unexpected credential data in detection report")
+			}
+		})
+	}
+}
+
+func TestDetectAgentUnknownAndUnavailable(t *testing.T) {
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := AgentSpec{Name: "custom", BinaryNames: []string{bin}, ConfigPaths: []PathSpec{{bin, "existing config"}}}
+	for _, tc := range []struct {
+		name   string
+		detect func() (*provider.AuthDetection, error)
+		status DetectedAgentStatus
+	}{
+		{"unmanaged", nil, StatusUnknownAuth},
+		{"denied", func() (*provider.AuthDetection, error) { return nil, os.ErrPermission }, StatusUnavailable},
+		{"no result", func() (*provider.AuthDetection, error) { return nil, nil }, StatusUnavailable},
+		{"incomplete result", func() (*provider.AuthDetection, error) { return &provider.AuthDetection{Found: true}, nil }, StatusUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec.DetectAuth = tc.detect
+			r := runDetection(context.Background(), []AgentSpec{spec}, false)
+			if a := r.Agents[0]; a.HasAuth || a.Status != tc.status || r.Summary.Ready != 0 ||
+				r.Summary.NeedAuth != 0 || r.Summary.UnknownAuth+r.Summary.Unavailable != 1 {
+				t.Fatalf("unexpected readiness: %+v", r)
 			}
 		})
 	}
 }
 
 func TestGetAgentSpecs(t *testing.T) {
-	specs := getAgentSpecs()
+	specs := getAgentSpecs(detectionTestProviders())
 
 	// Should have at least the core agents
 	if len(specs) < 3 {
@@ -142,23 +178,8 @@ func TestGetAgentSpecs(t *testing.T) {
 			t.Errorf("spec %s has no binary names", spec.Name)
 		}
 
-		// Config and auth path functions should work
-		if spec.ConfigPaths == nil {
-			t.Errorf("spec %s has nil ConfigPaths", spec.Name)
-		} else {
-			paths := spec.ConfigPaths()
-			if paths == nil {
-				t.Errorf("spec %s ConfigPaths() returned nil", spec.Name)
-			}
-		}
-
-		if spec.AuthPaths == nil {
-			t.Errorf("spec %s has nil AuthPaths", spec.Name)
-		} else {
-			paths := spec.AuthPaths()
-			if paths == nil {
-				t.Errorf("spec %s AuthPaths() returned nil", spec.Name)
-			}
+		if len(spec.ConfigPaths) == 0 || (spec.DetectAuth != nil && len(spec.AuthPaths) == 0) {
+			t.Errorf("incomplete path inventory for %s", spec.Name)
 		}
 	}
 
@@ -176,8 +197,6 @@ func TestDetectAgentNotInstalled(t *testing.T) {
 		Name:        "nonexistent-cli",
 		DisplayName: "Nonexistent CLI",
 		BinaryNames: []string{"definitely-does-not-exist-12345"},
-		ConfigPaths: func() []PathSpec { return []PathSpec{} },
-		AuthPaths:   func() []PathSpec { return []PathSpec{} },
 	}
 
 	agent := detectAgent(context.Background(), spec, false)
@@ -200,15 +219,11 @@ func TestRunDetectionFiltering(t *testing.T) {
 			Name:        "test1",
 			DisplayName: "Test 1",
 			BinaryNames: []string{"nonexistent1"},
-			ConfigPaths: func() []PathSpec { return []PathSpec{} },
-			AuthPaths:   func() []PathSpec { return []PathSpec{} },
 		},
 		{
 			Name:        "test2",
 			DisplayName: "Test 2",
 			BinaryNames: []string{"nonexistent2"},
-			ConfigPaths: func() []PathSpec { return []PathSpec{} },
-			AuthPaths:   func() []PathSpec { return []PathSpec{} },
 		},
 	}
 
@@ -249,7 +264,7 @@ func TestDetectedAgentStatus(t *testing.T) {
 
 func TestVersionRegex(t *testing.T) {
 	// Test version extraction patterns
-	specs := getAgentSpecs()
+	specs := getAgentSpecs(detectionTestProviders())
 
 	testCases := []struct {
 		agent    string
