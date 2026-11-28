@@ -159,6 +159,13 @@ var CodexVerifyURL = "https://chatgpt.com/backend-api/wham/usage"
 // codexVerifyHosts is the allowlist for CodexVerifyURL.
 var codexVerifyHosts = []string{"chatgpt.com"}
 
+// CodexAPIKeyVerifyURL lists available models without creating an inference
+// request. API keys use the API platform, not the ChatGPT OAuth endpoint.
+// See https://developers.openai.com/api/reference/resources/models/methods/list.
+var CodexAPIKeyVerifyURL = "https://api.openai.com/v1/models"
+
+var codexAPIKeyVerifyHosts = []string{"api.openai.com"}
+
 const (
 	// codexVerifyAttempts bounds the probe to one retry: a second attempt is
 	// made only after a transient answer (429 or 5xx), never after a 401/403.
@@ -203,6 +210,13 @@ func (e *TokenVerifyError) Transient() bool {
 	return e.StatusCode == http.StatusTooManyRequests || e.StatusCode >= 500
 }
 
+// TokenVerifyResult describes the actual HTTP answer, including successful
+// retries. A zero status means no response was received from the endpoint.
+type TokenVerifyResult struct {
+	StatusCode int
+	Attempts   int
+}
+
 // VerifyCodexToken probes whether an access token is accepted by the ChatGPT
 // backend at CodexVerifyURL. It is a single read-only GET that never touches
 // the refresh token.
@@ -213,41 +227,71 @@ func (e *TokenVerifyError) Transient() bool {
 // reported. Transport failures and context cancellation are returned wrapped
 // as "request failed: ..." and carry no status.
 func VerifyCodexToken(ctx context.Context, token string) error {
-	if err := validateTokenEndpoint(CodexVerifyURL, codexVerifyHosts); err != nil {
-		return err
+	_, err := ProbeCodexToken(ctx, token, "")
+	return err
+}
+
+// ProbeCodexToken verifies one captured ChatGPT access token. accountID is
+// the optional selected workspace, never an account inferred from host state.
+func ProbeCodexToken(ctx context.Context, token, accountID string) (*TokenVerifyResult, error) {
+	return probeCodexCredential(ctx, CodexVerifyURL, codexVerifyHosts, token, accountID)
+}
+
+// ProbeCodexAPIKey verifies a captured API key with a read-only models request.
+// It uses the same endpoint, redirect, timeout, and retry guards as OAuth probes.
+func ProbeCodexAPIKey(ctx context.Context, key string) (*TokenVerifyResult, error) {
+	return probeCodexCredential(ctx, CodexAPIKeyVerifyURL, codexAPIKeyVerifyHosts, key, "")
+}
+
+func probeCodexCredential(ctx context.Context, endpoint string, hosts []string, token, accountID string) (*TokenVerifyResult, error) {
+	result := &TokenVerifyResult{}
+	if err := ctx.Err(); err != nil {
+		return result, fmt.Errorf("request failed: %w", err)
+	}
+	if strings.TrimSpace(token) == "" {
+		return result, fmt.Errorf("credential is empty")
+	}
+	if err := validateTokenEndpoint(endpoint, hosts); err != nil {
+		return result, err
 	}
 
 	client := newTokenHTTPClient(10 * time.Second)
 	var last *TokenVerifyError
 	for attempt := 1; attempt <= codexVerifyAttempts; attempt++ {
-		status, retryAfter, err := codexVerifyOnce(ctx, client, token)
+		result.Attempts = attempt
+		status, retryAfter, err := codexVerifyOnce(ctx, client, endpoint, token, accountID)
+		result.StatusCode = status
 		if err != nil {
-			return fmt.Errorf("request failed: %w", err)
+			return result, fmt.Errorf("request failed: %w", err)
 		}
 		if status >= 200 && status < 300 {
-			return nil
+			return result, nil
 		}
 		last = &TokenVerifyError{StatusCode: status, Attempts: attempt}
 		if !last.Transient() || attempt == codexVerifyAttempts {
-			return last
+			return result, last
 		}
 		if err := sleepContext(ctx, codexVerifyBackoff(retryAfter)); err != nil {
-			return fmt.Errorf("request failed: %w", err)
+			return result, fmt.Errorf("request failed: %w", err)
 		}
 	}
-	return last
+	return result, last
 }
 
 // codexVerifyOnce performs a single probe and returns the HTTP status plus the
 // raw Retry-After header. The body is discarded: the probe only needs the
 // status, and reading a bounded prefix lets the connection be reused.
-func codexVerifyOnce(ctx context.Context, client *http.Client, token string) (int, string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, CodexVerifyURL, nil)
+func codexVerifyOnce(ctx context.Context, client *http.Client, endpoint, token, accountID string) (int, string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return 0, "", err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "coding_agent_account_manager (+https://github.com/Dicklesworthstone/coding_agent_account_manager)")
+	if accountID != "" {
+		req.Header.Set("ChatGPT-Account-Id", accountID)
+	}
 
 	resp, err := client.Do(req)
 	if err != nil {

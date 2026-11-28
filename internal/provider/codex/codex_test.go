@@ -5,16 +5,24 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/refresh"
 )
 
 func TestCodexSelectedCredentialValidation(t *testing.T) {
@@ -47,6 +55,334 @@ func TestCodexSelectedCredentialValidation(t *testing.T) {
 			result, err := New().ValidateToken(context.Background(), prof, true)
 			if err != nil || result.Valid != tc.valid {
 				t.Fatalf("isolated validation = %+v, %v, want valid=%v", result, err, tc.valid)
+			}
+		})
+	}
+}
+
+func TestCodexNumericCredentialExpiryIgnoresLocalTimezone(t *testing.T) {
+	oldLocal := time.Local
+	t.Cleanup(func() { time.Local = oldLocal })
+	for _, zone := range []struct {
+		name   string
+		offset int
+	}{
+		{"west of UTC", -5 * 60 * 60},
+		{"east of UTC", 14 * 60 * 60},
+	} {
+		t.Run(zone.name, func(t *testing.T) {
+			time.Local = time.FixedZone(zone.name, zone.offset)
+			for _, tc := range []struct {
+				name, timestamp string
+				seconds         int64
+			}{
+				{"epoch seconds", "1", 1},
+				{"modern milliseconds", "1734480000000", 1734480000},
+				{"last valid year seconds", "253402300799", 253402300799},
+				{"last valid year milliseconds", "253402300799000", 253402300799},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					data := []byte(fmt.Sprintf(`{"access_token":"SYNTHETIC-ACCESS","refresh_token":"SYNTHETIC-REFRESH","expires_at":%s}`, tc.timestamp))
+					credential, err := parseCodexCredential(data)
+					if err != nil {
+						t.Fatalf("valid Unix expiry rejected in %s: %v", zone.name, err)
+					}
+					if want := time.Unix(tc.seconds, 0).UTC(); !credential.expiresAt.Equal(want) {
+						t.Fatalf("expiry = %s, want %s", credential.expiresAt, want)
+					}
+				})
+			}
+		})
+	}
+}
+
+func setCodexVerificationEndpoints(t *testing.T, base string) {
+	t.Helper()
+	oldOAuth, oldKey, oldRefresh := refresh.CodexVerifyURL, refresh.CodexAPIKeyVerifyURL, refresh.CodexTokenURL
+	refresh.CodexVerifyURL = base + "/oauth"
+	refresh.CodexAPIKeyVerifyURL = base + "/models"
+	refresh.CodexTokenURL = base + "/refresh-must-not-run"
+	t.Cleanup(func() {
+		refresh.CodexVerifyURL, refresh.CodexAPIKeyVerifyURL, refresh.CodexTokenURL = oldOAuth, oldKey, oldRefresh
+	})
+}
+
+func TestCodexActiveVerificationUsesSelectedSavedCredential(t *testing.T) {
+	expiry := time.Now().Add(time.Hour).Unix()
+	claims, err := json.Marshal(map[string]any{
+		"exp": expiry, "https://api.openai.com/auth": map[string]string{"chatgpt_account_id": "jwt-workspace", "user_id": "not-the-workspace"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwt := "e30." + base64.RawURLEncoding.EncodeToString(claims) + ".synthetic"
+	for _, tc := range []struct {
+		name, body, endpoint, token, account string
+		mode                                 provider.AuthMode
+	}{
+		{"nested OAuth", fmt.Sprintf(`{"auth_mode":"chatgpt","OPENAI_API_KEY":"unused-key","tokens":{"access_token":"synthetic-access","refresh_token":"synthetic-refresh","account_id":"selected-workspace","expires_at":%d}}`, expiry), "/oauth", "synthetic-access", "selected-workspace", provider.AuthModeOAuth},
+		{"flat OAuth", fmt.Sprintf(`{"access_token":"synthetic-flat","refresh_token":"synthetic-refresh","account_id":"flat-workspace","expires_at":%d}`, expiry), "/oauth", "synthetic-flat", "flat-workspace", provider.AuthModeOAuth},
+		{"JWT workspace", fmt.Sprintf(`{"tokens":{"access_token":%q,"refresh_token":"synthetic-refresh"}}`, jwt), "/oauth", jwt, "jwt-workspace", provider.AuthModeOAuth},
+		{"selected key ignores malformed OAuth", `{"auth_mode":"apikey","OPENAI_API_KEY":"synthetic-selected-key","tokens":123,"last_refresh":false}`, "/models", "synthetic-selected-key", "", provider.AuthModeAPIKey},
+		{"implicit key", `{"OPENAI_API_KEY":"synthetic-implicit-key","tokens":null}`, "/models", "synthetic-implicit-key", "", provider.AuthModeAPIKey},
+	} {
+		for _, status := range []int{http.StatusOK, http.StatusUnauthorized, http.StatusForbidden} {
+			t.Run(fmt.Sprintf("%s/%d", tc.name, status), func(t *testing.T) {
+				prof := &profile.Profile{Name: "selected", Provider: "codex", AuthMode: "stale-profile-mode", BasePath: t.TempDir()}
+				if err := os.MkdirAll(prof.CodexHomePath(), 0700); err != nil {
+					t.Fatal(err)
+				}
+				path := filepath.Join(prof.CodexHomePath(), "auth.json")
+				if err := os.WriteFile(path, []byte(tc.body), 0600); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("OPENAI_API_KEY", "ambient-key-must-not-be-used")
+				t.Setenv("CODEX_HOME", t.TempDir())
+				var calls atomic.Int64
+				received := make(chan time.Time, 4)
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					calls.Add(1)
+					received <- time.Now()
+					if r.Method != http.MethodGet || r.URL.Path != tc.endpoint || r.Header.Get("Authorization") != "Bearer "+tc.token || r.Header.Get("ChatGPT-Account-Id") != tc.account {
+						t.Error("verification did not use only the selected saved credential and account")
+					}
+					w.WriteHeader(status)
+					_, _ = io.WriteString(w, "response-must-not-be-disclosed")
+				}))
+				defer server.Close()
+				setCodexVerificationEndpoints(t, server.URL)
+				before := time.Now()
+				result, err := New().VerifyCredential(context.Background(), prof)
+				if err != nil || result == nil || calls.Load() != 1 || result.Attempts != 1 || result.StatusCode != status {
+					t.Fatalf("missing real provider answer: %+v, %v, calls=%d", result, err, calls.Load())
+				}
+				wantOutcome := provider.VerificationAccepted
+				if status == http.StatusUnauthorized {
+					wantOutcome = provider.VerificationRejected
+				} else if status == http.StatusForbidden {
+					wantOutcome = provider.VerificationInconclusive
+				}
+				if result.Outcome != wantOutcome || result.AuthMode != tc.mode || result.AccessTokenOnly != (tc.mode == provider.AuthModeOAuth) {
+					t.Fatalf("incorrect selected credential verdict: %+v", result)
+				}
+				info, err := health.ParseCodexCredentialExpiry([]byte(tc.body))
+				if err != nil || info == nil || info.Fingerprint == "" || result.Fingerprint != info.Fingerprint {
+					t.Fatalf("verdict fingerprint does not match selected health credential: %+v, %v", result, err)
+				}
+				if result.CheckedAt.Before(before) || result.CheckedAt.After(<-received) {
+					t.Fatal("verification timestamp was not captured before the provider answered")
+				}
+				if tc.mode == provider.AuthModeAPIKey && (!result.ExpiresAt.IsZero() || result.HasRefreshToken || result.Code == "access_token_rejected") {
+					t.Fatalf("API-key verdict inherited OAuth health: %+v", result)
+				}
+				if after, err := os.ReadFile(path); err != nil || string(after) != tc.body {
+					t.Fatalf("read-only verification changed the saved credential: %v", err)
+				}
+				encoded, err := json.Marshal(result)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, secret := range []string{tc.token, "synthetic-refresh", "ambient-key-must-not-be-used", "response-must-not-be-disclosed"} {
+					if bytes.Contains(encoded, []byte(secret)) {
+						t.Fatal("verification result disclosed credential or response content")
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestCodexActiveValidationDoesNotPromotePassiveSuccess(t *testing.T) {
+	prof := &profile.Profile{Name: "selected", Provider: "codex", BasePath: t.TempDir()}
+	if err := os.MkdirAll(prof.CodexHomePath(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeJSON(t, filepath.Join(prof.CodexHomePath(), "auth.json"), map[string]any{"access_token": "synthetic-access", "refresh_token": "synthetic-refresh"})
+	var calls atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer server.Close()
+	setCodexVerificationEndpoints(t, server.URL)
+	passive, err := New().ValidateToken(context.Background(), prof, true)
+	if err != nil || passive == nil || !passive.Valid || passive.Method != "passive" || calls.Load() != 0 {
+		t.Fatalf("passive check performed network work or rejected a complete grant: %+v, %v", passive, err)
+	}
+	active, err := New().ValidateToken(context.Background(), prof, false)
+	if err != nil || active == nil || active.Valid || active.Method != "active" || calls.Load() != 1 || !strings.Contains(active.Error, "refresh grant was not tested") {
+		t.Fatalf("active validation claimed passive success: %+v, %v", active, err)
+	}
+	writeJSON(t, filepath.Join(prof.CodexHomePath(), "auth.json"), map[string]string{"auth_mode": "unsupported"})
+	unsupported, err := New().ValidateToken(context.Background(), prof, false)
+	if err != nil || unsupported == nil || unsupported.Valid || unsupported.Method != "passive" || calls.Load() != 1 {
+		t.Fatalf("preflight failure was labeled an active provider answer: %+v, %v", unsupported, err)
+	}
+}
+
+func TestCodexActiveVerificationRejectsChangedSources(t *testing.T) {
+	for _, tc := range []struct{ name, before, after, token string }{
+		{"access rotation", `{"access_token":"access-before","refresh_token":"refresh-before"}`, `{"access_token":"access-after","refresh_token":"refresh-before"}`, "access-before"},
+		{"refresh rotation", `{"access_token":"access-before","refresh_token":"refresh-before"}`, `{"access_token":"access-before","refresh_token":"refresh-after"}`, "access-before"},
+		{"workspace change", `{"tokens":{"access_token":"access-before","refresh_token":"refresh-before","account_id":"workspace-before"}}`, `{"tokens":{"access_token":"access-before","refresh_token":"refresh-before","account_id":"workspace-after"}}`, "access-before"},
+		{"API-key replacement", `{"auth_mode":"apikey","OPENAI_API_KEY":"key-before","tokens":{"access_token":"unused-access","refresh_token":"unused-refresh"}}`, `{"auth_mode":"apikey","OPENAI_API_KEY":"key-after","tokens":{"access_token":"unused-access","refresh_token":"unused-refresh"}}`, "key-before"},
+	} {
+		for _, status := range []int{http.StatusOK, http.StatusUnauthorized} {
+			t.Run(fmt.Sprintf("%s/%d", tc.name, status), func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "auth.json")
+				if err := os.WriteFile(path, []byte(tc.before), 0600); err != nil {
+					t.Fatal(err)
+				}
+				var calls atomic.Int64
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					calls.Add(1)
+					if r.Header.Get("Authorization") != "Bearer "+tc.token {
+						t.Error("probe sent a credential from a different source generation")
+					}
+					if err := os.WriteFile(path, []byte(tc.after), 0600); err != nil {
+						t.Error(err)
+					}
+					w.WriteHeader(status)
+				}))
+				defer server.Close()
+				setCodexVerificationEndpoints(t, server.URL)
+				result, err := VerifyCredentialFile(context.Background(), path)
+				if err != nil || result == nil || result.Outcome != provider.VerificationChanged || result.Code != "credential_changed" || calls.Load() != 1 {
+					t.Fatalf("stale provider answer attached to replacement credentials: %+v, %v", result, err)
+				}
+				if current, err := os.ReadFile(path); err != nil || string(current) != tc.after {
+					t.Fatalf("verification restored or changed replacement credentials: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestCodexActiveVerificationKeepsExpiryAndRenewalSeparate(t *testing.T) {
+	for _, knownExpiry := range []bool{false, true} {
+		t.Run(fmt.Sprintf("known-expiry=%v", knownExpiry), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "auth.json")
+			body := map[string]any{"access_token": "synthetic-access", "refresh_token": "synthetic-refresh"}
+			if knownExpiry {
+				body["expires_at"] = time.Now().Add(-time.Hour).Unix()
+			}
+			writeJSON(t, path, body)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/oauth" {
+					t.Error("verification attempted to renew or activate the login")
+				}
+				w.WriteHeader(http.StatusUnauthorized)
+			}))
+			defer server.Close()
+			setCodexVerificationEndpoints(t, server.URL)
+			result, err := VerifyCredentialFile(context.Background(), path)
+			if err != nil || result == nil || result.Outcome != provider.VerificationRejected || !result.AccessTokenOnly || !result.HasRefreshToken {
+				t.Fatalf("access rejection lost untested renewal state: %+v, %v", result, err)
+			}
+			if result.ExpiresAt.IsZero() == knownExpiry || (knownExpiry && result.Code != "access_token_expired") || (!knownExpiry && result.Code != "access_token_rejected") {
+				t.Fatalf("known/unknown access expiry became account rejection evidence: %+v", result)
+			}
+		})
+	}
+}
+
+func TestCodexActiveVerificationDoesNotTrustStaleFutureExpiry(t *testing.T) {
+	expired := time.Now().Add(-time.Hour).Truncate(time.Second)
+	claims := fmt.Sprintf(`{"exp":%d}`, expired.Unix())
+	jwt := "e30." + base64.RawURLEncoding.EncodeToString([]byte(claims)) + ".synthetic"
+	path := filepath.Join(t.TempDir(), "auth.json")
+	writeJSON(t, path, map[string]any{"access_token": jwt, "refresh_token": "synthetic-refresh", "expires_at": time.Now().Add(time.Hour).Unix()})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusUnauthorized) }))
+	defer server.Close()
+	setCodexVerificationEndpoints(t, server.URL)
+	result, err := VerifyCredentialFile(context.Background(), path)
+	if err != nil || result == nil || !result.ExpiresAt.Equal(expired) || result.Code != "access_token_expired" || !result.AccessTokenOnly || !result.HasRefreshToken {
+		t.Fatalf("stale expiry metadata promoted an expired access token to account rejection: %+v, %v", result, err)
+	}
+}
+
+func TestCodexActiveVerificationUnavailableIsNotRejected(t *testing.T) {
+	for _, transportFailure := range []bool{false, true} {
+		t.Run(fmt.Sprintf("transport-failure=%v", transportFailure), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "auth.json")
+			writeJSON(t, path, map[string]string{"OPENAI_API_KEY": "synthetic-key"})
+			var calls atomic.Int64
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}))
+			defer server.Close()
+			setCodexVerificationEndpoints(t, server.URL)
+			if transportFailure {
+				server.Close()
+			}
+			result, err := VerifyCredentialFile(context.Background(), path)
+			if err != nil || result == nil || result.Outcome != provider.VerificationInconclusive || result.Fingerprint == "" {
+				t.Fatalf("unavailable provider became a credential rejection: %+v, %v", result, err)
+			}
+			if transportFailure {
+				if result.StatusCode != 0 || result.Attempts != 1 || calls.Load() != 0 {
+					t.Fatalf("transport failure invented an HTTP answer: %+v", result)
+				}
+			} else if result.StatusCode != http.StatusServiceUnavailable || result.Attempts != 2 || calls.Load() != 2 || result.Code != "provider_unavailable" {
+				t.Fatalf("transient answer lost its bounded retry: %+v, calls=%d", result, calls.Load())
+			}
+		})
+	}
+}
+
+func TestCodexActiveVerificationPreflightsBeforeNetwork(t *testing.T) {
+	for _, tc := range []struct{ name, body, outcome string }{
+		{"missing", "", provider.VerificationInvalid},
+		{"malformed", `{"tokens":123}`, provider.VerificationInvalid},
+		{"selected key missing", `{"auth_mode":"apikey","tokens":{"access_token":"unused"}}`, provider.VerificationInvalid},
+		{"unsupported mode", `{"auth_mode":"future-auth-mode","access_token":"unused"}`, provider.VerificationUnsupported},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "auth.json")
+			if tc.body != "" {
+				if err := os.WriteFile(path, []byte(tc.body), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("OPENAI_API_KEY", "ambient-key-must-not-be-used")
+			var calls atomic.Int64
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1) }))
+			defer server.Close()
+			setCodexVerificationEndpoints(t, server.URL)
+			result, err := VerifyCredentialFile(context.Background(), path)
+			if err != nil || result == nil || result.Outcome != tc.outcome || result.Attempts != 0 || calls.Load() != 0 {
+				t.Fatalf("unusable selected credential reached the network or became valid: %+v, %v", result, err)
+			}
+		})
+	}
+}
+
+func TestCodexActiveVerificationContextPreservesAttemptEvidence(t *testing.T) {
+	for _, beforeRequest := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cancel-before-request=%v", beforeRequest), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "auth.json")
+			writeJSON(t, path, map[string]string{"OPENAI_API_KEY": "synthetic-key"})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var calls atomic.Int64
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				cancel()
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer server.Close()
+			setCodexVerificationEndpoints(t, server.URL)
+			if beforeRequest {
+				cancel()
+			}
+			result, err := VerifyCredentialFile(ctx, path)
+			wantCalls := 1
+			if beforeRequest {
+				wantCalls = 0
+			}
+			if !errors.Is(err, context.Canceled) || result == nil || result.Outcome != provider.VerificationInconclusive || result.Attempts != wantCalls || calls.Load() != int64(wantCalls) {
+				t.Fatalf("canceled verification lost whether HTTP was attempted: %+v, %v, calls=%d", result, err, calls.Load())
 			}
 		})
 	}

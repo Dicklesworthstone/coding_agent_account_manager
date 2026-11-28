@@ -17,12 +17,14 @@ package codex
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -32,10 +34,12 @@ import (
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/browser"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/passthrough"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/refresh"
 	"golang.org/x/term"
 )
 
@@ -778,11 +782,15 @@ func readCodexCredentialSource(path string) ([]byte, error) {
 }
 
 type codexCredential struct {
-	mode       provider.AuthMode
-	apiKey     string
-	expiresAt  time.Time
-	hasRefresh bool
+	mode        provider.AuthMode
+	apiKey      string
+	accessToken string
+	accountID   string
+	expiresAt   time.Time
+	hasRefresh  bool
 }
+
+var errUnsupportedCodexAuthMode = errors.New("unsupported Codex auth_mode")
 
 // ValidateCredentialData checks a saved native credential without changing it
 // or contacting the provider. It uses the same rules as isolated validation.
@@ -870,8 +878,12 @@ func parseCodexCredential(data []byte) (codexCredential, error) {
 		if _, err := codexCredentialAliases(obj, true, "id_token", "idToken"); err != nil {
 			return result, err
 		}
-		if _, err := codexCredentialAliases(obj, true, "account_id", "accountId"); err != nil {
+		accountID, err := codexCredentialAliases(obj, true, "account_id", "accountId")
+		if err != nil {
 			return result, err
+		}
+		if accountID != "" {
+			result.accountID = accountID
 		}
 	}
 	switch strings.ToLower(authMode) {
@@ -897,11 +909,15 @@ func parseCodexCredential(data []byte) (codexCredential, error) {
 			return result, fmt.Errorf("credential has no access token or API key")
 		}
 	default:
-		return result, fmt.Errorf("unsupported Codex auth_mode")
+		return result, errUnsupportedCodexAuthMode
 	}
 	if result.mode == provider.AuthModeAPIKey {
 		result.apiKey = apiKey
 		return result, nil
+	}
+	result.accessToken = access
+	if result.accountID == "" {
+		result.accountID = identity.ChatGPTAccountID(access)
 	}
 	result.hasRefresh = refresh != ""
 	for _, obj := range []map[string]json.RawMessage{root, entry} {
@@ -1004,6 +1020,126 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	return nil
 }
 
+// VerifyCredentialFile checks the credential selected by one captured auth.json
+// against its provider endpoint. It never refreshes, activates, or rewrites the
+// credential, and never consults ambient keys. A provider answer is usable only
+// while the complete source document still matches the bytes that were sent.
+// Context cancellation is returned as an error; all other outcomes are explicit
+// in the result so an unavailable probe cannot become a credential rejection.
+func VerifyCredentialFile(ctx context.Context, path string) (*provider.CredentialVerification, error) {
+	result := &provider.CredentialVerification{
+		Outcome: provider.VerificationInvalid, Code: "invalid_credential", CheckedAt: time.Now(),
+	}
+	if err := ctx.Err(); err != nil {
+		result.Outcome = provider.VerificationInconclusive
+		result.Code, result.Error = "verification_canceled", err.Error()
+		return result, err
+	}
+	data, err := readCodexCredentialSource(path)
+	if err != nil {
+		result.Code = "credential_unavailable"
+		result.Error = err.Error()
+		return result, nil
+	}
+	credential, err := parseCodexCredential(data)
+	if err != nil {
+		if errors.Is(err, errUnsupportedCodexAuthMode) {
+			result.Outcome = provider.VerificationUnsupported
+			result.Code = "unsupported_auth_mode"
+		}
+		result.Error = err.Error()
+		return result, nil
+	}
+	result.AuthMode = credential.mode
+	result.AccessTokenOnly = credential.mode != provider.AuthModeAPIKey
+	result.ExpiresAt = credential.expiresAt
+	result.HasRefreshToken = credential.hasRefresh
+	// A cached future timestamp must not turn an already expired access JWT
+	// into evidence of account rejection. Use the earlier known lifetime for
+	// this live probe without changing passive/native renewal behavior.
+	if result.AccessTokenOnly {
+		if id, err := identity.ExtractFromJWT(credential.accessToken); err == nil && !id.ExpiresAt.IsZero() &&
+			(result.ExpiresAt.IsZero() || id.ExpiresAt.Before(result.ExpiresAt)) {
+			result.ExpiresAt = id.ExpiresAt
+		}
+	}
+	if credential.mode == provider.AuthModeAPIKey {
+		// Health keys API-key evidence on the selected key, never on an unused
+		// OAuth slot that happens to remain in the same native document.
+		if info, err := health.ParseCodexCredentialExpiry(data); err == nil && info != nil {
+			result.Fingerprint = info.Fingerprint
+		}
+	} else {
+		result.Fingerprint = health.CodexCredentialFingerprint(data)
+	}
+	result.CheckedAt = time.Now()
+	var answer *refresh.TokenVerifyResult
+	var verifyErr error
+	if credential.mode == provider.AuthModeAPIKey {
+		answer, verifyErr = refresh.ProbeCodexAPIKey(ctx, credential.apiKey)
+	} else {
+		answer, verifyErr = refresh.ProbeCodexToken(ctx, credential.accessToken, credential.accountID)
+	}
+	if answer != nil {
+		result.StatusCode, result.Attempts = answer.StatusCode, answer.Attempts
+	}
+	if err := ctx.Err(); err != nil {
+		result.Outcome = provider.VerificationInconclusive
+		result.Code, result.Error = "verification_canceled", err.Error()
+		return result, err
+	}
+	current, sourceErr := readCodexCredentialSource(path)
+	if sourceErr != nil || !bytes.Equal(data, current) {
+		result.Outcome = provider.VerificationChanged
+		result.Code = "credential_changed"
+		result.Error = "credential changed during verification; verify the current login again"
+		return result, nil
+	}
+	if verifyErr == nil {
+		result.Outcome = provider.VerificationAccepted
+		result.Code = "accepted"
+		return result, nil
+	}
+	result.Outcome = provider.VerificationInconclusive
+	result.Code = "verification_unavailable"
+	result.Error = "could not complete provider verification; credential validity is unconfirmed"
+	var denied *refresh.TokenVerifyError
+	if !errors.As(verifyErr, &denied) {
+		return result, nil
+	}
+	switch {
+	case denied.Rejected():
+		result.Outcome = provider.VerificationRejected
+		if credential.mode == provider.AuthModeAPIKey {
+			result.Code = "api_key_rejected"
+			result.Error = "provider rejected the selected API key"
+		} else {
+			result.Code = "access_token_rejected"
+			result.Error = "provider rejected the selected access token; the refresh grant was not tested"
+			if !result.ExpiresAt.IsZero() && !result.ExpiresAt.After(result.CheckedAt) {
+				result.Code = "access_token_expired"
+				result.Error = "the selected access token has expired; the refresh grant was not tested"
+			}
+		}
+	case denied.StatusCode == http.StatusForbidden:
+		result.Code = "permission_denied"
+		result.Error = "provider refused the verification request; credential validity is unconfirmed"
+	case denied.Transient():
+		result.Code = "provider_unavailable"
+		result.Error = "provider verification remained unavailable after a bounded retry"
+	case denied.StatusCode >= 300 && denied.StatusCode < 400:
+		result.Code = "redirect_refused"
+		result.Error = "provider redirected the verification request; credential was not forwarded"
+	}
+	return result, nil
+}
+
+// VerifyCredential verifies the selected isolated profile without preparing
+// its environment, refreshing a grant, or launching the native CLI.
+func (p *Provider) VerifyCredential(ctx context.Context, prof *profile.Profile) (*provider.CredentialVerification, error) {
+	return VerifyCredentialFile(ctx, filepath.Join(prof.CodexHomePath(), "auth.json"))
+}
+
 // ValidateToken validates that the authentication token works.
 // For passive validation: checks file existence, format, and expiry timestamps.
 // For active validation: attempts minimal API call to OpenAI.
@@ -1049,23 +1185,18 @@ func (p *Provider) validateTokenPassive(ctx context.Context, prof *profile.Profi
 
 // validateTokenActive performs active validation with network calls.
 func (p *Provider) validateTokenActive(ctx context.Context, prof *profile.Profile, result *provider.ValidationResult) (*provider.ValidationResult, error) {
-	result.Method = "active"
-
-	// First do passive validation
-	passiveResult, err := p.validateTokenPassive(ctx, prof, result)
-	if err != nil {
-		return nil, err
+	result.Method = "passive"
+	verification, err := p.VerifyCredential(ctx, prof)
+	if verification != nil {
+		if verification.Attempts > 0 {
+			result.Method = "active"
+		}
+		result.Valid = verification.Outcome == provider.VerificationAccepted
+		result.ExpiresAt = verification.ExpiresAt
+		result.CheckedAt = verification.CheckedAt
+		result.Error = verification.Error
 	}
-	if !passiveResult.Valid {
-		return passiveResult, nil
-	}
-
-	// For active validation, we would need to make an API call to OpenAI
-	// to verify the token. For now, we rely on passive validation.
-	// A proper implementation would call https://api.openai.com/v1/models
-	// with the token to verify it's valid.
-	result.Valid = true
-	return result, nil
+	return result, err
 }
 
 func parseCodexExpiryTime(s string) (time.Time, error) {
@@ -1087,12 +1218,15 @@ func parseCodexUnixTime(f float64) time.Time {
 	if math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 || f >= float64(math.MaxInt64) || math.Trunc(f) != f {
 		return time.Time{}
 	}
+	// Unix timestamps are absolute. Keep their year bounds independent of the
+	// machine's local zone, including timestamps near the beginning of 1970.
 	if f > 1e12 {
-		return time.UnixMilli(int64(f))
+		return time.UnixMilli(int64(f)).UTC()
 	}
-	return time.Unix(int64(f), 0)
+	return time.Unix(int64(f), 0).UTC()
 }
 
 // Ensure Provider implements the interface.
 var _ provider.Provider = (*Provider)(nil)
 var _ provider.DeviceCodeProvider = (*Provider)(nil)
+var _ provider.CredentialVerifier = (*Provider)(nil)

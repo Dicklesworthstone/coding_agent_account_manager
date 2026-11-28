@@ -186,6 +186,43 @@ type ValidationResult struct {
 	CheckedAt time.Time // When this validation was performed
 }
 
+const (
+	VerificationAccepted     = "accepted"
+	VerificationRejected     = "rejected"
+	VerificationInconclusive = "inconclusive"
+	VerificationUnsupported  = "unsupported"
+	VerificationChanged      = "changed"
+	VerificationInvalid      = "invalid"
+)
+
+// CredentialVerification describes an explicit provider probe of one captured
+// credential. An inconclusive, unsupported, or changed result says nothing about
+// whether the current login is usable. It must not be recorded as a rejection.
+// CheckedAt is captured before the request so delayed responses cannot supersede
+// newer evidence. Fingerprint is non-reversible; this result never contains the
+// access token, refresh token, API key, or provider response body.
+type CredentialVerification struct {
+	Outcome         string
+	Code            string
+	Error           string
+	StatusCode      int
+	Attempts        int
+	CheckedAt       time.Time
+	Fingerprint     string
+	AuthMode        AuthMode
+	AccessTokenOnly bool
+	ExpiresAt       time.Time
+	HasRefreshToken bool
+	IdentityState   string
+}
+
+// CredentialVerifier opts a provider into read-only active verification of an
+// isolated profile. Providers without this capability must be reported as
+// unsupported rather than returning a passive result for an active request.
+type CredentialVerifier interface {
+	VerifyCredential(ctx context.Context, prof *profile.Profile) (*CredentialVerification, error)
+}
+
 // DeviceCodeProvider extends Provider with device code flow support.
 // Providers that do not support this flow do not need to implement this interface.
 type DeviceCodeProvider interface {

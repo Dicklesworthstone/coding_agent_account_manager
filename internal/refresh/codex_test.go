@@ -56,6 +56,12 @@ func callTokenEndpointForTest(t *testing.T, ctx context.Context, operation, endp
 		CodexVerifyURL = endpoint
 		t.Cleanup(func() { CodexVerifyURL = old })
 		return VerifyCodexToken(ctx, "synthetic-access")
+	case "codex-api-key-probe":
+		old := CodexAPIKeyVerifyURL
+		CodexAPIKeyVerifyURL = endpoint
+		t.Cleanup(func() { CodexAPIKeyVerifyURL = old })
+		_, err := ProbeCodexAPIKey(ctx, "synthetic-access")
+		return err
 	default:
 		t.Fatalf("unknown test operation %q", operation)
 		return nil
@@ -63,7 +69,7 @@ func callTokenEndpointForTest(t *testing.T, ctx context.Context, operation, endp
 }
 
 func TestTokenEndpointsDoNotFollowRedirects(t *testing.T) {
-	for _, operation := range []string{"codex", "gemini", "claude-helper", "codex-probe"} {
+	for _, operation := range []string{"codex", "gemini", "claude-helper", "codex-probe", "codex-api-key-probe"} {
 		for _, status := range []int{301, 302, 303, 307, 308} {
 			for _, target := range []string{"same-origin", "other-origin", "other-host", "malformed"} {
 				t.Run(fmt.Sprintf("%s/%d/%s", operation, status, target), func(t *testing.T) {
@@ -85,7 +91,7 @@ func TestTokenEndpointsDoNotFollowRedirects(t *testing.T) {
 							return
 						}
 						requests.Add(1)
-						if operation == "codex-probe" {
+						if operation == "codex-probe" || operation == "codex-api-key-probe" {
 							if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer synthetic-access" {
 								t.Error("probe did not exercise the selected access credential")
 							}
@@ -508,6 +514,102 @@ func TestVerifyCodexTokenForbiddenIsNotARejectedCredential(t *testing.T) {
 				if strings.Contains(err.Error(), secret) {
 					t.Fatal("probe error disclosed a credential or response body")
 				}
+			}
+		})
+	}
+}
+
+func TestProbeCodexAPIKeyUsesReadOnlyEndpointAndStructuredAnswers(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		statuses []int
+		rejected bool
+	}{
+		{"accepted", []int{http.StatusNoContent}, false},
+		{"rejected", []int{http.StatusUnauthorized}, true},
+		{"permission denied is inconclusive", []int{http.StatusForbidden}, false},
+		{"transient retry succeeds", []int{http.StatusTooManyRequests, http.StatusOK}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int64
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				attempt := int(calls.Add(1))
+				if r.Method != http.MethodGet || r.URL.Path != "/v1/models" || r.Header.Get("Authorization") != "Bearer synthetic-api-key" {
+					t.Error("probe did not send the selected API key to the read-only models endpoint")
+				}
+				if r.Header.Get("ChatGPT-Account-Id") != "" || !strings.Contains(r.UserAgent(), "coding_agent_account_manager") {
+					t.Error("API-key probe borrowed ChatGPT account routing or an unrelated client identity")
+				}
+				if body, err := io.ReadAll(r.Body); err != nil || len(body) != 0 {
+					t.Errorf("read-only probe sent a request body: %v", err)
+				}
+				if attempt > len(tc.statuses) {
+					attempt = len(tc.statuses)
+				}
+				w.WriteHeader(tc.statuses[attempt-1])
+				_, _ = io.WriteString(w, "response-body-must-not-be-disclosed")
+			}))
+			defer server.Close()
+			old := CodexAPIKeyVerifyURL
+			CodexAPIKeyVerifyURL = server.URL + "/v1/models"
+			t.Cleanup(func() { CodexAPIKeyVerifyURL = old })
+
+			answer, err := ProbeCodexAPIKey(context.Background(), "synthetic-api-key")
+			status := tc.statuses[len(tc.statuses)-1]
+			if answer == nil || answer.StatusCode != status || answer.Attempts != len(tc.statuses) || calls.Load() != int64(len(tc.statuses)) {
+				t.Fatalf("lost actual answer or retry count: %+v, calls=%d", answer, calls.Load())
+			}
+			if status >= 200 && status < 300 {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			var denied *TokenVerifyError
+			if !errors.As(err, &denied) || denied.Rejected() != tc.rejected {
+				t.Fatalf("incorrect credential verdict: %v", err)
+			}
+			for _, secret := range []string{"synthetic-api-key", "response-body-must-not-be-disclosed"} {
+				if strings.Contains(err.Error(), secret) {
+					t.Fatal("probe disclosed a credential or response body")
+				}
+			}
+		})
+	}
+}
+
+func TestProbeCodexTokenPreservesSelectedAccount(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer synthetic-access" || r.Header.Get("ChatGPT-Account-Id") != "selected-workspace" {
+			t.Error("probe lost the captured access token or selected workspace")
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	old := CodexVerifyURL
+	CodexVerifyURL = server.URL
+	t.Cleanup(func() { CodexVerifyURL = old })
+	answer, err := ProbeCodexToken(context.Background(), "synthetic-access", "selected-workspace")
+	if err != nil || answer == nil || answer.StatusCode != http.StatusOK || answer.Attempts != 1 {
+		t.Fatalf("lost successful OAuth verification: %+v, %v", answer, err)
+	}
+}
+
+func TestCodexAPIKeyProbeEndpointGuard(t *testing.T) {
+	if CodexAPIKeyVerifyURL != "https://api.openai.com/v1/models" {
+		t.Fatalf("unexpected default API-key endpoint: %q", CodexAPIKeyVerifyURL)
+	}
+	if err := validateTokenEndpoint(CodexAPIKeyVerifyURL, codexAPIKeyVerifyHosts); err != nil {
+		t.Fatal(err)
+	}
+	for _, endpoint := range []string{"https://chatgpt.com/backend-api/wham/usage", "http://api.openai.com/v1/models", "https://api.openai.com.untrusted.invalid/v1/models"} {
+		t.Run(endpoint, func(t *testing.T) {
+			old := CodexAPIKeyVerifyURL
+			CodexAPIKeyVerifyURL = endpoint
+			t.Cleanup(func() { CodexAPIKeyVerifyURL = old })
+			answer, err := ProbeCodexAPIKey(context.Background(), "synthetic-api-key")
+			if err == nil || answer == nil || answer.StatusCode != 0 || answer.Attempts != 0 {
+				t.Fatalf("unsafe endpoint was attempted: %+v, %v", answer, err)
 			}
 		})
 	}
