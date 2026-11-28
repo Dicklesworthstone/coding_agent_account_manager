@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,6 +21,7 @@ const (
 	agyFakeToken    = `{"auth_method":"oauth","token":"SYNTHETIC-AGY-TOKEN-NOT-REAL"}`
 	agyFakeAccounts = `{"active":"work@example.com","old":["old@example.com"]}`
 	agyFakeCreds    = `{"access_token":"synthetic","refresh_token":"synthetic"}`
+	agySettings     = "{\n  \"permissions\": {\"allow\": [\"command(ls)\"]},\n  \"trustedWorkspaces\": [\"/work/project\"],\n  \"model\": \"chosen-model\",\n  \"telemetry\": false\n}\n"
 )
 
 func sha256Hex(b []byte) string {
@@ -63,6 +65,9 @@ func TestAntigravityAuthFiles_Shape(t *testing.T) {
 	if fs.Tool != "agy" {
 		t.Errorf("Tool = %q, want agy", fs.Tool)
 	}
+	if len(fs.Files) != 3 {
+		t.Fatalf("auth file count = %d, want token, account identity and OAuth cache only", len(fs.Files))
+	}
 	if len(fs.Files) == 0 || !fs.Files[0].Required {
 		t.Fatal("first file (token) must be required")
 	}
@@ -77,6 +82,9 @@ func TestAntigravityAuthFiles_Shape(t *testing.T) {
 			t.Errorf("duplicate vault basename %q", b)
 		}
 		seen[b] = true
+	}
+	if seen["settings.json"] {
+		t.Error("machine settings must not be part of the credential set")
 	}
 }
 
@@ -152,6 +160,153 @@ func TestAgy_BackupRestoreRoundTrip(t *testing.T) {
 
 	if !HasAuthFiles(fs) {
 		t.Error("HasAuthFiles should be true after restore")
+	}
+}
+
+// Settings are machine policy, including the permissions needed by headless
+// agy runs. Logging out and saving a new login must leave that policy intact.
+func TestAgy_SettingsSurviveClearAndReLogin(t *testing.T) {
+	for _, override := range []bool{false, true} {
+		name := "default home"
+		if override {
+			name = "GEMINI_HOME override"
+		}
+		t.Run(name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+			t.Setenv("CAAM_KEYCHAIN", "0")
+			t.Setenv("GEMINI_HOME", "")
+			gemHome := filepath.Join(home, ".gemini")
+			if override {
+				gemHome = t.TempDir()
+				t.Setenv("GEMINI_HOME", gemHome)
+			}
+			dir := filepath.Join(gemHome, "antigravity-cli")
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			settingsPath := filepath.Join(dir, "settings.json")
+			if err := os.WriteFile(settingsPath, []byte(agySettings), 0644); err != nil {
+				t.Fatal(err)
+			}
+			settingsInfo, err := os.Stat(settingsPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fs := AntigravityAuthFiles()
+			v := NewVault(t.TempDir())
+			for _, profile := range []string{"work", "fresh"} {
+				// Simulate sign-in using an opaque synthetic token, as in #141.
+				if err := os.WriteFile(filepath.Join(dir, "antigravity-oauth-token"), []byte(profile+"-synthetic-token"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := v.Backup(fs, profile); err != nil {
+					t.Fatalf("Backup(%s): %v", profile, err)
+				}
+				if _, err := os.Lstat(v.BackupPath("agy", profile, "settings.json")); !os.IsNotExist(err) {
+					t.Fatalf("Backup(%s) captured machine settings: %v", profile, err)
+				}
+				metaData, err := os.ReadFile(v.BackupPath("agy", profile, "meta.json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var meta struct {
+					Files         int      `json:"files"`
+					OriginalPaths []string `json:"original_paths"`
+				}
+				if err := json.Unmarshal(metaData, &meta); err != nil {
+					t.Fatal(err)
+				}
+				if meta.Files != 1 || len(meta.OriginalPaths) != 1 || meta.OriginalPaths[0] != filepath.Join(dir, "antigravity-oauth-token") {
+					t.Fatalf("backup metadata must describe only the token, got %+v", meta)
+				}
+				if err := ClearAuthFiles(fs); err != nil {
+					t.Fatalf("ClearAuthFiles: %v", err)
+				}
+				if HasAuthFiles(fs) || HasAuthFilesReadOnly(fs) {
+					t.Fatal("settings alone must not count as a login")
+				}
+				data, err := os.ReadFile(settingsPath)
+				if err != nil || string(data) != agySettings {
+					t.Fatalf("settings changed after backup/clear of %s: %v", profile, err)
+				}
+				info, err := os.Stat(settingsPath)
+				if err != nil || !os.SameFile(settingsInfo, info) || info.Mode() != settingsInfo.Mode() {
+					t.Fatalf("settings file was replaced or its permissions changed: %v", err)
+				}
+			}
+			if err := v.Backup(fs, "settings-only"); err == nil {
+				t.Fatal("settings alone must not produce a credential backup")
+			}
+		})
+	}
+}
+
+// Old vaults may contain settings snapshots. They are neither restored nor
+// validated as credentials, even when missing live settings or malformed.
+func TestAgy_RestoreAndSwitchIgnoreLegacySettings(t *testing.T) {
+	for _, operation := range []string{"restore", "switch"} {
+		for _, snapshot := range []struct{ name, data string }{
+			{"token-only profile", ""},
+			{"legacy settings", `{"permissions":{"allow":[]},"model":"old-model"}`},
+			{"malformed legacy settings", "not a JSON object"},
+		} {
+			for _, liveSettings := range []bool{false, true} {
+				name := operation + "/" + snapshot.name + "/missing live settings"
+				if liveSettings {
+					name = operation + "/" + snapshot.name + "/existing live settings"
+				}
+				t.Run(name, func(t *testing.T) {
+					fs, tokenPath, _, _ := agyFixtureHome(t)
+					t.Setenv("CAAM_KEYCHAIN", "0")
+					settingsPath := filepath.Join(filepath.Dir(tokenPath), "settings.json")
+					if liveSettings {
+						if err := os.WriteFile(settingsPath, []byte(agySettings), 0600); err != nil {
+							t.Fatal(err)
+						}
+					}
+					v := NewVault(t.TempDir())
+					profileDir := v.ProfilePath("agy", "legacy")
+					if err := os.MkdirAll(profileDir, 0700); err != nil {
+						t.Fatal(err)
+					}
+					const targetToken = "synthetic-target-token"
+					if err := os.WriteFile(filepath.Join(profileDir, "antigravity-oauth-token"), []byte(targetToken), 0600); err != nil {
+						t.Fatal(err)
+					}
+					if snapshot.data != "" {
+						if err := os.WriteFile(filepath.Join(profileDir, "settings.json"), []byte(snapshot.data), 0600); err != nil {
+							t.Fatal(err)
+						}
+					}
+					var err error
+					if operation == "restore" {
+						err = v.Restore(fs, "legacy")
+					} else {
+						_, err = v.Switch(fs, "legacy", SwitchOptions{})
+					}
+					if err != nil {
+						t.Fatalf("%s: %v", operation, err)
+					}
+					if data, err := os.ReadFile(tokenPath); err != nil || string(data) != targetToken {
+						t.Fatalf("%s did not activate the target token: %v", operation, err)
+					}
+					if liveSettings {
+						if data, err := os.ReadFile(settingsPath); err != nil || string(data) != agySettings {
+							t.Fatalf("%s replaced current machine settings: %v", operation, err)
+						}
+					} else if _, err := os.Lstat(settingsPath); !os.IsNotExist(err) {
+						t.Fatalf("%s created settings from a credential profile: %v", operation, err)
+					}
+					if snapshot.data != "" {
+						if data, err := os.ReadFile(filepath.Join(profileDir, "settings.json")); err != nil || string(data) != snapshot.data {
+							t.Fatalf("legacy snapshot was modified: %v", err)
+						}
+					}
+				})
+			}
+		}
 	}
 }
 

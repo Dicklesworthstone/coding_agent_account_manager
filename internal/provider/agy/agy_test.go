@@ -20,7 +20,7 @@ const (
 	fakeTokenJSON = `{"auth_method":"oauth","token":"SYNTHETIC-NOT-A-REAL-TOKEN"}`
 	fakeAccounts  = `{"active":"tester@example.com","old":["prev@example.com"]}`
 	fakeCreds     = `{"access_token":"synthetic-access","refresh_token":"synthetic-refresh"}`
-	fakeSettings  = `{"enableTelemetry":false,"model":"Gemini 3.1 Pro (High)"}`
+	fakeSettings  = `{"permissions":{"allow":["Bash(ls:*)"]},"enableTelemetry":false,"model":"Gemini 3.1 Pro (High)"}`
 )
 
 // =============================================================================
@@ -102,6 +102,23 @@ func TestAuthFiles(t *testing.T) {
 		for _, f := range files[1:] {
 			if f.Required {
 				t.Errorf("file %q should be optional", filepath.Base(f.Path))
+			}
+		}
+	})
+
+	t.Run("configuration is excluded from credentials", func(t *testing.T) {
+		want := map[string]bool{
+			"antigravity-oauth-token": true,
+			"google_accounts.json":    true,
+			"oauth_creds.json":        true,
+		}
+		files := New().AuthFiles()
+		if len(files) != len(want) {
+			t.Fatalf("AuthFiles() returned %d files, want %d credential artifacts", len(files), len(want))
+		}
+		for _, file := range files {
+			if !want[filepath.Base(file.Path)] {
+				t.Errorf("non-credential file in AuthFiles(): %q", file.Path)
 			}
 		}
 	})
@@ -311,20 +328,36 @@ func TestValidateToken(t *testing.T) {
 func TestLogout(t *testing.T) {
 	prof := &profile.Profile{Name: "test", Provider: "agy", BasePath: t.TempDir()}
 	p := New()
-	p.PrepareProfile(context.Background(), prof)
+	if err := p.PrepareProfile(context.Background(), prof); err != nil {
+		t.Fatal(err)
+	}
 	tokenPath := writeProfileToken(t, prof, fakeTokenJSON)
 	writeProfileAccounts(t, prof, fakeAccounts)
+	geminiDir := filepath.Join(prof.HomePath(), ".gemini")
+	credsPath := filepath.Join(geminiDir, "oauth_creds.json")
+	if err := os.WriteFile(credsPath, []byte(fakeCreds), 0600); err != nil {
+		t.Fatal(err)
+	}
+	settingsPath := filepath.Join(geminiDir, "antigravity-cli", "settings.json")
+	if err := os.WriteFile(settingsPath, []byte(fakeSettings), 0600); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := p.Logout(context.Background(), prof); err != nil {
 		t.Fatalf("Logout() error = %v", err)
 	}
-	if _, err := os.Stat(tokenPath); !os.IsNotExist(err) {
-		t.Error("token should be removed after Logout")
+	for _, path := range []string{tokenPath, filepath.Join(geminiDir, "google_accounts.json"), credsPath} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("credential %s should be removed after Logout: %v", filepath.Base(path), err)
+		}
 	}
 
 	// Idempotent: logout on already-clean profile is fine.
 	if err := p.Logout(context.Background(), prof); err != nil {
 		t.Errorf("second Logout() error = %v", err)
+	}
+	if settings, err := os.ReadFile(settingsPath); err != nil || string(settings) != fakeSettings {
+		t.Errorf("Logout changed machine settings: %q, error = %v", settings, err)
 	}
 }
 
@@ -412,6 +445,25 @@ func TestDetectExistingAuth(t *testing.T) {
 			t.Error("should not find auth in empty home")
 		}
 	})
+
+	t.Run("settings alone are not authentication", func(t *testing.T) {
+		gemHome := setup(t)
+		if err := os.WriteFile(filepath.Join(gemHome, "antigravity-cli", "settings.json"), []byte(fakeSettings), 0600); err != nil {
+			t.Fatal(err)
+		}
+		det, err := New().DetectExistingAuth()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if det.Found || det.Primary != nil {
+			t.Fatal("machine settings must not be detected as authentication")
+		}
+		for _, loc := range det.Locations {
+			if filepath.Base(loc.Path) == "settings.json" {
+				t.Error("machine settings must not be offered as an auth import source")
+			}
+		}
+	})
 }
 
 func TestActiveAccountEmail(t *testing.T) {
@@ -469,27 +521,70 @@ func TestImportAuth(t *testing.T) {
 		}
 	})
 
-	t.Run("imports google_accounts.json to .gemini dir", func(t *testing.T) {
-		prof := &profile.Profile{Name: "test", Provider: "agy", BasePath: t.TempDir()}
-		p := New()
-		p.PrepareProfile(context.Background(), prof)
+	for _, tc := range []struct {
+		name string
+		data string
+	}{
+		{"google_accounts.json", fakeAccounts},
+		{"oauth_creds.json", fakeCreds},
+	} {
+		t.Run("imports "+tc.name+" to .gemini dir", func(t *testing.T) {
+			prof := &profile.Profile{Name: "test", Provider: "agy", BasePath: t.TempDir()}
+			p := New()
+			if err := p.PrepareProfile(context.Background(), prof); err != nil {
+				t.Fatal(err)
+			}
 
-		srcDir := filepath.Join(t.TempDir(), ".gemini")
-		os.MkdirAll(srcDir, 0700)
-		srcPath := filepath.Join(srcDir, "google_accounts.json")
-		if err := os.WriteFile(srcPath, []byte(fakeAccounts), 0600); err != nil {
-			t.Fatal(err)
-		}
+			srcPath := filepath.Join(t.TempDir(), tc.name)
+			if err := os.WriteFile(srcPath, []byte(tc.data), 0600); err != nil {
+				t.Fatal(err)
+			}
 
-		copied, err := p.ImportAuth(context.Background(), srcPath, prof)
-		if err != nil {
-			t.Fatalf("ImportAuth() error = %v", err)
-		}
-		want := filepath.Join(prof.HomePath(), ".gemini", "google_accounts.json")
-		if copied[0] != want {
-			t.Errorf("copied to %q, want %q", copied[0], want)
-		}
-	})
+			copied, err := p.ImportAuth(context.Background(), srcPath, prof)
+			if err != nil {
+				t.Fatalf("ImportAuth() error = %v", err)
+			}
+			want := filepath.Join(prof.HomePath(), ".gemini", tc.name)
+			if len(copied) != 1 || copied[0] != want {
+				t.Errorf("copied files = %v, want [%s]", copied, want)
+			}
+			if got, err := os.ReadFile(want); err != nil || string(got) != tc.data {
+				t.Errorf("imported credential differs from source: %q, error = %v", got, err)
+			}
+		})
+	}
+
+	for _, rel := range []string{"settings.json", "antigravity-cli/settings.json", "config.json"} {
+		t.Run("rejects configuration "+rel, func(t *testing.T) {
+			prof := &profile.Profile{Name: "test", Provider: "agy", BasePath: t.TempDir()}
+			p := New()
+			if err := p.PrepareProfile(context.Background(), prof); err != nil {
+				t.Fatal(err)
+			}
+			source := filepath.Join(t.TempDir(), filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(source), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(source, []byte(`{"model":"old-model"}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			destination := filepath.Join(prof.HomePath(), ".gemini", filepath.FromSlash(rel))
+			if err := os.WriteFile(destination, []byte(fakeSettings), 0600); err != nil {
+				t.Fatal(err)
+			}
+
+			copied, err := p.ImportAuth(context.Background(), source, prof)
+			if err == nil || len(copied) != 0 {
+				t.Fatalf("ImportAuth accepted configuration: files = %v, error = %v", copied, err)
+			}
+			if got, err := os.ReadFile(destination); err != nil || string(got) != fakeSettings {
+				t.Errorf("ImportAuth changed machine settings: %q, error = %v", got, err)
+			}
+			if got, err := os.ReadFile(source); err != nil || string(got) != `{"model":"old-model"}` {
+				t.Errorf("ImportAuth changed the rejected source: %q, error = %v", got, err)
+			}
+		})
+	}
 }
 
 // =============================================================================
@@ -519,7 +614,3 @@ func TestPathHelpers(t *testing.T) {
 func TestProviderInterface(t *testing.T) {
 	var _ provider.Provider = (*Provider)(nil)
 }
-
-// suppress unused-const warning if fakeCreds/fakeSettings drift; reference them.
-var _ = fakeCreds
-var _ = fakeSettings

@@ -1,6 +1,6 @@
 // Package shallow implements "shallow profile" mode for caam — a per-identity
-// HOME directory where only the auth-bearing files are real and everything else
-// is a symlink back to the user's real HOME.
+// HOME directory where credentials and managed configuration are real files
+// and everything else is a symlink back to the user's real HOME.
 //
 // This enables concurrent multi-account multiplexing (N parallel sessions, each
 // pinned to a different account) while preserving shared state — shell history,
@@ -171,7 +171,7 @@ func layoutFor(provider string) (*providerLayout, error) {
 			realDirs: []string{".gemini", ".gemini/antigravity-cli"},
 			realEntries: []string{
 				".gemini/antigravity-cli/antigravity-oauth-token",
-				".gemini/antigravity-cli/settings.json",
+				".gemini/antigravity-cli/settings.json", // private configuration, seeded from real HOME
 				".gemini/google_accounts.json",
 				".gemini/oauth_creds.json",
 				ProfileMetaFilename,
@@ -406,10 +406,11 @@ type CreateOptions struct {
 
 	// ExtraSources maps additional managed real-file destination relpaths (within
 	// the shallow HOME) to source file paths. Used for multi-file providers — the
-	// Claude settings.json or agy google_accounts.json / oauth_creds.json /
-	// settings.json. Each
-	// destination MUST be in the provider's realEntries set; each source is copied
-	// mode 0600 if it exists and skipped if absent.
+	// Claude settings.json or agy google_accounts.json / oauth_creds.json. agy
+	// settings.json is configuration seeded from real HOME, never an extra
+	// credential source. Each destination MUST be an allowed extra source in the
+	// provider's realEntries set; each source is copied mode 0600 if it exists
+	// and skipped if absent.
 	ExtraSources map[string]string
 
 	// SourceClaudeJSON is an optional path whose contents will be copied to
@@ -673,6 +674,9 @@ func (m *Manager) writeRealFiles(home string, layout *providerLayout, opts Creat
 		if err := m.writeExtraSources(home, layout, opts); err != nil {
 			return err
 		}
+		if err := m.writeAgySettings(home); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -815,6 +819,29 @@ func (m *Manager) writeCodexConfig(home string) error {
 	return nil
 }
 
+// writeAgySettings seeds machine configuration independently of account identity.
+// Legacy vault profiles may contain settings.json snapshots, but permissions,
+// trusted workspaces and model preferences must come from the current real HOME.
+// Keep a private copy so an agy session cannot modify the host's configuration.
+func (m *Manager) writeAgySettings(home string) error {
+	rel := filepath.Join(".gemini", "antigravity-cli", "settings.json")
+	src := filepath.Join(m.realHome, rel)
+	info, err := os.Stat(src)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("stat real Antigravity settings: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("real Antigravity settings must be a regular file")
+	}
+	if err := copyFileMode(src, filepath.Join(home, rel), 0o600); err != nil {
+		return fmt.Errorf("seed Antigravity settings from real HOME: %w", err)
+	}
+	return nil
+}
+
 // writeExtraSources copies opts.ExtraSources into the shallow HOME. Each
 // destination MUST be one of the provider's managed realEntries — this is a
 // hard security guard so a caller can never coax Create into writing outside the
@@ -832,6 +859,9 @@ func (m *Manager) writeExtraSources(home string, layout *providerLayout, opts Cr
 	sort.Strings(dests) // deterministic order
 	for _, destRel := range dests {
 		rel := filepath.ToSlash(destRel)
+		if layout.provider == "agy" && rel == ".gemini/antigravity-cli/settings.json" {
+			return fmt.Errorf("Antigravity settings are machine configuration, not an extra credential source")
+		}
 		if !allowed[rel] {
 			return fmt.Errorf("refusing to write unmanaged shallow file %q (not in the %s real-file set)", destRel, layout.provider)
 		}

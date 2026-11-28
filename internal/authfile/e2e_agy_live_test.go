@@ -111,7 +111,6 @@ func TestE2E_AgyLiveBackupRestore(t *testing.T) {
 			{Tool: "agy", Path: filepath.Join(restoreAntigravity, "antigravity-oauth-token"), Required: true},
 			{Tool: "agy", Path: filepath.Join(restoreHome, "google_accounts.json"), Required: false},
 			{Tool: "agy", Path: filepath.Join(restoreHome, "oauth_creds.json"), Required: false},
-			{Tool: "agy", Path: filepath.Join(restoreAntigravity, "settings.json"), Required: false},
 		},
 	}
 
@@ -123,7 +122,7 @@ func TestE2E_AgyLiveBackupRestore(t *testing.T) {
 	for base, wantHash := range origHashes {
 		var p string
 		switch base {
-		case "antigravity-oauth-token", "settings.json":
+		case "antigravity-oauth-token":
 			p = filepath.Join(restoreAntigravity, base)
 		default:
 			p = filepath.Join(restoreHome, base)

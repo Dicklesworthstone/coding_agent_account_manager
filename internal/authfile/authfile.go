@@ -197,7 +197,10 @@ func GeminiAuthFiles() AuthFileSet {
 // sufficient; it is NOT device-bound). The active Google account email is
 // recorded in ~/.gemini/google_accounts.json, and the shared Google OAuth creds
 // cache lives at ~/.gemini/oauth_creds.json. The antigravity-cli settings.json
-// carries the default model.
+// contains machine configuration (permissions, trusted workspaces, model and
+// telemetry), not credentials. Keep it outside this set so backup, restore,
+// switch and clear never capture, replace or remove it, including when an older
+// vault profile still contains a settings snapshot.
 //
 // Keyring note: agy does NOT use the OS keyring (libsecret) on Linux — the token
 // file is the authoritative credential, so caam backs up files only.
@@ -232,12 +235,6 @@ func AntigravityAuthFiles() AuthFileSet {
 				Tool:        "agy",
 				Path:        filepath.Join(geminiHome, "oauth_creds.json"),
 				Description: "Shared Google OAuth credentials cache (oauth_creds.json)",
-				Required:    false,
-			},
-			{
-				Tool:        "agy",
-				Path:        filepath.Join(antigravityHome, "settings.json"),
-				Description: "Antigravity CLI settings (default model / telemetry)",
 				Required:    false,
 			},
 		},

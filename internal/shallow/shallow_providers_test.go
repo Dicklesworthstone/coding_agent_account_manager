@@ -210,6 +210,11 @@ func TestCreateCodexProfilePreservesMCPConfig(t *testing.T) {
 
 func TestCreateAgyProfile(t *testing.T) {
 	home := multiHome(t)
+	settingsPath := filepath.Join(home, ".gemini", "antigravity-cli", "settings.json")
+	settings := `{"permissions":{"allow":["command(ls)"]},"model":"current-model","telemetry":false}`
+	if err := os.WriteFile(settingsPath, []byte(settings), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	mgr, err := NewManager(filepath.Join(t.TempDir(), "homes"), home)
 	if err != nil {
 		t.Fatal(err)
@@ -249,6 +254,23 @@ func TestCreateAgyProfile(t *testing.T) {
 		t.Fatalf("google_accounts.json = %q", body)
 	}
 
+	// Configuration comes from the current machine, independently of the
+	// credential source, and remains a private copy the session can edit.
+	settingsDst := filepath.Join(got, ".gemini", "antigravity-cli", "settings.json")
+	st = mustNotSymlink(t, settingsDst, "Antigravity settings")
+	if st.Mode().Perm() != 0o600 {
+		t.Fatalf("settings perm %v, want 0600", st.Mode().Perm())
+	}
+	if body, err := os.ReadFile(settingsDst); err != nil || string(body) != settings {
+		t.Fatalf("settings = %q, err = %v, want current real-HOME configuration", body, err)
+	}
+	if err := os.WriteFile(settingsDst, []byte(`{"model":"profile-model"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if body, err := os.ReadFile(settingsPath); err != nil || string(body) != settings {
+		t.Fatalf("editing profile settings changed real-HOME configuration: %q, err = %v", body, err)
+	}
+
 	// Non-auth gemini history passes through as a symlink.
 	if target := mustSymlink(t, filepath.Join(got, ".gemini", "history"), ".gemini/history"); target != filepath.Join(home, ".gemini", "history") {
 		t.Fatalf(".gemini/history target %q", target)
@@ -264,6 +286,41 @@ func TestCreateAgyProfile(t *testing.T) {
 	}
 	if cp, _ := mgr.CredentialPath("agy-alice"); cp != tokDst {
 		t.Fatalf("CredentialPath = %q, want %q", cp, tokDst)
+	}
+}
+
+func TestCreateAgyInvalidSettingsPreservesExistingProfile(t *testing.T) {
+	home := multiHome(t)
+	mgr, err := NewManager(filepath.Join(t.TempDir(), "homes"), home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profileHome, err := mgr.Create("agy-alice", CreateOptions{
+		Provider: "agy", CredentialSource: credSource(t, "ORIGINAL-TOKEN"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	profileSettings := filepath.Join(profileHome, ".gemini", "antigravity-cli", "settings.json")
+	const settings = `{"permissions":{"allow":["command(ls)"]}}`
+	if err := os.WriteFile(profileSettings, []byte(settings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(home, ".gemini", "antigravity-cli", "settings.json"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, err = mgr.Create("agy-alice", CreateOptions{
+		Provider: "agy", CredentialSource: credSource(t, "REPLACEMENT-TOKEN"), Force: true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "regular file") {
+		t.Fatalf("Create must reject non-regular host settings, got %v", err)
+	}
+	tokenPath := filepath.Join(profileHome, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+	if token, err := os.ReadFile(tokenPath); err != nil || string(token) != "ORIGINAL-TOKEN" {
+		t.Fatalf("failed rebuild changed existing credentials: %q, err = %v", token, err)
+	}
+	if data, err := os.ReadFile(profileSettings); err != nil || string(data) != settings {
+		t.Fatalf("failed rebuild changed existing settings: %q, err = %v", data, err)
 	}
 }
 
@@ -469,6 +526,24 @@ func TestExtraSourcesRejectsUnmanaged(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "unmanaged shallow file") {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestAgyExtraSourcesRejectsSettings(t *testing.T) {
+	home := multiHome(t)
+	mgr, err := NewManager(filepath.Join(t.TempDir(), "homes"), home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = mgr.Create("agy-settings", CreateOptions{
+		Provider:         "agy",
+		CredentialSource: credSource(t, "PROFILE-TOKEN"),
+		ExtraSources: map[string]string{
+			".gemini/antigravity-cli/settings.json": credSource(t, `{"model":"stale-vault-model"}`),
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "machine configuration") {
+		t.Fatalf("Create must reject settings as an extra credential source, got %v", err)
 	}
 }
 

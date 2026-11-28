@@ -14,8 +14,9 @@
 //     Google account agy is operating as.
 //   - ~/.gemini/oauth_creds.json is the shared Google OAuth credentials cache
 //     (also used by gmi).
-//   - ~/.gemini/antigravity-cli/settings.json holds the default model
-//     (e.g. "Gemini 3.1 Pro (High)") and telemetry preference.
+//   - ~/.gemini/antigravity-cli/settings.json holds machine configuration:
+//     permission rules, trusted workspaces, the default model and telemetry.
+//     It is not a credential and is never imported or swapped as account auth.
 //
 // Keyring behavior:
 //   - On Linux over SSH (and in containers/WSL/missing D-Bus), agy falls back
@@ -116,7 +117,8 @@ func OAuthCredsPath() string {
 }
 
 // SettingsPath returns the absolute path to the antigravity-cli settings file
-// (default model / telemetry).
+// (permissions, trusted workspaces, default model and telemetry). This machine
+// configuration is separate from AuthFiles.
 func SettingsPath() string {
 	return filepath.Join(antigravityDir(), "settings.json")
 }
@@ -125,13 +127,12 @@ func SettingsPath() string {
 // This is the key method for auth file backup/restore.
 //
 // The antigravity-oauth-token is the only REQUIRED file: it alone authenticates
-// agy. google_accounts.json / oauth_creds.json / settings.json are backed up so
-// that a restored snapshot reproduces the full account context (active email,
-// shared Google creds cache, default model), but their absence does not break a
-// restore.
+// agy. google_accounts.json and oauth_creds.json preserve the active email and
+// shared Google credentials cache, but their absence does not break a restore.
+// settings.json is machine configuration and must survive account changes.
 //
 // NOTE: every basename here is unique (antigravity-oauth-token,
-// google_accounts.json, oauth_creds.json, settings.json) so they never collide
+// google_accounts.json, oauth_creds.json) so they never collide
 // in the vault, even though they live in two different directories.
 func (p *Provider) AuthFiles() []provider.AuthFileSpec {
 	return []provider.AuthFileSpec{
@@ -148,11 +149,6 @@ func (p *Provider) AuthFiles() []provider.AuthFileSpec {
 		{
 			Path:        OAuthCredsPath(),
 			Description: "Shared Google OAuth credentials cache (oauth_creds.json)",
-			Required:    false,
-		},
-		{
-			Path:        SettingsPath(),
-			Description: "Antigravity CLI settings (default model / telemetry)",
 			Required:    false,
 		},
 	}
@@ -450,6 +446,7 @@ func (p *Provider) DetectExistingAuth() (*provider.AuthDetection, error) {
 // ImportAuth imports a detected agy auth file into a profile directory.
 // Files keep their original relative location under the profile's pseudo-home so
 // that a subsequent agy run (with HOME pointed at the profile) finds them.
+// Only credential artifacts are accepted; settings remain machine configuration.
 func (p *Provider) ImportAuth(ctx context.Context, sourcePath string, prof *profile.Profile) ([]string, error) {
 	info, err := os.Stat(sourcePath)
 	if err != nil {
@@ -460,21 +457,15 @@ func (p *Provider) ImportAuth(ctx context.Context, sourcePath string, prof *prof
 	}
 
 	basename := filepath.Base(sourcePath)
-	parentDir := filepath.Base(filepath.Dir(sourcePath))
 
 	var targetPath string
 	switch basename {
 	case "antigravity-oauth-token":
 		targetPath = filepath.Join(prof.HomePath(), ".gemini", "antigravity-cli", basename)
-	case "settings.json":
-		if parentDir == "antigravity-cli" {
-			targetPath = filepath.Join(prof.HomePath(), ".gemini", "antigravity-cli", basename)
-		} else {
-			targetPath = filepath.Join(prof.HomePath(), ".gemini", basename)
-		}
-	default:
-		// google_accounts.json, oauth_creds.json, etc. live in ~/.gemini.
+	case "google_accounts.json", "oauth_creds.json":
 		targetPath = filepath.Join(prof.HomePath(), ".gemini", basename)
+	default:
+		return nil, fmt.Errorf("%s is not an Antigravity credential file", basename)
 	}
 
 	if err := os.MkdirAll(filepath.Dir(targetPath), 0700); err != nil {

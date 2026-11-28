@@ -255,7 +255,15 @@ Per-provider real (private) files — everything else under the provider's home 
 |----------|----------------------|------------|
 | `claude` | `.claude/.credentials.json`, `.claude/.credentials.lock`, `.claude/settings.json`, `.claude.json`; optional `.claude/.caam-identity.json`, `.claude/meta.json`, `.claude/auth.json`, `.claude/.claude.json` | (none; `$HOME/.claude` is the config dir) |
 | `codex`  | `.codex/auth.json`, `.codex/config.toml` (file credential store enforced; shared tables refreshed from your real config on every spawn, hook/project/notice state kept private) | `CODEX_HOME=<profile>/.codex` |
-| `agy`    | `.gemini/antigravity-cli/antigravity-oauth-token` (+ optional `.gemini/google_accounts.json`, `.gemini/oauth_creds.json`, `.gemini/antigravity-cli/settings.json`) | `GEMINI_HOME=<profile>/.gemini` |
+| `agy`    | `.gemini/antigravity-cli/antigravity-oauth-token` (+ optional `.gemini/google_accounts.json`, `.gemini/oauth_creds.json`); `.gemini/antigravity-cli/settings.json` is a separate private configuration copy seeded from your current real HOME | `GEMINI_HOME=<profile>/.gemini` |
+
+Antigravity settings contain machine configuration, including permissions,
+trusted workspaces, model preferences and telemetry. `caam backup agy` saves
+credentials only; `caam clear agy` and `caam activate agy` preserve the live
+settings. Older vault profiles may still contain a `settings.json` snapshot,
+which activation and shallow-profile creation ignore. New shallow profiles
+copy the current real-HOME settings when present, independently of their
+credential source. That copy stays private and is not refreshed on spawn.
 
 Every shallow spawn, whatever its provider, scrubs every inherited provider-home override (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GEMINI_HOME`) plus `CAAM_HOME`/`XDG_DATA_HOME` before applying its own pins, so a shallow session started from inside another shallow session cannot inherit the outer profile's identity (issue #106).
 
@@ -491,7 +499,7 @@ transport to streamable HTTP and every codex profile keeps the old
 `command`/`args` block, after which codex refuses to parse its config at all
 (`url is not supported for stdio in mcp_servers.<name>`).
 
-Every spawn therefore refreshes the shared configuration from your real HOME,
+Claude and Codex spawns refresh shared configuration from your real HOME,
 and `caam shallow-profile sync-config <name> [--all]` does it on demand:
 
 | Provider | Refreshed | Never touched |

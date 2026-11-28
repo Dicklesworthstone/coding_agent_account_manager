@@ -116,6 +116,44 @@ func TestShallowCreateAgyFromVault(t *testing.T) {
 	}
 }
 
+func TestShallowCreateAgyIgnoresLegacyVaultSettings(t *testing.T) {
+	for _, hostSettingsPresent := range []bool{false, true} {
+		t.Run(fmt.Sprintf("host_settings_%t", hostSettingsPresent), func(t *testing.T) {
+			base, realHome := shallowEnv(t)
+			stageVaultFile(t, "agy", "carol", "antigravity-oauth-token", "CAROL-TOKEN")
+			stageVaultFile(t, "agy", "carol", "settings.json", `{"model":"stale-model","permissions":{"allow":["command(*)"]}}`)
+
+			const settings = `{"model":"current-model","permissions":{"allow":["command(ls)"]},"trustedWorkspaces":["/work"]}`
+			if hostSettingsPresent {
+				dir := filepath.Join(realHome, ".gemini", "antigravity-cli")
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(settings), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if _, _, err := runCmdCaptured(t, "shallow-profile", "create", "agy-carol",
+				"--from-vault", "agy/carol", "--json"); err != nil {
+				t.Fatalf("create: %v", err)
+			}
+			dir := filepath.Join(base, "agy-carol", ".gemini", "antigravity-cli")
+			if token, err := os.ReadFile(filepath.Join(dir, "antigravity-oauth-token")); err != nil || string(token) != "CAROL-TOKEN" {
+				t.Fatalf("token = %q, err = %v", token, err)
+			}
+			data, err := os.ReadFile(filepath.Join(dir, "settings.json"))
+			if hostSettingsPresent {
+				if err != nil || string(data) != settings {
+					t.Fatalf("settings must come from current real HOME: %q, err = %v", data, err)
+				}
+			} else if !os.IsNotExist(err) {
+				t.Fatalf("missing host settings must not restore a legacy vault snapshot: %q, err = %v", data, err)
+			}
+		})
+	}
+}
+
 func TestShallowCreateMissingCodexAuth(t *testing.T) {
 	_, _ = shallowEnv(t)
 	// Stage the profile dir but no auth.json.

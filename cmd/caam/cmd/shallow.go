@@ -23,8 +23,8 @@ import (
 // =============================================================================
 //
 // "Shallow" because each profile shares everything with the user's real HOME
-// EXCEPT the auth-bearing files (.claude/.credentials.json + .credentials.lock,
-// .claude/settings.json, .claude.json). See internal/shallow for the layout rationale.
+// EXCEPT credentials and managed configuration. See internal/shallow for the
+// provider-specific layout rationale.
 
 // resolveShallowManager returns a shallow.Manager rooted at the path implied by
 // (in priority order): --base flag, $CAAM_SHALLOW_HOMES_DIR, $CAAM_HOME/shallow-homes,
@@ -38,8 +38,9 @@ func resolveShallowManager(cmd *cobra.Command) (*shallow.Manager, error) {
 var shallowProfileCmd = &cobra.Command{
 	Use:   "shallow-profile",
 	Short: "Manage shallow profiles for concurrent multi-account use",
-	Long: `Manage shallow profiles — per-identity HOME directories where ONLY the
-auth files are real and everything else is a symlink back to your real HOME.
+	Long: `Manage shallow profiles — per-identity HOME directories where credentials
+and managed configuration are real files and everything else is a symlink back
+to your real HOME.
 
 This enables N parallel sessions, each pinned to a different account, while
 preserving shared state (shell history, git config, ssh keys, conversation
@@ -48,8 +49,8 @@ fully-isolated HOME, shallow profiles only isolate what MUST differ (the
 provider's identity files).
 
 Supported providers (--tool, or inferred from --from-vault): claude, codex, agy.
-Each provider keeps only its own identity files real and private; everything
-else symlinks back to your real HOME.
+Each provider keeps its own identity and managed configuration files real and
+private; everything else symlinks back to your real HOME.
 
 Layout under ~/orch-homes/<name>/ (claude shown):
 
@@ -63,6 +64,8 @@ Layout under ~/orch-homes/<name>/ (claude shown):
   codex: .codex/auth.json + .codex/config.toml are real (CODEX_HOME is pinned).
   agy:   .gemini/antigravity-cli/antigravity-oauth-token (+ optional Google
          identity files) are real (GEMINI_HOME is pinned).
+         settings.json is a private copy of the current real-HOME configuration,
+         never restored from a credential backup.
 
 Spawn under a shallow identity with:
 
@@ -311,10 +314,11 @@ func resolveVaultProvider(spec string) (provider, primary string, extras map[str
 			return "", "", nil, "", "", fmt.Errorf("vault profile %s/%s missing antigravity-oauth-token: %w", tool, prof, err)
 		}
 		// Optional Google identity files, mapped to their shallow destinations.
+		// Ignore settings.json in legacy vault profiles: shallow creation seeds
+		// that machine configuration from the current real HOME separately.
 		optional := map[string]string{
 			"google_accounts.json": ".gemini/google_accounts.json",
 			"oauth_creds.json":     ".gemini/oauth_creds.json",
-			"settings.json":        ".gemini/antigravity-cli/settings.json",
 		}
 		extras = map[string]string{}
 		for vaultBase, destRel := range optional {
@@ -515,8 +519,8 @@ Each spawn also backfills missing symlinks for user-installed skills
 profile, so spawned sessions see the same skill library as direct ones.
 Auth files and mixed policy/auth configuration stay real and private.
 
-Each spawn additionally refreshes the SHARED configuration of the profile
-from your real HOME — the main lane is the source of truth for configuration:
+Claude and Codex spawns additionally refresh the SHARED configuration of the
+profile from your real HOME:
 
   claude  .claude/settings.json workflow policy, plus .claude.json preferences
           (theme, editor mode, notification channel),
@@ -738,7 +742,7 @@ func runShallowProfileSyncConfig(cmd *cobra.Command, args []string) error {
 		case "codex":
 			changed, serr = mgr.SyncCodexConfig(name)
 		default:
-			// agy keeps no shared configuration file of its own yet.
+			// agy settings are seeded at creation; keep the profile's own copy.
 		}
 		if serr != nil {
 			res.Error = serr.Error()
