@@ -86,12 +86,14 @@ type ProfilesResponse struct {
 
 // ProfileInfo represents a profile.
 type ProfileInfo struct {
-	Tool     string             `json:"tool"`
-	Name     string             `json:"name"`
-	Active   bool               `json:"active"`
-	System   bool               `json:"system"`
-	Health   *HealthStatus      `json:"health,omitempty"`
-	Identity *identity.Identity `json:"identity,omitempty"`
+	Tool        string             `json:"tool"`
+	Name        string             `json:"name"`
+	Active      bool               `json:"active"`
+	System      bool               `json:"system"`
+	Description string             `json:"description,omitempty"`
+	Tags        []string           `json:"tags,omitempty"`
+	Health      *HealthStatus      `json:"health,omitempty"`
+	Identity    *identity.Identity `json:"identity,omitempty"`
 }
 
 // UsageResponse is the response for GET /usage.
@@ -256,15 +258,7 @@ func (h *Handlers) GetProfiles(tool string) (*ProfilesResponse, error) {
 		activeProfile, _ := h.vault.CurrentProfile(fileSet)
 
 		for _, name := range profiles {
-			pi := ProfileInfo{
-				Tool:     tool,
-				Name:     name,
-				Active:   name == activeProfile,
-				System:   authfile.IsSystemProfile(name),
-				Health:   h.getProfileHealth(tool, name),
-				Identity: h.getProfileIdentity(tool, name),
-			}
-			resp.Profiles = append(resp.Profiles, pi)
+			resp.Profiles = append(resp.Profiles, h.profileInfo(tool, name, activeProfile))
 		}
 	} else {
 		if h.vault == nil {
@@ -284,15 +278,7 @@ func (h *Handlers) GetProfiles(tool string) (*ProfilesResponse, error) {
 			activeProfile, _ := h.vault.CurrentProfile(fileSet)
 
 			for _, name := range profiles {
-				pi := ProfileInfo{
-					Tool:     tool,
-					Name:     name,
-					Active:   name == activeProfile,
-					System:   authfile.IsSystemProfile(name),
-					Health:   h.getProfileHealth(tool, name),
-					Identity: h.getProfileIdentity(tool, name),
-				}
-				resp.Profiles = append(resp.Profiles, pi)
+				resp.Profiles = append(resp.Profiles, h.profileInfo(tool, name, activeProfile))
 			}
 		}
 	}
@@ -334,14 +320,22 @@ func (h *Handlers) GetProfile(tool, name string) (*ProfileInfo, error) {
 	fileSet := tools[tool]()
 	activeProfile, _ := h.vault.CurrentProfile(fileSet)
 
-	return &ProfileInfo{
-		Tool:     tool,
-		Name:     name,
-		Active:   name == activeProfile,
-		System:   authfile.IsSystemProfile(name),
-		Health:   h.getProfileHealth(tool, name),
-		Identity: h.getProfileIdentity(tool, name),
-	}, nil
+	info := h.profileInfo(tool, name, activeProfile)
+	return &info, nil
+}
+
+func (h *Handlers) profileInfo(tool, name, activeProfile string) ProfileInfo {
+	labels, _ := h.vault.Labels(tool, name)
+	return ProfileInfo{
+		Tool:        tool,
+		Name:        name,
+		Active:      name == activeProfile,
+		System:      authfile.IsSystemProfile(name),
+		Description: labels.Description,
+		Tags:        labels.Tags,
+		Health:      h.getProfileHealth(tool, name),
+		Identity:    h.getProfileIdentity(tool, name),
+	}
 }
 
 // DeleteProfile deletes a profile.

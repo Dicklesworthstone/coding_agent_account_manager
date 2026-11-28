@@ -174,6 +174,37 @@ func TestGetProfilesWithUnknownTool(t *testing.T) {
 	}
 }
 
+func TestProfileEndpointsExposeOnlyUserLabelsFromMetadata(t *testing.T) {
+	vault := authfile.NewVault(t.TempDir())
+	metaPath := vault.BackupPath("codex", "work", "meta.json")
+	meta := []byte(`{"description":"Client reporting","tags":["finance","monthly"],"private_field":"synthetic-private-value"}`)
+	writeAPIActivationFile(t, metaPath, meta)
+	h := NewHandlers(vault, nil, nil)
+	check := func(info ProfileInfo) {
+		t.Helper()
+		if info.Description != "Client reporting" || strings.Join(info.Tags, ",") != "finance,monthly" {
+			t.Fatalf("incorrect profile labels: %+v", info)
+		}
+		data, err := json.Marshal(info)
+		if err != nil || bytes.Contains(data, []byte("synthetic-private-value")) {
+			t.Fatalf("unexpected profile payload: %s, err=%v", data, err)
+		}
+	}
+	for _, tool := range []string{"", "codex"} {
+		profiles, err := h.GetProfiles(tool)
+		if err != nil || len(profiles.Profiles) != 1 {
+			t.Fatalf("GetProfiles(%q) = %+v, err=%v", tool, profiles, err)
+		}
+		check(profiles.Profiles[0])
+	}
+	profile, err := h.GetProfile("codex", "work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(*profile)
+	assertAPIActivationFile(t, metaPath, meta)
+}
+
 func TestGetUsageWithNilDeps(t *testing.T) {
 	h := NewHandlers(nil, nil, nil)
 

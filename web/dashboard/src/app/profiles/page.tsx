@@ -16,7 +16,7 @@ interface Notice {
 
 function matches(profile: ProfileInfo, query: string): boolean {
   const needle = query.trim().toLowerCase();
-  return [profile.tool, profile.name, profile.identity?.email, profile.identity?.account_id,
+  return [profile.tool, profile.name, profile.description, ...(profile.tags ?? []), profile.identity?.email, profile.identity?.account_id,
     profile.identity?.organization, profile.identity?.organization_id, profile.identity?.plan_type]
     .filter(Boolean).some((field) => field!.toLowerCase().includes(needle));
 }
@@ -30,6 +30,7 @@ function Profiles() {
   const [filter, setFilter] = useState({ fromSearch, text: fromSearch });
   const query = filter.fromSearch === fromSearch ? filter.text : fromSearch;
   const [provider, setProvider] = useState("");
+  const [tag, setTag] = useState("");
   const [showSystem, setShowSystem] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
@@ -46,7 +47,9 @@ function Profiles() {
 
   const saved = profiles.data?.profiles ?? [];
   const all = saved.filter((profile) => showSystem || !profile.system);
-  const shown = all.filter((profile) => (!provider || profile.tool === provider) && matches(profile, query));
+  const providerProfiles = all.filter((profile) => !provider || profile.tool === provider);
+  const tags = Array.from(new Set(providerProfiles.flatMap((profile) => profile.tags ?? []))).sort();
+  const shown = providerProfiles.filter((profile) => (!tag || profile.tags?.includes(tag)) && matches(profile, query));
   const providers = Array.from(new Set([...(status.data?.tools.map((entry) => entry.tool) ?? []), ...saved.map((profile) => profile.tool)])).sort();
   const loggedInTools = (status.data?.tools ?? []).filter((entry) => entry.logged_in).map((entry) => entry.tool);
   const tool = loggedInTools.includes(backupTool) ? backupTool : loggedInTools[0] || "";
@@ -132,15 +135,22 @@ function Profiles() {
     <div className="flex flex-wrap items-end gap-4">
       <label className="min-w-48 flex-1 text-sm">Filter profiles
         <input type="search" value={query} onChange={(event) => setFilter({ fromSearch, text: event.target.value })}
-          placeholder="Name, provider, email, or organization" aria-label="Filter profiles"
+          placeholder="Search names, account details, tags, or descriptions" aria-label="Filter profiles"
           className="mt-1 h-10 w-full rounded-lg border border-border bg-background px-3 text-sm" />
       </label>
       <label className="text-sm">Provider filter
-        <select aria-label="Provider filter" value={provider} onChange={(event) => setProvider(event.target.value)}
+        <select aria-label="Provider filter" value={provider} onChange={(event) => { setProvider(event.target.value); setTag(""); }}
           className="mt-1 block h-10 rounded-lg border border-border bg-background px-3">
           <option value="">All providers</option>{providers.map((entry) => <option key={entry} value={entry}>{entry}</option>)}
         </select>
       </label>
+      {(tags.length > 0 || tag) && <label className="text-sm">Tag filter
+        <select aria-label="Tag filter" value={tag} onChange={(event) => setTag(event.target.value)}
+          className="mt-1 block h-10 rounded-lg border border-border bg-background px-3 text-sm">
+          <option value="">All tags</option>{tags.map((name) => <option key={name} value={name}>{name}</option>)}
+          {tag && !tags.includes(tag) && <option value={tag}>{tag}</option>}
+        </select>
+      </label>}
       <label className="flex items-center gap-2 py-2 text-sm"><input type="checkbox" checked={showSystem}
         onChange={(event) => setShowSystem(event.target.checked)} />Show recovery snapshots</label>
     </div>
@@ -160,7 +170,12 @@ function Profiles() {
             const key = `${profile.tool}/${profile.name}`;
             return <tr key={key}>
               <td className="px-6 py-3 capitalize">{profile.tool}</td>
-              <td className="px-6 py-3 font-medium">{profile.name}{profile.system && <p className="text-xs text-muted">Recovery snapshot</p>}</td>
+              <td className="px-6 py-3 font-medium">{profile.name}{profile.system && <p className="text-xs text-muted">Recovery snapshot</p>}
+                {profile.description && <p className="mt-1 max-w-sm break-words text-xs font-normal text-muted">{profile.description}</p>}
+                {!!profile.tags?.length && <ul aria-label="Tags" className="mt-1 flex flex-wrap gap-1 text-xs font-normal text-muted">
+                  {Array.from(new Set(profile.tags)).map((name) => <li key={name} className="rounded bg-surface-muted px-1.5 py-0.5">{name}</li>)}
+                </ul>}
+              </td>
               <td className="px-6 py-3 text-muted">{profile.tool === "claude" ? <>
                 {[profile.identity?.email, profile.identity?.plan_type].filter(Boolean).join(" · ")}
                 <p className="break-words text-xs">{claudeOwnership(profile.identity)}</p>

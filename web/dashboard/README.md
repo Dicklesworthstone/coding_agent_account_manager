@@ -3,7 +3,7 @@
 A local web UI for CAAM, built with Next.js. Each page uses the real loopback API:
 
 - **Dashboard:** current tool logins, saved profiles, health needing attention, and coordinator reachability.
-- **Profiles:** header search, provider filtering, identity and health, confirmed activation, and saved snapshots of the current live login.
+- **Profiles:** search saved names, descriptions, tags, and account details. Filter by provider and exact tag. Inspect health and Claude organization ownership before activating a profile or saving the current login.
 - **Coordinators:** configured endpoints, transport, observed status, and connection guidance.
 - **Activity:** recent recorded switches, logins, refreshes, errors, and cooldowns.
 - **Usage:** recorded activations, errors, and completed-session time for the last hour, 24 hours, 7 days, or 30 days.

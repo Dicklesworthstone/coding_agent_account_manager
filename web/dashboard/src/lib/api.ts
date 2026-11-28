@@ -64,6 +64,8 @@ export interface ProfileInfo {
   name: string;
   active: boolean;
   system: boolean;
+  description?: string;
+  tags?: string[];
   health?: HealthStatus;
   identity?: Identity;
 }
@@ -279,7 +281,10 @@ export function parseStatus(value: unknown): StatusResponse {
 export function parseProfiles(value: unknown): ProfilesResponse {
   if (!record(value) || !Array.isArray(value.profiles) || !value.profiles.every((profile) =>
     record(profile) && typeof profile.tool === "string" && typeof profile.name === "string" &&
-    typeof profile.active === "boolean" && typeof profile.system === "boolean" && accountDetails(profile))) invalid("profile");
+    typeof profile.active === "boolean" && typeof profile.system === "boolean" &&
+    optionalStrings(profile, ["description"]) &&
+    (profile.tags === undefined || (Array.isArray(profile.tags) && profile.tags.every((tag) => typeof tag === "string"))) &&
+    accountDetails(profile))) invalid("profile");
   return { profiles: value.profiles as unknown as ProfileInfo[], count: value.profiles.length };
 }
 

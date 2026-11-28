@@ -122,6 +122,12 @@ describe("api requests", () => {
     await expect(api.profiles(conn)).rejects.toThrow("invalid profile data");
   });
 
+  it.each([{ tags: [42] }, { tags: "work" }, { description: {} }])("rejects malformed operator labels %j", async (labels) => {
+    const profile = { tool: "codex", name: "work", active: false, system: false, ...labels };
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ profiles: [profile] }))));
+    await expect(api.profiles(conn)).rejects.toThrow("invalid profile data");
+  });
+
   it("rejects unreadable JSON and malformed action acknowledgements", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response("not json")));
     await expect(api.status(conn)).rejects.toThrow("unreadable response");

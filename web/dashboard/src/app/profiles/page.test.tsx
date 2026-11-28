@@ -76,6 +76,26 @@ async function loaded() {
 }
 
 describe("ProfilesPage", () => {
+  it("finds labeled profiles by purpose or exact tag and combines filters", async () => {
+    saved[0].description = "Monthly client reporting";
+    saved[0].tags = ["finance", "work"];
+    saved[1].tags = ["finance-team"];
+    const table = await loaded();
+    const filter = screen.getByLabelText("Filter profiles");
+    fireEvent.change(filter, { target: { value: "CLIENT REPORT" } });
+    expect(within(table).getByText("Monthly client reporting")).toBeInTheDocument();
+    expect(within(table).queryByText("home")).not.toBeInTheDocument();
+    fireEvent.change(filter, { target: { value: "finance" } });
+    expect(within(table).getByText("home")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Tag filter"), { target: { value: "finance" } });
+    expect(within(table).getByRole("list", { name: "Tags" })).toHaveTextContent("finance");
+    expect(within(table).queryByText("home")).not.toBeInTheDocument();
+    fireEvent.change(filter, { target: { value: "home" } });
+    expect(screen.getByText("No profiles match the filter.")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Tag filter"), { target: { value: "" } });
+    expect(within(screen.getByRole("table")).getByText("home")).toBeInTheDocument();
+  });
+
   it("distinguishes Claude organizations with identical names and emails before switching", async () => {
     const owner = { email: "same@example.test", account_id: "account-1", organization: "Team" };
     saved[0].identity = { ...owner, organization_id: "org-legacy" };
