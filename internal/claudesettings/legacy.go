@@ -116,6 +116,9 @@ func MergeLegacy(shared, account []byte, p Policy) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("profile .claude.json: %w", err)
 	}
+	if err := validateCredentialStore(target); err != nil {
+		return nil, fmt.Errorf("profile .claude.json: %w", err)
+	}
 	if shared == nil && account == nil {
 		return nil, nil
 	}

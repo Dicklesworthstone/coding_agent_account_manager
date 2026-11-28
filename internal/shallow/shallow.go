@@ -252,7 +252,7 @@ func childUnder(dir, rel string) string {
 // override of its config/credential directory. All of them are scrubbed from a
 // shallow session's environment regardless of the session's own provider; the
 // session's provider re-pins its own variable inside the shallow HOME.
-var providerHomeEnv = []string{"CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_HOME"}
+var providerHomeEnv = []string{"CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "CODEX_HOME", "GEMINI_HOME"}
 
 func SpawnEnv(provider, home, name string, allowAgentView, disableAgentViewSet bool) (set map[string]string, scrub []string) {
 	set = map[string]string{

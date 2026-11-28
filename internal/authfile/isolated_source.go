@@ -423,6 +423,12 @@ func validateClaudeOAuthSelection(files map[string][]byte, allowLegacyToken bool
 		sort.Strings(keys)
 		for _, key := range keys {
 			canonical := strings.ToUpper(key)
+			// Unlike most auth variables, an empty secure-storage override
+			// selects the default store instead of deferring to CLAUDE_CONFIG_DIR.
+			// Any declaration can redirect the login away from the captured file.
+			if canonical == "CLAUDE_SECURESTORAGE_CONFIG_DIR" {
+				return fmt.Errorf("isolated %s env.CLAUDE_SECURESTORAGE_CONFIG_DIR overrides the stored OAuth login; remove it from the profile settings", name)
+			}
 			cloudSwitch := false
 			switch canonical {
 			case "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",

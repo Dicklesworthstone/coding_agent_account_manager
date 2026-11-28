@@ -649,7 +649,8 @@ func nativeEnvForOS(grant Grant, inherited []string, goos string) []string {
 		"GROK_DEPLOYMENT_KEY": true, "XAI_API_KEY": true, "XAI_API_TOKEN": true,
 		"GROK_BASE_URL": true, "GROK_API_BASE_URL": true, "XAI_BASE_URL": true,
 		"CLAUDE_CODE_SESSION_ACCESS_TOKEN": true, "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR": true,
-		"CLAUDE_CODE_SIMPLE": true, "CLAUDE_CODE_PLUGIN_DIRS": true, "CLAUDE_CODE_RETRY_WATCHDOG": true,
+		"CLAUDE_SECURESTORAGE_CONFIG_DIR": true,
+		"CLAUDE_CODE_SIMPLE":              true, "CLAUDE_CODE_PLUGIN_DIRS": true, "CLAUDE_CODE_RETRY_WATCHDOG": true,
 	}
 	if goos == "windows" {
 		// Windows environment keys are case insensitive. Remove host-home

@@ -93,6 +93,46 @@ func TestShallowLifecycleThreeProfilesUseCommonPolicy(t *testing.T) {
 	}
 }
 
+func TestShallowLifecycleRejectsSeparateCredentialStore(t *testing.T) {
+	for _, document := range []string{".claude/settings.json", ".claude.json"} {
+		for _, value := range []string{"", "other-account-store"} {
+			t.Run(document+"/"+value, func(t *testing.T) {
+				t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+				t.Setenv("CLAUDE_CONFIG_DIR", "")
+				mgr, realHome := onboardingEnv(t, `{}`)
+				home, err := mgr.Create("selected", CreateOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeFile(t, filepath.Join(realHome, ".claude", "settings.json"), `{"model":"new-policy"}`)
+				data, err := json.Marshal(map[string]any{"env": map[string]string{"claude_securestorage_config_dir": value}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeFile(t, filepath.Join(home, filepath.FromSlash(document)), string(data))
+				before := snapshotClaudeLibraryTree(t, home)
+				checks := []struct {
+					name string
+					run  func() error
+				}{
+					{"normal-spawn", func() error { _, err := mgr.SyncClaudeConfig("selected"); return err }},
+					{"no-sync", func() error { return mgr.EnsureClaudeSettingsPrivate("selected") }},
+					{"environment-export", func() error { return mgr.ValidateClaudeConfigBoundary("selected") }},
+				}
+				for _, check := range checks {
+					err := check.run()
+					if err == nil || !strings.Contains(err.Error(), "CLAUDE_SECURESTORAGE_CONFIG_DIR") {
+						t.Fatalf("%s accepted credential-store override: %v", check.name, err)
+					}
+					if after := snapshotClaudeLibraryTree(t, home); !maps.Equal(before, after) {
+						t.Fatalf("%s rejection changed the selected profile", check.name)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestShallowLifecyclePreflightsBothDocuments(t *testing.T) {
 	for _, badDocument := range []string{"settings.json", ".claude.json"} {
 		t.Run(badDocument, func(t *testing.T) {

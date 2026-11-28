@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -119,7 +120,7 @@ func TestPolicyRejectsUnsafeConfiguration(t *testing.T) {
 			t.Fatalf("mode %q: %v", mode, err)
 		}
 	}
-	for _, key := range []string{"ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "AWS_PROFILE", "GOOGLE_APPLICATION_CREDENTIALS", "AZURE_CLIENT_ID", "CUSTOM_AUTH", "CUSTOM_SECRET", "HTTP_PROXY", "CUSTOM_HEADERS", "", " spaced ", "A=B"} {
+	for _, key := range []string{"ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "claude_securestorage_config_dir", "AWS_PROFILE", "GOOGLE_APPLICATION_CREDENTIALS", "AZURE_CLIENT_ID", "CUSTOM_AUTH", "CUSTOM_SECRET", "HTTP_PROXY", "CUSTOM_HEADERS", "", " spaced ", "A=B"} {
 		if err := (Policy{SharedEnvKeys: []string{key}}).Validate(); err == nil {
 			t.Fatalf("unsafe shared variable accepted: %q", key)
 		}
@@ -128,6 +129,44 @@ func TestPolicyRejectsUnsafeConfiguration(t *testing.T) {
 		if err := (Policy{ProfileKeys: []string{key}}).Validate(); err == nil {
 			t.Fatalf("invalid profile key accepted: %q", key)
 		}
+	}
+}
+
+func TestManagedSettingsRejectSeparateCredentialStores(t *testing.T) {
+	shared := []byte(`{"model":"current","env":{"CLAUDE_SECURESTORAGE_CONFIG_DIR":"host-credential-store"}}`)
+	for _, key := range []string{"CLAUDE_SECURESTORAGE_CONFIG_DIR", "claude_securestorage_config_dir"} {
+		for _, value := range []any{"", "private-store-must-not-leak", nil, true} {
+			account, err := json.Marshal(map[string]any{"env": map[string]any{key: value}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, mode := range []string{"shared", "per-profile"} {
+				for _, merge := range []func([]byte, []byte, Policy) ([]byte, error){Merge, MergeLegacy} {
+					if _, err := merge(shared, account, Policy{Mode: mode}); err == nil {
+						t.Fatalf("%s accepted a separate credential store", mode)
+					} else if strings.Contains(err.Error(), "private-store-must-not-leak") {
+						t.Fatal("credential-store error disclosed the override value")
+					}
+				}
+			}
+			path := filepath.Join(t.TempDir(), "settings.json")
+			writeSettings(t, path, string(account))
+			if _, err := PreparePrivate(path); err == nil {
+				t.Fatal("read-only/no-sync validation accepted an independent credential store")
+			}
+			if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, account) {
+				t.Fatalf("rejection changed the private settings: %v", err)
+			}
+		}
+	}
+	// A host setting is account-scoped: sharing workflow policy must neither
+	// copy it into another account nor prevent a clean account from launching.
+	for _, merge := range []func([]byte, []byte, Policy) ([]byte, error){Merge, MergeLegacy} {
+		got, err := merge(shared, []byte(`{}`), Policy{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertJSON(t, got, `{"model":"current"}`)
 	}
 }
 

@@ -22,7 +22,7 @@ var homeEnv = []string{
 	"HOME", "USERPROFILE",
 	"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
 	"CAAM_HOME", "CAAM_SHALLOW_HOMES_DIR",
-	"CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_HOME", "GROK_HOME",
+	"CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "CODEX_HOME", "GEMINI_HOME", "GROK_HOME",
 }
 
 // secretEnv lists ambient credentials a test must never pick up from the

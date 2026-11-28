@@ -35,6 +35,7 @@ func TestIsolatedOAuthSelectionRejectsAlternativeCredentials(t *testing.T) {
 func TestIsolatedOAuthSelectionRejectsEnvironmentOverrides(t *testing.T) {
 	for _, key := range []string{
 		"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CONFIG_DIR",
+		"CLAUDE_SECURESTORAGE_CONFIG_DIR",
 		"CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
 		"CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR", "ANTHROPIC_PROFILE", "ANTHROPIC_FEDERATION_RULE_ID",
 		"ANTHROPIC_ORGANIZATION_ID", "ANTHROPIC_IDENTITY_TOKEN_FILE", "CLAUDE_CODE_USE_BEDROCK",
@@ -59,6 +60,20 @@ func TestIsolatedOAuthSelectionRejectsEnvironmentOverrides(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestIsolatedOAuthSelectionRejectsEmptySecureStorageOverride(t *testing.T) {
+	for _, document := range []string{"settings.json", ".claude.json"} {
+		for _, key := range []string{"CLAUDE_SECURESTORAGE_CONFIG_DIR", "claude_securestorage_config_dir"} {
+			data, err := json.Marshal(map[string]any{"env": map[string]string{key: ""}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := validateIsolatedClaudeOAuthSelection(map[string][]byte{document: data}); err == nil {
+				t.Fatalf("%s accepted an empty credential-store override", document)
+			}
+		}
 	}
 }
 

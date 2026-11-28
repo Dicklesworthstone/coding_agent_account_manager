@@ -390,6 +390,22 @@ func (p *Provider) Env(ctx context.Context, prof *profile.Profile) (map[string]s
 	if err != nil {
 		return nil, err
 	}
+	// Shell exports bypass PrepareRun. Inspect only this profile's existing
+	// documents so settings cannot redirect the exported credential store;
+	// do not refresh policy, create files, or consult the live host settings.
+	paths := append(claudeSettingsPathsForProfile(prof), filepath.Join(prof.HomePath(), ".claude.json"))
+	for _, dir := range claudeConfigDirsForProfile(prof) {
+		paths = append(paths, filepath.Join(dir, ".claude.json"))
+	}
+	for _, path := range paths {
+		data, err := claudesettings.Read(path)
+		if err != nil {
+			return nil, fmt.Errorf("inspect Claude profile settings %s: %w", path, err)
+		}
+		if err := claudesettings.CheckCredentialStoreOverride(data); err != nil {
+			return nil, fmt.Errorf("inspect Claude profile settings %s: %w", path, err)
+		}
+	}
 	env := map[string]string{
 		"HOME":              prof.HomePath(),
 		"XDG_CONFIG_HOME":   prof.XDGConfigPath(),

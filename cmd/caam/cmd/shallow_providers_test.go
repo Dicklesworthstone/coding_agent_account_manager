@@ -471,9 +471,10 @@ func TestShallowSpawnScrubsForeignProviderHomes(t *testing.T) {
 	// Simulate being launched from inside another shallow session (or any
 	// leaky parent shell) that exported every provider home.
 	leaks := map[string]string{
-		"CLAUDE_CONFIG_DIR": "/outer/profile/.claude",
-		"CODEX_HOME":        "/outer/profile/.codex",
-		"GEMINI_HOME":       "/outer/profile/.gemini",
+		"CLAUDE_CONFIG_DIR":               "/outer/profile/.claude",
+		"CLAUDE_SECURESTORAGE_CONFIG_DIR": "/outer/profile/securestorage",
+		"CODEX_HOME":                      "/outer/profile/.codex",
+		"GEMINI_HOME":                     "/outer/profile/.gemini",
 	}
 	for k, v := range leaks {
 		t.Setenv(k, v)
@@ -584,7 +585,7 @@ func TestShallowPrintEnvMatchesLaunchWithoutMutation(t *testing.T) {
 			if _, _, err := runCmdCaptured(t, "shallow-profile", "create", "seat", "--tool", tool, "--json"); err != nil {
 				t.Fatal(err)
 			}
-			polluted := []string{"CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_HOME", "XDG_DATA_HOME"}
+			polluted := []string{"CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "CODEX_HOME", "GEMINI_HOME", "XDG_DATA_HOME"}
 			switch tool {
 			case "claude":
 				polluted = append(polluted, "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_SESSION_ACCESS_TOKEN")

@@ -668,12 +668,14 @@ func TestRunSelectedCredentialWinsOverAmbientEnvironment(t *testing.T) {
 			t.Setenv("ANTHROPIC_API_KEY", "ambient-key")
 			t.Setenv("OPENAI_API_KEY", "unrelated-tool-key")
 			t.Setenv("CLAUDE_CONFIG_DIR", configDir)
+			t.Setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", filepath.Join(root, "wrong-securestorage"))
 			mock := &mockProvider{id: "claude", defaultBin: "sh", envVars: map[string]string{"HOME": prof.HomePath(), "CLAUDE_CONFIG_DIR": configDir}}
 			extra := map[string]string{"CAAM_TEST_ACCOUNT_CAPTURE": capture}
 			if tc.explicit != "" {
 				extra["ANTHROPIC_API_KEY"] = tc.explicit
 			}
 			script := `test "$OPENAI_API_KEY" = unrelated-tool-key || exit 8
+test -z "${CLAUDE_SECURESTORAGE_CONFIG_DIR+present}" || exit 9
 if [ -n "$ANTHROPIC_API_KEY" ]; then
   printf %s "$ANTHROPIC_API_KEY" > "$CAAM_TEST_ACCOUNT_CAPTURE"
 else

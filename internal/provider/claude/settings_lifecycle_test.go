@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/claudesettings"
@@ -145,6 +146,49 @@ func TestPrepareRunReloadsPolicyAndPreflightsEveryFile(t *testing.T) {
 	// Reading environment for inspection must not write settings or run preflight.
 	if _, err := New().Env(context.Background(), prof); err != nil {
 		t.Fatalf("read-only Env unexpectedly tried to apply policy: %v", err)
+	}
+}
+
+func TestPrepareRunRejectsSeparateCredentialStoreBeforeChanges(t *testing.T) {
+	for _, location := range []string{"legacy-settings", "xdg-settings", "legacy-state", "xdg-state"} {
+		for _, value := range []string{"", "other-account-store"} {
+			t.Run(location+"/"+value, func(t *testing.T) {
+				home, prof := claudeLifecycleFixture(t)
+				shared := filepath.Join(home, ".claude", "settings.json")
+				writeLifecycleFile(t, shared, `{"model":"current"}`)
+				paths := claudeSettingsPathsForProfile(prof)
+				for _, path := range paths {
+					writeLifecycleFile(t, path, `{"model":"stale"}`)
+				}
+				target := map[string]string{
+					"legacy-settings": paths[0],
+					"xdg-settings":    paths[1],
+					"legacy-state":    filepath.Join(prof.HomePath(), ".claude.json"),
+					"xdg-state":       filepath.Join(claudeConfigDirForProfile(prof), ".claude.json"),
+				}[location]
+				body, err := json.Marshal(map[string]any{"env": map[string]string{"CLAUDE_SECURESTORAGE_CONFIG_DIR": value}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeLifecycleFile(t, target, string(body))
+				before := make(map[string][]byte)
+				for _, path := range append(paths, target, shared) {
+					before[path], err = os.ReadFile(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				err = New().PrepareRun(context.Background(), prof)
+				if err == nil || !strings.Contains(err.Error(), "CLAUDE_SECURESTORAGE_CONFIG_DIR") {
+					t.Fatalf("unsafe launch settings accepted: %v", err)
+				}
+				for path, want := range before {
+					if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want) {
+						t.Fatalf("preflight changed %s: %v", path, err)
+					}
+				}
+			})
+		}
 	}
 }
 

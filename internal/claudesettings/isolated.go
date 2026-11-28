@@ -85,7 +85,11 @@ func PreparePrivate(path string, sharedPaths ...string) (*Update, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := object(before); err != nil {
+	obj, err := object(before)
+	if err != nil {
+		return nil, fmt.Errorf("private Claude settings %s: %w", path, err)
+	}
+	if err := validateCredentialStore(obj); err != nil {
 		return nil, fmt.Errorf("private Claude settings %s: %w", path, err)
 	}
 	update, err := preparedUpdate(path, before, before)

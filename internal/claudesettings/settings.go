@@ -48,6 +48,9 @@ func (p Policy) Validate() error {
 
 func sensitiveEnv(key string) bool {
 	key = strings.ToUpper(key)
+	if key == "CLAUDE_CONFIG_DIR" || key == "CLAUDE_SECURESTORAGE_CONFIG_DIR" {
+		return true
+	}
 	// Known model/effort controls are not credentials or backend selectors.
 	// They still require explicit opt-in; prefix filtering must not make the
 	// documented non-auth environment controls impossible to share.
@@ -108,6 +111,30 @@ func envOf(obj map[string]json.RawMessage) map[string]json.RawMessage {
 	return env
 }
 
+// A separate secure-storage directory can override the credential selected by
+// CAAM's HOME/config pins. Empty is not equivalent to unset: it selects Claude's
+// default credential store. Refuse every spelling and value in account settings
+// before launch/publication, without exposing the directory or changing it.
+func validateCredentialStore(obj map[string]json.RawMessage) error {
+	for key := range envOf(obj) {
+		if strings.EqualFold(key, "CLAUDE_SECURESTORAGE_CONFIG_DIR") {
+			return fmt.Errorf("env.CLAUDE_SECURESTORAGE_CONFIG_DIR redirects the selected credential store; remove it from the profile settings")
+		}
+	}
+	return nil
+}
+
+// CheckCredentialStoreOverride checks environment inspection without requiring
+// a full settings preflight. Malformed documents cannot declare an operative
+// override; lifecycle preparation remains responsible for rejecting them.
+func CheckCredentialStoreOverride(data []byte) error {
+	obj, err := object(data)
+	if err != nil {
+		return nil
+	}
+	return validateCredentialStore(obj)
+}
+
 // Merge combines shared policy with account settings. nil denotes a missing
 // file. With no shared file, an existing snapshot bootstraps the settings for
 // recovery/first use. An existing {} is authoritative: deleted rules are never
@@ -123,6 +150,9 @@ func Merge(shared, account []byte, p Policy) ([]byte, error) {
 	}
 	target, err := object(account)
 	if err != nil {
+		return nil, fmt.Errorf("profile settings: %w", err)
+	}
+	if err := validateCredentialStore(target); err != nil {
 		return nil, fmt.Errorf("profile settings: %w", err)
 	}
 	if shared == nil && account == nil {

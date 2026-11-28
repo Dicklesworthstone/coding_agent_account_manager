@@ -40,8 +40,8 @@ func TestCredentialEnvironmentSelectsProviderAccount(t *testing.T) {
 		removed  []string
 		retained []string
 	}{
-		{"claude", AuthModeOAuth, []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "ANTHROPIC_PROFILE"}, []string{"OPENAI_API_KEY", "ANTHROPIC_MODEL", "HTTPS_PROXY"}},
-		{"claude", AuthModeAPIKey, []string{"CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_VERTEX"}, []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"}},
+		{"claude", AuthModeOAuth, []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "CLAUDE_CODE_USE_BEDROCK", "ANTHROPIC_PROFILE"}, []string{"OPENAI_API_KEY", "ANTHROPIC_MODEL", "HTTPS_PROXY"}},
+		{"claude", AuthModeAPIKey, []string{"CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "CLAUDE_CODE_USE_VERTEX"}, []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"}},
 		{"codex", AuthModeDeviceCode, []string{"OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"}, []string{"ANTHROPIC_API_KEY", "GEMINI_API_KEY"}},
 		{"codex", AuthModeAPIKey, nil, []string{"OPENAI_API_KEY", "OPENAI_BASE_URL"}},
 		{"gemini", AuthModeOAuth, []string{"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA"}, []string{"ANTHROPIC_API_KEY", "GOOGLE_CLOUD_PROJECT"}},
@@ -97,6 +97,25 @@ func TestProfileEnvironmentReadOnlyAndExplicitPriority(t *testing.T) {
 	prov.envErr = wantErr
 	if _, err := ProfileEnvironment(context.Background(), prov, prof); !errors.Is(err, wantErr) {
 		t.Fatalf("provider resolution error lost: %v", err)
+	}
+}
+
+func TestCredentialEnvironmentUnsetsEmptySecureStorageOverride(t *testing.T) {
+	for _, goos := range []string{"linux", "darwin", "windows"} {
+		for _, value := range []string{"", "/other-account"} {
+			inherited := []string{"CLAUDE_SECURESTORAGE_CONFIG_DIR=" + value}
+			if goos == "windows" {
+				inherited = append(inherited, "Claude_SecureStorage_Config_Dir="+value)
+			}
+			changes := credentialEnvironmentForOS("claude", AuthModeOAuth, map[string]string{"CLAUDE_CONFIG_DIR": "/selected"}, goos)
+			got := environmentTestMap(mergeEnvironmentForOS(inherited, changes, nil, goos))
+			if _, present := got["CLAUDE_SECURESTORAGE_CONFIG_DIR"]; present {
+				t.Fatalf("%s retained an independent credential store", goos)
+			}
+			if got["CLAUDE_CONFIG_DIR"] != "/selected" {
+				t.Fatalf("%s lost the selected config directory", goos)
+			}
+		}
 	}
 }
 

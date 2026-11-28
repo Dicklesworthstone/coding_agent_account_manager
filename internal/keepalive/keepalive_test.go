@@ -233,7 +233,9 @@ func TestRunNativeUsesLiveOwnerAndScrubsOverrides(t *testing.T) {
 			}
 			t.Setenv("GROK_HOME", filepath.Join(t.TempDir(), "wrong-grok"))
 			t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(t.TempDir(), "wrong-claude"))
+			t.Setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", filepath.Join(t.TempDir(), "wrong-securestorage"))
 			script := `test -z "${ANTHROPIC_API_KEY:-}${ANTHROPIC_AUTH_TOKEN:-}${ANTHROPIC_BASE_URL:-}${CLAUDE_CODE_OAUTH_TOKEN:-}${CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR:-}${CLAUDE_CODE_USE_BEDROCK:-}${GROK_AUTH:-}${GROK_AUTH_PATH:-}${GROK_API_KEY:-}${GROK_DEPLOYMENT_KEY:-}${XAI_API_KEY:-}${XAI_API_TOKEN:-}"
+test -z "${CLAUDE_SECURESTORAGE_CONFIG_DIR+present}"
 test -z "$(ls -A .)"
 printf '%s\n' "$HOME" "$PWD" "$@" > "$CAAM_KEEPALIVE_CAPTURE"
 printf 'provider might echo test-access-before test-refresh\n'

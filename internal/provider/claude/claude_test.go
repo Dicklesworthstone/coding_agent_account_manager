@@ -504,6 +504,30 @@ func TestEnv(t *testing.T) {
 			t.Errorf("Env() returned %d vars, want 3", len(env))
 		}
 	})
+
+	t.Run("rejects settings that redirect exported credentials without writes", func(t *testing.T) {
+		for _, document := range []string{"home/.claude/settings.json", "xdg_config/claude-code/settings.json", "home/.claude.json", "home/.claude/.claude.json", "xdg_config/claude-code/.claude.json"} {
+			for _, tc := range []struct{ name, value string }{{"empty", ""}, {"nonempty", "private-store-must-not-leak"}} {
+				t.Run(document+"/"+tc.name, func(t *testing.T) {
+					_, prof := claudeLifecycleFixture(t)
+					path := filepath.Join(prof.BasePath, filepath.FromSlash(document))
+					data, err := json.Marshal(map[string]any{"env": map[string]string{"claude_securestorage_config_dir": tc.value}})
+					if err != nil {
+						t.Fatal(err)
+					}
+					writeClaudeLifecycleJSON(t, path, string(data))
+					if env, err := New().Env(context.Background(), prof); err == nil || env != nil {
+						t.Fatalf("unsafe environment exported: %v", err)
+					} else if !strings.Contains(err.Error(), "CLAUDE_SECURESTORAGE_CONFIG_DIR") || strings.Contains(err.Error(), "private-store-must-not-leak") {
+						t.Fatalf("override error must identify the key without its value: %v", err)
+					}
+					if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, data) {
+						t.Fatalf("environment inspection changed settings: %v", err)
+					}
+				})
+			}
+		}
+	})
 }
 
 // =============================================================================
@@ -2171,6 +2195,7 @@ test "$HOME" = "$CAAM_TEST_SELECTED_HOME" || exit 11
 test "$CLAUDE_CONFIG_DIR" = "$CAAM_TEST_SELECTED_CONFIG" || exit 12
 test -z "$ANTHROPIC_API_KEY$ANTHROPIC_AUTH_TOKEN$CLAUDE_CODE_OAUTH_TOKEN$CLAUDE_CODE_USE_BEDROCK$ANTHROPIC_PROFILE" || exit 13
 test "$OPENAI_API_KEY" = unrelated || exit 14
+test -z "${CLAUDE_SECURESTORAGE_CONFIG_DIR+present}" || exit 15
 printf success > "$CAAM_TEST_LOGIN_MARKER"
 `
 	if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte(script), 0700); err != nil {
@@ -2178,6 +2203,7 @@ printf success > "$CAAM_TEST_LOGIN_MARKER"
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(realHome, "host-config"))
+	t.Setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", "")
 	for _, key := range []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "ANTHROPIC_PROFILE"} {
 		t.Setenv(key, "synthetic-ambient")
 	}
@@ -2386,7 +2412,7 @@ func TestIsolatedClaudeLogoutRetainsPolicyWithoutLogin(t *testing.T) {
 func TestIsolatedClaudePerProfilePolicyAndPureEnv(t *testing.T) {
 	realHome, prof := claudeLifecycleFixture(t)
 	writeClaudeLifecycleJSON(t, claudesettings.CAAMConfigPath(), `{"claude_settings":{"mode":"per-profile"}}`)
-	writeClaudeLifecycleJSON(t, filepath.Join(realHome, ".claude", "settings.json"), `{"model":"host"}`)
+	writeClaudeLifecycleJSON(t, filepath.Join(realHome, ".claude", "settings.json"), `{"model":"host","env":{"CLAUDE_SECURESTORAGE_CONFIG_DIR":"host-only-store"}}`)
 	if _, err := New().Env(context.Background(), prof); err != nil {
 		t.Fatal(err)
 	}

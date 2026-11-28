@@ -27,7 +27,7 @@ func TestSpawnEnvScrubsEveryProviderHome(t *testing.T) {
 			for _, k := range scrub {
 				scrubbed[k] = true
 			}
-			for _, k := range []string{"CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_HOME", "CAAM_HOME", "XDG_DATA_HOME"} {
+			for _, k := range []string{"CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "CODEX_HOME", "GEMINI_HOME", "CAAM_HOME", "XDG_DATA_HOME"} {
 				if !scrubbed[k] {
 					t.Errorf("%s: %s missing from scrub list %v", tc.provider, k, scrub)
 				}
