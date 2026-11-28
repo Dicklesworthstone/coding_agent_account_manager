@@ -48,6 +48,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/browser"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/keychain"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/passthrough"
@@ -57,6 +58,11 @@ import (
 
 // Provider implements the Antigravity CLI (agy) adapter.
 type Provider struct{}
+
+// KeychainSource identifies the native macOS credential without making a mirror.
+const KeychainSource = "keychain:" + keychain.AgyService + "/" + keychain.AgyAccount
+
+const tokenFilename = "antigravity-oauth-token"
 
 // New creates a new Antigravity (agy) provider.
 func New() *Provider {
@@ -104,6 +110,17 @@ func antigravityDir() string {
 // TokenPath returns the absolute path to the authoritative agy OAuth token file.
 func TokenPath() string {
 	return filepath.Join(antigravityDir(), "antigravity-oauth-token")
+}
+
+// IsNativeSource identifies the currently selected login, which may be
+// available through the keychain even when the canonical file is missing.
+func IsNativeSource(path string) bool {
+	if path == KeychainSource {
+		return true
+	}
+	source, err := filepath.Abs(path)
+	native, nativeErr := filepath.Abs(TokenPath())
+	return err == nil && nativeErr == nil && source == native
 }
 
 // AccountsPath returns the absolute path to the shared Google accounts file.
@@ -265,12 +282,11 @@ func (p *Provider) Status(ctx context.Context, prof *profile.Profile) (*provider
 	tokenPath := filepath.Join(geminiDir, "antigravity-cli", "antigravity-oauth-token")
 	accountsPath := filepath.Join(geminiDir, "google_accounts.json")
 
-	if fileExists(tokenPath) {
+	if _, err := readTokenFile(tokenPath); err == nil {
 		status.LoggedIn = true
-	}
-
-	if email := activeAccountEmail(accountsPath); email != "" {
-		status.AccountID = email
+		status.AccountID = activeAccountEmail(accountsPath)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		status.Error = err.Error()
 	}
 
 	return status, nil
@@ -320,21 +336,9 @@ func (p *Provider) DetectExistingAuth() (*provider.AuthDetection, error) {
 			path:        TokenPath(),
 			description: "Antigravity CLI OAuth token (authoritative agy credential)",
 			validator: func(data []byte) (bool, string) {
-				if len(data) == 0 {
-					return false, "empty token file"
+				if err := authfile.ValidateCredentialData("agy", tokenFilename, data); err != nil {
+					return false, err.Error()
 				}
-				// The token file is JSON of the form {"auth_method":..,"token":..}.
-				// Validate structure (keys only) without exposing the secret.
-				var parsed map[string]interface{}
-				if err := json.Unmarshal(data, &parsed); err != nil {
-					// Some versions may store a bare token string; accept any
-					// non-empty payload as a valid credential.
-					return true, ""
-				}
-				if _, ok := parsed["token"]; ok {
-					return true, ""
-				}
-				// Non-empty JSON without a "token" key is still a credential blob.
 				return true, ""
 			},
 		},
@@ -371,7 +375,7 @@ func (p *Provider) DetectExistingAuth() (*provider.AuthDetection, error) {
 		},
 	}
 
-	var mostRecent *provider.AuthLocation
+	var primary *provider.AuthLocation
 	for _, s := range specs {
 		authLoc := provider.AuthLocation{
 			Path:        s.path,
@@ -391,7 +395,7 @@ func (p *Provider) DetectExistingAuth() (*provider.AuthDetection, error) {
 		authLoc.LastModified = info.ModTime()
 		authLoc.FileSize = info.Size()
 
-		data, err := os.ReadFile(s.path)
+		data, err := readAgyFile(s.path)
 		if err != nil {
 			authLoc.ValidationError = fmt.Sprintf("read error: %v", err)
 		} else {
@@ -402,44 +406,38 @@ func (p *Provider) DetectExistingAuth() (*provider.AuthDetection, error) {
 
 		detection.Locations = append(detection.Locations, authLoc)
 
-		if authLoc.Exists && authLoc.IsValid {
-			detection.Found = true
-			// Prefer the token file as primary; otherwise most recent valid.
-			if filepath.Base(authLoc.Path) == "antigravity-oauth-token" {
-				locCopy := authLoc
-				mostRecent = &locCopy
-			} else if mostRecent == nil || (filepath.Base(mostRecent.Path) != "antigravity-oauth-token" && authLoc.LastModified.After(mostRecent.LastModified)) {
-				locCopy := authLoc
-				mostRecent = &locCopy
-			}
+		if authLoc.IsValid && filepath.Base(authLoc.Path) == tokenFilename {
+			locCopy := authLoc
+			primary = &locCopy
 		}
 	}
 
 	if os.Getenv("GEMINI_HOME") == "" && keychain.Enabled() {
 		kcLoc := provider.AuthLocation{
-			Path:        fmt.Sprintf("keychain:%s/%s", keychain.AgyService, keychain.AgyAccount),
+			Path:        KeychainSource,
 			Description: "Antigravity CLI OAuth token (macOS login keychain)",
 		}
-		blob, err := keychain.ReadAgy()
+		blob, err := readKeychainToken()
 		switch {
 		case err == nil:
 			kcLoc.Exists = true
 			kcLoc.IsValid = true
 			kcLoc.FileSize = int64(len(blob))
 			detection.Locations = append(detection.Locations, kcLoc)
-			detection.Found = true
 			locCopy := kcLoc
-			mostRecent = &locCopy
+			primary = &locCopy
 		case errors.Is(err, keychain.ErrNoKeychain) || errors.Is(err, keychain.ErrNotFound):
 			// No keychain item present; fall back to on-disk detection.
 		default:
 			kcLoc.Exists = true
 			kcLoc.ValidationError = err.Error()
 			detection.Locations = append(detection.Locations, kcLoc)
+			return detection, fmt.Errorf("inspect native Antigravity keychain credential: %w", err)
 		}
 	}
 
-	detection.Primary = mostRecent
+	detection.Primary = primary
+	detection.Found = primary != nil
 	return detection, nil
 }
 
@@ -448,62 +446,66 @@ func (p *Provider) DetectExistingAuth() (*provider.AuthDetection, error) {
 // that a subsequent agy run (with HOME pointed at the profile) finds them.
 // Only credential artifacts are accepted; settings remain machine configuration.
 func (p *Provider) ImportAuth(ctx context.Context, sourcePath string, prof *profile.Profile) ([]string, error) {
-	info, err := os.Stat(sourcePath)
-	if err != nil {
-		return nil, fmt.Errorf("source auth file not found: %w", err)
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	if info.IsDir() {
-		return nil, fmt.Errorf("source path is a directory, not a file")
+	if prof == nil || prof.BasePath == "" {
+		return nil, errors.New("profile has no base path")
 	}
 
 	basename := filepath.Base(sourcePath)
-
 	var targetPath string
-	switch basename {
-	case "antigravity-oauth-token":
-		targetPath = filepath.Join(prof.HomePath(), ".gemini", "antigravity-cli", basename)
-	case "google_accounts.json", "oauth_creds.json":
+	var data []byte
+	var err error
+	switch {
+	case IsNativeSource(sourcePath):
+		basename = tokenFilename
+		data, err = readKeychainToken()
+		if sourcePath != KeychainSource && (errors.Is(err, keychain.ErrNotFound) || errors.Is(err, keychain.ErrNoKeychain)) {
+			data, err = readTokenFile(sourcePath)
+		}
+		targetPath = filepath.Join(prof.HomePath(), ".gemini", "antigravity-cli", tokenFilename)
+	case basename == tokenFilename:
+		data, err = readTokenFile(sourcePath)
+		targetPath = filepath.Join(prof.HomePath(), ".gemini", "antigravity-cli", tokenFilename)
+	case basename == "google_accounts.json" || basename == "oauth_creds.json":
+		data, err = readAgyFile(sourcePath)
 		targetPath = filepath.Join(prof.HomePath(), ".gemini", basename)
 	default:
 		return nil, fmt.Errorf("%s is not an Antigravity credential file", basename)
 	}
 
-	if err := os.MkdirAll(filepath.Dir(targetPath), 0700); err != nil {
-		return nil, fmt.Errorf("create target dir: %w", err)
+	if err != nil {
+		return nil, err
 	}
-	if err := copyFile(sourcePath, targetPath); err != nil {
-		return nil, fmt.Errorf("copy %s: %w", basename, err)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := writeCapturedFile(targetPath, data); err != nil {
+		return nil, fmt.Errorf("import %s: %w", basename, err)
 	}
 
 	return []string{targetPath}, nil
 }
 
 // ValidateToken validates that the agy authentication token is usable.
-// Passive validation checks the token file exists and is non-empty (it never
-// reads token bytes beyond confirming presence/size). Active validation falls
-// back to passive (no network probe is performed to avoid side effects/cost).
+// Only the isolated token is inspected. This adapter has no network probe.
 func (p *Provider) ValidateToken(ctx context.Context, prof *profile.Profile, passive bool) (*provider.ValidationResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !passive {
+		return nil, errors.New("active agy validation is unsupported")
+	}
 	result := &provider.ValidationResult{
 		Provider:  p.ID(),
 		Profile:   prof.Name,
 		CheckedAt: time.Now(),
+		Method:    "passive",
 	}
-	if passive {
-		result.Method = "passive"
-	} else {
-		result.Method = "active"
-	}
-
-	tokenPath := filepath.Join(prof.HomePath(), ".gemini", "antigravity-cli", "antigravity-oauth-token")
-	info, err := os.Stat(tokenPath)
-	if err != nil {
-		result.Valid = false
-		result.Error = "no Antigravity token found"
-		return result, nil
-	}
-	if info.Size() == 0 {
-		result.Valid = false
-		result.Error = "Antigravity token file is empty"
+	tokenPath := filepath.Join(prof.HomePath(), ".gemini", "antigravity-cli", tokenFilename)
+	if _, err := readTokenFile(tokenPath); err != nil {
+		result.Error = err.Error()
 		return result, nil
 	}
 
@@ -514,7 +516,7 @@ func (p *Provider) ValidateToken(ctx context.Context, prof *profile.Profile, pas
 // activeAccountEmail reads google_accounts.json and returns the active account
 // email, or "" if it cannot be determined. It never returns token material.
 func activeAccountEmail(accountsPath string) string {
-	data, err := os.ReadFile(accountsPath)
+	data, err := readAgyFile(accountsPath)
 	if err != nil {
 		return ""
 	}
@@ -527,22 +529,54 @@ func activeAccountEmail(accountsPath string) string {
 	return parsed.Active
 }
 
-func fileExists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
+func readKeychainToken() ([]byte, error) {
+	if os.Getenv("GEMINI_HOME") != "" || !keychain.Enabled() {
+		return nil, keychain.ErrNoKeychain
+	}
+	data, err := keychain.ReadAgy()
+	if err != nil {
+		return nil, err
+	}
+	return data, authfile.ValidateCredentialData("agy", tokenFilename, data)
 }
 
-// copyFile copies a file from src to dst atomically with fsync, enforcing 0600.
-func copyFile(src, dst string) error {
+func readTokenFile(path string) ([]byte, error) {
+	data, err := readAgyFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return data, authfile.ValidateCredentialData("agy", tokenFilename, data)
+}
+
+func readAgyFile(path string) ([]byte, error) {
+	limit := authfile.CredentialFileSizeLimit("agy", path)
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > limit {
+		return nil, fmt.Errorf("Antigravity source must be a regular file of at most %d bytes", limit)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil || !os.SameFile(info, opened) {
+		return nil, errors.New("Antigravity source changed while opening")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if int64(len(data)) > limit {
+		return nil, errors.New("Antigravity source exceeds the credential size limit")
+	}
+	return data, err
+}
+
+func writeCapturedFile(dst string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
 		return err
 	}
-
-	srcFile, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer srcFile.Close()
 
 	tmpFile, err := os.CreateTemp(filepath.Dir(dst), filepath.Base(dst)+".tmp.*")
 	if err != nil {
@@ -551,7 +585,7 @@ func copyFile(src, dst string) error {
 	tmpPath := tmpFile.Name()
 	defer os.Remove(tmpPath)
 
-	if _, err := io.Copy(tmpFile, srcFile); err != nil {
+	if _, err := tmpFile.Write(data); err != nil {
 		tmpFile.Close()
 		return err
 	}

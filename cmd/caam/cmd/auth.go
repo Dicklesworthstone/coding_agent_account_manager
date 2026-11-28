@@ -18,6 +18,7 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/claudesettings"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/agy"
 )
 
 // AuthDetectResult represents the result of auth detection for one provider.
@@ -411,10 +412,6 @@ func runAuthImport(cmd *cobra.Command, args []string) error {
 				sourcePath = home + sourcePath[1:]
 			}
 		}
-		// Verify source exists
-		if _, err := os.Stat(sourcePath); os.IsNotExist(err) {
-			return fmt.Errorf("source file not found: %s", source)
-		}
 	} else {
 		// Auto-detect auth
 		detection, err := prov.DetectExistingAuth()
@@ -488,7 +485,9 @@ func importAuthProfile(ctx context.Context, prov provider.Provider, name, source
 		if err := authfile.ValidateCredentialData("claude", name, data); err != nil {
 			return result, fmt.Errorf("validate native Claude credential: %w", err)
 		}
-	} else {
+	} else if prov.ID() != "agy" || !agy.IsNativeSource(sourcePath) {
+		// Antigravity captures the selected native authority in the staged
+		// profile. A keychain-only login needs no file at its canonical path.
 		info, err := os.Stat(sourcePath)
 		if err != nil {
 			return result, fmt.Errorf("inspect source credential: %w", err)

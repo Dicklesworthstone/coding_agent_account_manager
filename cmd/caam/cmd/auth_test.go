@@ -2,11 +2,65 @@
 package cmd
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/keychain"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/agy"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/testutil"
+	"github.com/spf13/cobra"
 )
+
+func TestAgyKeychainImportCommand(t *testing.T) {
+	store := setupAuthImportStore(t)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GEMINI_HOME", "")
+	items := testutil.FakeKeychain(t)
+	const credential = `{"token":"synthetic-agy-keychain-only"}`
+	testutil.FakeKeychainStore(t, items, keychain.AgyService, keychain.AgyAccount, string(keychain.EncodeGoKeyringSecret([]byte(credential))))
+	prior := registry
+	t.Cleanup(func() { registry = prior })
+	registry = provider.NewRegistry()
+	registry.Register(agy.New())
+	for name, source := range map[string]string{"detected": "", "explicit": agy.KeychainSource, "canonical": agy.TokenPath()} {
+		cmd := &cobra.Command{}
+		cmd.SetContext(context.Background())
+		cmd.Flags().String("source", source, "")
+		cmd.Flags().String("name", name, "")
+		cmd.Flags().Bool("json", true, "")
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		if err := runAuthImport(cmd, []string{"agy"}); err != nil {
+			t.Fatalf("%s keychain import: %v", name, err)
+		}
+		var result AuthImportResult
+		expectedSource := source
+		if expectedSource == "" {
+			expectedSource = agy.KeychainSource
+		}
+		if err := json.Unmarshal(out.Bytes(), &result); err != nil || !result.Success || result.SourceFile != expectedSource || strings.Contains(out.String(), "synthetic-agy-keychain-only") {
+			t.Fatalf("unexpected import result for %s: %v", name, err)
+		}
+		prof, err := store.Load("agy", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(filepath.Join(prof.HomePath(), ".gemini", "antigravity-cli", "antigravity-oauth-token"))
+		if err != nil || string(data) != credential {
+			t.Fatal("published profile has wrong credential")
+		}
+	}
+	if _, err := os.Stat(agy.TokenPath()); !os.IsNotExist(err) {
+		t.Fatal("keychain import wrote a native disk mirror")
+	}
+}
 
 // =============================================================================
 // Auth Command Structure Tests

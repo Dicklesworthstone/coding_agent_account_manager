@@ -4,12 +4,15 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/keychain"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/testutil"
 )
 
 // NOTE: All fixtures here are SYNTHETIC. No test reads, writes, or copies the
@@ -295,6 +298,9 @@ func TestValidateToken(t *testing.T) {
 		if res.Method != "passive" {
 			t.Errorf("Method = %q, want passive", res.Method)
 		}
+		if active, err := p.ValidateToken(context.Background(), prof, false); err == nil || active != nil {
+			t.Fatalf("active check = %+v, %v; want unsupported", active, err)
+		}
 	})
 
 	t.Run("invalid when token empty", func(t *testing.T) {
@@ -314,7 +320,7 @@ func TestValidateToken(t *testing.T) {
 		p := New()
 		p.PrepareProfile(context.Background(), prof)
 
-		res, _ := p.ValidateToken(context.Background(), prof, false)
+		res, _ := p.ValidateToken(context.Background(), prof, true)
 		if res.Valid {
 			t.Error("ValidateToken() should be invalid when token missing")
 		}
@@ -477,6 +483,101 @@ func TestActiveAccountEmail(t *testing.T) {
 	}
 	if got := activeAccountEmail(filepath.Join(dir, "missing.json")); got != "" {
 		t.Errorf("activeAccountEmail(missing) = %q, want empty", got)
+	}
+}
+
+func TestOnlyNativeTokenCanEstablishAgyLogin(t *testing.T) {
+	ctx := context.Background()
+	p := New()
+	for _, bad := range []string{"", "null", "{}", "[]", `{"token":null}`, `{"token":{}}`, `{"token":`} {
+		t.Run("token="+bad, func(t *testing.T) {
+			prof := &profile.Profile{Name: "test", Provider: "agy", BasePath: t.TempDir()}
+			t.Setenv("GEMINI_HOME", filepath.Join(prof.HomePath(), ".gemini"))
+			writeProfileAccounts(t, prof, fakeAccounts)
+			if err := os.WriteFile(OAuthCredsPath(), []byte(fakeCreds), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if bad != "" {
+				writeProfileToken(t, prof, bad)
+			}
+			det, err := p.DetectExistingAuth()
+			if err != nil || det.Found || det.Primary != nil {
+				t.Fatalf("detected login = %+v, %v", det, err)
+			}
+			status, err := p.Status(ctx, prof)
+			if err != nil || status.LoggedIn || status.AccountID != "" {
+				t.Fatalf("status = %+v, %v", status, err)
+			}
+			valid, err := p.ValidateToken(ctx, prof, true)
+			if err != nil || valid.Valid || valid.Method != "passive" {
+				t.Fatalf("validation = %+v, %v", valid, err)
+			}
+			dst := &profile.Profile{Name: "saved", Provider: "agy", BasePath: t.TempDir()}
+			writeProfileToken(t, dst, fakeTokenJSON)
+			if _, err := p.ImportAuth(ctx, TokenPath(), dst); err == nil {
+				t.Fatal("missing/malformed source replaced a working login")
+			}
+			original, err := os.ReadFile(filepath.Join(dst.HomePath(), ".gemini", "antigravity-cli", tokenFilename))
+			if err != nil || string(original) != fakeTokenJSON {
+				t.Fatal("failed import changed existing credential")
+			}
+		})
+	}
+}
+
+func TestAgyKeychainAuthorityAndExplicitHome(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GEMINI_HOME", "")
+	items := testutil.FakeKeychain(t)
+	save := func(value string) {
+		testutil.FakeKeychainStore(t, items, keychain.AgyService, keychain.AgyAccount, string(keychain.EncodeGoKeyringSecret([]byte(value))))
+	}
+	save(fakeTokenJSON)
+	p := New()
+	det, err := p.DetectExistingAuth()
+	if err != nil || !det.Found || det.Primary.Path != KeychainSource {
+		t.Fatalf("keychain detection = %+v, %v", det, err)
+	}
+	prof := &profile.Profile{Name: "test", Provider: "agy", BasePath: t.TempDir()}
+	files, err := p.ImportAuth(ctx, det.Primary.Path, prof)
+	if err != nil || len(files) != 1 {
+		t.Fatalf("import = %v, %v", files, err)
+	}
+	data, err := os.ReadFile(files[0])
+	if err != nil || string(data) != fakeTokenJSON {
+		t.Fatal("imported keychain bytes differ")
+	}
+	if _, err := os.Stat(TokenPath()); !os.IsNotExist(err) {
+		t.Fatal("reading native keychain created a disk mirror")
+	}
+
+	if err := os.MkdirAll(filepath.Dir(TokenPath()), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(TokenPath(), []byte("synthetic-stale-mirror"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	save(`{"token":null}`)
+	det, err = p.DetectExistingAuth()
+	if err == nil || det.Found || det.Primary != nil {
+		t.Fatal("malformed keychain credential fell through to stale mirror")
+	}
+	t.Setenv("CAAM_FAKE_KEYCHAIN_LOCKED", "1")
+	det, err = p.DetectExistingAuth()
+	if !errors.Is(err, keychain.ErrDenied) || det.Found || det.Primary != nil {
+		t.Fatalf("denied keychain detection = %+v, %v", det, err)
+	}
+	if _, err := p.ImportAuth(ctx, TokenPath(), prof); !errors.Is(err, keychain.ErrDenied) {
+		t.Fatalf("canonical import used stale mirror after keychain denial: %v", err)
+	}
+	t.Setenv("GEMINI_HOME", filepath.Dir(filepath.Dir(TokenPath())))
+	det, err = p.DetectExistingAuth()
+	if err != nil || !det.Found || det.Primary.Path != TokenPath() {
+		t.Fatalf("explicit file authority = %+v, %v", det, err)
+	}
+	if _, err := p.ImportAuth(ctx, KeychainSource, prof); !errors.Is(err, keychain.ErrNoKeychain) {
+		t.Fatalf("explicit GEMINI_HOME permitted keychain import: %v", err)
 	}
 }
 
