@@ -147,9 +147,8 @@ Run 'caam' without arguments to launch the interactive TUI.`,
 		return tui.Run()
 	},
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
-		// Environment exports are read-only, including when CAAM_HOME points
-		// at a new store that would otherwise trigger a legacy data migration.
-		if !isEnvironmentExport(cmd) {
+		// Inspection and environment exports must not migrate a legacy store.
+		if !isEnvironmentExport(cmd) && !isReadOnlyDiscovery(cmd) {
 			if _, err := config.MigrateDataToCAAMHome(); err != nil {
 				fmt.Fprintf(os.Stderr, "Warning: data migration skipped: %v\n", err)
 			}
@@ -230,7 +229,7 @@ func ExitCode(err error) int {
 // - Already doing validation (validate, doctor)
 // - JSON output mode (warnings would corrupt output)
 func shouldShowWarnings(cmd *cobra.Command) bool {
-	if isEnvironmentExport(cmd) {
+	if isEnvironmentExport(cmd) || isReadOnlyDiscovery(cmd) {
 		return false
 	}
 	// Skip for commands that don't benefit from warnings
@@ -261,6 +260,20 @@ func shouldShowWarnings(cmd *cobra.Command) bool {
 	}
 
 	return true
+}
+
+// Both "detect" commands inspect native credentials. Init also has a preview
+// mode that must leave a previously unused CAAM_HOME untouched.
+func isReadOnlyDiscovery(cmd *cobra.Command) bool {
+	if cmd.Name() == "detect" {
+		return true
+	}
+	if cmd.Name() != "init" {
+		return false
+	}
+	dryRun, _ := cmd.Flags().GetBool("dry-run")
+	asJSON, _ := cmd.Flags().GetBool("json")
+	return dryRun || asJSON // JSON is accepted only as a preview.
 }
 
 // showTokenWarnings checks for expiring tokens and prints warnings to stderr.

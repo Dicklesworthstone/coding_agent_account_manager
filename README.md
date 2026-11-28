@@ -1536,6 +1536,14 @@ Repeated quick imports preserve an existing profile of that name.
 `--quick` skips browser and shell setup. Add `--install-shell` to
 write the shell integration to the detected shell's startup file.
 
+`caam init --dry-run --provider codex --json` previews this unattended
+import without creating the data directory, migrating legacy data, or
+writing a profile. Each row shows the destination and whether setup would
+attempt an import, keep an existing profile, or skip a provider with no
+usable login. Import attempts still validate the native credentials when
+applied. A provider detection error appears in its row and makes the command
+exit unsuccessfully; independent providers still appear in the plan.
+
 | Command | Description |
 |---------|-------------|
 | `caam profile add <tool> <email>` | Create isolated profile directory |

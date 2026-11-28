@@ -4,6 +4,7 @@ package cmd
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -40,6 +41,7 @@ Examples:
   caam init           # Interactive wizard (recommended)
   caam init --quick   # Import discovered sessions without prompts or shell edits
   caam init --quick --provider codex --provider gemini
+  caam init --dry-run --provider codex --json  # Preview an unattended import
   caam init --quick --install-shell  # Also add shell integration without prompting
   caam init --no-shell  # Skip shell integration step`,
 	RunE: runInitWizard,
@@ -54,10 +56,13 @@ func initFlags(cmd *cobra.Command) {
 	cmd.Flags().Bool("quiet", false, "non-interactive mode, just create directories")
 	cmd.Flags().Bool("quick", false, "import discovered sessions without reading input or configuring the browser")
 	cmd.Flags().StringSlice("provider", nil, "only discover and import these providers (repeatable or comma-separated)")
+	cmd.Flags().Bool("dry-run", false, "preview unattended imports without creating directories, profiles, or shell configuration")
+	cmd.Flags().Bool("json", false, "emit the dry-run plan as JSON")
 	cmd.Flags().Bool("no-shell", false, "skip shell integration step")
 	cmd.Flags().Bool("install-shell", false, "add shell integration to the detected shell startup file without prompting")
 	cmd.MarkFlagsMutuallyExclusive("no-shell", "install-shell")
 	cmd.MarkFlagsMutuallyExclusive("quiet", "install-shell")
+	cmd.MarkFlagsMutuallyExclusive("quiet", "dry-run")
 }
 
 func runInitWizard(cmd *cobra.Command, args []string) error {
@@ -72,6 +77,11 @@ func runInitWizard(cmd *cobra.Command, args []string) error {
 	quick, _ := cmd.Flags().GetBool("quick")
 	noShell, _ := cmd.Flags().GetBool("no-shell")
 	installShell, _ := cmd.Flags().GetBool("install-shell")
+	dryRun, _ := cmd.Flags().GetBool("dry-run")
+	asJSON, _ := cmd.Flags().GetBool("json")
+	if asJSON && !dryRun {
+		return fmt.Errorf("--json requires --dry-run for caam init")
+	}
 	ids, _ := cmd.Flags().GetStringSlice("provider")
 	if cmd.Flags().Changed("provider") && len(ids) == 0 {
 		return fmt.Errorf("--provider requires a provider name")
@@ -79,6 +89,10 @@ func runInitWizard(cmd *cobra.Command, args []string) error {
 	providers, err := initProviders(ids)
 	if err != nil {
 		return err
+	}
+	if dryRun {
+		cmd.SilenceUsage = true
+		return previewInit(ctx, cmd.OutOrStdout(), providers, installShell, asJSON)
 	}
 
 	// Quiet mode: just create directories
@@ -657,6 +671,124 @@ type ProviderAuthDetection struct {
 	Error       error
 }
 
+func (d ProviderAuthDetection) importSource() (*provider.AuthLocation, error) {
+	if d.Error != nil {
+		return nil, fmt.Errorf("detect %s auth: %w", d.ProviderID, d.Error)
+	}
+	if d.Detection == nil || d.Detection.Provider != d.ProviderID {
+		return nil, fmt.Errorf("%s returned an inconsistent auth detection result", d.ProviderID)
+	}
+	if !d.Detection.Found {
+		return nil, nil
+	}
+	loc := d.Detection.Primary
+	if loc == nil || !loc.Exists || !loc.IsValid || strings.TrimSpace(loc.Path) == "" {
+		return nil, fmt.Errorf("%s reported an incomplete or invalid auth source", d.ProviderID)
+	}
+	return loc, nil
+}
+
+type initPlanRow struct {
+	Provider    string `json:"provider"`
+	Profile     string `json:"profile"`
+	Action      string `json:"action"`
+	Source      string `json:"source,omitempty"`
+	Destination string `json:"destination"`
+	Error       string `json:"error,omitempty"`
+}
+
+type initPlan struct {
+	SchemaVersion int           `json:"schema_version"`
+	DataDirectory string        `json:"data_directory"`
+	MigrateFrom   string        `json:"migrate_from,omitempty"`
+	ShellRC       string        `json:"shell_startup_file,omitempty"`
+	Profiles      []initPlanRow `json:"profiles"`
+}
+
+func previewInit(ctx context.Context, out io.Writer, providers []provider.Provider, installShell, asJSON bool) error {
+	legacy, err := config.DataMigrationSource()
+	if err != nil {
+		return err
+	}
+	plan := initPlan{SchemaVersion: 1, DataDirectory: config.DefaultDataPath(), MigrateFrom: legacy, Profiles: []initPlanRow{}}
+	if installShell {
+		shell := detectCurrentShell()
+		if shell == "" {
+			return fmt.Errorf("shell integration requires SHELL to identify bash, zsh, or fish")
+		}
+		plan.ShellRC = getShellRCFile(shell)
+		if plan.ShellRC == "" {
+			return fmt.Errorf("could not locate startup file for %s", shell)
+		}
+	}
+	var failures []error
+	for _, prov := range providers {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		detection, detectErr := prov.DetectExistingAuth()
+		d := ProviderAuthDetection{ProviderID: prov.ID(), Detection: detection, Error: detectErr}
+		loc, err := d.importSource()
+		row := initPlanRow{Provider: prov.ID(), Profile: "default", Destination: profileStore.ProfilePath(prov.ID(), "default")}
+		switch {
+		case err != nil:
+			row.Action = "error"
+			row.Error = fmt.Sprintf("Could not inspect native credentials. Run 'caam auth detect %s' for details.", prov.ID())
+			failures = append(failures, fmt.Errorf("%s: %s", prov.ID(), row.Error))
+		case loc == nil:
+			row.Action = "no_usable_login"
+		default:
+			row.Source = loc.Path
+			row.Action = "attempt_import"
+			paths := []string{row.Destination}
+			if legacy != "" {
+				paths = append(paths, filepath.Join(legacy, "profiles", prov.ID(), "default"))
+			}
+			for _, path := range paths {
+				_, statErr := os.Lstat(path)
+				if statErr == nil {
+					row.Action = "keep_existing"
+					break
+				}
+				if !os.IsNotExist(statErr) {
+					row.Action, row.Error = "error", statErr.Error()
+					failures = append(failures, statErr)
+					break
+				}
+			}
+		}
+		plan.Profiles = append(plan.Profiles, row)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if asJSON {
+		err = json.NewEncoder(out).Encode(plan)
+	} else {
+		var report strings.Builder
+		fmt.Fprintf(&report, "Unattended setup preview for %s\n", plan.DataDirectory)
+		if legacy != "" {
+			fmt.Fprintf(&report, "Legacy data to migrate on setup: %s\n", legacy)
+		}
+		for _, row := range plan.Profiles {
+			fmt.Fprintf(&report, "  %s/%s: %s", row.Provider, row.Profile, row.Action)
+			if row.Source != "" {
+				fmt.Fprintf(&report, " (%s -> %s)", row.Source, row.Destination)
+			}
+			if row.Error != "" {
+				fmt.Fprintf(&report, " (%s)", row.Error)
+			}
+			report.WriteByte('\n')
+		}
+		if plan.ShellRC != "" {
+			fmt.Fprintf(&report, "Configure shell integration in %s\n", plan.ShellRC)
+		}
+		report.WriteString("Run with --quick in place of --dry-run to validate and import the selected logins.\n")
+		_, err = io.WriteString(out, report.String())
+	}
+	return errors.Join(append(failures, err)...)
+}
+
 // detectProviderAuth uses the new provider-based detection system.
 func detectProviderAuth(providers []provider.Provider) []ProviderAuthDetection {
 	var results []ProviderAuthDetection
@@ -750,20 +882,12 @@ func importDetectedAuth(ctx context.Context, detections []ProviderAuthDetection,
 		if err := ctx.Err(); err != nil {
 			return importedCount, errors.Join(append(failures, err)...)
 		}
-		if d.Error != nil {
-			failures = append(failures, fmt.Errorf("detect %s auth: %w", d.ProviderID, d.Error))
+		loc, err := d.importSource()
+		if err != nil {
+			failures = append(failures, err)
 			continue
 		}
-		if d.Detection == nil {
-			failures = append(failures, fmt.Errorf("%s returned no auth detection result", d.ProviderID))
-			continue
-		}
-		if !d.Detection.Found {
-			continue
-		}
-		loc := d.Detection.Primary
-		if d.Detection.Provider != d.ProviderID || loc == nil || !loc.Exists || !loc.IsValid || strings.TrimSpace(loc.Path) == "" {
-			failures = append(failures, fmt.Errorf("%s reported an incomplete or invalid auth source", d.ProviderID))
+		if loc == nil {
 			continue
 		}
 
@@ -797,7 +921,7 @@ func importDetectedAuth(ctx context.Context, detections []ProviderAuthDetection,
 			continue
 		}
 		fmt.Printf("  Importing %s auth as '%s'...\n", d.DisplayName, profileName)
-		_, err := importAuthProfile(ctx, prov, profileName, loc.Path, "Imported during caam init", false)
+		_, err = importAuthProfile(ctx, prov, profileName, loc.Path, "Imported during caam init", false)
 		if err != nil {
 			fmt.Printf("  [!] Error importing auth: %v\n", err)
 			failures = append(failures, fmt.Errorf("import %s auth: %w", d.ProviderID, err))

@@ -514,6 +514,34 @@ func TestEnvCommandDoesNotMigrateLegacyData(t *testing.T) {
 	}
 }
 
+func TestDiscoveryStartupPreservesUnmigratedData(t *testing.T) {
+	setupInitImport(t)
+	legacy := filepath.Join(os.Getenv("XDG_DATA_HOME"), "caam", "legacy-marker")
+	writeInitCredential(t, legacy, "legacy contents")
+	oldVault, oldProject, oldHealth, oldConfig, oldRunner := vault, projectStore, healthStore, cfg, runner
+	t.Cleanup(func() {
+		vault, projectStore, healthStore, cfg, runner = oldVault, oldProject, oldHealth, oldConfig, oldRunner
+	})
+	preview := initImportCommand(context.Background())
+	if err := preview.ParseFlags([]string{"--dry-run", "--provider", "codex"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range []*cobra.Command{detectCmd, authDetectCmd, preview} {
+		if err := rootCmd.PersistentPreRunE(cmd, nil); err != nil {
+			t.Fatal(err)
+		}
+		if shouldShowWarnings(cmd) {
+			t.Fatalf("%s would inspect unrelated active credentials", cmd.CommandPath())
+		}
+		if _, err := os.Stat(os.Getenv("CAAM_HOME")); !os.IsNotExist(err) {
+			t.Fatalf("%s migrated legacy data: %v", cmd.CommandPath(), err)
+		}
+	}
+	if got, err := os.ReadFile(legacy); err != nil || string(got) != "legacy contents" {
+		t.Fatalf("legacy contents changed: %q, %v", got, err)
+	}
+}
+
 func TestEnvCommandPreflightFailureOutput(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("CAAM_HOME", t.TempDir())

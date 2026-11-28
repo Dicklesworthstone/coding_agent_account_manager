@@ -129,9 +129,24 @@ func DefaultDataPath() string {
 // It never overwrites existing files and never deletes source data.
 // Returns true if any data was copied.
 func MigrateDataToCAAMHome() (bool, error) {
+	sourceBase, err := DataMigrationSource()
+	if err != nil || sourceBase == "" {
+		return false, err
+	}
+	targetBase := filepath.Join(strings.TrimSpace(os.Getenv("CAAM_HOME")), "data")
+	if err := os.MkdirAll(targetBase, 0700); err != nil {
+		return false, fmt.Errorf("create CAAM_HOME data dir: %w", err)
+	}
+	copied, err := copyTreeSkipExisting(sourceBase, targetBase)
+	return copied > 0, err
+}
+
+// DataMigrationSource identifies the legacy tree a normal startup would copy
+// into CAAM_HOME, without creating or changing either tree.
+func DataMigrationSource() (string, error) {
 	caamHome := strings.TrimSpace(os.Getenv("CAAM_HOME"))
 	if caamHome == "" {
-		return false, nil
+		return "", nil
 	}
 
 	targetBase := filepath.Join(caamHome, "data")
@@ -141,26 +156,21 @@ func MigrateDataToCAAMHome() (bool, error) {
 	targetAbs, targetErr := filepath.Abs(targetBase)
 	if sourceErr == nil && targetErr == nil {
 		if sourceAbs == targetAbs {
-			return false, nil
+			return "", nil
 		}
 		if strings.HasPrefix(targetAbs, sourceAbs+string(os.PathSeparator)) {
-			return false, fmt.Errorf("refusing to migrate: CAAM_HOME data path is within legacy data path")
+			return "", fmt.Errorf("refusing to migrate: CAAM_HOME data path is within legacy data path")
 		}
 	}
 
 	if _, err := os.Stat(sourceBase); err != nil {
 		if os.IsNotExist(err) {
-			return false, nil
+			return "", nil
 		}
-		return false, fmt.Errorf("stat legacy data dir: %w", err)
+		return "", fmt.Errorf("stat legacy data dir: %w", err)
 	}
 
-	if err := os.MkdirAll(targetBase, 0700); err != nil {
-		return false, fmt.Errorf("create CAAM_HOME data dir: %w", err)
-	}
-
-	copied, err := copyTreeSkipExisting(sourceBase, targetBase)
-	return copied > 0, err
+	return sourceBase, nil
 }
 
 func legacyDataPath() string {

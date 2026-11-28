@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -379,5 +380,72 @@ func TestInitUsesEachInteractiveAnswerAndStopsAtEOF(t *testing.T) {
 				t.Fatal("wizard published a profile inconsistent with the supplied answers")
 			}
 		})
+	}
+}
+
+func TestInitPreviewShowsLegacyAndNewProfilesWithoutWrites(t *testing.T) {
+	setupInitImport(t)
+	seedInitCredentials(t)
+	t.Setenv("SHELL", "/bin/fish")
+	legacy := filepath.Join(os.Getenv("XDG_DATA_HOME"), "caam")
+	writeInitCredential(t, filepath.Join(legacy, "profiles", "codex", "default", "profile.json"), "{}")
+	cmd := initImportCommand(context.Background())
+	cmd.SetIn(unexpectedInitInput{t})
+	var output bytes.Buffer
+	cmd.SetOut(&output)
+	if err := cmd.ParseFlags([]string{"--dry-run", "--json", "--install-shell"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runInitWizard(cmd, nil); err != nil {
+		t.Fatal(err)
+	}
+	var plan initPlan
+	if err := json.Unmarshal(output.Bytes(), &plan); err != nil {
+		t.Fatal(err)
+	}
+	if plan.SchemaVersion != 1 || plan.MigrateFrom != legacy || plan.ShellRC != getShellRCFile("fish") || len(plan.Profiles) != 2 {
+		t.Fatalf("incomplete plan: %+v", plan)
+	}
+	if plan.Profiles[0].Provider != "codex" || plan.Profiles[0].Action != "keep_existing" ||
+		plan.Profiles[1].Provider != "gemini" || plan.Profiles[1].Action != "attempt_import" ||
+		plan.Profiles[1].Source != filepath.Join(os.Getenv("GEMINI_HOME"), "oauth_creds.json") ||
+		plan.Profiles[1].Destination != profileStore.ProfilePath("gemini", "default") {
+		t.Fatalf("wrong predicted imports: %+v", plan.Profiles)
+	}
+	if strings.Contains(output.String(), "synthetic-") {
+		t.Fatal("credential material appeared in the plan")
+	}
+	for _, path := range []string{os.Getenv("CAAM_HOME"), plan.ShellRC} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("preview wrote %s: %v", path, err)
+		}
+	}
+}
+
+type failedInitProvider struct{ provider.Provider }
+
+func (p failedInitProvider) DetectExistingAuth() (*provider.AuthDetection, error) {
+	return nil, errors.New("synthetic-private-error")
+}
+
+func TestInitPreviewReportsAllProvidersOnDetectionError(t *testing.T) {
+	setupInitImport(t)
+	registry.Register(failedInitProvider{gemini.New()})
+	cmd := initImportCommand(context.Background())
+	var output bytes.Buffer
+	cmd.SetOut(&output)
+	if err := cmd.ParseFlags([]string{"--dry-run", "--json"}); err != nil {
+		t.Fatal(err)
+	}
+	err := runInitWizard(cmd, nil)
+	if err == nil || strings.Contains(err.Error(), "synthetic-private-error") || strings.Contains(output.String(), "synthetic-private-error") {
+		t.Fatalf("unsafe or missing detection failure: %v", err)
+	}
+	var plan initPlan
+	if err := json.Unmarshal(output.Bytes(), &plan); err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Profiles) != 2 || plan.Profiles[0].Action != "no_usable_login" || plan.Profiles[1].Action != "error" || plan.Profiles[1].Error == "" {
+		t.Fatalf("missing independent results: %+v", plan)
 	}
 }
