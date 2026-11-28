@@ -120,6 +120,17 @@ func runAdd(cmd *cobra.Command, args []string) error {
 		}
 	}
 
+	// Establish a usable native store before removing the current login.
+	if tool == "codex" {
+		change, err := codexprovider.ConfigureNativeStore(codexprovider.ResolveHome(), true, "")
+		if err != nil {
+			return fmt.Errorf("configure codex credential store: %w", err)
+		}
+		if change.Applied {
+			fmt.Fprintf(cmd.ErrOrStderr(), "To restore the previous Codex config: caam setup codex-store --rollback %s --apply\n", change.BackupID)
+		}
+	}
+
 	// Step 2: Clear auth files
 	fmt.Printf("Clearing %s auth files...\n", tool)
 	for _, spec := range fileSet.Files {
@@ -264,9 +275,6 @@ func runToolLogin(ctx context.Context, tool string, deviceCode bool) error {
 		// Claude uses interactive login
 		cmd = execCommand(ctx, "claude")
 	case "codex":
-		if err := codexprovider.EnsureFileCredentialStore(codexprovider.ResolveHome()); err != nil {
-			return fmt.Errorf("configure codex credential store: %w", err)
-		}
 		cmdArgs := []string{"login"}
 		if deviceCode {
 			cmdArgs = append(cmdArgs, "--device-auth")

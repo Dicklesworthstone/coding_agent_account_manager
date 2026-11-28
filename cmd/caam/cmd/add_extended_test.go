@@ -10,6 +10,7 @@ import (
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/testutil"
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -178,4 +179,24 @@ func TestAddExtended(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, foundFile, "New auth file should be in the vault profile")
 	h.EndStep("Verify")
+}
+
+func TestAddCodexKeepsLoginWhenStoreSetupFails(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	authPath := filepath.Join(home, "auth.json")
+	original := []byte(`{"auth_mode":"apikey","OPENAI_API_KEY":"SYNTHETIC-ADD-KEY"}`)
+	require.NoError(t, os.WriteFile(authPath, original, 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(home, "config.toml"), []byte("broken = ["), 0600))
+	oldVault := vault
+	t.Cleanup(func() { vault = oldVault })
+	vault = authfile.NewVault(t.TempDir())
+	cmd := &cobra.Command{}
+	cmd.Flags().Bool("force", true, "")
+
+	err := runAdd(cmd, []string{"codex", "another"})
+	require.ErrorContains(t, err, "configure codex credential store")
+	got, err := os.ReadFile(authPath)
+	require.NoError(t, err)
+	require.Equal(t, original, got)
 }

@@ -2,10 +2,12 @@ package cmd
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/deploy"
+	codexprovider "github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/codex"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/setup"
 	"github.com/spf13/cobra"
 )
@@ -13,8 +15,9 @@ import (
 // setupCmd is the parent command for setup operations.
 var setupCmd = &cobra.Command{
 	Use:   "setup",
-	Short: "Setup distributed auth recovery system",
-	Long: `Commands for setting up the distributed auth recovery system.
+	Short: "Configure local credentials and distributed auth recovery",
+	Long: `Use 'caam setup codex-store' to preview file-based credential storage in
+the selected Codex home, apply the setting, or roll back an earlier change.
 
 The distributed system allows automatic authentication recovery across
 multiple machines. A local agent handles OAuth flows while coordinators
@@ -26,6 +29,58 @@ Use 'caam setup distributed' to automatically configure everything.`,
 func init() {
 	rootCmd.AddCommand(setupCmd)
 	setupCmd.AddCommand(setupDistributedCmd)
+	setupCmd.AddCommand(setupCodexStoreCmd)
+	setupCodexStoreCmd.Flags().Bool("apply", false, "perform the displayed configuration change")
+	setupCodexStoreCmd.Flags().Bool("dry-run", false, "preview the change without writing (default)")
+	setupCodexStoreCmd.Flags().String("rollback", "", "restore the previous config from this backup ID")
+	setupCodexStoreCmd.Flags().Bool("json", false, "print the result as JSON")
+	setupCodexStoreCmd.MarkFlagsMutuallyExclusive("apply", "dry-run")
+}
+
+var setupCodexStoreCmd = &cobra.Command{
+	Use:   "codex-store",
+	Short: "Preview, apply, or undo file-based Codex credential storage",
+	Long: `Configure cli_auth_credentials_store in $CODEX_HOME/config.toml
+(default ~/.codex/config.toml). The default is a read-only preview. Apply saves
+the prior configuration privately and prints its backup ID. Rollback refuses
+to overwrite later edits. Credentials in a keychain are not migrated; sign in
+with Codex after switching stores if necessary.
+
+  caam setup codex-store
+  caam setup codex-store --apply
+  caam setup codex-store --rollback <backup-id> --apply`,
+	Args: cobra.NoArgs,
+	// This standalone native-config operation needs neither CAAM store
+	// initialization nor token checks, particularly during a dry run.
+	PersistentPreRunE: func(*cobra.Command, []string) error { return nil },
+	RunE: func(cmd *cobra.Command, _ []string) error {
+		apply, _ := cmd.Flags().GetBool("apply")
+		rollback, _ := cmd.Flags().GetString("rollback")
+		if cmd.Flags().Changed("rollback") && rollback == "" {
+			return fmt.Errorf("--rollback requires a backup ID")
+		}
+		result, err := codexprovider.ConfigureNativeStore(codexprovider.ResolveHome(), apply, rollback)
+		if err != nil {
+			return err
+		}
+		asJSON, _ := cmd.Flags().GetBool("json")
+		if asJSON {
+			return json.NewEncoder(cmd.OutOrStdout()).Encode(result)
+		}
+		out := cmd.OutOrStdout()
+		switch {
+		case result.Action == "unchanged":
+			fmt.Fprintf(out, "Already in the requested state: %s\n", result.Path)
+		case result.Applied:
+			fmt.Fprintf(out, "Applied %s to %s\n", result.Action, result.Path)
+			if rollback == "" {
+				fmt.Fprintf(out, "Undo with: caam setup codex-store --rollback %s --apply\n", result.BackupID)
+			}
+		default:
+			fmt.Fprintf(out, "Would %s %s. Use --apply to proceed.\n", result.Action, result.Path)
+		}
+		return nil
+	},
 }
 
 // setupDistributedCmd configures the distributed auth recovery system.

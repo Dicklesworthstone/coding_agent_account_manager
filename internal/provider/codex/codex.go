@@ -98,33 +98,38 @@ func EnsureFileCredentialStore(home string) error {
 	}
 
 	configPath := filepath.Join(home, "config.toml")
-	const settingLine = `cli_auth_credentials_store = "file"`
-
-	if _, err := os.Stat(configPath); os.IsNotExist(err) {
-		if err := os.MkdirAll(home, 0700); err != nil {
-			return fmt.Errorf("create codex home: %w", err)
-		}
-		content := "# Managed by caam to ensure file-based auth storage\n" + settingLine + "\n"
-		return atomicWriteFile(configPath, []byte(content), 0600)
-	}
-
-	data, err := os.ReadFile(configPath)
+	current, err := readStoreConfig(configPath)
 	if err != nil {
-		return fmt.Errorf("read config.toml: %w", err)
+		return err
 	}
+	updated, err := fileStoreConfig(current)
+	if err != nil || bytes.Equal(updated, current.Data) {
+		return err
+	}
+	if len(updated) > maxStoreConfigBytes {
+		return errors.New("updated Codex config would exceed size limit")
+	}
+	return atomicWriteFile(configPath, updated, 0600)
+}
 
+func fileStoreConfig(current storeConfig) ([]byte, error) {
+	const settingLine = `cli_auth_credentials_store = "file"`
+	if !current.Exists {
+		return []byte("# Managed by caam to ensure file-based auth storage\n" + settingLine + "\n"), nil
+	}
+	data := current.Data
 	start, end, err := codexCredentialStoreValue(string(data))
 	if err != nil {
-		return fmt.Errorf("inspect config.toml credential store: %w", err)
+		return nil, fmt.Errorf("inspect config.toml credential store: %w", err)
 	}
 	if start >= 0 {
 		value := string(data[start:end])
 		decoded, _ := strconv.Unquote(value)
 		if decoded == "file" || value == `'file'` {
-			return nil
+			return data, nil
 		}
 		updated := string(data[:start]) + `"file"` + string(data[end:])
-		return atomicWriteFile(configPath, []byte(updated), 0600)
+		return []byte(updated), nil
 	}
 
 	// The key is absent, so we must add it as a TOP-LEVEL key. Appending to the
@@ -151,7 +156,7 @@ func EnsureFileCredentialStore(home string) error {
 	newLines = append(newLines, lines[:insertAt]...)
 	newLines = append(newLines, settingLine)
 	newLines = append(newLines, lines[insertAt:]...)
-	return atomicWriteFile(configPath, []byte(strings.Join(newLines, "\n")), 0600)
+	return []byte(strings.Join(newLines, "\n")), nil
 }
 
 // codexCredentialStoreValue finds the root setting's value without re-emitting
@@ -982,6 +987,10 @@ func codexCredentialAliases(obj map[string]json.RawMessage, allowNull bool, keys
 
 // atomicWriteFile writes data to a file atomically using temp file + fsync + rename.
 func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	return atomicWriteFileGuarded(path, data, perm, nil)
+}
+
+func atomicWriteFileGuarded(path string, data []byte, perm os.FileMode, beforeRename func() error) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return fmt.Errorf("create directory: %w", err)
@@ -1013,6 +1022,11 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 		return fmt.Errorf("close temp file: %w", err)
 	}
 
+	if beforeRename != nil {
+		if err := beforeRename(); err != nil {
+			return err
+		}
+	}
 	if err := os.Rename(tmpPath, path); err != nil {
 		return fmt.Errorf("rename temp file: %w", err)
 	}

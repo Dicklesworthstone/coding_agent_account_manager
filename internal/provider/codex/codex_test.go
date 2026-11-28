@@ -1790,3 +1790,154 @@ func TestEnsureFileCredentialStore(t *testing.T) {
 		}
 	})
 }
+
+func TestNativeStoreSetupRoundTrip(t *testing.T) {
+	home := t.TempDir()
+	path := filepath.Join(home, "config.toml")
+	const original = "# Personal settings\ncli_auth_credentials_store = 'keyring' # native\n[projects.work]\ntrust_level = 'trusted'\n"
+	if err := os.WriteFile(path, []byte(original), 0640); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview, err := ConfigureNativeStore(home, false, "")
+	if err != nil || preview.Action != "update" || preview.Applied || preview.BackupID != "" {
+		t.Fatalf("preview = %+v, %v", preview, err)
+	}
+	if _, err := os.Stat(filepath.Join(home, configHistory)); !os.IsNotExist(err) {
+		t.Fatalf("preview created history: %v", err)
+	}
+	apply, err := ConfigureNativeStore(home, true, "")
+	if err != nil || !apply.Applied || apply.BackupID == "" {
+		t.Fatalf("apply = %+v, %v", apply, err)
+	}
+	historyFile := filepath.Join(home, configHistory, apply.BackupID)
+	info, err := os.Stat(historyFile)
+	if err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0600) {
+		t.Fatalf("backup permissions: %v, %v", info, err)
+	}
+	want := strings.Replace(original, "'keyring'", `"file"`, 1)
+	after, err := readStoreConfig(path)
+	if err != nil || string(after.Data) != want || after.Mode != before.Mode().Perm() {
+		t.Fatalf("applied settings or mode changed unexpectedly: %v", err)
+	}
+	again, err := ConfigureNativeStore(home, true, "")
+	if err != nil || again.Action != "unchanged" || again.Applied || again.BackupID != "" {
+		t.Fatalf("second apply = %+v, %v", again, err)
+	}
+	changed := append(append([]byte{}, after.Data...), []byte("# later user edit\n")...)
+	if err := os.WriteFile(path, changed, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, applyRollback := range []bool{false, true} {
+		if _, err := ConfigureNativeStore(home, applyRollback, apply.BackupID); err == nil {
+			t.Fatal("rollback accepted changed configuration")
+		}
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, changed) {
+		t.Fatal("refused rollback changed the config")
+	}
+	if err := os.WriteFile(path, after.Data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, applyRollback := range []bool{false, true} {
+		undo, err := ConfigureNativeStore(home, applyRollback, apply.BackupID)
+		if err != nil || undo.Action != "restore" || undo.Applied != applyRollback {
+			t.Fatalf("rollback = %+v, %v", undo, err)
+		}
+	}
+	restored, err := readStoreConfig(path)
+	if err != nil || string(restored.Data) != original || restored.Mode != before.Mode().Perm() {
+		t.Fatalf("original config not restored: %v", err)
+	}
+	undo, err := ConfigureNativeStore(home, true, apply.BackupID)
+	if err != nil || undo.Action != "unchanged" || undo.Applied {
+		t.Fatalf("repeated rollback = %+v, %v", undo, err)
+	}
+}
+
+func TestNativeStoreSetupMissingAndUnsafeFiles(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "new-home")
+	result, err := ConfigureNativeStore(home, false, "")
+	if err != nil || result.Action != "create" {
+		t.Fatalf("preview = %+v, %v", result, err)
+	}
+	if _, err := os.Stat(home); !os.IsNotExist(err) {
+		t.Fatalf("preview created home: %v", err)
+	}
+	result, err = ConfigureNativeStore(home, true, "")
+	if err != nil || !result.Applied {
+		t.Fatalf("create = %+v, %v", result, err)
+	}
+	undo, err := ConfigureNativeStore(home, true, result.BackupID)
+	if err != nil || undo.Action != "remove" || !undo.Applied {
+		t.Fatalf("remove = %+v, %v", undo, err)
+	}
+	if _, err := os.Stat(result.Path); !os.IsNotExist(err) {
+		t.Fatalf("created config still exists: %v", err)
+	}
+	if _, err := ConfigureNativeStore(home, true, "../"+result.BackupID); err == nil {
+		t.Fatal("accepted backup ID outside this home")
+	}
+	if err := os.WriteFile(result.Path, []byte("cli_auth_credentials_store = ["), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ConfigureNativeStore(home, true, ""); err == nil {
+		t.Fatal("accepted malformed TOML")
+	}
+	if runtime.GOOS != "windows" {
+		other := t.TempDir()
+		if err := os.Symlink(result.Path, filepath.Join(other, "config.toml")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ConfigureNativeStore(other, true, ""); err == nil {
+			t.Fatal("followed linked config")
+		}
+	}
+}
+
+func TestConcurrentNativeStoreSetupRetainsOneOriginal(t *testing.T) {
+	home := t.TempDir()
+	path := filepath.Join(home, "config.toml")
+	const original = "cli_auth_credentials_store='auto'\n"
+	if err := os.WriteFile(path, []byte(original), 0600); err != nil {
+		t.Fatal(err)
+	}
+	type outcome struct {
+		result StoreSetupResult
+		err    error
+	}
+	wake := make(chan struct{})
+	done := make(chan outcome, 8)
+	for i := 0; i < cap(done); i++ {
+		go func() {
+			<-wake
+			result, err := ConfigureNativeStore(home, true, "")
+			done <- outcome{result, err}
+		}()
+	}
+	close(wake)
+	changes := 0
+	for i := 0; i < cap(done); i++ {
+		got := <-done
+		if got.err != nil {
+			t.Fatalf("concurrent apply: %v", got.err)
+		}
+		if got.result.Applied {
+			changes++
+		}
+	}
+	backups, err := filepath.Glob(filepath.Join(home, configHistory, "change-*.json"))
+	if err != nil || len(backups) != 1 || changes != 1 {
+		t.Fatalf("backups = %v, changes = %d, err = %v", backups, changes, err)
+	}
+	if _, err := ConfigureNativeStore(home, true, filepath.Base(backups[0])); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != original {
+		t.Fatalf("rollback after concurrent setup = %q, %v", got, err)
+	}
+}
