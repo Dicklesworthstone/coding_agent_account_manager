@@ -218,13 +218,15 @@ func runDetect(cmd *cobra.Command, args []string) error {
 	report := runDetection(cmd.Context(), specs, verbose)
 
 	if jsonOutput {
-		enc := json.NewEncoder(os.Stdout)
+		enc := json.NewEncoder(cmd.OutOrStdout())
 		enc.SetIndent("", "  ")
-		return enc.Encode(report)
+		if err := enc.Encode(report); err != nil {
+			return err
+		}
+	} else {
+		printDetectReport(report, verbose)
 	}
-
-	printDetectReport(report, verbose)
-	return nil
+	return detectionReportError(cmd, report.Summary.Unavailable)
 }
 
 func runDetection(ctx context.Context, specs []AgentSpec, verbose bool) *DetectReport {
@@ -295,9 +297,9 @@ func detectAgent(ctx context.Context, spec AgentSpec, verbose bool) DetectedAgen
 		agent.Status = StatusUnknownAuth
 		return agent
 	}
-	detection, err := spec.DetectAuth()
-	if err != nil || detection == nil || (detection.Found &&
-		(detection.Primary == nil || !detection.Primary.IsValid || detection.Primary.Path == "")) {
+	detection, readErr := spec.DetectAuth()
+	source, err := (ProviderAuthDetection{ProviderID: spec.Name, Detection: detection, Error: readErr}).importSource()
+	if err != nil {
 		agent.Status = StatusUnavailable
 		agent.Error = fmt.Sprintf("Could not inspect the native credential store. Run 'caam auth detect %s' for details.", spec.Name)
 		return agent
@@ -313,7 +315,7 @@ func detectAgent(ctx context.Context, spec AgentSpec, verbose bool) DetectedAgen
 		}
 		agent.AuthPaths = append(agent.AuthPaths, path)
 	}
-	agent.HasAuth = detection.Found
+	agent.HasAuth = source != nil
 
 	// Set status
 	if agent.HasAuth {

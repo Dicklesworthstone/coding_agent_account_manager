@@ -54,6 +54,16 @@ type AuthDetectSummary struct {
 	TotalProviders int `json:"total_providers"`
 	FoundCount     int `json:"found_count"`
 	NotFoundCount  int `json:"not_found_count"`
+	ErrorCount     int `json:"error_count,omitempty"`
+}
+
+// detectionReportError is returned after all requested results have been written.
+func detectionReportError(cmd *cobra.Command, failed int) error {
+	if failed > 0 {
+		cmd.SilenceUsage = true
+		return fmt.Errorf("could not complete %d native credential check(s)", failed)
+	}
+	return nil
 }
 
 var authCmd = &cobra.Command{
@@ -96,7 +106,7 @@ This is useful for first-run experience to discover and import existing credenti
 			tool := strings.ToLower(args[0])
 			p, ok := registry.Get(tool)
 			if !ok {
-				return fmt.Errorf("unknown tool: %s (supported: claude, codex, gemini)", tool)
+				return fmt.Errorf("unknown tool: %s (no credential detector registered)", tool)
 			}
 			providersToCheck = append(providersToCheck, p)
 		} else {
@@ -107,16 +117,15 @@ This is useful for first-run experience to discover and import existing credenti
 		report := runAuthDetection(providersToCheck)
 
 		if jsonOutput {
-			data, err := json.MarshalIndent(report, "", "  ")
-			if err != nil {
+			enc := json.NewEncoder(cmd.OutOrStdout())
+			enc.SetIndent("", "  ")
+			if err := enc.Encode(report); err != nil {
 				return err
 			}
-			fmt.Println(string(data))
-			return nil
+		} else {
+			printAuthDetectReport(report)
 		}
-
-		printAuthDetectReport(report)
-		return nil
+		return detectionReportError(cmd, report.Summary.ErrorCount)
 	},
 }
 
@@ -189,14 +198,16 @@ func runAuthDetection(providers []provider.Provider) *AuthDetectReport {
 			Locations: []AuthDetectLocation{},
 		}
 
-		detection, err := p.DetectExistingAuth()
+		detection, readErr := p.DetectExistingAuth()
+		loc, err := (ProviderAuthDetection{ProviderID: p.ID(), Detection: detection, Error: readErr}).importSource()
 		if err != nil {
 			result.Error = err.Error()
+			report.Summary.ErrorCount++
 			report.Results = append(report.Results, result)
 			continue
 		}
 
-		result.Found = detection.Found
+		result.Found = loc != nil
 		result.Warning = detection.Warning
 
 		for _, loc := range detection.Locations {
@@ -214,24 +225,24 @@ func runAuthDetection(providers []provider.Provider) *AuthDetectReport {
 			result.Locations = append(result.Locations, detectLoc)
 		}
 
-		if detection.Primary != nil {
+		if loc != nil {
 			primary := AuthDetectLocation{
-				Path:            detection.Primary.Path,
-				Exists:          detection.Primary.Exists,
-				FileSize:        detection.Primary.FileSize,
-				IsValid:         detection.Primary.IsValid,
-				ValidationError: detection.Primary.ValidationError,
-				Description:     detection.Primary.Description,
+				Path:            loc.Path,
+				Exists:          loc.Exists,
+				FileSize:        loc.FileSize,
+				IsValid:         loc.IsValid,
+				ValidationError: loc.ValidationError,
+				Description:     loc.Description,
 			}
-			if !detection.Primary.LastModified.IsZero() {
-				primary.LastModified = detection.Primary.LastModified.Format(time.RFC3339)
+			if !loc.LastModified.IsZero() {
+				primary.LastModified = loc.LastModified.Format(time.RFC3339)
 			}
 			result.Primary = &primary
 		}
 
 		report.Results = append(report.Results, result)
 
-		if detection.Found {
+		if result.Found {
 			report.Summary.FoundCount++
 		} else {
 			report.Summary.NotFoundCount++
@@ -306,6 +317,9 @@ func printAuthDetectReport(report *AuthDetectReport) {
 		report.Summary.TotalProviders,
 		report.Summary.FoundCount,
 		report.Summary.NotFoundCount)
+	if report.Summary.ErrorCount > 0 {
+		fmt.Printf("  %d native credential check(s) failed\n", report.Summary.ErrorCount)
+	}
 
 	if report.Summary.FoundCount > 0 {
 		fmt.Println("\nRun 'caam auth import <tool>' to import detected credentials into a profile.")
@@ -414,14 +428,18 @@ func runAuthImport(cmd *cobra.Command, args []string) error {
 		}
 	} else {
 		// Auto-detect auth
-		detection, err := prov.DetectExistingAuth()
+		detection, readErr := prov.DetectExistingAuth()
+		loc, err := (ProviderAuthDetection{ProviderID: tool, Detection: detection, Error: readErr}).importSource()
+		if err == nil && loc == nil {
+			err = fmt.Errorf("no existing auth detected for %s; run 'caam auth detect %s' to see details or use --source", tool, tool)
+		}
 		if err != nil {
-			return fmt.Errorf("detect auth: %w", err)
+			if jsonOutput {
+				return outputImportResult(cmd, AuthImportResult{Provider: tool, ProfileName: name, Error: err.Error()})
+			}
+			return err
 		}
-		if detection == nil || !detection.Found || detection.Primary == nil || !detection.Primary.IsValid {
-			return fmt.Errorf("no existing auth detected for %s; run 'caam auth detect %s' to see details or use --source", tool, tool)
-		}
-		sourcePath = detection.Primary.Path
+		sourcePath = loc.Path
 	}
 
 	ctx := cmd.Context()
@@ -717,6 +735,7 @@ func outputImportResult(cmd *cobra.Command, result AuthImportResult) error {
 		return err
 	}
 	if !result.Success {
+		cmd.SilenceUsage = true
 		return fmt.Errorf("%s", result.Error)
 	}
 	return nil

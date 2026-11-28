@@ -4,16 +4,104 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/claude"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/codex"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/gemini"
+	"github.com/spf13/cobra"
 )
+
+type testCredentialReader struct {
+	provider.Provider
+	result *provider.AuthDetection
+	err    error
+}
+
+func (p testCredentialReader) DetectExistingAuth() (*provider.AuthDetection, error) {
+	return p.result, p.err
+}
+
+func TestDetectionCommandsPreserveMixedResultsAndReturnFailure(t *testing.T) {
+	setupInitImport(t)
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	suffix, version := "", "#!/bin/sh\necho 1.0.0\n"
+	if runtime.GOOS == "windows" {
+		suffix, version = ".cmd", "@echo 1.0.0\r\n"
+		t.Setenv("PATHEXT", ".CMD")
+	}
+	for _, name := range []string{"claude", "codex", "gemini", "aider"} {
+		if err := os.WriteFile(filepath.Join(bin, name+suffix), []byte(version), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	registry.Register(testCredentialReader{Provider: claude.New(), err: os.ErrPermission})
+	writeInitCredential(t, filepath.Join(os.Getenv("CODEX_HOME"), "auth.json"), initCodexCredential)
+	var out bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetContext(context.Background())
+	cmd.SetOut(&out)
+	cmd.Flags().Bool("json", true, "")
+	cmd.Flags().String("name", "new-profile", "")
+
+	if err := authDetectCmd.RunE(cmd, nil); err == nil {
+		t.Fatal("auth detect reported success after reader failure")
+	}
+	var auth AuthDetectReport
+	if err := json.Unmarshal(out.Bytes(), &auth); err != nil || len(auth.Results) != 3 ||
+		auth.Summary.ErrorCount != 1 || auth.Summary.FoundCount != 1 || auth.Summary.NotFoundCount != 1 {
+		t.Fatalf("incomplete mixed auth report: %s, err=%v", &out, err)
+	}
+	out.Reset()
+	if err := authDetectCmd.RunE(cmd, []string{"gemini"}); err != nil {
+		t.Fatalf("successful check with no credentials failed: %v", err)
+	}
+	out.Reset()
+	if err := runDetect(cmd, []string{"codex", "gemini", "claude"}); err == nil {
+		t.Fatal("detect reported success after reader failure")
+	}
+	var agents DetectReport
+	if err := json.Unmarshal(out.Bytes(), &agents); err != nil || len(agents.Agents) != 3 ||
+		agents.Summary.Ready != 1 || agents.Summary.NeedAuth != 1 || agents.Summary.Unavailable != 1 {
+		t.Fatalf("incomplete mixed agent report: %s, err=%v", &out, err)
+	}
+	out.Reset()
+	if err := runDetect(cmd, []string{"gemini", "aider"}); err != nil {
+		t.Fatalf("credential absence or unsupported adapter counted as reader failure: %v", err)
+	}
+	if err := json.Unmarshal(out.Bytes(), &agents); err != nil || agents.Summary.NeedAuth != 1 ||
+		len(agents.Agents) != 2 || agents.Agents[1].Status != StatusUnknownAuth {
+		t.Fatalf("no-login and unmanaged CLI should remain distinct: %s, err=%v", &out, err)
+	}
+
+	// A provider returning unusable or cross-provider source data cannot
+	// publish a new profile through auto-import, even with a real source path.
+	valid := &provider.AuthLocation{Path: filepath.Join(os.Getenv("CODEX_HOME"), "auth.json"), Exists: true, IsValid: true}
+	for _, bad := range []*provider.AuthDetection{nil, {Provider: "codex", Found: true, Primary: valid},
+		{Provider: "claude", Found: true, Primary: &provider.AuthLocation{Path: valid.Path, IsValid: true}}} {
+		registry.Register(testCredentialReader{Provider: claude.New(), result: bad})
+		out.Reset()
+		err := runAuthImport(cmd, []string{"claude"})
+		var result AuthImportResult
+		if err == nil || json.Unmarshal(out.Bytes(), &result) != nil || result.Error == "" || result.Success ||
+			strings.Contains(result.Error, "no existing auth detected") || profileStore.Exists("claude", "new-profile") {
+			t.Fatalf("invalid source entered import or lost its diagnostic: %s, err=%v", &out, err)
+		}
+	}
+	registry.Register(testCredentialReader{Provider: claude.New(), err: os.ErrPermission})
+	cmd.Flags().Set("json", "false")
+	if err := runAuthImport(cmd, []string{"claude"}); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("automatic import lost the native reader error: %v", err)
+	}
+}
 
 func TestCheckPaths(t *testing.T) {
 	// Create temp directory for testing using t.TempDir() for automatic cleanup
