@@ -48,8 +48,8 @@ func TestCredentialEnvironmentSelectsProviderAccount(t *testing.T) {
 		{"gemini", AuthModeAPIKey, []string{"GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA"}, []string{"GEMINI_API_KEY", "GOOGLE_API_KEY"}},
 		{"gemini", AuthModeVertexADC, []string{"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA"}, []string{"GOOGLE_CLOUD_PROJECT"}},
 		{"grok", AuthModeOAuth, []string{"GROK_AUTH", "GROK_AUTH_PATH", "GROK_DEPLOYMENT_KEY", "XAI_API_KEY", "XAI_API_TOKEN"}, []string{"OPENAI_API_KEY", "ANTHROPIC_API_KEY"}},
-		{"cursor", AuthModeOAuth, []string{"CURSOR_API_KEY"}, []string{"OPENAI_API_KEY", "ANTHROPIC_API_KEY"}},
-		{"cursor", AuthModeAPIKey, nil, []string{"CURSOR_API_KEY"}},
+		{"cursor", AuthModeOAuth, []string{"CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"}, []string{"OPENAI_API_KEY", "ANTHROPIC_API_KEY"}},
+		{"cursor", AuthModeAPIKey, []string{"CURSOR_AUTH_TOKEN"}, []string{"CURSOR_API_KEY"}},
 		{"unknown", AuthModeOAuth, nil, []string{"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"}},
 	} {
 		t.Run(tc.provider+"/"+string(tc.mode), func(t *testing.T) {

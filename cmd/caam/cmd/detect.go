@@ -143,9 +143,6 @@ func getAgentSpecs(providers []provider.Provider) []AgentSpec {
 			DetectAuth:  p.DetectExistingAuth,
 			ConfigPaths: configPaths[p.ID()],
 		}
-		if p.ID() == "cursor" {
-			spec.BinaryNames = []string{"cursor-agent", p.DefaultBin()}
-		}
 		dirs := map[string]bool{homeDir: true}
 		for _, path := range spec.ConfigPaths {
 			dirs[path.Path] = true

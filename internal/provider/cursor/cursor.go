@@ -7,7 +7,7 @@
 //     Linux (default ~/.config/cursor), ~/.cursor on macOS (where the login
 //     keychain is preferred) and %APPDATA%\Cursor on Windows.
 //     See authfile.ResolveCursorPaths.
-//   - Binary name: cursor
+//   - The agent CLI runs as cursor-agent or agent; cursor launches the editor.
 //
 // Auth file swapping (PRIMARY use case):
 // - Backup auth files after logging in with each account
@@ -51,7 +51,15 @@ func (p *Provider) DisplayName() string {
 
 // DefaultBin returns the default binary name.
 func (p *Provider) DefaultBin() string {
-	return "cursor"
+	// Prefer the unambiguous alias when both official entrypoints are
+	// installed. The desktop editor's "cursor" command does not run agents.
+	if _, err := exec.LookPath("cursor-agent"); err == nil {
+		return "cursor-agent"
+	}
+	if _, err := exec.LookPath("agent"); err == nil {
+		return "agent"
+	}
+	return "cursor-agent"
 }
 
 // SupportedAuthModes returns the authentication modes supported by Cursor.
@@ -157,14 +165,14 @@ func (p *Provider) Login(ctx context.Context, prof *profile.Profile) error {
 	if err != nil {
 		return err
 	}
-	cmd := exec.CommandContext(ctx, "cursor")
+	cmd := exec.CommandContext(ctx, p.DefaultBin(), "login")
 	cmd.Env = provider.MergeEnvironment(os.Environ(), env, nil)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
 	fmt.Println("Starting Cursor login flow...")
-	fmt.Println("Complete the login in the interactive session.")
+	fmt.Println("Complete the login in your browser.")
 
 	return cmd.Run()
 }

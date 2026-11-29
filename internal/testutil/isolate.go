@@ -29,6 +29,7 @@ var homeEnv = []string{
 // developer's shell.
 var secretEnv = []string{
 	"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "XAI_API_KEY",
+	"CURSOR_API_KEY", "CURSOR_AUTH_TOKEN",
 }
 
 // stubbedBinaries are the agent CLIs, desktop openers, and notification
@@ -37,7 +38,7 @@ var secretEnv = []string{
 // start a real CLI (which rewrites its own config and begins an OAuth flow),
 // open a browser window, nor post a desktop notification.
 var stubbedBinaries = []string{
-	"claude", "codex", "gemini", "agy", "grok", "opencode", "cursor", "npx",
+	"claude", "codex", "gemini", "agy", "grok", "opencode", "cursor", "cursor-agent", "agent", "npx",
 	"open", "xdg-open", "sensible-browser", "x-www-browser",
 	"notify-send", "osascript",
 }

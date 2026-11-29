@@ -22,6 +22,7 @@ import (
 	caamdb "github.com/Dicklesworthstone/coding_agent_account_manager/internal/db"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/cursor"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/ratelimit"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/rotation"
 )
@@ -685,7 +686,7 @@ func binForProvider(provider string) string {
 	case "opencode":
 		return "opencode"
 	case "cursor":
-		return "cursor"
+		return cursor.New().DefaultBin()
 	default:
 		return provider
 	}

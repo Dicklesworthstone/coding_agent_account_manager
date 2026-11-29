@@ -1801,6 +1801,15 @@ result cannot change the replacement profile's state.
 
 #### Cursor session expiry
 
+Cursor detection and execution use the agent CLI: `cursor-agent` when installed,
+otherwise `agent`. The desktop editor's `cursor` command is not an agent
+installation. `caam login cursor <profile>` starts that CLI's browser login
+subcommand with the selected isolated environment. Inherited `CURSOR_AUTH_TOKEN`
+is removed from Cursor launches so it cannot override the chosen account;
+OAuth profiles also remove `CURSOR_API_KEY`, while explicit API-key profiles
+retain that supported input. An explicitly configured wrapper binary remains
+honored.
+
 Cursor browser/session logins have a fixed expiry in the `accessToken` JWT
 inside `auth.json`. A `refreshToken` field alone does **not** make this login
 renewable. caam starts warning **seven days before expiry** so there is time

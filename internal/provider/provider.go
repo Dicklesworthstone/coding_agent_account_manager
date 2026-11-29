@@ -84,6 +84,9 @@ func credentialEnvironmentForOS(providerID string, mode AuthMode, set map[string
 		unset = append(unset, "GROK_AUTH", "GROK_AUTH_PATH", "GROK_API_KEY", "GROK_DEPLOYMENT_KEY",
 			"XAI_API_KEY", "XAI_API_TOKEN", "GROK_BASE_URL", "GROK_API_BASE_URL", "XAI_BASE_URL")
 	case "cursor":
+		// The direct session-token override bypasses both the saved login
+		// and API-key mode. Only an explicit caller override may supply it.
+		unset = append(unset, "CURSOR_AUTH_TOKEN")
 		if !apiKey {
 			unset = append(unset, "CURSOR_API_KEY")
 		}

@@ -15,6 +15,7 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/claude"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/codex"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/cursor"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/gemini"
 	"github.com/spf13/cobra"
 )
@@ -161,6 +162,52 @@ func TestCheckPaths(t *testing.T) {
 
 func detectionTestProviders() []provider.Provider {
 	return []provider.Provider{codex.New(), claude.New(), gemini.New()}
+}
+
+func TestDetectCursorUsesLaunchableAgentBinary(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture executables use POSIX shell")
+	}
+	for _, tc := range []struct {
+		name     string
+		binaries []string
+		want     string
+	}{
+		{"cursor-agent preferred", []string{"cursor-agent", "agent", "cursor"}, "cursor-agent"},
+		{"agent entrypoint alone", []string{"agent", "cursor"}, "agent"},
+		{"desktop editor only", []string{"cursor"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bin := t.TempDir()
+			t.Setenv("PATH", bin)
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("CURSOR_CONFIG_DIR", "")
+			t.Setenv("XDG_CONFIG_HOME", "")
+			for _, name := range tc.binaries {
+				if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\necho 2026.11.28\n"), 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			prov := cursor.New()
+			var spec AgentSpec
+			for _, candidate := range getAgentSpecs([]provider.Provider{prov}) {
+				if candidate.Name == "cursor" {
+					spec = candidate
+				}
+			}
+			report := runDetection(context.Background(), []AgentSpec{spec}, false)
+			got := report.Agents[0]
+			if tc.want == "" {
+				if got.Installed || got.Status != StatusNotFound || got.BinaryPath != "" {
+					t.Fatalf("desktop editor reported as coding agent: %+v", got)
+				}
+				return
+			}
+			if !got.Installed || got.BinaryPath != filepath.Join(bin, tc.want) || got.Version != "2026.11.28" || prov.DefaultBin() != tc.want {
+				t.Fatalf("detected and launched Cursor binaries disagree: %+v, launch=%s", got, prov.DefaultBin())
+			}
+		})
+	}
 }
 
 func TestDetectAgentUsesNativeCredentialStore(t *testing.T) {

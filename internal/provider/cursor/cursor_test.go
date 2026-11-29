@@ -4,15 +4,19 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
 
+	caamexec "github.com/Dicklesworthstone/coding_agent_account_manager/internal/exec"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
 )
 
 // withGOOS runs a test against another platform's Cursor layout.
@@ -36,6 +40,88 @@ func writeFile(t *testing.T, path, content string) {
 func newProfile(t *testing.T) *profile.Profile {
 	t.Helper()
 	return &profile.Profile{Name: "work", Provider: "cursor", BasePath: t.TempDir()}
+}
+
+func TestCursorLaunchesAgentAndPreservesSelectedAccount(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture executables use POSIX shell")
+	}
+	for _, tc := range []struct {
+		name     string
+		binaries []string
+		want     string
+	}{
+		{"specific alias before generic agent", []string{"cursor-agent", "agent", "cursor"}, "cursor-agent"},
+		{"official agent entrypoint", []string{"agent", "cursor"}, "agent"},
+		{"desktop editor is not an agent", []string{"cursor"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bin, report := t.TempDir(), filepath.Join(t.TempDir(), "launch.txt")
+			t.Setenv("PATH", bin)
+			t.Setenv("CAAM_TEST_CURSOR_REPORT", report)
+			t.Setenv("CURSOR_AUTH_TOKEN", "ambient-other-account")
+			t.Setenv("CURSOR_API_KEY", "ambient-api-key")
+			t.Setenv("OPENAI_API_KEY", "unrelated-key")
+			t.Setenv("CURSOR_CONFIG_DIR", "/ambient/cursor")
+			t.Setenv("XDG_CONFIG_HOME", "/ambient/config")
+			const script = `#!/bin/sh
+printf '%s\n' "${0##*/}" "$@" "HOME=$HOME" "CURSOR_CONFIG_DIR=$CURSOR_CONFIG_DIR" "XDG_CONFIG_HOME=$XDG_CONFIG_HOME" "CURSOR_AUTH_TOKEN=${CURSOR_AUTH_TOKEN-unset}" "CURSOR_API_KEY=${CURSOR_API_KEY-unset}" "OPENAI_API_KEY=${OPENAI_API_KEY-unset}" > "$CAAM_TEST_CURSOR_REPORT"
+exit 0
+`
+			for _, name := range tc.binaries {
+				if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, mode := range []provider.AuthMode{provider.AuthModeOAuth, provider.AuthModeAPIKey} {
+				for _, login := range []bool{true, false} {
+					prof := newProfile(t)
+					prof.AuthMode = string(mode)
+					p := New()
+					if err := p.PrepareProfile(context.Background(), prof); err != nil {
+						t.Fatal(err)
+					}
+					var err error
+					if login {
+						err = p.Login(context.Background(), prof)
+					} else {
+						err = caamexec.NewRunner(provider.NewRegistry()).Run(context.Background(), caamexec.RunOptions{
+							Profile: prof, Provider: p, Args: []string{"--print", "synthetic prompt"}, NoLock: true,
+						})
+					}
+					if tc.want == "" {
+						if !errors.Is(err, exec.ErrNotFound) {
+							t.Fatalf("mode=%s login=%v: launch error = %v, want missing agent", mode, login, err)
+						}
+						if _, err := os.Stat(report); !os.IsNotExist(err) {
+							t.Fatalf("desktop editor was invoked: report stat = %v", err)
+						}
+						continue
+					}
+					if err != nil {
+						t.Fatalf("mode=%s login=%v: %v", mode, login, err)
+					}
+					data, err := os.ReadFile(report)
+					if err != nil {
+						t.Fatal(err)
+					}
+					wantArgs := "--print\nsynthetic prompt\n"
+					if login {
+						wantArgs = "login\n"
+					}
+					key := "unset"
+					if mode == provider.AuthModeAPIKey {
+						key = "ambient-api-key"
+					}
+					want := tc.want + "\n" + wantArgs + "HOME=" + prof.HomePath() + "\nCURSOR_CONFIG_DIR=" + filepath.Join(prof.HomePath(), ".cursor") +
+						"\nXDG_CONFIG_HOME=" + filepath.Join(prof.HomePath(), ".config") + "\nCURSOR_AUTH_TOKEN=unset\nCURSOR_API_KEY=" + key + "\nOPENAI_API_KEY=unrelated-key\n"
+					if string(data) != want {
+						t.Fatalf("mode=%s login=%v: child received:\n%s\nwant:\n%s", mode, login, data, want)
+					}
+				}
+			}
+		})
+	}
 }
 
 func TestEnvPinsCursorConfigLocations(t *testing.T) {

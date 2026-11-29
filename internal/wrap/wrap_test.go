@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -76,6 +77,63 @@ func TestWrapperRejectsExpiredCursorSessionBeforeChangingAuth(t *testing.T) {
 	profiles, err := vault.List("cursor")
 	if err != nil || len(profiles) != 1 || profiles[0] != "expired" {
 		t.Fatalf("failed selection changed vault: profiles=%v err=%v", profiles, err)
+	}
+}
+
+func TestWrapperCursorUsesAgentAndHonorsExplicitBinary(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture executables use POSIX shell")
+	}
+	for _, explicit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("explicit=%v", explicit), func(t *testing.T) {
+			root, bin := t.TempDir(), t.TempDir()
+			t.Setenv("HOME", filepath.Join(root, "home"))
+			t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
+			t.Setenv("CURSOR_CONFIG_DIR", filepath.Join(root, "cursor-config"))
+			t.Setenv("PATH", bin)
+			t.Setenv("CURSOR_AUTH_TOKEN", "wrong-ambient-account")
+			t.Setenv("CURSOR_API_KEY", "wrong-ambient-key")
+			const script = `#!/bin/sh
+printf '%s\n' "${0##*/}" "$@" "${CURSOR_AUTH_TOKEN-unset}" "${CURSOR_API_KEY-unset}"
+`
+			for _, name := range []string{"cursor", "cursor-agent", "custom-cursor"} {
+				if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			vault := authfile.NewVault(filepath.Join(root, "vault"))
+			selected := []byte(`{"apiKey":"synthetic-selected-key"}`)
+			writeWrapSwitchFile(t, vault.BackupPath("cursor", "work", "auth.json"), selected)
+			cfg := DefaultConfig()
+			cfg.Provider, cfg.InitialProfile = "cursor", "work"
+			cfg.Args = []string{"--print", "synthetic prompt"}
+			cfg.MaxRetries, cfg.NotifyOnSwitch = 0, false
+			cfg.SwitchOptions = &authfile.SwitchOptions{BackupMode: "never"}
+			cfg.Stdin = strings.NewReader("")
+			stdout, stderr := &bytes.Buffer{}, &bytes.Buffer{}
+			cfg.Stdout, cfg.Stderr = stdout, stderr
+			wantBin := "cursor-agent"
+			if explicit {
+				cfg.Bin = filepath.Join(bin, "custom-cursor")
+				wantBin = "custom-cursor"
+			}
+			result := NewWrapper(vault, nil, nil, cfg).Run(context.Background())
+			if result.Err != nil || result.ExitCode != 0 || strings.Join(result.ProfilesUsed, ",") != "work" {
+				t.Fatalf("Cursor wrapper did not launch: result=%+v stderr=%s", result, stderr)
+			}
+			want := wantBin + "\n--print\nsynthetic prompt\nunset\nunset\n"
+			if stdout.String() != want {
+				t.Fatalf("native Cursor execution = %q, want %q", stdout, want)
+			}
+			for _, spec := range authfile.CursorAuthFiles().Files {
+				if filepath.Base(spec.Path) == "auth.json" {
+					data, err := os.ReadFile(spec.Path)
+					if err != nil || !bytes.Equal(data, selected) {
+						t.Fatalf("wrapper did not activate selected Cursor credential: %q, %v", data, err)
+					}
+				}
+			}
+		})
 	}
 }
 
