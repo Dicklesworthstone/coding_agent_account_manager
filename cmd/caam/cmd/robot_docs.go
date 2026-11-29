@@ -72,14 +72,13 @@ var robotExitCodes = []RobotDocCode{
 // TestRobotErrorCodesAreDocumented keeps it in sync with robot.go.
 var robotErrorCodes = []RobotDocCode{
 	{"ACTIVATE_FAILED", "the profile could not be activated; live auth is unchanged or restored"},
-	{"ACTIVE_VALIDATION_UNSUPPORTED", "provider probing is unavailable for saved profiles"},
 	{"ALL_BLOCKED", "no profile meets credential, cooldown, and requested quota checks"},
 	{"BACKUP_FAILED", "the current login could not be saved as a profile"},
 	{"COOLDOWN_FAILED", "the cooldown could not be recorded"},
 	{"DB_ERROR", "the activity/cooldown database could not be opened or queried"},
 	{"INVALID_ACTION", "unknown 'robot act' action"},
 	{"INVALID_PROVIDER", "unknown provider name"},
-	{"INVALID_TIMEOUT", "quota API fetch timeout must be positive"},
+	{"INVALID_TIMEOUT", "provider request timeout must be positive"},
 	{"INVALID_TOPIC", "unknown 'robot docs' topic or schema name"},
 	{"MISSING_PROFILE", "a profile name is required"},
 	{"NO_AUTH", "no live login was found to back up"},
@@ -93,6 +92,8 @@ var robotErrorCodes = []RobotDocCode{
 	{"SAVE_ERROR", "the configuration could not be saved"},
 	{"UNCOOLDOWN_FAILED", "the cooldown could not be cleared"},
 	{"UNKNOWN_KEY", "unknown configuration key"},
+	{"VALIDATION_FAILED", "one or more saved profiles failed passive validation"},
+	{"VALIDATION_UNCONFIRMED", "provider acceptance was not established for every selected profile; inspect each outcome"},
 	{"VAULT_ERROR", "the profile vault could not be read"},
 }
 

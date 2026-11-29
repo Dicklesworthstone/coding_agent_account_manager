@@ -22,6 +22,7 @@ import (
 	caamdb "github.com/Dicklesworthstone/coding_agent_account_manager/internal/db"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/prediction"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/refresh"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/rotation"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/usage"
@@ -1366,13 +1367,15 @@ caam robot act refresh codex <profile>       # Refresh a CAAM-managed token
 
 Claude and Grok renew through their own CLIs. A robot refresh request for an
 unsupported credential returns REFRESH_UNSUPPORTED and a nonzero exit status.
-Validation checks saved credentials locally; it does not probe the provider.
+Validation checks saved credentials locally by default. --active asks the
+provider to verify the saved credential without activating or refreshing it.
 
 ## Diagnostics
 ` + "```" + `
 caam robot health              # Quick health check
 caam robot doctor              # Full diagnostics
 caam robot validate claude     # Token validation
+caam robot validate codex work --active --timeout 10s # Read-only provider probe
 caam robot paths               # Auth file locations
 caam robot history             # Recent activity
 caam robot docs                # All commands/flags, exit and error codes, JSON Schemas
@@ -1403,7 +1406,7 @@ All commands return:
 - INVALID_PROVIDER: Unknown provider (use: claude, codex, gemini)
 - NO_PROFILES: No profiles exist for provider
 - ALL_BLOCKED: No profile meets credential, cooldown, and requested quota checks
-- INVALID_TIMEOUT: Quota timeout must be positive
+- INVALID_TIMEOUT: Provider request timeout must be positive
 - QUOTA_UNAVAILABLE: No profile has measurable quota
 - REQUEST_CANCELED: The caller canceled the operation
 - MISSING_PROFILE: Profile name required
@@ -1411,7 +1414,8 @@ All commands return:
 - PROFILE_NOT_FOUND: The requested saved profile does not exist
 - REFRESH_UNSUPPORTED: Renewal belongs to the native CLI or requires a new login
 - REFRESH_SKIPPED: The saved credential cannot be safely refreshed
-- ACTIVE_VALIDATION_UNSUPPORTED: Provider probing is unavailable for saved profiles
+- VALIDATION_FAILED: One or more saved profiles failed passive validation
+- VALIDATION_UNCONFIRMED: Provider acceptance was not established for every selected profile
 
 ## Typical Workflow
 1. ` + "`caam robot precheck claude`" + ` - Plan session
@@ -1470,9 +1474,22 @@ var robotValidateCmd = &cobra.Command{
 
 Without arguments, validates all profiles.
 With provider, validates all profiles for that provider.
-With provider and profile, validates that specific profile.`,
-	Args: cobra.MaximumNArgs(2),
-	RunE: runRobotValidate,
+With provider and profile, validates that specific profile.
+
+By default, checks saved credential structure and expiry without network calls.
+--active uses the same read-only provider probes as 'caam validate --active'
+for saved Claude, Codex, and Gemini credentials. Each probe is bounded by
+--timeout. Unsupported sources and inconclusive results are reported explicitly.
+Only an accepted credential is valid in active mode; acceptance does not prove
+refresh capability or launch readiness. No profile is activated or refreshed,
+and credentials and health metadata are not changed.
+
+Active summary counts separate rejected/invalid credentials from unconfirmed
+probes. The outcomes map preserves every provider outcome. A canceled operation
+returns REQUEST_CANCELED with any completed diagnostic rows.`,
+	Args:              cobra.MaximumNArgs(2),
+	PersistentPreRunE: initializeRobotValidationStores,
+	RunE:              runRobotValidate,
 }
 
 var robotDoctorCmd = &cobra.Command{
@@ -1554,7 +1571,8 @@ func init() {
 	robotPrecheckCmd.Flags().String("model", "", "model whose quota restrictions apply")
 
 	// Validate flags
-	robotValidateCmd.Flags().Bool("active", false, "perform active validation (API calls)")
+	robotValidateCmd.Flags().Bool("active", false, "verify saved credentials with the provider (read-only)")
+	robotValidateCmd.Flags().Duration("timeout", 15*time.Second, "maximum time for each active provider verification")
 
 	// Doctor flags
 	robotDoctorCmd.Flags().Bool("fix", false, "attempt to fix issues")
@@ -2097,43 +2115,58 @@ type RobotValidateData struct {
 
 // RobotValidateResult is a single validation result.
 type RobotValidateResult struct {
-	Provider       string `json:"provider"`
-	Profile        string `json:"profile"`
-	Valid          bool   `json:"valid"`
-	ExpiresAt      string `json:"expires_at,omitempty"`
-	ExpiresIn      string `json:"expires_in,omitempty"`
-	Error          string `json:"error,omitempty"`
-	Recommendation string `json:"recommendation,omitempty"`
-	health.Signals
+	ValidationOutput
+	ExpiresIn string `json:"expires_in,omitempty"`
 }
 
 // RobotValidateSummary contains validation summary.
 type RobotValidateSummary struct {
-	Total   int `json:"total"`
-	Valid   int `json:"valid"`
-	Invalid int `json:"invalid"`
+	Total       int            `json:"total"`
+	Valid       int            `json:"valid"`
+	Invalid     int            `json:"invalid"`
+	Unconfirmed int            `json:"unconfirmed,omitempty"`
+	Outcomes    map[string]int `json:"outcomes,omitempty"`
+}
+
+func initializeRobotValidationStores(cmd *cobra.Command, args []string) error {
+	// Use the inspection-only initialization, not root's startup migration.
+	if err := initializeValidationStores(cmd, args); err != nil {
+		if outputErr := robotOutput(cmd, RobotOutput{
+			Command: "validate",
+			Error:   &RobotError{Code: "REQUEST_CANCELED", Message: err.Error()},
+		}); outputErr != nil {
+			return outputErr
+		}
+		return err
+	}
+	return nil
 }
 
 func runRobotValidate(cmd *cobra.Command, args []string) error {
 	start := time.Now()
-	if active, _ := cmd.Flags().GetBool("active"); active {
-		return robotError(cmd, "validate", "ACTIVE_VALIDATION_UNSUPPORTED",
-			"active validation is not supported for saved vault profiles",
-			"omit --active for passive credential checks; no provider request was made", nil)
+	active, _ := cmd.Flags().GetBool("active")
+	timeout, _ := cmd.Flags().GetDuration("timeout")
+	if active && timeout <= 0 {
+		return robotError(cmd, "validate", "INVALID_TIMEOUT",
+			"provider verification timeout must be positive", "use --timeout with a duration greater than zero", nil)
+	}
+	ctx := cmd.Context()
+	if ctx == nil {
+		ctx = context.Background()
 	}
 
 	var providersToCheck []string
 	var profileFilter string
 
 	if len(args) >= 1 {
-		provider := strings.ToLower(args[0])
-		if _, ok := tools[provider]; !ok {
+		tool := strings.ToLower(args[0])
+		if _, ok := tools[tool]; !ok {
 			return robotError(cmd, "validate", "INVALID_PROVIDER",
-				fmt.Sprintf("unknown provider: %s", provider),
-				"valid providers: codex, claude, gemini",
+				fmt.Sprintf("unknown provider: %s", tool),
+				"valid providers: "+supportedToolsList(),
 				nil)
 		}
-		providersToCheck = []string{provider}
+		providersToCheck = []string{tool}
 		if len(args) >= 2 {
 			profileFilter = args[1]
 		}
@@ -2145,14 +2178,25 @@ func runRobotValidate(cmd *cobra.Command, args []string) error {
 		Method:   "passive",
 		Profiles: make([]RobotValidateResult, 0),
 	}
+	if active {
+		data.Method = "active"
+		data.Summary.Outcomes = make(map[string]int)
+	}
 
-	for _, provider := range providersToCheck {
-		profiles, err := vault.List(provider)
+	for _, tool := range providersToCheck {
+		if ctx.Err() != nil {
+			break
+		}
+		profiles, err := vault.List(tool)
 		if err != nil {
 			return robotError(cmd, "validate", "VAULT_ERROR", "failed to list profiles", err.Error(), nil)
 		}
+		sort.Strings(profiles)
 
 		for _, profileName := range profiles {
+			if ctx.Err() != nil {
+				break
+			}
 			if authfile.IsSystemProfile(profileName) {
 				continue
 			}
@@ -2160,18 +2204,25 @@ func runRobotValidate(cmd *cobra.Command, args []string) error {
 				continue
 			}
 
-			validation, ph := validateVaultProfile(provider, profileName)
-			result := RobotValidateResult{
-				Provider:       provider,
-				Profile:        profileName,
-				Valid:          validation.Valid,
-				Error:          validation.Error,
-				Recommendation: validation.Recommendation,
-				Signals:        validation.Signals,
+			var validation ValidationOutput
+			var expiresAt time.Time
+			if active {
+				validation = validateVaultProfileActive(ctx, tool, profileName, timeout)
+				expiresAt, _ = time.Parse(time.RFC3339, validation.ExpiresAt)
+			} else {
+				var ph *health.ProfileHealth
+				validation, ph = validateVaultProfile(tool, profileName)
+				validation.ExpiresAt = ""
+				if ph != nil {
+					expiresAt = ph.TokenExpiresAt
+				}
+				if !expiresAt.IsZero() {
+					validation.ExpiresAt = expiresAt.Format(time.RFC3339)
+				}
 			}
-			if !ph.TokenExpiresAt.IsZero() {
-				result.ExpiresAt = ph.TokenExpiresAt.Format(time.RFC3339)
-				remaining := time.Until(ph.TokenExpiresAt)
+			result := RobotValidateResult{ValidationOutput: validation}
+			if !expiresAt.IsZero() {
+				remaining := time.Until(expiresAt)
 				if remaining > 0 {
 					result.ExpiresIn = robotFormatDuration(remaining)
 				} else {
@@ -2180,22 +2231,27 @@ func runRobotValidate(cmd *cobra.Command, args []string) error {
 			}
 			if result.Valid {
 				data.Summary.Valid++
+			} else if active && result.Outcome != provider.VerificationRejected && result.Outcome != provider.VerificationInvalid {
+				data.Summary.Unconfirmed++
 			} else {
 				data.Summary.Invalid++
+			}
+			if active {
+				data.Summary.Outcomes[result.Outcome]++
 			}
 
 			data.Summary.Total++
 			data.Profiles = append(data.Profiles, result)
 		}
 	}
-	if profileFilter != "" && data.Summary.Total == 0 {
+	if profileFilter != "" && data.Summary.Total == 0 && ctx.Err() == nil {
 		return robotError(cmd, "validate", "PROFILE_NOT_FOUND", "saved profile not found",
 			fmt.Sprintf("no saved profile %s/%s", providersToCheck[0], profileFilter), nil)
 	}
 
 	duration := time.Since(start)
 	output := RobotOutput{
-		Success: data.Summary.Invalid == 0,
+		Success: data.Summary.Valid == data.Summary.Total && ctx.Err() == nil,
 		Command: "validate",
 		Data:    data,
 		Timing: &RobotTiming{
@@ -2203,14 +2259,26 @@ func runRobotValidate(cmd *cobra.Command, args []string) error {
 			DurationMs: duration.Milliseconds(),
 		},
 	}
+	var validationErr error
+	if err := ctx.Err(); err != nil {
+		validationErr = err
+		output.Error = &RobotError{Code: "REQUEST_CANCELED", Message: err.Error()}
+	} else if !output.Success {
+		if active {
+			output.Error = &RobotError{
+				Code: "VALIDATION_UNCONFIRMED", Message: "provider acceptance was not established for every selected profile",
+				Details: "inspect each outcome; unsupported or unavailable probes do not establish credential rejection",
+			}
+		} else {
+			output.Error = &RobotError{Code: "VALIDATION_FAILED", Message: fmt.Sprintf("%d saved profile(s) failed passive validation", data.Summary.Invalid)}
+		}
+		validationErr = errors.New(output.Error.Message)
+	}
 
 	if err := robotOutput(cmd, output); err != nil {
 		return err
 	}
-	if !output.Success {
-		return fmt.Errorf("%d saved profile(s) failed passive validation", data.Summary.Invalid)
-	}
-	return nil
+	return validationErr
 }
 
 func runRobotDoctor(cmd *cobra.Command, args []string) error {

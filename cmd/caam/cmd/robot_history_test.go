@@ -23,6 +23,7 @@ import (
 	caamdb "github.com/Dicklesworthstone/coding_agent_account_manager/internal/db"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/refresh"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/usage"
 	"github.com/spf13/cobra"
@@ -936,7 +937,7 @@ func TestRobotCredentialValidateRequiresSavedCredentials(t *testing.T) {
 	}
 }
 
-func TestRobotCredentialValidateDoesNotClaimMissingOrActiveValidation(t *testing.T) {
+func TestRobotCredentialValidateRejectsMissingProfilesAndInvalidTimeout(t *testing.T) {
 	setupRobotCredentialEnv(t)
 	writeRobotCredentialProfile(t, "claude", "saved", map[string]string{
 		".credentials.json": `{"claudeAiOauth":{"accessToken":"SYNTHETIC-OPAQUE-ACCESS"}}`,
@@ -947,7 +948,9 @@ func TestRobotCredentialValidateDoesNotClaimMissingOrActiveValidation(t *testing
 		code string
 	}{
 		{"missing-profile", []string{"claude", "missing"}, "PROFILE_NOT_FOUND"},
-		{"active-unavailable", []string{"claude", "saved", "--active"}, "ACTIVE_VALIDATION_UNSUPPORTED"},
+		{"active-missing-profile", []string{"claude", "missing", "--active"}, "PROFILE_NOT_FOUND"},
+		{"active-zero-timeout", []string{"claude", "saved", "--active", "--timeout", "0s"}, "INVALID_TIMEOUT"},
+		{"active-negative-timeout", []string{"claude", "saved", "--active", "--timeout=-1s"}, "INVALID_TIMEOUT"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out, err := runRobotCredentialCommand(t, robotValidateCmd, tc.args...)
@@ -955,6 +958,232 @@ func TestRobotCredentialValidateDoesNotClaimMissingOrActiveValidation(t *testing
 				t.Fatalf("validation = %+v, error=%v; want explicit %s refusal", out, err, tc.code)
 			}
 		})
+	}
+}
+
+func TestRobotValidateActiveUsesSavedCredentialsWithoutMutation(t *testing.T) {
+	for _, tc := range []struct {
+		tool, file, body, host, path, header, credential, response string
+		accessOnly                                                 bool
+	}{
+		{
+			tool: "claude", file: ".credentials.json",
+			body: `{"claudeAiOauth":{"accessToken":"SYNTHETIC-CLAUDE","refreshToken":"SYNTHETIC-REFRESH","expiresAt":4102444800000}}`,
+			host: "api.anthropic.com", path: "/api/oauth/profile", header: "Authorization", credential: "Bearer SYNTHETIC-CLAUDE",
+			response: `{"account":{"uuid":"account"},"organization":{"uuid":"organization"}}`, accessOnly: true,
+		},
+		{
+			tool: "codex", file: "auth.json", body: `{"auth_mode":"apikey","OPENAI_API_KEY":"SYNTHETIC-CODEX"}`,
+			host: "api.openai.com", path: "/v1/models", header: "Authorization", credential: "Bearer SYNTHETIC-CODEX", response: `{}`,
+		},
+		{
+			tool: "gemini", file: "oauth_creds.json",
+			body: `{"access_token":"SYNTHETIC-GEMINI","refresh_token":"SYNTHETIC-REFRESH","expiry_date":4102444800000}`,
+			host: "www.googleapis.com", path: "/oauth2/v2/userinfo", header: "Authorization", credential: "Bearer SYNTHETIC-GEMINI",
+			response: `{"id":"test-user"}`, accessOnly: true,
+		},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			root := setupDoctorValidationStores(t)
+			writeNativeTestCredential(t, vault.BackupPath(tc.tool, "work", tc.file), tc.body)
+			writeNativeTestCredential(t, filepath.Join(root, "profiles", tc.tool, "work", tc.file), "SYNTHETIC-ISOLATED")
+			t.Setenv("OPENAI_API_KEY", "SYNTHETIC-AMBIENT")
+			t.Setenv("ANTHROPIC_API_KEY", "SYNTHETIC-AMBIENT")
+			t.Setenv("GEMINI_API_KEY", "SYNTHETIC-AMBIENT")
+			before, err := captureBackupTree(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			previousTransport := http.DefaultTransport
+			defer func() { http.DefaultTransport = previousTransport }()
+			requests := 0
+			http.DefaultTransport = quotaTestTransport(func(req *http.Request) (*http.Response, error) {
+				requests++
+				if req.Method != http.MethodGet || req.Body != nil || req.URL.Scheme != "https" || req.URL.Host != tc.host || req.URL.Path != tc.path || req.Header.Get(tc.header) != tc.credential {
+					t.Error("robot validation did not probe the selected saved credential at its read-only endpoint")
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(tc.response))}, nil
+			})
+			out, err := runRobotCredentialCommand(t, robotValidateCmd, tc.tool, "work", "--active", "--timeout", "1s")
+			if err != nil || !out.Success || out.Error != nil || requests != 1 {
+				t.Fatalf("active verification = %+v, %v; requests=%d", out, err, requests)
+			}
+			var data RobotValidateData
+			if err := json.Unmarshal(out.Data, &data); err != nil {
+				t.Fatal(err)
+			}
+			if data.Method != "active" || len(data.Profiles) != 1 || data.Summary.Total != 1 || data.Summary.Valid != 1 || data.Summary.Invalid != 0 || data.Summary.Unconfirmed != 0 || data.Summary.Outcomes[provider.VerificationAccepted] != 1 {
+				t.Fatalf("active summary lost the provider verdict: %+v", data)
+			}
+			result := data.Profiles[0]
+			if !result.Valid || result.Outcome != provider.VerificationAccepted || result.Source != "vault" || result.Method != "active" || result.HTTPStatus != 200 || result.Attempts != 1 || result.CheckedAt.IsZero() || result.AccessTokenOnly != tc.accessOnly {
+				t.Fatalf("active result lost provider evidence: %+v", result)
+			}
+			if result.RefreshDue != nil || result.LaunchUsable != nil || result.LoginRequired != nil {
+				t.Fatalf("provider acceptance was mistaken for lifecycle health: %+v", result)
+			}
+			assertBackupTreeUnchanged(t, root, before)
+		})
+	}
+}
+
+func TestRobotValidateActivePreservesMixedOutcomesAndSourceChanges(t *testing.T) {
+	setupDoctorValidationStores(t)
+	for _, name := range []string{"a-rejected", "b-unavailable", "c-changed", "e-accepted", "_original"} {
+		writeNativeTestCredential(t, vault.BackupPath("codex", name, "auth.json"), fmt.Sprintf(`{"OPENAI_API_KEY":"SYNTHETIC-%s"}`, name))
+	}
+	writeNativeTestCredential(t, vault.BackupPath("codex", "d-invalid", "auth.json"), `{`)
+	writeNativeTestCredential(t, vault.BackupPath("grok", "unsupported", "auth.json"), `{"api_key":"SYNTHETIC-GROK"}`)
+	previousTransport := http.DefaultTransport
+	defer func() { http.DefaultTransport = previousTransport }()
+	requests := 0
+	http.DefaultTransport = quotaTestTransport(func(req *http.Request) (*http.Response, error) {
+		requests++
+		status := http.StatusOK
+		switch req.Header.Get("Authorization") {
+		case "Bearer SYNTHETIC-a-rejected":
+			status = http.StatusUnauthorized
+		case "Bearer SYNTHETIC-b-unavailable":
+			status = http.StatusServiceUnavailable
+		case "Bearer SYNTHETIC-c-changed":
+			writeNativeTestCredential(t, vault.BackupPath("codex", "c-changed", "meta.json"), `{"account_id":"another-account"}`)
+		case "Bearer SYNTHETIC-e-accepted":
+		default:
+			t.Error("unexpected or system credential reached provider")
+		}
+		return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("SYNTHETIC-PROVIDER-SECRET"))}, nil
+	})
+	out, err := runRobotCredentialCommand(t, robotValidateCmd, "--active")
+	// Codex retries a transient 503 once; other outcomes make one request.
+	if err == nil || out.Success || out.Error == nil || out.Error.Code != "VALIDATION_UNCONFIRMED" || requests != 5 {
+		t.Fatalf("mixed verification = %s, %v; requests=%d", out.Data, err, requests)
+	}
+	var data RobotValidateData
+	if err := json.Unmarshal(out.Data, &data); err != nil {
+		t.Fatal(err)
+	}
+	if data.Summary.Total != 6 || data.Summary.Valid != 1 || data.Summary.Invalid != 2 || data.Summary.Unconfirmed != 3 || len(data.Profiles) != 6 {
+		t.Fatalf("unknown outcomes were lost or treated as invalid credentials: %+v", data)
+	}
+	want := []string{provider.VerificationRejected, provider.VerificationInconclusive, provider.VerificationChanged, provider.VerificationInvalid, provider.VerificationAccepted, provider.VerificationUnsupported}
+	for i, result := range data.Profiles {
+		if result.Outcome != want[i] || result.Valid != (want[i] == provider.VerificationAccepted) || data.Summary.Outcomes[want[i]] != 1 {
+			t.Fatalf("result %d = %+v; summary=%+v", i, result, data.Summary)
+		}
+	}
+	if data.Profiles[1].Attempts != 2 {
+		t.Fatalf("transient provider failure lost its bounded retry evidence: %+v", data.Profiles[1])
+	}
+}
+
+func TestRobotValidateActiveBoundsRequestsAndStopsOnCancellation(t *testing.T) {
+	for _, mode := range []string{"timeout", "cancel-before", "cancel-during"} {
+		t.Run(mode, func(t *testing.T) {
+			root := setupDoctorValidationStores(t)
+			for _, name := range []string{"a-first", "b-second"} {
+				writeNativeTestCredential(t, vault.BackupPath("codex", name, "auth.json"), `{"OPENAI_API_KEY":"SYNTHETIC-CODEX"}`)
+			}
+			before, err := captureBackupTree(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if mode == "cancel-before" {
+				cancel()
+			}
+			previousTransport := http.DefaultTransport
+			defer func() { http.DefaultTransport = previousTransport }()
+			requests := 0
+			http.DefaultTransport = quotaTestTransport(func(req *http.Request) (*http.Response, error) {
+				requests++
+				if requests == 1 {
+					if mode == "cancel-during" {
+						cancel()
+					}
+					<-req.Context().Done()
+					return nil, req.Context().Err()
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+			})
+			started := time.Now()
+			out, err := runRobotCredentialCommandContext(t, ctx, robotValidateCmd, "codex", "--active", "--timeout", "20ms")
+			if err == nil || out.Success || out.Error == nil || time.Since(started) > 2*time.Second {
+				t.Fatalf("interrupted verification = %+v, %v", out, err)
+			}
+			var data RobotValidateData
+			if err := json.Unmarshal(out.Data, &data); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "timeout" {
+				if out.Error.Code != "VALIDATION_UNCONFIRMED" || requests != 2 || len(data.Profiles) != 2 || data.Profiles[0].Code != "verification_timeout" || !data.Profiles[1].Valid || data.Summary.Unconfirmed != 1 {
+					t.Fatalf("per-profile timeout did not retain evidence and continue: %+v; requests=%d", data, requests)
+				}
+			} else {
+				wantRequests := 0
+				if mode == "cancel-during" {
+					wantRequests = 1
+				}
+				if !errors.Is(err, context.Canceled) || out.Error.Code != "REQUEST_CANCELED" || requests != wantRequests || len(data.Profiles) != wantRequests || data.Summary.Valid != 0 {
+					t.Fatalf("cancellation started extra work or lost its error: %+v; requests=%d; error=%v", data, requests, err)
+				}
+				if wantRequests > 0 && data.Profiles[0].Code != "verification_canceled" {
+					t.Fatalf("canceled probe lost its diagnostic: %+v", data)
+				}
+			}
+			assertBackupTreeUnchanged(t, root, before)
+		})
+	}
+}
+
+func TestRobotValidateStartupLeavesLegacyStoresUntouched(t *testing.T) {
+	root := setupRobotCredentialEnv(t)
+	selectedVault := vault.BasePath()
+	writeRobotCredentialProfile(t, "codex", "work", map[string]string{"auth.json": `{"OPENAI_API_KEY":"SYNTHETIC-SELECTED"}`})
+	writeNativeTestCredential(t, filepath.Join(os.Getenv("XDG_DATA_HOME"), "caam", "legacy-sentinel"), "SYNTHETIC-LEGACY")
+	before, err := captureBackupTree(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if robotValidateCmd.PersistentPreRunE == nil {
+		t.Fatal("robot validate must override writable root initialization")
+	}
+	for _, canceled := range []bool{false, true} {
+		command := &cobra.Command{
+			Use: "caam", SilenceErrors: true, SilenceUsage: true,
+			PersistentPreRunE: rootCmd.PersistentPreRunE,
+		}
+		robot := &cobra.Command{Use: "robot"}
+		validate := &cobra.Command{
+			Use: robotValidateCmd.Use, Args: robotValidateCmd.Args, RunE: robotValidateCmd.RunE,
+			PersistentPreRunE: robotValidateCmd.PersistentPreRunE,
+		}
+		validate.Flags().Bool("active", false, "")
+		validate.Flags().Duration("timeout", time.Second, "")
+		robot.AddCommand(validate)
+		command.AddCommand(robot)
+		var stdout, stderr bytes.Buffer
+		command.SetOut(&stdout)
+		command.SetErr(&stderr)
+		command.SetArgs([]string{"robot", "validate", "codex", "work"})
+		ctx, cancel := context.WithCancel(context.Background())
+		if canceled {
+			cancel()
+		}
+		err := command.ExecuteContext(ctx)
+		cancel()
+		var out robotCredentialResponse
+		if decodeErr := json.Unmarshal(stdout.Bytes(), &out); decodeErr != nil {
+			t.Fatalf("startup did not preserve JSON: %v; error=%v; stderr=%s", decodeErr, err, stderr.String())
+		}
+		if canceled {
+			if !errors.Is(err, context.Canceled) || out.Success || out.Error == nil || out.Error.Code != "REQUEST_CANCELED" {
+				t.Fatalf("startup lost cancellation: %+v, %v", out, err)
+			}
+		} else if err != nil || !out.Success || vault == nil || vault.BasePath() != selectedVault || healthStore == nil {
+			t.Fatalf("read-only initialization failed: %+v, %v", out, err)
+		}
+		assertBackupTreeUnchanged(t, root, before)
 	}
 }
 

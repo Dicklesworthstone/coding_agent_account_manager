@@ -42,6 +42,7 @@ The `robot` commands emit JSON without a `--json` flag:
 
 ```bash
 caam robot validate claude work        # Check saved credentials locally
+caam robot validate codex work --active --timeout 10s # Verify saved credentials online
 caam robot limits claude --model opus  # Read measured quotas for saved profiles
 caam robot precheck claude             # Plan from usable credentials and measured quota
 caam robot precheck claude --no-fetch  # Explicit credential/cooldown-only advice
@@ -93,7 +94,7 @@ rate. `resets_in` is informational and does not promise that all restrictions
 will lift then. Refresh measurements before making a later selection.
 
 Passive validation does not prove provider acceptance. Use
-`caam validate [tool] [profile] --active` to probe saved Claude, Codex, or Gemini
+`caam validate [tool] [profile] --active` or `caam robot validate [tool] [profile] --active` to probe saved Claude, Codex, or Gemini
 credentials without activating or refreshing them. Active results distinguish
 accepted, rejected, inconclusive, unsupported, changed, and invalid credentials;
 unsupported providers fail explicitly. See [saved credential validation](#validate-saved-credentials).
@@ -1894,6 +1895,7 @@ selected saved credential with Claude, Codex, or Gemini:
 caam validate claude work --active
 caam validate codex work --active --timeout 10s --json
 caam validate gemini --active --json
+caam robot validate codex work --active --timeout 10s
 ```
 
 Active validation never activates a profile, exchanges a refresh token,
@@ -1924,6 +1926,18 @@ refresh grant was revoked. Active results do not infer launch eligibility or
 renewal capability from that response and do not clear saved health evidence.
 Acceptance does not establish subscription entitlement or remaining quota;
 use `caam limits` for quota.
+
+`caam robot validate` uses the same saved-credential checks and provider probes,
+wrapped in the standard robot JSON envelope. In active mode, `summary.valid`
+counts accepted credentials, `summary.invalid` counts explicit rejections or
+invalid saved sources, and `summary.unconfirmed` counts inconclusive,
+unsupported, or changed sources. `summary.outcomes` preserves the individual
+outcome counts. Unknown results are therefore distinguishable from rejected
+credentials. If any selected profile is not accepted, the envelope returns
+`success: false`, error code `VALIDATION_UNCONFIRMED`, and a failing exit status.
+Passive failures use `VALIDATION_FAILED`. Cancellation stops further probes
+and returns `REQUEST_CANCELED` with any completed diagnostic rows; a timeout
+for one profile still allows the remaining profiles to be checked.
 
 Gemini OAuth uses Google's read-only userinfo endpoint, and saved Gemini API
 keys use `models.list`. These checks do not generate content. Vertex ADC and

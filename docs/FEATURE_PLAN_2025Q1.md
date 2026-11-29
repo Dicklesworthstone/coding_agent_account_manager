@@ -393,6 +393,14 @@ And doctor would report "pass" because files exist.
 - Test expiry checking logic
 - Test error handling for network failures
 
+Saved-credential active validation is available through both `caam validate`
+and `caam robot validate`, using the same bounded, read-only Claude, Codex, and
+Gemini probes. The robot surface preserves per-profile evidence and separates
+explicit rejection from unavailable, unsupported, or changed sources. Neither
+entrypoint migrates storage, activates a profile, refreshes credentials, or
+rewrites health evidence. Synthetic tests cover selected vault credentials,
+source replacement, mixed outcomes, timeout, cancellation, and unchanged stores.
+
 #### 5.2 Native keepalive for idle live grants
 
 **Implemented for issue #119:** `caam keepalive` invokes Claude and Grok in
