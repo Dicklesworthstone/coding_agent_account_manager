@@ -1556,6 +1556,38 @@ exit unsuccessfully; independent providers still appear in the plan.
 | `caam profile status <tool> <email>` | Show isolated profile status |
 | `caam login <tool> <email>` | Run login flow for isolated profile |
 | `caam exec <tool> <email> [-- args]` | Run CLI with isolated profile |
+| `caam profile shell <tool> <profile> [-- shell-args...]` | Open a shell using an isolated profile |
+
+#### Open a profile shell
+
+Use an existing isolated profile for a whole shell session:
+
+```bash
+caam profile shell claude work --shell bash --no-rc
+caam profile shell codex work --shell bash --no-rc -- -c 'codex exec "$1"' caam 'fix the tests'
+caam profile shell gemini personal --json
+caam profile shell codex work --shell bash --no-rc --print
+```
+
+The shell receives the same profile directories and credential filtering as
+`caam env`. Its working directory and terminal are preserved; exiting returns
+to the caller's unchanged environment and propagates the shell's exit status.
+CAAM does not prepare, refresh, lock, migrate, or rewrite a profile when opening
+the shell. Commands run inside it can write their normal state.
+
+`--shell` selects one executable; arguments after `--` are passed literally.
+The default is `$SHELL`, falling back to `/bin/sh` on Unix or `%COMSPEC%` on
+Windows. Normal startup files can change the selected credentials or install
+wrappers. `--no-rc` suppresses user startup files for Bash, Zsh, and Fish and
+clears `BASH_ENV`, `ENV`, and `ZDOTDIR`; Zsh still reads its system `zshenv`.
+Other shells are refused with `--no-rc`.
+
+`--json` reports the executable, argument array, and explicit environment
+changes without launching. `--print` emits a quoted POSIX subshell command
+that can be inspected or evaluated without changing the caller's environment.
+Previews omit the inherited environment, but provider changes can include a
+saved API key, as with `caam env`. Treat those exports as credentials.
+Use `--json` from native Windows shells.
 
 ---
 

@@ -2,8 +2,25 @@ package cmd
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/config"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/claude"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/gemini"
+	"github.com/spf13/cobra"
 )
 
 func TestGenerateBashInit(t *testing.T) {
@@ -336,5 +353,354 @@ func TestGenerateFishInit_PathWithSpaces(t *testing.T) {
 	// Should use quoted path
 	if !strings.Contains(output, "'/path with spaces/caam'") {
 		t.Error("Path with spaces should be single-quoted in output")
+	}
+}
+
+func profileShellTestBash(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a native POSIX shell")
+	}
+	path, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skipf("bash unavailable: %v", err)
+	}
+	return path
+}
+
+func profileShellTestCommand(ctx context.Context, args ...string) (*cobra.Command, *bytes.Buffer, *bytes.Buffer) {
+	cmd := newProfileShellCommand()
+	cmd.SetContext(ctx)
+	out, diagnostics := &bytes.Buffer{}, &bytes.Buffer{}
+	cmd.SetOut(out)
+	cmd.SetErr(diagnostics)
+	cmd.SetIn(strings.NewReader(""))
+	cmd.SetArgs(args)
+	return cmd, out, diagnostics
+}
+
+func profileShellSnapshot(t *testing.T, base string) map[string]string {
+	t.Helper()
+	snapshot := map[string]string{}
+	if err := filepath.WalkDir(base, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		snapshot[path] = "directory"
+		if !entry.IsDir() {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			snapshot[path] = string(data)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return snapshot
+}
+
+func TestProfileShellRunsSelectedEnvironment(t *testing.T) {
+	bash := profileShellTestBash(t)
+	for _, tc := range []struct {
+		tool string
+		path string
+		keys []string
+	}{
+		{"codex", "CODEX_HOME", []string{"OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"}},
+		{"claude", "CLAUDE_CONFIG_DIR", []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK"}},
+		{"gemini", "GEMINI_CLI_HOME", []string{"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_GENAI_USE_VERTEXAI"}},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			setupEnvCommandProfile(t, t.TempDir())
+			registry.Register(claude.New())
+			registry.Register(gemini.New())
+			prof, err := profileStore.Create(tc.tool, "selected", "oauth")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range tc.keys {
+				t.Setenv(key, "synthetic-wrong-account")
+			}
+			t.Setenv(tc.path, "/wrong-account")
+			t.Setenv("CAAM_SHELL_TEST_KEEP", "unrelated-value")
+			before := profileShellSnapshot(t, prof.BasePath)
+			script := "read -r line\nprintf '%s\\000' \"$HOME\" \"$" + tc.path + "\" \"$PWD\" \"$CAAM_SHELL_TEST_KEEP\" \"$line\"\n"
+			for _, key := range tc.keys {
+				if tc.tool == "gemini" && (key == "GEMINI_API_KEY" || key == "GOOGLE_API_KEY") {
+					// Gemini pins these inputs to empty strings in OAuth mode.
+					script += "test -z \"$" + key + "\" || exit 91\n"
+					continue
+				}
+				if tc.tool == "gemini" && key == "GOOGLE_GENAI_USE_VERTEXAI" {
+					script += "test \"$GOOGLE_GENAI_USE_VERTEXAI\" = false || exit 91\n"
+					continue
+				}
+				script += "test -z \"${" + key + "+present}\" || exit 91\n"
+			}
+			cmd, out, diagnostics := profileShellTestCommand(context.Background(), tc.tool, prof.Name, "--shell", bash, "--no-rc", "--", "-c", script)
+			cmd.SetIn(strings.NewReader("input preserved\n"))
+			if err := cmd.Execute(); err != nil {
+				t.Fatalf("shell failed: %v, %s", err, diagnostics)
+			}
+			selectedPath := prof.HomePath()
+			switch tc.tool {
+			case "codex":
+				selectedPath = prof.CodexHomePath()
+			case "claude":
+				selectedPath = filepath.Join(prof.XDGConfigPath(), "claude-code")
+			}
+			cwd, err := os.Getwd()
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := strings.Join([]string{prof.HomePath(), selectedPath, cwd, "unrelated-value", "input preserved", ""}, "\x00")
+			if out.String() != want {
+				t.Fatalf("wrong child environment or stdio: got %q, want %q", out.String(), want)
+			}
+			if !reflect.DeepEqual(before, profileShellSnapshot(t, prof.BasePath)) {
+				t.Fatal("launching a shell changed profile metadata, contents, or lock state")
+			}
+			if os.Getenv(tc.path) != "/wrong-account" || os.Getenv(tc.keys[0]) != "synthetic-wrong-account" {
+				t.Fatal("child environment changed the parent environment")
+			}
+		})
+	}
+}
+
+func TestProfileShellAPIKeyModeKeepsExplicitInput(t *testing.T) {
+	bash := profileShellTestBash(t)
+	prof := setupEnvCommandProfile(t, t.TempDir())
+	prof.AuthMode = "api-key"
+	if err := prof.Save(); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OPENAI_API_KEY", "synthetic-explicit-key")
+	cmd, out, diagnostics := profileShellTestCommand(context.Background(), "codex", prof.Name, "--shell", bash, "--no-rc", "--", "-c", `printf '%s' "$OPENAI_API_KEY"`)
+	if err := cmd.Execute(); err != nil || out.String() != "synthetic-explicit-key" {
+		t.Fatalf("API-key selection lost its input: %v, %q, %s", err, out.String(), diagnostics)
+	}
+}
+
+func TestProfileShellNoRCPreventsStartupOverrides(t *testing.T) {
+	bash := profileShellTestBash(t)
+	prof := setupEnvCommandProfile(t, t.TempDir())
+	startup := filepath.Join(t.TempDir(), "parent-startup.sh")
+	for _, path := range []string{startup, filepath.Join(prof.HomePath(), ".bashrc"), filepath.Join(prof.HomePath(), ".bash_profile")} {
+		if err := os.WriteFile(path, []byte("exit 79\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("BASH_ENV", startup)
+	t.Setenv("ENV", startup)
+	before := profileShellSnapshot(t, prof.BasePath)
+	for _, mode := range []string{"-c", "-ic", "-lc"} {
+		cmd, out, diagnostics := profileShellTestCommand(context.Background(), "codex", prof.Name, "--shell", bash, "--no-rc", "--", mode, `printf '%s' clean-startup`)
+		if err := cmd.Execute(); err != nil || out.String() != "clean-startup" {
+			t.Fatalf("%s loaded startup file: %v, %q, %s", mode, err, out.String(), diagnostics)
+		}
+	}
+	// Prove the fixture really is selected by this shell when startup is enabled.
+	cmd, _, _ := profileShellTestCommand(context.Background(), "codex", prof.Name, "--shell", bash, "--", "-c", "exit 0")
+	if code := ExitCode(cmd.Execute()); code != 79 {
+		t.Fatalf("startup control exited %d, want 79", code)
+	}
+	if !reflect.DeepEqual(before, profileShellSnapshot(t, prof.BasePath)) {
+		t.Fatal("startup selection changed stored files")
+	}
+}
+
+func TestProfileShellPreviewRoundTripsLiteralArguments(t *testing.T) {
+	bash := profileShellTestBash(t)
+	prof := setupEnvCommandProfile(t, filepath.Join(t.TempDir(), "profile '$HOME' `literal`"))
+	t.Setenv("OPENAI_API_KEY", "synthetic-secret-must-not-be-printed")
+	arguments := []string{"", "# comment", "~", "$(printf substituted)", "a'b\"c", "line\nnext", "two words"}
+	shellArgs := append([]string{"-c", `printf '%s\000' "$HOME" "$@"`, "caam-test"}, arguments...)
+	before := profileShellSnapshot(t, prof.BasePath)
+	for _, mode := range []string{"--print", "--json"} {
+		args := []string{"codex", prof.Name, "--shell", bash, "--no-rc", mode, "--"}
+		cmd, out, diagnostics := profileShellTestCommand(context.Background(), append(args, shellArgs...)...)
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("%s failed: %v, %s", mode, err, diagnostics)
+		}
+		if strings.Contains(out.String(), "synthetic-secret") {
+			t.Fatal("preview disclosed an inherited credential")
+		}
+		if !reflect.DeepEqual(before, profileShellSnapshot(t, prof.BasePath)) {
+			t.Fatal("preview changed profile contents")
+		}
+		var child *exec.Cmd
+		if mode == "--print" {
+			child = exec.Command("sh", "-c", out.String())
+		} else {
+			var plan profileShellPlan
+			if err := json.Unmarshal(out.Bytes(), &plan); err != nil {
+				t.Fatalf("invalid JSON preview: %v, %s", err, out)
+			}
+			child = exec.Command(plan.Shell, plan.Args...)
+			child.Env = provider.MergeEnvironment(os.Environ(), plan.Environment, nil)
+		}
+		got, err := child.Output()
+		if err != nil {
+			t.Fatalf("execute %s plan: %v", mode, err)
+		}
+		want := prof.HomePath() + "\x00" + strings.Join(arguments, "\x00") + "\x00"
+		if string(got) != want {
+			t.Fatalf("%s changed literal arguments: got %q, want %q", mode, got, want)
+		}
+	}
+}
+
+func TestProfileShellExitStatusAndCancellation(t *testing.T) {
+	bash := profileShellTestBash(t)
+	prof := setupEnvCommandProfile(t, t.TempDir())
+	cmd, _, _ := profileShellTestCommand(context.Background(), "codex", prof.Name, "--shell", bash, "--no-rc", "--", "-c", "exit 37")
+	if code := ExitCode(cmd.Execute()); code != 37 || !cmd.SilenceUsage || !cmd.SilenceErrors {
+		t.Fatalf("child exit was not preserved: code %d, silence usage/errors %v/%v", code, cmd.SilenceUsage, cmd.SilenceErrors)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	cmd, _, _ = profileShellTestCommand(ctx, "codex", prof.Name, "--shell", bash, "--no-rc", "--", "-c", "while :; do :; done")
+	if err := cmd.Execute(); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("cancelled shell returned %v", err)
+	}
+	if _, err := os.Stat(prof.LockPath()); !os.IsNotExist(err) {
+		t.Fatalf("cancelled shell left a lock: %v", err)
+	}
+}
+
+func TestProfileShellRejectsInvalidPlansBeforeLaunching(t *testing.T) {
+	bash := profileShellTestBash(t)
+	prof := setupEnvCommandProfile(t, t.TempDir())
+	for _, mode := range []string{"--print", "--json"} {
+		for _, args := range [][]string{
+			{"codex", "missing"},
+			{"unknown", prof.Name},
+			{"codex"},
+			{"codex", prof.Name, "--shell", ""},
+			{"codex", prof.Name, "--shell", bash + " -c 'exit 0'"},
+			{"codex", prof.Name, "--shell", "sh", "--no-rc"},
+			{"codex", prof.Name, "--shell", bash, "extra-argument-without-separator"},
+		} {
+			cmd, out, _ := profileShellTestCommand(context.Background(), append([]string{mode}, args...)...)
+			if err := cmd.Execute(); err == nil {
+				t.Fatalf("invalid %s plan accepted: %v", mode, args)
+			}
+			if mode == "--print" && !strings.HasPrefix(out.String(), "false ") {
+				t.Fatalf("invalid shell plan would leave eval successful: %s", out)
+			}
+			if mode == "--json" && out.Len() != 0 {
+				t.Fatalf("invalid JSON plan emitted shell text: %s", out)
+			}
+		}
+	}
+}
+
+func TestProfileShellParseErrorsCannotBecomeSuccessfulEval(t *testing.T) {
+	bash := profileShellTestBash(t)
+	prof := setupEnvCommandProfile(t, t.TempDir())
+	for _, extra := range [][]string{
+		{"--unknown", "--print"},
+		{"--print", "--unknown"},
+		{"--print", "--json"},
+		{"--json", "--print"},
+	} {
+		args := append([]string{"codex", prof.Name, "--shell", bash}, extra...)
+		cmd, out, _ := profileShellTestCommand(context.Background(), args...)
+		if err := cmd.Execute(); err == nil {
+			t.Fatalf("invalid flags accepted: %v", extra)
+		}
+		if !strings.HasPrefix(out.String(), "false ") {
+			t.Fatalf("parse failure omitted a failing shell command: %v: %s", extra, out)
+		}
+		if err := exec.Command("sh", "-c", out.String()).Run(); err == nil {
+			t.Fatalf("parse failure evaluated successfully: %v", extra)
+		}
+	}
+}
+
+func TestProfileShellClaudeStoreSelectionAndPreflight(t *testing.T) {
+	bash := profileShellTestBash(t)
+	setupEnvCommandProfile(t, t.TempDir())
+	registry.Register(claude.New())
+	prof, err := profileStore.Create("claude", "legacy", "oauth")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := filepath.Join(prof.HomePath(), ".claude")
+	if err := os.MkdirAll(legacy, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacy, ".credentials.json"), []byte(`{"claudeAiOauth":{"accessToken":"synthetic-token","refreshToken":"synthetic-refresh"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd, out, _ := profileShellTestCommand(context.Background(), "claude", prof.Name, "--shell", bash, "--json")
+	if err := cmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	var plan profileShellPlan
+	if err := json.Unmarshal(out.Bytes(), &plan); err != nil {
+		t.Fatal(err)
+	}
+	if plan.Environment.Set["CLAUDE_CONFIG_DIR"] != legacy {
+		t.Fatalf("shell selected a different account directory: %#v", plan.Environment.Set)
+	}
+	if err := os.WriteFile(filepath.Join(legacy, "settings.json"), []byte(`{"env":{"CLAUDE_CONFIG_DIR":"/foreign-account"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	before := profileShellSnapshot(t, prof.BasePath)
+	cmd, out, _ = profileShellTestCommand(context.Background(), "claude", prof.Name, "--shell", bash, "--no-rc", "--", "-c", "printf launched")
+	if err := cmd.Execute(); err == nil || out.Len() != 0 {
+		t.Fatalf("invalid profile settings launched a shell: %v, %s", err, out)
+	}
+	if !reflect.DeepEqual(before, profileShellSnapshot(t, prof.BasePath)) {
+		t.Fatal("preflight silently repaired profile settings")
+	}
+}
+
+func TestProfileShellStartupDoesNotMigrateLegacyData(t *testing.T) {
+	bash := profileShellTestBash(t)
+	legacyData, caamHome := t.TempDir(), t.TempDir()
+	t.Setenv("XDG_DATA_HOME", legacyData)
+	t.Setenv("CAAM_HOME", caamHome)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	legacyPath := filepath.Join(legacyData, "caam", "migration-marker.txt")
+	if err := os.MkdirAll(filepath.Dir(legacyPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyPath, []byte("keep in legacy store"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	prof := setupEnvCommandProfile(t, profile.DefaultStorePath())
+	oldVault, oldProject, oldHealth, oldConfig, oldRunner := vault, projectStore, healthStore, cfg, runner
+	t.Cleanup(func() {
+		vault, projectStore, healthStore, cfg, runner = oldVault, oldProject, oldHealth, oldConfig, oldRunner
+	})
+	for _, mode := range []string{"--print", "--json", ""} {
+		cmd, out, diagnostics := profileShellTestCommand(context.Background())
+		group := &cobra.Command{Use: "profile"}
+		group.AddCommand(cmd)
+		root := &cobra.Command{Use: "caam", PersistentPreRunE: rootCmd.PersistentPreRunE}
+		root.AddCommand(group)
+		root.SetOut(out)
+		root.SetErr(diagnostics)
+		args := []string{"profile", "shell", "codex", prof.Name, "--shell", bash, "--no-rc"}
+		if mode != "" {
+			args = append(args, mode)
+		}
+		root.SetArgs(append(args, "--", "-c", ":"))
+		if err := root.Execute(); err != nil {
+			t.Fatalf("shell %s startup failed: %v, %s", mode, err, diagnostics)
+		}
+		if shouldShowWarnings(cmd) {
+			t.Fatal("profile shell startup would inspect unrelated active credentials")
+		}
+		if _, err := os.Stat(filepath.Join(config.DefaultDataPath(), "migration-marker.txt")); !os.IsNotExist(err) {
+			t.Fatalf("profile shell migrated legacy data: %v", err)
+		}
+	}
+	if got, err := os.ReadFile(legacyPath); err != nil || string(got) != "keep in legacy store" {
+		t.Fatalf("legacy source changed: %q, %v", got, err)
 	}
 }

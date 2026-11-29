@@ -265,6 +265,11 @@ func shouldShowWarnings(cmd *cobra.Command) bool {
 // Both "detect" commands inspect native credentials. Init also has a preview
 // mode that must leave a previously unused CAAM_HOME untouched.
 func isReadOnlyDiscovery(cmd *cobra.Command) bool {
+	// Profile shells consume the same read-only environment as `caam env`.
+	// Starting one must not migrate the store or refresh unrelated logins.
+	if isProfileShell(cmd) {
+		return true
+	}
 	if cmd.Name() == "detect" {
 		return true
 	}
