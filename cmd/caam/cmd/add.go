@@ -14,7 +14,9 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
 	codexprovider "github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/codex"
+	cursorprovider "github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/cursor"
 )
 
 // execCommand allows mocking exec.CommandContext in tests
@@ -63,6 +65,20 @@ func runAdd(cmd *cobra.Command, args []string) error {
 	getFileSet, ok := tools[tool]
 	if !ok {
 		return fmt.Errorf("unknown tool: %s (supported: %s)", tool, supportedToolsList())
+	}
+
+	// Resolve a supported native login before backing up or clearing the
+	// current account. Discovering a missing CLI afterward leaves it logged out.
+	bin, loginArgs, err := toolLoginCommand(tool, deviceCode)
+	if err != nil {
+		return err
+	}
+	loginContext := cmd.Context()
+	if loginContext == nil {
+		loginContext = context.Background()
+	}
+	if err := execCommand(loginContext, bin, loginArgs...).Err; err != nil {
+		return fmt.Errorf("find %s login executable: %w", tool, err)
 	}
 
 	// Initialize vault
@@ -266,34 +282,40 @@ func runAdd(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
+// toolLoginCommand selects the native enrollment flow shared by preflight and
+// execution. Host login retains its normal credential-store path overrides.
+func toolLoginCommand(tool string, deviceCode bool) (string, []string, error) {
+	if deviceCode && tool != "codex" {
+		return "", nil, fmt.Errorf("--device-code is only supported for codex")
+	}
+	switch tool {
+	case "claude", "gemini", "opencode":
+		return tool, nil, nil
+	case "codex":
+		args := []string{"login"}
+		if deviceCode {
+			args = append(args, "--device-auth")
+		}
+		return tool, args, nil
+	case "grok":
+		return tool, []string{"login"}, nil
+	case "cursor":
+		return cursorprovider.New().DefaultBin(), []string{"login"}, nil
+	default:
+		return "", nil, fmt.Errorf("unsupported tool: %s", tool)
+	}
+}
+
 // runToolLogin launches the tool's login command.
 func runToolLogin(ctx context.Context, tool string, deviceCode bool) error {
-	var cmd *exec.Cmd
-
-	switch tool {
-	case "claude":
-		// Claude uses interactive login
-		cmd = execCommand(ctx, "claude")
-	case "codex":
-		cmdArgs := []string{"login"}
-		if deviceCode {
-			cmdArgs = append(cmdArgs, "--device-auth")
-		}
-		cmd = execCommand(ctx, "codex", cmdArgs...)
-	case "gemini":
-		// Gemini uses interactive login
-		cmd = execCommand(ctx, "gemini")
-	case "grok":
-		// Grok Build uses `grok login` (browser OIDC)
-		cmd = execCommand(ctx, "grok", "login")
-	case "opencode":
-		cmd = execCommand(ctx, "opencode")
-	case "cursor":
-		cmd = execCommand(ctx, "cursor")
-	default:
-		return fmt.Errorf("unsupported tool: %s", tool)
+	bin, args, err := toolLoginCommand(tool, deviceCode)
+	if err != nil {
+		return err
 	}
-
+	cmd := execCommand(ctx, bin, args...)
+	// Enrollment must not silently reuse an ambient API key or session token.
+	// Keep native paths, unrelated providers, and explicit command additions.
+	cmd.Env = provider.MergeEnvironment(cmd.Environ(), provider.CredentialEnvironment(tool, provider.AuthModeOAuth, nil), nil)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr

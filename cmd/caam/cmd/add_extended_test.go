@@ -188,8 +188,13 @@ func TestAddCodexKeepsLoginWhenStoreSetupFails(t *testing.T) {
 	original := []byte(`{"auth_mode":"apikey","OPENAI_API_KEY":"SYNTHETIC-ADD-KEY"}`)
 	require.NoError(t, os.WriteFile(authPath, original, 0600))
 	require.NoError(t, os.WriteFile(filepath.Join(home, "config.toml"), []byte("broken = ["), 0600))
-	oldVault := vault
-	t.Cleanup(func() { vault = oldVault })
+	oldVault, oldExecCommand := vault, execCommand
+	t.Cleanup(func() { vault, execCommand = oldVault, oldExecCommand })
+	execCommand = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		// Preflight must succeed without requiring a native Codex installation.
+		// The malformed store configuration stops enrollment before launch.
+		return exec.CommandContext(ctx, os.Args[0], "-test.run=^$")
+	}
 	vault = authfile.NewVault(t.TempDir())
 	cmd := &cobra.Command{}
 	cmd.Flags().Bool("force", true, "")

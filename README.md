@@ -844,6 +844,21 @@ claude                                   # Login as bob@gmail.com via /login
 caam backup claude bob@gmail.com         # Save it
 ```
 
+For guided enrollment with an automatic backup of the current login:
+
+```bash
+caam add cursor work
+caam add codex work --device-code
+```
+
+`caam add` checks that the native login command is supported and installed
+before backing up or clearing credentials. Cursor uses `cursor-agent login`
+or `agent login`; the desktop editor alone is insufficient. The login child
+keeps native directory overrides and applies CAAM's provider-specific
+credential filtering. For example, Cursor session tokens/API keys and Codex
+ambient API keys are removed while unrelated provider keys remain available.
+`--device-code` is supported only for Codex.
+
 ### 3. Switch Instantly
 
 ```bash
@@ -873,6 +888,7 @@ carol@gmail.com
 
 | Command | Description |
 |---------|-------------|
+| `caam add <tool> [profile-name]` | Back up the current login, run native authentication, and save the new account |
 | `caam backup <tool> <email>` | Save current auth files to vault |
 | `caam activate <tool> <email>` | Restore auth files from vault (instant switch!) |
 | `caam status [tool]` | Show which profile is currently active |
