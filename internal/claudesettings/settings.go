@@ -111,14 +111,16 @@ func envOf(obj map[string]json.RawMessage) map[string]json.RawMessage {
 	return env
 }
 
-// A separate secure-storage directory can override the credential selected by
-// CAAM's HOME/config pins. Empty is not equivalent to unset: it selects Claude's
-// default credential store. Refuse every spelling and value in account settings
-// before launch/publication, without exposing the directory or changing it.
+// Configuration and secure-storage redirects can override CAAM's selected
+// credential store, including for nested CLI launches that inherit settings.env.
+// Empty is not equivalent to unset: it can select Claude's default store. Refuse
+// every spelling and value before launch/publication without exposing or changing
+// the configured directory.
 func validateCredentialStore(obj map[string]json.RawMessage) error {
 	for key := range envOf(obj) {
-		if strings.EqualFold(key, "CLAUDE_SECURESTORAGE_CONFIG_DIR") {
-			return fmt.Errorf("env.CLAUDE_SECURESTORAGE_CONFIG_DIR redirects the selected credential store; remove it from the profile settings")
+		switch strings.ToUpper(key) {
+		case "CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR":
+			return fmt.Errorf("env.%s redirects the selected credential store; remove it from the profile settings", strings.ToUpper(key))
 		}
 	}
 	return nil

@@ -133,12 +133,17 @@ func TestPolicyRejectsUnsafeConfiguration(t *testing.T) {
 }
 
 func TestManagedSettingsRejectSeparateCredentialStores(t *testing.T) {
-	shared := []byte(`{"model":"current","env":{"CLAUDE_SECURESTORAGE_CONFIG_DIR":"host-credential-store"}}`)
-	for _, key := range []string{"CLAUDE_SECURESTORAGE_CONFIG_DIR", "claude_securestorage_config_dir"} {
+	shared := []byte(`{"model":"current","env":{"CLAUDE_CONFIG_DIR":"host-config","CLAUDE_SECURESTORAGE_CONFIG_DIR":"host-credential-store"}}`)
+	for _, key := range []string{"CLAUDE_CONFIG_DIR", "claude_config_dir", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "claude_securestorage_config_dir"} {
 		for _, value := range []any{"", "private-store-must-not-leak", nil, true} {
 			account, err := json.Marshal(map[string]any{"env": map[string]any{key: value}})
 			if err != nil {
 				t.Fatal(err)
+			}
+			if err := CheckCredentialStoreOverride(account); err == nil {
+				t.Fatalf("environment inspection accepted %s", key)
+			} else if !strings.Contains(err.Error(), strings.ToUpper(key)) || strings.Contains(err.Error(), "private-store-must-not-leak") {
+				t.Fatalf("override error must identify the key without its value: %v", err)
 			}
 			for _, mode := range []string{"shared", "per-profile"} {
 				for _, merge := range []func([]byte, []byte, Policy) ([]byte, error){Merge, MergeLegacy} {
