@@ -223,6 +223,45 @@ The manager rejects asset trees containing recognized account-state files/direct
 
 **Use when:** You need two accounts running at the same time in different terminals.
 
+#### Import existing Claude configuration directories
+
+Bring file-backed accounts from existing `~/.claude-*` directories into isolated
+CAAM profiles without changing the source directories:
+
+```bash
+# Preview only; name each directory explicitly.
+caam claude import-config-dirs ~/.claude-work ~/.claude-personal
+
+# Create the isolated profiles after reviewing the preview.
+caam claude import-config-dirs ~/.claude-work ~/.claude-personal --apply
+
+# Choose a destination name and receive a structured per-directory report.
+caam claude import-config-dirs /path/to/config --name work --apply --json
+caam exec claude work
+```
+
+A directory named `.claude-work` maps to profile `work`; `--name` applies to one
+source. The command validates credentials and settings inside an unpublished
+profile, then checks that the source directory and captured files still match
+before publication. An invalid primary credential or companion settings that
+would select a different authentication source stops that import. Workflow
+settings follow the existing shared/per-profile settings policy.
+
+Rerunning an import preserves a profile already imported from the same source,
+including credentials renewed since the first import. Unrelated name conflicts
+are errors; choose another `--name`. A batch reports each directory separately:
+successful imports remain available if another directory fails, and any failure
+makes the command exit nonzero.
+
+Default previews and `--dry-run` do not initialize stores, migrate data or change
+native authentication. Source directory symlinks are rejected. Before any batch
+import writes, CAAM resolves destination and staging paths through filesystem
+aliases and refuses storage inside any selected source directory. Unsafe storage
+layouts stop the whole batch; unrelated credential failures retain independent
+successes. History, projects and other source assets remain in place. This command
+does not scan the home directory implicitly or adopt a source as a live linked
+credential store. Keychain-only native logins use `caam auth import claude`.
+
 ### 3. Shallow Profiles (Concurrent Multi-Account Multiplexing)
 
 A "shallow" `$HOME` per identity: provider authentication files stay private while development tools and shared resources are linked back to your real `~/`. On macOS, Claude profiles also keep `Library` private to exclude Keychains. Designed for orchestrators that fan N parallel agent sessions across N accounts on the same machine.

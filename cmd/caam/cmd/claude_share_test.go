@@ -24,6 +24,7 @@ func executeClaudeShare(args ...string) (string, error) {
 
 func TestClaudeSharePolicyCommandsPreserveOtherConfiguration(t *testing.T) {
 	t.Setenv("CAAM_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	initial := config.DefaultConfig()
 	initial.AddAlias("claude", "work", "w")
 	if err := initial.Save(); err != nil {
@@ -87,6 +88,10 @@ func TestClaudeShareRejectsUnsafeAndAmbiguousRequestsWithoutWriting(t *testing.T
 	} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			t.Setenv("CAAM_HOME", filepath.Join(t.TempDir(), "missing"))
+			t.Setenv("XDG_CONFIG_HOME", filepath.Join(t.TempDir(), "missing-config"))
+			if _, err := os.Stat(config.ConfigPath()); !os.IsNotExist(err) {
+				t.Fatalf("config must be absent before the rejected command: %v", err)
+			}
 			if _, err := executeClaudeShare(args...); err == nil {
 				t.Fatalf("accepted %v", args)
 			}
@@ -103,6 +108,7 @@ func TestClaudeShareReadOnlyCommandBoundarySkipsDataMigration(t *testing.T) {
 			caamHome := filepath.Join(t.TempDir(), "new-caam")
 			legacyData := t.TempDir()
 			t.Setenv("CAAM_HOME", caamHome)
+			t.Setenv("XDG_CONFIG_HOME", filepath.Join(t.TempDir(), "missing-config"))
 			t.Setenv("XDG_DATA_HOME", legacyData)
 			legacyFile := filepath.Join(legacyData, "caam", "vault", "preserve")
 			if err := os.MkdirAll(filepath.Dir(legacyFile), 0700); err != nil {
@@ -124,6 +130,9 @@ func TestClaudeShareReadOnlyCommandBoundarySkipsDataMigration(t *testing.T) {
 			}
 			if _, err := os.Stat(caamHome); !os.IsNotExist(err) {
 				t.Fatalf("read-only command initialized or migrated CAAM_HOME: %v", err)
+			}
+			if _, err := os.Stat(config.ConfigPath()); !os.IsNotExist(err) {
+				t.Fatalf("read-only command created configuration: %v", err)
 			}
 			contents, err := os.ReadFile(legacyFile)
 			if err != nil || string(contents) != "legacy account" {

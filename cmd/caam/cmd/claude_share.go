@@ -12,6 +12,7 @@ import (
 func init() {
 	claudeCmd := &cobra.Command{Use: "claude", Short: "Manage Claude-specific profile policy"}
 	claudeCmd.AddCommand(newClaudeShareCommand())
+	claudeCmd.AddCommand(newClaudeImportConfigDirsCommand())
 	rootCmd.AddCommand(claudeCmd)
 }
 
@@ -35,7 +36,7 @@ Examples:
 		// This command only reads/writes the policy. In particular, --list and
 		// --dry-run must not run the root command's legacy-store migration.
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error { return nil },
-		RunE:             runClaudeShare,
+		RunE:              runClaudeShare,
 	}
 	command.Flags().Bool("list", false, "list the allowed items and current sharing policy")
 	command.Flags().StringSlice("add", nil, "allowlisted items to share (comma separated)")

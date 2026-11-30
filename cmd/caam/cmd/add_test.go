@@ -277,7 +277,7 @@ func TestRunAddPreflightPreservesCurrentAuth(t *testing.T) {
 	}{
 		{name: "missing codex executable", tool: "codex", missing: true},
 		{name: "cursor desktop only", tool: "cursor", binaries: []string{"cursor"}, missing: true},
-		{name: "unsupported native provider", tool: "agy", binaries: []string{"agy"}, wantError: "unsupported tool: agy"},
+		{name: "unsupported native provider", tool: "unsupported", binaries: []string{"unsupported"}, wantError: "unsupported tool: unsupported"},
 		{name: "device code on claude", tool: "claude", binaries: []string{"claude"}, deviceCode: true, wantError: "--device-code is only supported for codex"},
 		{name: "device code on cursor", tool: "cursor", binaries: []string{"cursor-agent"}, deviceCode: true, wantError: "--device-code is only supported for codex"},
 	} {

@@ -478,7 +478,7 @@ func runAuthImport(cmd *cobra.Command, args []string) error {
 // importAuthProfile is the shared intake path for explicit imports and setup.
 // Credentials are checked inside an unpublished profile, so errors cannot
 // remove a working account or leave a partially imported account routable.
-func importAuthProfile(ctx context.Context, prov provider.Provider, name, sourcePath, description string, force bool) (result AuthImportResult, err error) {
+func importAuthProfile(ctx context.Context, prov provider.Provider, name, sourcePath, description string, force bool, complete ...func(*profile.Profile) ([]string, error)) (result AuthImportResult, err error) {
 	result = AuthImportResult{Provider: prov.ID(), ProfileName: name, SourceFile: sourcePath}
 	defer func() {
 		if err != nil {
@@ -527,6 +527,15 @@ func importAuthProfile(ctx context.Context, prov provider.Provider, name, source
 		files, err := prov.ImportAuth(ctx, sourcePath, prof)
 		if err != nil {
 			return fmt.Errorf("import auth: %w", err)
+		}
+		// Directory imports can attach companion settings and a final source
+		// generation guard while the profile is still unpublished.
+		for _, finish := range complete {
+			additional, err := finish(prof)
+			if err != nil {
+				return fmt.Errorf("complete imported profile: %w", err)
+			}
+			files = append(files, additional...)
 		}
 		relativeFiles, err = validateImportedFiles(prov.ID(), prof.BasePath, files)
 		if err != nil {
