@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	osexec "os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -507,11 +509,12 @@ func TestRun_CommandNotFound(t *testing.T) {
 
 	registry := provider.NewRegistry()
 	runner := NewRunner(registry)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 
-	err := runner.Run(context.Background(), RunOptions{
+	err := runner.Run(ctx, RunOptions{
 		Profile:  prof,
 		Provider: mock,
-		NoLock:   true,
 	})
 
 	if err == nil {
@@ -519,6 +522,113 @@ func TestRun_CommandNotFound(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "run command") {
 		t.Errorf("Error should mention 'run command', got: %v", err)
+	}
+	if prof.IsLocked() {
+		t.Fatal("failed startup retained the profile lock")
+	}
+}
+
+func TestRunSignalExitCode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix signal exit status")
+	}
+	shell, err := osexec.LookPath("sh")
+	if err != nil {
+		t.Skip("requires a POSIX shell")
+	}
+	for _, tc := range []struct {
+		name   string
+		script string
+		code   int
+	}{
+		{"interrupt", "kill -INT $$", 130},
+		{"terminate", "kill -TERM $$", 143},
+		{"ordinary exit", "exit 37", 37},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prof := &profile.Profile{Name: "signal", Provider: "test", BasePath: t.TempDir()}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			err := NewRunner(nil).Run(ctx, RunOptions{
+				Profile: prof, Provider: &mockProvider{id: "test", defaultBin: shell},
+				Args: []string{"-c", tc.script}, UseGlobalEnv: true,
+			})
+			var exitErr *ExitCodeError
+			if !errors.As(err, &exitErr) || exitErr.Code != tc.code || exitErr.NeedsTTY {
+				t.Fatalf("Run() = %v, want exit code %d without a TTY error", err, tc.code)
+			}
+			if prof.IsLocked() {
+				t.Fatal("terminated child retained the profile lock")
+			}
+		})
+	}
+}
+
+// The synthetic CLI signals its wrapper as soon as it starts, exercising the
+// window before Start returns. Use a separate test process so those signals
+// cannot reach the parent test runner or another test's signal subscription.
+func TestRunForwardsStartupSignals(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix signal forwarding")
+	}
+	if _, err := osexec.LookPath("sh"); err != nil {
+		t.Skip("requires a POSIX shell")
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sig := range []string{"INT", "TERM"} {
+		t.Run(sig, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			child := osexec.CommandContext(ctx, executable, "-test.run=^TestRunSignalHelper$")
+			child.Env = append(os.Environ(), "CAAM_TEST_RUN_SIGNAL_HELPER="+sig)
+			child.WaitDelay = time.Second
+			output, err := child.CombinedOutput()
+			if err != nil {
+				t.Fatalf("wrapper did not forward %s during startup: %v\n%s", sig, err, output)
+			}
+		})
+	}
+}
+
+func TestRunSignalHelper(t *testing.T) {
+	sig := os.Getenv("CAAM_TEST_RUN_SIGNAL_HELPER")
+	if sig == "" {
+		return
+	}
+	want := 0
+	switch sig {
+	case "INT":
+		want = 130
+	case "TERM":
+		want = 143
+	default:
+		t.Fatalf("unexpected helper signal %q", sig)
+	}
+	shell, err := osexec.LookPath("sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prof := &profile.Profile{Name: "signal", Provider: "test", BasePath: t.TempDir()}
+	// Repeated starts also exercise disposal of the previous subscription.
+	// The context kills a child if its startup signal is lost; exec avoids
+	// leaving a sleep grandchild behind when the shell receives the signal.
+	for attempt := 0; attempt < 4; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := NewRunner(nil).Run(ctx, RunOptions{
+			Profile: prof, Provider: &mockProvider{id: "test", defaultBin: shell},
+			Args: []string{"-c", "kill -" + sig + " \"$PPID\"; exec sleep 10"}, UseGlobalEnv: true,
+		})
+		cancel()
+		var exitErr *ExitCodeError
+		if !errors.As(err, &exitErr) || exitErr.Code != want {
+			t.Fatalf("attempt %d: Run() = %v, want exit code %d", attempt, err, want)
+		}
+		if prof.IsLocked() {
+			t.Fatal("signal forwarding retained the profile lock")
+		}
 	}
 }
 

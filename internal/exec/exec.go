@@ -287,27 +287,37 @@ func (r *Runner) Run(ctx context.Context, opts RunOptions) error {
 		cmd.Stderr = os.Stderr
 	}
 
-	// Handle signals
+	// Subscribe before startup so signals received while Start is creating
+	// the child remain buffered. cmd.Process is assigned by Start and must
+	// not be read by another goroutine until Start has succeeded.
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-	done := make(chan struct{})
-	go func() {
-		for {
-			select {
-			case sig := <-sigChan:
-				if cmd.Process != nil {
-					cmd.Process.Signal(sig)
-				}
-			case <-done:
-				return
-			}
-		}
-	}()
-	defer close(done)
 	defer signal.Stop(sigChan)
 
-	// Run command
-	runErr := cmd.Run()
+	runErr := cmd.Start()
+	if runErr == nil {
+		process := cmd.Process
+		done := make(chan struct{})
+		forwarded := make(chan struct{})
+		go func() {
+			defer close(forwarded)
+			for {
+				select {
+				case sig := <-sigChan:
+					_ = process.Signal(sig)
+				case <-done:
+					return
+				}
+			}
+		}()
+
+		runErr = cmd.Wait()
+		signal.Stop(sigChan)
+		close(done)
+		<-forwarded
+	} else {
+		signal.Stop(sigChan)
+	}
 	if stdoutObserver != nil {
 		stdoutObserver.Flush()
 	}
@@ -336,7 +346,11 @@ func (r *Runner) Run(ctx context.Context, opts RunOptions) error {
 		if exitErr, ok := runErr.(*exec.ExitError); ok {
 			// Propagate the actual exit code, plus whether the failure looked
 			// like a missing-terminal abort so callers can give a useful hint.
-			return &ExitCodeError{Code: exitErr.ExitCode(), NeedsTTY: ttyErr.tripped()}
+			code := exitErr.ExitCode()
+			if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+				code = 128 + int(status.Signal())
+			}
+			return &ExitCodeError{Code: code, NeedsTTY: ttyErr.tripped()}
 		}
 		return fmt.Errorf("run command: %w", runErr)
 	}
