@@ -24,17 +24,20 @@ import (
 
 // Server is the local HTTP API server.
 type Server struct {
-	port       int
-	token      string
-	tokenPath  string
-	logger     *slog.Logger
-	httpServer *http.Server
-	handlers   *Handlers
+	port        int
+	token       string
+	tokenPath   string
+	logger      *slog.Logger
+	httpServer  *http.Server
+	handlers    *Handlers
+	lifecycleMu sync.Mutex
 
-	// SSE clients for live updates
+	// SSE clients for live updates. A resync request survives either queue
+	// overflowing so clients can recover by refetching authoritative state.
 	sseClients   map[chan Event]struct{}
 	sseMu        sync.RWMutex
 	eventCh      chan Event
+	resyncCh     chan struct{}
 	shutdownOnce sync.Once
 	shutdownCh   chan struct{}
 	closed       atomic.Bool
@@ -82,6 +85,7 @@ func NewServer(cfg Config, handlers *Handlers) (*Server, error) {
 		handlers:   handlers,
 		sseClients: make(map[chan Event]struct{}),
 		eventCh:    make(chan Event, 100),
+		resyncCh:   make(chan struct{}, 1),
 		shutdownCh: make(chan struct{}),
 	}
 
@@ -153,37 +157,60 @@ func (s *Server) handler() http.Handler {
 
 // Start starts the server.
 func (s *Server) Start() error {
-	// Bind to localhost only
+	s.lifecycleMu.Lock()
+	if s.closed.Load() {
+		s.lifecycleMu.Unlock()
+		return http.ErrServerClosed
+	}
+	if s.httpServer != nil {
+		s.lifecycleMu.Unlock()
+		return fmt.Errorf("API server already started")
+	}
+
+	// Bind to localhost only.
 	addr := fmt.Sprintf("127.0.0.1:%d", s.port)
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
+		s.lifecycleMu.Unlock()
 		return fmt.Errorf("listen %s: %w", addr, err)
 	}
 
-	s.httpServer = &http.Server{
+	server := &http.Server{
 		Handler:      s.handler(),
 		ReadTimeout:  10 * time.Second,
 		WriteTimeout: 30 * time.Second,
 		IdleTimeout:  60 * time.Second,
 	}
+	s.httpServer = server
+	s.lifecycleMu.Unlock()
 
-	// Start SSE broadcaster
+	// SSE connections and their broadcaster must also stop if Serve fails.
+	defer s.closeStreams()
 	go s.broadcastEvents()
 
 	s.logger.Info("API server starting", "addr", addr)
-	return s.httpServer.Serve(listener)
+	return server.Serve(listener)
 }
 
 // Stop gracefully stops the server.
 func (s *Server) Stop(ctx context.Context) error {
-	s.shutdownOnce.Do(func() {
-		s.closed.Store(true)
-		close(s.shutdownCh)
-	})
-	if s.httpServer != nil {
-		return s.httpServer.Shutdown(ctx)
+	s.closeStreams()
+	s.lifecycleMu.Lock()
+	server := s.httpServer
+	s.lifecycleMu.Unlock()
+	if server != nil {
+		return server.Shutdown(ctx)
 	}
 	return nil
+}
+
+func (s *Server) closeStreams() {
+	s.shutdownOnce.Do(func() {
+		s.sseMu.Lock()
+		s.closed.Store(true)
+		close(s.shutdownCh)
+		s.sseMu.Unlock()
+	})
 }
 
 // Port returns the configured port.
@@ -192,6 +219,8 @@ func (s *Server) Port() int {
 }
 
 // Emit sends an event to all SSE clients.
+// Events invalidate cached resources; payloads are context, not state snapshots.
+// Consumers refetch authoritative REST data and coalesce or cancel stale fetches.
 func (s *Server) Emit(event Event) {
 	if s.closed.Load() {
 		return
@@ -199,8 +228,12 @@ func (s *Server) Emit(event Event) {
 	select {
 	case s.eventCh <- event:
 	default:
-		// Channel full, drop event
-		s.logger.Warn("event channel full, dropping event", "type", event.Type)
+		// Do not silently lose the last update when the producer queue fills.
+		// One coalesced notification is enough: resync means refetch state.
+		select {
+		case s.resyncCh <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -210,17 +243,45 @@ func (s *Server) broadcastEvents() {
 		select {
 		case <-s.shutdownCh:
 			return
+		case <-s.resyncCh:
+			s.broadcast(resyncEvent())
 		case event := <-s.eventCh:
-			s.sseMu.RLock()
-			for clientCh := range s.sseClients {
+			s.broadcast(event)
+		}
+	}
+}
+
+// broadcast never waits for a client. Replace a full client queue with a
+// resync marker rather than letting that client permanently miss a change.
+func (s *Server) broadcast(event Event) {
+	s.sseMu.Lock()
+	defer s.sseMu.Unlock()
+	for clientCh := range s.sseClients {
+		select {
+		case clientCh <- event:
+		default:
+		drain:
+			for {
 				select {
-				case clientCh <- event:
+				case <-clientCh:
 				default:
-					// Client slow, skip
+					break drain
 				}
 			}
-			s.sseMu.RUnlock()
+			clientCh <- resyncEvent()
 		}
+	}
+}
+
+// resync is an invalidation, not a replay cursor or a state snapshot. Its
+// payload contains only public resource names, never credentials or errors.
+func resyncEvent() Event {
+	return Event{
+		Type:      "resync",
+		Timestamp: time.Now(),
+		Data: map[string]any{
+			"resources": []string{"status", "profiles", "usage", "activity", "coordinators"},
+		},
 	}
 }
 
@@ -491,23 +552,22 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Check if client supports SSE
-	flusher, ok := w.(http.Flusher)
-	if !ok {
+	if _, ok := w.(http.Flusher); !ok {
 		s.jsonError(w, http.StatusInternalServerError, "streaming not supported")
 		return
 	}
 
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-
-	// Create client channel
+	// Register before the initial resync, so changes during a client's first
+	// state fetch are still queued. No streams may join after shutdown.
 	clientCh := make(chan Event, 10)
 	s.sseMu.Lock()
+	if s.closed.Load() {
+		s.sseMu.Unlock()
+		s.jsonError(w, http.StatusServiceUnavailable, "server is shutting down")
+		return
+	}
 	s.sseClients[clientCh] = struct{}{}
 	s.sseMu.Unlock()
-
 	defer func() {
 		s.sseMu.Lock()
 		delete(s.sseClients, clientCh)
@@ -515,33 +575,70 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		close(clientCh)
 	}()
 
-	// Send initial ping
-	fmt.Fprintf(w, "event: ping\ndata: {\"time\":\"%s\"}\n\n", time.Now().Format(time.RFC3339))
-	flusher.Flush()
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
 
-	// Stream events
+	ping := func() error {
+		return writeSSEFrame(w, "ping", map[string]string{"time": time.Now().Format(time.RFC3339)})
+	}
+	// Keep the existing ping/event envelopes. Reconnecting clients also
+	// refetch state because events are deliberately not retained for replay.
+	if err := ping(); err != nil {
+		return
+	}
+	event := resyncEvent()
+	if err := writeSSEFrame(w, event.Type, event); err != nil {
+		return
+	}
+
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
 	for {
 		select {
-		case event, ok := <-clientCh:
-			if !ok {
-				return
-			}
-			data, err := json.Marshal(event)
-			if err != nil {
-				continue
-			}
-			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event.Type, data)
-			flusher.Flush()
-
+		case <-s.shutdownCh:
+			return
 		case <-r.Context().Done():
 			return
-
-		case <-time.After(30 * time.Second):
-			// Keep-alive ping
-			fmt.Fprintf(w, "event: ping\ndata: {\"time\":\"%s\"}\n\n", time.Now().Format(time.RFC3339))
-			flusher.Flush()
+		case event := <-clientCh:
+			if err := writeSSEFrame(w, event.Type, event); err != nil {
+				return
+			}
+		case <-ticker.C:
+			if err := ping(); err != nil {
+				return
+			}
 		}
 	}
+}
+
+// writeSSEFrame bounds each write without imposing the ordinary HTTP server's
+// fixed response deadline on an idle, long-lived stream.
+func writeSSEFrame(w http.ResponseWriter, eventType string, payload any) error {
+	if eventType == "" || strings.ContainsAny(eventType, "\r\n") {
+		return fmt.Errorf("invalid event type")
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	controller := http.NewResponseController(w)
+	if err := controller.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", eventType, data); err != nil {
+		return err
+	}
+	if err := controller.Flush(); err != nil {
+		return err
+	}
+	// A write deadline that expires between heartbeats cannot necessarily be
+	// extended later, so clear it while waiting for the next event.
+	if err := controller.SetWriteDeadline(time.Time{}); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	return nil
 }
 
 // splitPath splits a URL path into segments.

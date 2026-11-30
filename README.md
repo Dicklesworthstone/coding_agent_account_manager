@@ -2334,6 +2334,15 @@ explicitly. Read-only sections refresh every 15 seconds and on demand.
 The recent activity page also lists switches, logins, refreshes, errors, and
 active cooldowns.
 
+Integrations can subscribe to `GET /api/v1/events` with the same Bearer token.
+The stream sends an initial `resync`, mutation notifications, and keep-alive
+pings. A `resync` also follows queue overflow so a slow client can recover.
+Treat all change events as notifications to refetch authoritative REST resources;
+the payloads provide operation context, not replacement state. Events have no
+replay cursor or snapshot-order guarantee, so clients should coalesce refreshes
+or cancel stale requests. The dashboard currently uses the polling described
+above.
+
 See [web/dashboard/README.md](web/dashboard/README.md) for production startup,
 connection behavior, and validation commands.
 

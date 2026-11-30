@@ -1,9 +1,11 @@
 package api
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -462,7 +464,15 @@ func TestEventBroadcast(t *testing.T) {
 	server.sseMu.Unlock()
 
 	// Start broadcaster
-	go server.broadcastEvents()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		server.broadcastEvents()
+	}()
+	defer func() {
+		_ = server.Stop(context.Background())
+		<-done
+	}()
 
 	// Emit an event
 	testEvent := Event{
@@ -670,5 +680,310 @@ func TestActivityEndpointHidesDiagnosticText(t *testing.T) {
 	w = get()
 	if w.Code != http.StatusInternalServerError || strings.Contains(w.Body.String(), diagnostic) || !strings.Contains(w.Body.String(), "activity data could not be read") {
 		t.Fatalf("unsafe activity error: status=%d body=%s", w.Code, w.Body)
+	}
+}
+
+// startSSETransportForTest uses real HTTP deadlines and a real broadcaster.
+// It keeps a short ordinary response timeout so long-lived stream behavior is
+// exercised without making the suite wait thirty seconds.
+func startSSETransportForTest(t *testing.T) (*Server, *httptest.Server) {
+	t.Helper()
+	server, err := NewServer(Config{TokenPath: filepath.Join(t.TempDir(), "api-token")}, &Handlers{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewUnstartedServer(server.handler())
+	ts.Config.WriteTimeout = 50 * time.Millisecond
+	server.httpServer = ts.Config
+	ts.Start()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		server.broadcastEvents()
+	}()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if err := server.Stop(ctx); err != nil {
+			t.Errorf("Stop: %v", err)
+		}
+		ts.Close()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("SSE broadcaster did not stop")
+		}
+	})
+	return server, ts
+}
+
+func openSSETransportForTest(t *testing.T, server *Server, ts *httptest.Server) (*http.Response, *bufio.Reader) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	t.Cleanup(cancel)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+server.Token())
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("SSE status = %d", resp.StatusCode)
+	}
+	return resp, bufio.NewReader(resp.Body)
+}
+
+func readSSETransportFrame(reader *bufio.Reader) (string, []byte, error) {
+	var eventType string
+	var data []byte
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			return "", nil, err
+		}
+		line = strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
+		if line == "" {
+			return eventType, data, nil
+		}
+		if value, ok := strings.CutPrefix(line, "event: "); ok {
+			eventType = value
+		}
+		if value, ok := strings.CutPrefix(line, "data: "); ok {
+			data = []byte(value)
+		}
+	}
+}
+
+func TestSSEAuthenticationAndResynchronization(t *testing.T) {
+	server, ts := startSSETransportForTest(t)
+	unauthorized, err := ts.Client().Get(ts.URL + "/api/v1/events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = unauthorized.Body.Close()
+	if unauthorized.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated stream status = %d", unauthorized.StatusCode)
+	}
+	server.sseMu.RLock()
+	clients := len(server.sseClients)
+	server.sseMu.RUnlock()
+	if clients != 0 {
+		t.Fatal("unauthenticated request registered an SSE client")
+	}
+
+	resp, reader := openSSETransportForTest(t, server, ts)
+	if resp.Header.Get("Content-Type") != "text/event-stream" || resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("SSE response headers = %v", resp.Header)
+	}
+	kind, data, err := readSSETransportFrame(reader)
+	var ping map[string]string
+	if err != nil || kind != "ping" || json.Unmarshal(data, &ping) != nil || ping["time"] == "" {
+		t.Fatalf("initial ping = %q, %s, %v", kind, data, err)
+	}
+	kind, data, err = readSSETransportFrame(reader)
+	var resync struct {
+		Type string `json:"type"`
+		Data struct {
+			Resources []string `json:"resources"`
+		} `json:"data"`
+	}
+	if err != nil || kind != "resync" || json.Unmarshal(data, &resync) != nil || resync.Type != "resync" {
+		t.Fatalf("initial resync = %q, %s, %v", kind, data, err)
+	}
+	if strings.Join(resync.Data.Resources, ",") != "status,profiles,usage,activity,coordinators" || bytes.Contains(data, []byte(server.Token())) {
+		t.Fatalf("resync must contain only resource names: %s", data)
+	}
+
+	server.Emit(Event{Type: "profile_activated", Timestamp: time.Now(), Data: map[string]string{"tool": "codex", "profile": "work"}})
+	kind, data, err = readSSETransportFrame(reader)
+	var event Event
+	if err != nil || kind != "profile_activated" || json.Unmarshal(data, &event) != nil || event.Type != kind {
+		t.Fatalf("mutation event envelope = %q, %s, %v", kind, data, err)
+	}
+	payload, ok := event.Data.(map[string]any)
+	if !ok || payload["tool"] != "codex" || payload["profile"] != "work" {
+		t.Fatalf("mutation payload changed: %s", data)
+	}
+}
+
+func TestSSESurvivesOrdinaryHTTPWriteDeadline(t *testing.T) {
+	server, ts := startSSETransportForTest(t)
+	_, reader := openSSETransportForTest(t, server, ts)
+	if kind, _, err := readSSETransportFrame(reader); err != nil || kind != "ping" {
+		t.Fatalf("initial ping = %q, %v", kind, err)
+	}
+	// No heartbeat or application write occurs during this interval.
+	time.Sleep(2 * ts.Config.WriteTimeout)
+	server.Emit(Event{Type: "after_deadline", Timestamp: time.Now()})
+	for {
+		kind, _, err := readSSETransportFrame(reader)
+		if err != nil {
+			t.Fatalf("stream died at the ordinary HTTP response deadline: %v", err)
+		}
+		if kind == "after_deadline" {
+			break
+		}
+	}
+}
+
+func TestSSEStopClosesIdleStream(t *testing.T) {
+	server, ts := startSSETransportForTest(t)
+	resp, reader := openSSETransportForTest(t, server, ts)
+	for _, want := range []string{"ping", "resync"} {
+		if kind, _, err := readSSETransportFrame(reader); err != nil || kind != want {
+			t.Fatalf("initial frame = %q, %v; want %s", kind, err, want)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := server.Stop(ctx); err != nil {
+		t.Fatalf("idle SSE prevented HTTP shutdown: %v", err)
+	}
+	if _, err := io.ReadAll(resp.Body); err != nil {
+		t.Fatalf("stream did not close cleanly on shutdown: %v", err)
+	}
+	server.sseMu.RLock()
+	clients := len(server.sseClients)
+	server.sseMu.RUnlock()
+	if clients != 0 {
+		t.Fatalf("shutdown retained %d SSE clients", clients)
+	}
+
+	// A handler mounted elsewhere must also refuse a new stream after Stop.
+	w := httptest.NewRecorder()
+	server.handleSSE(w, httptest.NewRequest(http.MethodGet, "/api/v1/events", nil))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("stream accepted after shutdown: %d", w.Code)
+	}
+}
+
+type failingSSETransportWriter struct {
+	*httptest.ResponseRecorder
+	failWrite bool
+}
+
+func (w *failingSSETransportWriter) Write(data []byte) (int, error) {
+	if w.failWrite {
+		return 0, io.ErrClosedPipe
+	}
+	return w.ResponseRecorder.Write(data)
+}
+
+func (w *failingSSETransportWriter) FlushError() error {
+	return io.ErrClosedPipe
+}
+
+func TestSSEWriteOrFlushFailureReleasesClient(t *testing.T) {
+	for _, failWrite := range []bool{true, false} {
+		name := "flush"
+		if failWrite {
+			name = "write"
+		}
+		t.Run(name, func(t *testing.T) {
+			server, err := NewServer(Config{TokenPath: filepath.Join(t.TempDir(), "api-token")}, &Handlers{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/events", nil).WithContext(ctx)
+			w := &failingSSETransportWriter{ResponseRecorder: httptest.NewRecorder(), failWrite: failWrite}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				server.handleSSE(w, req)
+			}()
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				cancel()
+				<-done
+				t.Fatal("stream ignored a failed write or flush")
+			}
+			server.sseMu.RLock()
+			clients := len(server.sseClients)
+			server.sseMu.RUnlock()
+			if clients != 0 {
+				t.Fatalf("failed stream retained %d clients", clients)
+			}
+		})
+	}
+}
+
+func TestSSEProducerOverflowRequestsResync(t *testing.T) {
+	server, err := NewServer(Config{TokenPath: filepath.Join(t.TempDir(), "api-token")}, &Handlers{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Fill the producer queue before starting the broadcaster. The client
+	// queue is deliberately larger so a client overflow cannot hide a lost
+	// producer-overflow notification.
+	for i := 0; i <= cap(server.eventCh); i++ {
+		server.Emit(Event{Type: "update", Timestamp: time.Now()})
+	}
+	client := make(chan Event, cap(server.eventCh)+2)
+	server.sseClients[client] = struct{}{}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		server.broadcastEvents()
+	}()
+	defer func() {
+		_ = server.Stop(context.Background())
+		<-done
+	}()
+	timeout := time.NewTimer(time.Second)
+	defer timeout.Stop()
+	for {
+		select {
+		case event := <-client:
+			if event.Type == "resync" {
+				return
+			}
+		case <-timeout.C:
+			t.Fatal("producer overflow silently lost the final update")
+		}
+	}
+}
+
+func TestSSESlowClientGetsResyncWithoutBlockingOthers(t *testing.T) {
+	server, err := NewServer(Config{TokenPath: filepath.Join(t.TempDir(), "api-token")}, &Handlers{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	slow, fast := make(chan Event, 2), make(chan Event, 2)
+	server.sseClients[slow] = struct{}{}
+	server.sseClients[fast] = struct{}{}
+	for _, kind := range []string{"first", "second", "third"} {
+		server.broadcast(Event{Type: kind, Timestamp: time.Now()})
+		select {
+		case event := <-fast:
+			if event.Type != kind {
+				t.Fatalf("fast client received %s, want %s", event.Type, kind)
+			}
+		default:
+			t.Fatal("slow client blocked the fast client")
+		}
+	}
+	if event := <-slow; event.Type != "resync" || len(slow) != 0 {
+		t.Fatalf("overflow did not replace stale deltas with resync: %+v", event)
+	}
+	server.broadcast(Event{Type: "later", Timestamp: time.Now()})
+	if event := <-slow; event.Type != "later" {
+		t.Fatalf("client could not resume after resync: %+v", event)
+	}
+}
+
+func TestSSERejectsFrameInjection(t *testing.T) {
+	w := httptest.NewRecorder()
+	if err := writeSSEFrame(w, "changed\nevent: injected", map[string]string{}); err == nil {
+		t.Fatal("accepted an event type containing a frame delimiter")
+	}
+	if w.Body.Len() != 0 {
+		t.Fatal("invalid event type wrote a partial frame")
 	}
 }
