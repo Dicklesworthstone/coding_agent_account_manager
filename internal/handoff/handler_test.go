@@ -256,6 +256,15 @@ func TestCodexLoginHandler(t *testing.T) {
 			{"Authentication complete", true},
 			{"Please login", false},
 			{"Invalid API key", false},
+			{"You are not logged in", false},
+			{"NOT LOGGED IN", false},
+			{"Ensure you are logged in before retrying", false},
+			{"Make sure you are logged in", false},
+			{"Not successfully authenticated", false},
+			{"Not ready to use", false},
+			{"Not connected to OpenAI", false},
+			{"Authentication failed: expected to be logged in", false},
+			{"Logged in successfully, but authentication failed", false},
 		}
 
 		for _, tc := range tests {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/pty"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/ratelimit"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/rotation"
+	"github.com/charmbracelet/x/ansi"
 	"golang.org/x/term"
 )
 
@@ -61,6 +63,7 @@ type SmartRunner struct {
 	rateLimitHit    bool
 	triedProfiles   map[string]bool
 	state           HandoffState
+	loginGeneration uint64
 
 	// WaitGroup to track background goroutines (handleRateLimit)
 	wg sync.WaitGroup
@@ -538,8 +541,7 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 	}
 	r.currentProfile = nextProfile
 
-	// 5. Inject login command
-	r.drainLoginDone()
+	// 5. Start a fresh login observation before injecting the command.
 	r.setState(LoggingIn)
 	if err := r.loginHandler.TriggerLogin(r.ptyController); err != nil {
 		r.failWithManual("login trigger failed: %v", err)
@@ -672,6 +674,12 @@ func (r *SmartRunner) notifyHandoff(from, to string, msg ...string) {
 
 func (r *SmartRunner) setState(s HandoffState) {
 	r.mu.Lock()
+	if s == LoggingIn {
+		// A new login may start without an intervening output packet. Its
+		// buffered text and queued outcome must not belong to the old attempt.
+		r.loginGeneration++
+		r.drainLoginDone()
+	}
 	r.state = s
 	r.mu.Unlock()
 }
@@ -693,11 +701,61 @@ func (r *SmartRunner) drainLoginDone() {
 	}
 }
 
+const maxLoginLineBytes = 64 * 1024
+
+// loginOutputBuffer assembles logical lines before interpreting login output.
+// PTY packets can split both words and ANSI sequences. Completed lines are
+// discarded, so a preceding "not logged in" prompt cannot suppress a later
+// successful login. Oversized lines are ignored through their next delimiter,
+// rather than trimming away a negation and treating the suffix as success.
+type loginOutputBuffer struct {
+	line    []byte
+	discard bool
+}
+
+func (b *loginOutputBuffer) observe(handler handoff.LoginHandler, output string) (loginResult, bool) {
+	var result loginResult
+	matched := false
+	for len(output) > 0 {
+		end := strings.IndexAny(output, "\r\n")
+		part := output
+		if end >= 0 {
+			part = output[:end]
+		}
+		if !b.discard {
+			if len(part) > maxLoginLineBytes-len(b.line) {
+				b.line = b.line[:0]
+				b.discard = true
+			} else {
+				b.line = append(b.line, part...)
+				line := ansi.Strip(string(b.line))
+				if failed, message := handler.IsLoginFailed(line); failed {
+					result, matched = loginResult{message: message}, true
+				} else if (!matched || result.success) && handler.IsLoginComplete(line) {
+					result, matched = loginResult{success: true}, true
+				}
+			}
+		}
+		if end < 0 {
+			break
+		}
+		b.line = b.line[:0]
+		b.discard = false
+		output = output[end+1:]
+	}
+	// A failure in the same batch outranks success text, including messages
+	// that quote the state the failed login was supposed to reach.
+	return result, matched
+}
+
 func (r *SmartRunner) monitorOutput(ctx context.Context, ctrl pty.Controller, done chan<- struct{}, observer func(string)) {
 	defer close(done)
 	// Create an observing writer to handle split packets and buffering
 	// Use a local flag to prevent repeated dispatching within this loop context
 	dispatched := false
+	var loginOutput loginOutputBuffer
+	var loginGeneration uint64
+	loginReported := false
 
 	writer := ratelimit.NewObservingWriter(r.detector, observer)
 	dispatch := func() {
@@ -731,7 +789,13 @@ func (r *SmartRunner) monitorOutput(ctx context.Context, ctrl pty.Controller, do
 
 			r.mu.Lock()
 			state := r.state
+			generation := r.loginGeneration
 			r.mu.Unlock()
+			if generation != loginGeneration {
+				loginOutput = loginOutputBuffer{}
+				loginGeneration = generation
+				loginReported = false
+			}
 
 			if state == Running {
 				// If detector was reset (e.g. after successful handoff), allow new dispatch
@@ -747,20 +811,19 @@ func (r *SmartRunner) monitorOutput(ctx context.Context, ctrl pty.Controller, do
 				// The process still owns its terminal during backoff. Keep
 				// collecting headers that may extend the server's deadline.
 				writer.Write([]byte(output))
-			} else if state == LoggingIn {
-				// Check for login completion and signal handleRateLimit
-				if r.loginHandler.IsLoginComplete(output) {
-					select {
-					case r.loginDone <- loginResult{success: true}:
-					default:
-						// Channel already has a value
+			} else if state == LoggingIn && !loginReported {
+				if result, matched := loginOutput.observe(r.loginHandler, output); matched {
+					r.mu.Lock()
+					// The handoff may have timed out or begun another login
+					// while this packet was being inspected.
+					if r.state == LoggingIn && r.loginGeneration == generation {
+						select {
+						case r.loginDone <- result:
+						default:
+						}
+						loginReported = true
 					}
-				} else if failed, msg := r.loginHandler.IsLoginFailed(output); failed {
-					select {
-					case r.loginDone <- loginResult{success: false, message: msg}:
-					default:
-						// Channel already has a value
-					}
+					r.mu.Unlock()
 				}
 			}
 		}

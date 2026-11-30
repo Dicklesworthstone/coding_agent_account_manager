@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -921,18 +922,218 @@ func TestSmartRunner_RechecksEligibilityAfterBackoff(t *testing.T) {
 
 type smartRetryOutputController struct {
 	pty.Controller
-	output []string
+	output     []string
+	beforeRead func()
 }
 
 func (c *smartRetryOutputController) Close() error { return nil }
 
 func (c *smartRetryOutputController) ReadOutput() (string, error) {
+	if c.beforeRead != nil {
+		c.beforeRead()
+	}
 	if len(c.output) == 0 {
 		return "", io.EOF
 	}
 	output := c.output[0]
 	c.output = c.output[1:]
 	return output, nil
+}
+
+func TestSmartRunner_LoginOutputFragments(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		provider string
+		output   []string
+		want     *loginResult
+	}{
+		{"Codex success", "codex", []string{"Authen", "tication complete\r\n"}, &loginResult{success: true}},
+		{"Gemini success", "gemini", []string{"Successfully auth", "enticated\n"}, &loginResult{success: true}},
+		{"failure", "codex", []string{"Authentic", "ation failed\n"}, &loginResult{message: "Authentication failed"}},
+		{"negated success", "codex", []string{"You are not log", "ged in\r\n"}, nil},
+		{"login reminder", "codex", []string{"Make sure you are log", "ged in before retrying.\n"}, nil},
+		{"negative then success", "codex", []string{"Not logged in\r\n", "Authentication complete"}, &loginResult{success: true}},
+		{"split ANSI", "codex", []string{"\x1b[3", "2mAuthenti", "\x1b[0", "mcation complete\n"}, &loginResult{success: true}},
+		{"ANSI negation", "codex", []string{"\x1b[31mNot \x1b[", "0mlogged in\n"}, nil},
+		{"hidden window title", "codex", []string{"\x1b]0;Authentic", "ation complete\x07Waiting for browser\n"}, nil},
+		{"failure after success in batch", "codex", []string{"Logged in successfully\nAuthentication failed\n"}, &loginResult{message: "Authentication failed"}},
+		{"success after failure in batch", "gemini", []string{"Authentication failed\nLogged in as test@example.com\n"}, &loginResult{message: "Authentication failed"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				sr := NewSmartRunner(&Runner{}, SmartRunnerOptions{})
+				sr.loginHandler = handoff.GetHandler(tc.provider)
+				var err error
+				sr.detector, err = ratelimit.NewDetector(ratelimit.ProviderFromString(tc.provider), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sr.setState(LoggingIn)
+				done := make(chan struct{})
+				sr.monitorOutput(context.Background(), &smartRetryOutputController{output: tc.output}, done, nil)
+				<-done
+				select {
+				case got := <-sr.loginDone:
+					if tc.want == nil || got != *tc.want {
+						t.Fatalf("login outcome = %+v, want %+v", got, tc.want)
+					}
+				default:
+					if tc.want != nil {
+						t.Fatalf("missing login outcome, want %+v", *tc.want)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestLoginOutputBufferIgnoresOversizedLines(t *testing.T) {
+	var output loginOutputBuffer
+	handler := handoff.GetHandler("codex")
+	// Never trim an unbounded line into a suffix that looks authenticated.
+	for _, fragment := range []string{strings.Repeat("x", maxLoginLineBytes), "not ", "logged in"} {
+		if result, matched := output.observe(handler, fragment); matched {
+			t.Fatalf("oversized incomplete line produced an outcome: %+v", result)
+		}
+	}
+	if result, matched := output.observe(handler, "\nAuthentication complete"); !matched || !result.success {
+		t.Fatalf("next bounded line did not recover: matched=%v result=%+v", matched, result)
+	}
+}
+
+func TestSmartRunner_LoginAttemptDoesNotReusePartialOutput(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		oldFragment string
+		newFragment string
+		wantSuccess bool
+	}{
+		{"old success prefix", "Authenti", "cation complete\n", false},
+		{"old negative prefix", "Not ", "Logged in successfully\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				sr := NewSmartRunner(&Runner{}, SmartRunnerOptions{})
+				sr.loginHandler = handoff.GetHandler("codex")
+				var err error
+				sr.detector, err = ratelimit.NewDetector(ratelimit.ProviderCodex, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sr.setState(LoggingIn)
+				reads := 0
+				ctrl := &smartRetryOutputController{
+					output: []string{tc.oldFragment, tc.newFragment},
+					beforeRead: func() {
+						if reads == 1 {
+							// No output packet exposes the intermediate state.
+							sr.setState(HandoffFailed)
+							sr.loginDone <- loginResult{message: "old attempt"}
+							sr.setState(LoggingIn)
+						}
+						reads++
+					},
+				}
+				done := make(chan struct{})
+				sr.monitorOutput(context.Background(), ctrl, done, nil)
+				<-done
+				select {
+				case got := <-sr.loginDone:
+					if !tc.wantSuccess || !got.success {
+						t.Fatalf("new attempt received stale or incorrect outcome: %+v", got)
+					}
+				default:
+					if tc.wantSuccess {
+						t.Fatal("old negative text suppressed the new successful login")
+					}
+				}
+			})
+		})
+	}
+}
+
+type changingLoginHandler struct {
+	handoff.LoginHandler
+	onComplete func()
+}
+
+func (h *changingLoginHandler) IsLoginComplete(output string) bool {
+	complete := h.LoginHandler.IsLoginComplete(output)
+	if complete && h.onComplete != nil {
+		callback := h.onComplete
+		h.onComplete = nil
+		callback()
+	}
+	return complete
+}
+
+func TestSmartRunner_DelayedLoginOutcomeCannotCompleteNewAttempt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sr := NewSmartRunner(&Runner{}, SmartRunnerOptions{})
+		var err error
+		sr.detector, err = ratelimit.NewDetector(ratelimit.ProviderCodex, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sr.loginHandler = &changingLoginHandler{
+			LoginHandler: handoff.GetHandler("codex"),
+			onComplete: func() {
+				sr.setState(HandoffFailed)
+				sr.setState(LoggingIn)
+			},
+		}
+		sr.setState(LoggingIn)
+		done := make(chan struct{})
+		sr.monitorOutput(context.Background(), &smartRetryOutputController{
+			output: []string{"Authentication complete"},
+		}, done, nil)
+		<-done
+		select {
+		case got := <-sr.loginDone:
+			t.Fatalf("old generation published into the new login attempt: %+v", got)
+		default:
+		}
+	})
+}
+
+func TestSmartRunner_FragmentedLoginDeterminesHandoffOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		output  []string
+		success bool
+	}{
+		{"completed login", []string{"Authen", "tication complete\n"}, true},
+		{"failed login", []string{"Authentic", "ation failed\n"}, false},
+		{"negative prompt is not success", []string{"You are not log", "ged in\n"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				sr, livePath, credentials := newSmartRetryRunner(t, []string{"alice", "bob"}, smartRetryPolicy(1, 0))
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				sr.loginHandler = &smartSwitchLoginHandler{
+					LoginHandler: handoff.GetHandler("codex"),
+					trigger: func() error {
+						done := make(chan struct{})
+						sr.monitorOutput(ctx, &smartRetryOutputController{output: tc.output}, done, nil)
+						<-done
+						return nil
+					},
+				}
+				sr.handleRateLimit(ctx)
+				wantProfile, wantCount := "alice", 0
+				if tc.success {
+					wantProfile, wantCount = "bob", 1
+				}
+				if sr.currentProfile != wantProfile || sr.handoffCount != wantCount ||
+					sr.handoffAttempts != 1 || sr.getState() != Running {
+					t.Fatalf("handoff profile=%s successes=%d attempts=%d state=%s; want profile=%s successes=%d",
+						sr.currentProfile, sr.handoffCount, sr.handoffAttempts, sr.getState(), wantProfile, wantCount)
+				}
+				assertSmartSwitchFile(t, livePath, credentials[wantProfile])
+			})
+		})
+	}
 }
 
 func TestSmartRunner_RetryAfterOutputDelaysHandoff(t *testing.T) {

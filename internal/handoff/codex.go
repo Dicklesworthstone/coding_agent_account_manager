@@ -65,6 +65,31 @@ func (h *CodexLoginHandler) IsLoginInProgress(output string) bool {
 func (h *CodexLoginHandler) IsLoginComplete(output string) bool {
 	lower := strings.ToLower(output)
 
+	// A failed login may quote the success state it could not reach.
+	// In particular, "not logged in" also contains "logged in".
+	if failed, _ := h.IsLoginFailed(output); failed {
+		return false
+	}
+	negativePatterns := []string{
+		"not logged in",
+		"not signed in",
+		"not authenticated",
+		"not successfully authenticated",
+		"failed to log in",
+		"failed to login",
+		"unable to log in",
+		"unable to login",
+		"ensure you are logged in",
+		"make sure you are logged in",
+		"not ready to use",
+		"not connected to openai",
+	}
+	for _, p := range negativePatterns {
+		if strings.Contains(lower, p) {
+			return false
+		}
+	}
+
 	patterns := []string{
 		"logged in",
 		"login successful",
