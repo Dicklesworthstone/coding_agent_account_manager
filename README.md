@@ -2126,6 +2126,14 @@ Interactive sessions retain their terminal behavior and are never replayed as
 commands. Existing interactive handoffs use the same retry budget and backoff;
 Claude's native interactive TUI continues to run directly.
 
+Supported interactive handoffs join login diagnostics across terminal reads.
+Explicit failures are recognized immediately; success is accepted only when
+the diagnostic ends with a carriage return, newline, or final end of output.
+This prevents a split success prefix from hiding a failure later in the same
+line. A quiet stream does not finish a partial diagnostic: a provider that
+leaves success text unterminated can reach the existing login timeout instead
+of completing the handoff.
+
 For the native headless options, see the
 [Claude CLI documentation](https://code.claude.com/docs/en/headless),
 [Codex non-interactive documentation](https://developers.openai.com/codex/noninteractive),

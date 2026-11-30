@@ -922,8 +922,10 @@ func TestSmartRunner_RechecksEligibilityAfterBackoff(t *testing.T) {
 
 type smartRetryOutputController struct {
 	pty.Controller
-	output     []string
-	beforeRead func()
+	output              []string
+	beforeRead          func()
+	finalError          error
+	errorWithLastOutput bool
 }
 
 func (c *smartRetryOutputController) Close() error { return nil }
@@ -932,11 +934,18 @@ func (c *smartRetryOutputController) ReadOutput() (string, error) {
 	if c.beforeRead != nil {
 		c.beforeRead()
 	}
+	finalError := c.finalError
+	if finalError == nil {
+		finalError = io.EOF
+	}
 	if len(c.output) == 0 {
-		return "", io.EOF
+		return "", finalError
 	}
 	output := c.output[0]
 	c.output = c.output[1:]
+	if c.errorWithLastOutput && len(c.output) == 0 {
+		return output, finalError
+	}
 	return output, nil
 }
 
@@ -996,9 +1005,218 @@ func TestLoginOutputBufferIgnoresOversizedLines(t *testing.T) {
 			t.Fatalf("oversized incomplete line produced an outcome: %+v", result)
 		}
 	}
-	if result, matched := output.observe(handler, "\nAuthentication complete"); !matched || !result.success {
+	if result, matched := output.observe(handler, "\nAuthentication complete\n"); !matched || !result.success {
 		t.Fatalf("next bounded line did not recover: matched=%v result=%+v", matched, result)
 	}
+}
+
+func TestSmartRunner_LoginFailureAfterSuccessFragment(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		provider string
+		message  string
+	}{
+		{"Codex", "codex", "Logged in successfully, but authentication failed\n"},
+		{"Gemini", "gemini", "Logged in successfully, but authentication failed\n"},
+		{"quoted success", "codex", "Expected \"Logged in successfully\", but authentication failed\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for split := 0; split <= len(tc.message); split++ {
+				t.Run(fmt.Sprintf("byte_%d", split), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						sr := NewSmartRunner(&Runner{}, SmartRunnerOptions{})
+						sr.loginHandler = handoff.GetHandler(tc.provider)
+						var err error
+						sr.detector, err = ratelimit.NewDetector(ratelimit.ProviderFromString(tc.provider), nil)
+						if err != nil {
+							t.Fatal(err)
+						}
+						sr.setState(LoggingIn)
+						done := make(chan struct{})
+						sr.monitorOutput(context.Background(), &smartRetryOutputController{
+							output: []string{tc.message[:split], tc.message[split:]},
+						}, done, nil)
+						<-done
+						select {
+						case got := <-sr.loginDone:
+							if got.success || got.message != "Authentication failed" {
+								t.Fatalf("split contradictory record produced %+v", got)
+							}
+						default:
+							t.Fatal("missing failure outcome")
+						}
+						select {
+						case got := <-sr.loginDone:
+							t.Fatalf("login produced a second outcome: %+v", got)
+						default:
+						}
+					})
+				})
+			}
+		})
+	}
+}
+
+func TestSmartRunner_LoginRecordBoundaries(t *testing.T) {
+	success := &loginResult{success: true}
+	failure := &loginResult{message: "Authentication failed"}
+	for _, tc := range []struct {
+		name                string
+		provider            string
+		output              []string
+		finalError          error
+		errorWithLastOutput bool
+		wantBeforeEOF       *loginResult
+		wantAfterEOF        *loginResult
+	}{
+		{
+			name:          "Codex complete line",
+			provider:      "codex",
+			output:        []string{"Authentication complete\n"},
+			wantBeforeEOF: success,
+		},
+		{
+			name:          "Gemini complete line",
+			provider:      "gemini",
+			output:        []string{"Successfully authenticated\n"},
+			wantBeforeEOF: success,
+		},
+		{
+			name:          "carriage return completes record",
+			provider:      "codex",
+			output:        []string{"Authentication complete\r"},
+			wantBeforeEOF: success,
+		},
+		{
+			name:         "final success without newline",
+			provider:     "codex",
+			output:       []string{"Authentication complete"},
+			wantAfterEOF: success,
+		},
+		{
+			name:         "empty reads do not complete pending success",
+			provider:     "codex",
+			output:       []string{"Authentication complete", "", ""},
+			wantAfterEOF: success,
+		},
+		{
+			name:          "failure is immediate without newline",
+			provider:      "codex",
+			output:        []string{"Authentication failed", "", ""},
+			wantBeforeEOF: failure,
+		},
+		{
+			name:       "read error does not complete pending success",
+			provider:   "codex",
+			output:     []string{"Authentication complete"},
+			finalError: errors.New("synthetic PTY read failure"),
+		},
+		{
+			name:                "final bytes returned with EOF",
+			provider:            "codex",
+			output:              []string{"Authentication complete"},
+			errorWithLastOutput: true,
+			wantAfterEOF:        success,
+		},
+		{
+			name:                "final bytes returned with read error",
+			provider:            "codex",
+			output:              []string{"Authentication complete"},
+			finalError:          errors.New("synthetic PTY read failure"),
+			errorWithLastOutput: true,
+		},
+		{
+			name:         "wrapped EOF completes pending success",
+			provider:     "codex",
+			output:       []string{"Authentication complete"},
+			finalError:   fmt.Errorf("PTY closed: %w", io.EOF),
+			wantAfterEOF: success,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				sr := NewSmartRunner(&Runner{}, SmartRunnerOptions{})
+				sr.loginHandler = handoff.GetHandler(tc.provider)
+				var err error
+				sr.detector, err = ratelimit.NewDetector(ratelimit.ProviderFromString(tc.provider), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sr.setState(LoggingIn)
+				earlyOutcomes := 0
+				ctrl := &smartRetryOutputController{
+					output:              tc.output,
+					finalError:          tc.finalError,
+					errorWithLastOutput: tc.errorWithLastOutput,
+					beforeRead: func() {
+						// Consume early outcomes so a duplicate emitted at EOF
+						// cannot hide behind a full result channel.
+						select {
+						case got := <-sr.loginDone:
+							earlyOutcomes++
+							if tc.wantBeforeEOF == nil || got != *tc.wantBeforeEOF {
+								t.Errorf("outcome before EOF = %+v, want %+v", got, tc.wantBeforeEOF)
+							}
+						default:
+						}
+					},
+				}
+				done := make(chan struct{})
+				sr.monitorOutput(context.Background(), ctrl, done, nil)
+				<-done
+				wantEarly := 0
+				if tc.wantBeforeEOF != nil {
+					wantEarly = 1
+				}
+				if earlyOutcomes != wantEarly {
+					t.Errorf("outcomes before EOF = %d, want %d", earlyOutcomes, wantEarly)
+				}
+				select {
+				case got := <-sr.loginDone:
+					if tc.wantAfterEOF == nil || got != *tc.wantAfterEOF {
+						t.Fatalf("outcome after EOF = %+v, want %+v", got, tc.wantAfterEOF)
+					}
+				default:
+					if tc.wantAfterEOF != nil {
+						t.Fatalf("missing EOF outcome, want %+v", *tc.wantAfterEOF)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestSmartRunner_EOFDoesNotCompleteOldLoginAttempt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sr := NewSmartRunner(&Runner{}, SmartRunnerOptions{})
+		sr.loginHandler = handoff.GetHandler("codex")
+		var err error
+		sr.detector, err = ratelimit.NewDetector(ratelimit.ProviderCodex, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sr.setState(LoggingIn)
+		reads := 0
+		ctrl := &smartRetryOutputController{
+			output: []string{"Authentication complete"},
+			beforeRead: func() {
+				if reads == 1 {
+					// EOF belongs to a later attempt than the pending line.
+					sr.setState(HandoffFailed)
+					sr.setState(LoggingIn)
+				}
+				reads++
+			},
+		}
+		done := make(chan struct{})
+		sr.monitorOutput(context.Background(), ctrl, done, nil)
+		<-done
+		select {
+		case got := <-sr.loginDone:
+			t.Fatalf("EOF completed a new attempt using old output: %+v", got)
+		default:
+		}
+	})
 }
 
 func TestSmartRunner_LoginAttemptDoesNotReusePartialOutput(t *testing.T) {
@@ -1138,12 +1356,14 @@ func TestSmartRunner_FragmentedLoginDeterminesHandoffOutcome(t *testing.T) {
 
 func TestSmartRunner_RetryAfterOutputDelaysHandoff(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		backoff time.Duration
-		output  []string
+		name                string
+		backoff             time.Duration
+		output              []string
+		errorWithLastOutput bool
 	}{
-		{"header after error in same packet", 0, []string{"HTTP 429 Too Many Requests\nRetry-After: 60\n"}},
-		{"split header arrives during backoff", 40 * time.Millisecond, []string{"HTTP 429 Too Many Requests\n", "Retry-Af", "ter: 60\n"}},
+		{"header after error in same packet", 0, []string{"HTTP 429 Too Many Requests\nRetry-After: 60\n"}, false},
+		{"split header arrives during backoff", 40 * time.Millisecond, []string{"HTTP 429 Too Many Requests\n", "Retry-Af", "ter: 60\n"}, false},
+		{"final bytes returned with EOF", 0, []string{"HTTP 429 Too Many Requests\nRetry-After: 60\n"}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -1161,7 +1381,10 @@ func TestSmartRunner_RetryAfterOutputDelaysHandoff(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 				defer cancel()
 				done := make(chan struct{})
-				sr.monitorOutput(ctx, &smartRetryOutputController{output: tc.output}, done, nil)
+				sr.monitorOutput(ctx, &smartRetryOutputController{
+					output:              tc.output,
+					errorWithLastOutput: tc.errorWithLastOutput,
+				}, done, nil)
 				<-done
 				sr.wg.Wait()
 				if elapsed := time.Since(start); elapsed != 100*time.Millisecond {

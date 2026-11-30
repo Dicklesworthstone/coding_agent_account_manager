@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -706,8 +707,11 @@ const maxLoginLineBytes = 64 * 1024
 // loginOutputBuffer assembles logical lines before interpreting login output.
 // PTY packets can split both words and ANSI sequences. Completed lines are
 // discarded, so a preceding "not logged in" prompt cannot suppress a later
-// successful login. Oversized lines are ignored through their next delimiter,
-// rather than trimming away a negation and treating the suffix as success.
+// successful login. Success requires a complete record (CR, LF, or final EOF);
+// an unfinished live line can still gain a contradictory failure suffix. Empty
+// PTY reads are not record boundaries. Explicit failures are recognized at once.
+// Oversized lines are ignored through their next delimiter, rather than trimming
+// away a negation and treating the suffix as success.
 type loginOutputBuffer struct {
 	line    []byte
 	discard bool
@@ -731,7 +735,7 @@ func (b *loginOutputBuffer) observe(handler handoff.LoginHandler, output string)
 				line := ansi.Strip(string(b.line))
 				if failed, message := handler.IsLoginFailed(line); failed {
 					result, matched = loginResult{message: message}, true
-				} else if (!matched || result.success) && handler.IsLoginComplete(line) {
+				} else if end >= 0 && (!matched || result.success) && handler.IsLoginComplete(line) {
 					result, matched = loginResult{success: true}, true
 				}
 			}
@@ -756,6 +760,21 @@ func (r *SmartRunner) monitorOutput(ctx context.Context, ctrl pty.Controller, do
 	var loginOutput loginOutputBuffer
 	var loginGeneration uint64
 	loginReported := false
+	observeLogin := func(output string, generation uint64) {
+		if result, matched := loginOutput.observe(r.loginHandler, output); matched {
+			r.mu.Lock()
+			// The handoff may have timed out or begun another login
+			// while this record was being inspected.
+			if r.state == LoggingIn && r.loginGeneration == generation {
+				select {
+				case r.loginDone <- result:
+				default:
+				}
+				loginReported = true
+			}
+			r.mu.Unlock()
+		}
+	}
 
 	writer := ratelimit.NewObservingWriter(r.detector, observer)
 	dispatch := func() {
@@ -779,11 +798,8 @@ func (r *SmartRunner) monitorOutput(ctx context.Context, ctrl pty.Controller, do
 	for {
 		// Poll for output (ReadOutput is non-blocking with timeout)
 		output, err := ctrl.ReadOutput()
-		if err != nil {
-			// EOF or error - PTY closed, stop reading
-			break
-		}
-
+		// A final read can return both bytes and EOF. Process those bytes
+		// through the normal output and rate-limit paths before stopping.
 		if output != "" {
 			os.Stdout.Write([]byte(output))
 
@@ -812,20 +828,24 @@ func (r *SmartRunner) monitorOutput(ctx context.Context, ctrl pty.Controller, do
 				// collecting headers that may extend the server's deadline.
 				writer.Write([]byte(output))
 			} else if state == LoggingIn && !loginReported {
-				if result, matched := loginOutput.observe(r.loginHandler, output); matched {
-					r.mu.Lock()
-					// The handoff may have timed out or begun another login
-					// while this packet was being inspected.
-					if r.state == LoggingIn && r.loginGeneration == generation {
-						select {
-						case r.loginDone <- result:
-						default:
-						}
-						loginReported = true
-					}
-					r.mu.Unlock()
+				observeLogin(output, generation)
+			}
+		}
+
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				r.mu.Lock()
+				state := r.state
+				generation := r.loginGeneration
+				r.mu.Unlock()
+				if state == LoggingIn && generation == loginGeneration && !loginReported {
+					// Only EOF completes a pending final line. Reuse the
+					// guarded publisher so an old attempt or an already
+					// reported outcome cannot complete this login.
+					observeLogin("\n", generation)
 				}
 			}
+			break
 		}
 
 		// Check context cancellation
