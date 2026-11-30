@@ -207,9 +207,19 @@ Each profile gets its own `$HOME` and `$CODEX_HOME` with symlinks to your real `
 | Other `$XDG_CONFIG_HOME` entries (`gh`, `atuin`, `uv`, `shopify-*`, ...) | per-entry symlink → real `~/.config` | XDG-based CLIs keep their credentials — without this, `gh` silently logs out and `git push` fails with `could not read Username for 'https://github.com'` (issue #69). |
 | Other `~/.local/share` and `~/.local/state` entries (`com.vercel.cli`, `supabase`, ...) | per-entry symlink → real home | Same: `HOME` redirection silently relocates the XDG data/state dirs. |
 | `~/.local/share/caam` | never passed through | Contains the vault and every profile's credentials. |
-| Claude `~/.claude/skills`, `plugins`, `commands`, `agents` | symlink → real home, in both `home/.claude` and `$CLAUDE_CONFIG_DIR` (`xdg_config/claude-code`) | User tooling, not account state — shared so sessions inside a profile keep their skills. XDG-aware Claude Code reads them only from `CLAUDE_CONFIG_DIR` (issue #90). |
+| Claude `~/.claude/agents`, `commands`, `styles`, `plugins`, `skills` | private by default; explicitly selected items link to the real home in both `home/.claude` and `$CLAUDE_CONFIG_DIR` (`xdg_config/claude-code`) | Share selected tooling with `caam claude share`. Credential files, account settings, projects, history, sessions, and logs are rejected. |
 
-Passthrough symlinks (and the Claude asset links) are refreshed on every `caam exec`, so tools installed after profile creation are picked up automatically.
+Passthrough symlinks are refreshed on every `caam exec`. Claude tooling uses an explicit allowlist in the normal JSON configuration's `claude.shared_items` field (default: empty):
+
+```bash
+caam claude share --list
+caam claude share --add skills,agents,commands
+caam claude share --remove plugins --dry-run
+```
+
+Policy changes apply on the next isolated Claude run; existing sessions are unchanged. Enabling sharing preserves a conflicting profile-owned directory under `.caam-share-<item>-*/original` beside the asset. Removing an item converts a managed link into an independent private copy, including its internal symlink targets. Older automatically shared links are migrated this way when no explicit policy enables them. Unselected profile-owned directories and unrelated user-managed links remain untouched. Environment exports refuse stale managed links until `caam exec claude <profile>` reconciles the profile.
+
+The manager rejects asset trees containing recognized account-state files/directories or symlinks that escape the asset tree. Sharing uses symlinks; a platform that forbids symlink creation returns an error without replacing existing profile data. Shallow profiles retain their separate sharing behavior.
 
 **Use when:** You need two accounts running at the same time in different terminals.
 

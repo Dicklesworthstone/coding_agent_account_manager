@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/claudeassets"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/claudesettings"
 )
 
@@ -71,6 +72,10 @@ type Config struct {
 	// in the normal config model so alias/default/workspace saves cannot erase
 	// an operator's isolation overrides (issue #115).
 	ClaudeSettings claudesettings.Policy `json:"claude_settings,omitempty"`
+
+	// Claude opts isolated profiles into sharing specific tooling directories.
+	// The default empty allowlist keeps all Claude assets private.
+	Claude claudeassets.Policy `json:"claude,omitempty"`
 
 	// SyncPolicy configures how credential payloads replicate between
 	// machines during `caam sync` (issue #66). Providers with rotating
@@ -337,6 +342,9 @@ func Load() (*Config, error) {
 	if err := config.ClaudeSettings.Validate(); err != nil {
 		return nil, fmt.Errorf("validate config: %w", err)
 	}
+	if err := config.Claude.Validate(); err != nil {
+		return nil, fmt.Errorf("validate config: %w", err)
+	}
 
 	return config, nil
 }
@@ -344,6 +352,9 @@ func Load() (*Config, error) {
 // Save writes the configuration to disk.
 func (c *Config) Save() error {
 	if err := c.ClaudeSettings.Validate(); err != nil {
+		return fmt.Errorf("validate config: %w", err)
+	}
+	if err := c.Claude.Validate(); err != nil {
 		return fmt.Errorf("validate config: %w", err)
 	}
 	configPath := ConfigPath()

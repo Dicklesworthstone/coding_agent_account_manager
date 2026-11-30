@@ -9,9 +9,12 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/claudeassets"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/config"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
 )
@@ -22,6 +25,8 @@ func fakeRealHome(t *testing.T, entries ...string) string {
 	t.Helper()
 	realHome := t.TempDir()
 	t.Setenv("HOME", realHome)
+	t.Setenv("CAAM_HOME", t.TempDir())
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	for _, name := range entries {
 		dir := filepath.Join(realHome, ".claude", name)
 		if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -32,6 +37,18 @@ func fakeRealHome(t *testing.T, entries ...string) string {
 		}
 	}
 	return realHome
+}
+
+func setSharedAssets(t *testing.T, entries ...string) {
+	t.Helper()
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Claude.SharedItems = entries
+	if err := cfg.Save(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func assertLinkedAsset(t *testing.T, dir, name, realHome string) {
@@ -52,7 +69,8 @@ func assertLinkedAsset(t *testing.T, dir, name, realHome string) {
 }
 
 func TestPrepareProfileSharesAssetsIntoEveryClaudeConfigDir(t *testing.T) {
-	realHome := fakeRealHome(t, "skills", "plugins", "commands", "agents")
+	realHome := fakeRealHome(t, "skills", "plugins", "commands", "agents", "styles")
+	setSharedAssets(t, claudeassets.AllowedItems()...)
 	prof := &profile.Profile{Name: "acct", Provider: "claude", BasePath: t.TempDir()}
 
 	if err := New().PrepareProfile(context.Background(), prof); err != nil {
@@ -69,7 +87,7 @@ func TestPrepareProfileSharesAssetsIntoEveryClaudeConfigDir(t *testing.T) {
 	}
 
 	for _, dir := range []string{cfgDir, filepath.Join(prof.HomePath(), ".claude")} {
-		for _, name := range sharedClaudeAssetEntries {
+		for _, name := range claudeassets.AllowedItems() {
 			assertLinkedAsset(t, dir, name, realHome)
 		}
 	}
@@ -77,6 +95,7 @@ func TestPrepareProfileSharesAssetsIntoEveryClaudeConfigDir(t *testing.T) {
 
 func TestPrepareProfileSkipsAssetsMissingFromRealHome(t *testing.T) {
 	fakeRealHome(t, "skills")
+	setSharedAssets(t, "skills", "plugins")
 	prof := &profile.Profile{Name: "acct", Provider: "claude", BasePath: t.TempDir()}
 
 	if err := New().PrepareProfile(context.Background(), prof); err != nil {
@@ -98,6 +117,7 @@ func TestPrepareProfileSkipsAssetsMissingFromRealHome(t *testing.T) {
 // RefreshProfile without touching credentials or the profile's own files.
 func TestRefreshProfileHealsExistingProfile(t *testing.T) {
 	realHome := fakeRealHome(t, "skills")
+	setSharedAssets(t, "skills", "plugins")
 	prof := &profile.Profile{Name: "acct", Provider: "claude", BasePath: t.TempDir()}
 	p := New()
 	if err := p.PrepareProfile(context.Background(), prof); err != nil {
@@ -213,5 +233,111 @@ func TestAPIKeySettingsUseNativeConfigDir(t *testing.T) {
 	}
 	if hasAuth, err := claudeSettingsHasAPIKey(settingsPath); err != nil || hasAuth {
 		t.Fatalf("native settings retained authentication after logout: %v, %v", hasAuth, err)
+	}
+}
+
+func TestPrepareProfileLeavesAssetsPrivateByDefault(t *testing.T) {
+	fakeRealHome(t, claudeassets.AllowedItems()...)
+	prof := &profile.Profile{Name: "private", Provider: "claude", BasePath: t.TempDir()}
+	if err := New().PrepareProfile(context.Background(), prof); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range claudeConfigDirsForProfile(prof) {
+		for _, name := range claudeassets.AllowedItems() {
+			if _, err := os.Lstat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+				t.Fatalf("default profile shared %s: %v", name, err)
+			}
+		}
+	}
+}
+
+func TestAssetPolicyRemovalBlocksReadOnlyExportUntilPrepareRun(t *testing.T) {
+	realHome := fakeRealHome(t, "skills")
+	setSharedAssets(t, "skills")
+	prof := &profile.Profile{Name: "work", Provider: "claude", BasePath: t.TempDir()}
+	p := New()
+	if err := p.PrepareProfile(context.Background(), prof); err != nil {
+		t.Fatal(err)
+	}
+	setSharedAssets(t)
+	if _, err := p.Env(context.Background(), prof); err == nil || !strings.Contains(err.Error(), "caam exec claude") {
+		t.Fatalf("export bypassed removal policy or lacked recovery guidance: %v", err)
+	}
+	for _, dir := range claudeConfigDirsForProfile(prof) {
+		assertLinkedAsset(t, dir, "skills", realHome) // Inspection must not mutate.
+	}
+	if err := p.PrepareRun(context.Background(), prof); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Env(context.Background(), prof); err != nil {
+		t.Fatalf("reconciled profile could not export: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(realHome, ".claude", "skills", "marker"), []byte("host changed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range claudeConfigDirsForProfile(prof) {
+		info, err := os.Lstat(filepath.Join(dir, "skills"))
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			t.Fatalf("disabled asset was not private: %v, %v", info, err)
+		}
+		data, err := os.ReadFile(filepath.Join(dir, "skills", "marker"))
+		if err != nil || string(data) != "skills" {
+			t.Fatalf("private copy still reads host: %q, %v", data, err)
+		}
+	}
+}
+
+func TestAssetEnvCheckLeavesUnpreparedProfileUntouched(t *testing.T) {
+	fakeRealHome(t, "skills")
+	prof := &profile.Profile{Name: "new", Provider: "claude", BasePath: t.TempDir()}
+	if _, err := New().Env(context.Background(), prof); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(prof.BasePath)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("environment inspection created profile data: %v, %v", entries, err)
+	}
+}
+
+func TestPrepareRunAndEnvRejectUnsafeSharedSource(t *testing.T) {
+	realHome := fakeRealHome(t, "skills")
+	setSharedAssets(t, "skills")
+	prof := &profile.Profile{Name: "unsafe", Provider: "claude", BasePath: t.TempDir()}
+	p := New()
+	if err := p.PrepareProfile(context.Background(), prof); err != nil {
+		t.Fatal(err)
+	}
+	source := filepath.Join(realHome, ".claude", "skills")
+	if err := os.WriteFile(filepath.Join(source, "auth.json"), []byte("native secret"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.PrepareRun(context.Background(), prof); err == nil {
+		t.Fatal("required run preparation ignored rejected asset")
+	}
+	if _, err := p.Env(context.Background(), prof); err == nil {
+		t.Fatal("read-only export bypassed rejected asset")
+	}
+}
+
+func TestPrepareProfileRejectsAliasedHomeBeforeWrites(t *testing.T) {
+	fakeRealHome(t, "skills")
+	setSharedAssets(t, "skills")
+	prof := &profile.Profile{Name: "aliased", Provider: "claude", BasePath: t.TempDir()}
+	otherHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(otherHome, "keep"), []byte("other account"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(otherHome, prof.HomePath()); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlink permission unavailable: %v", err)
+		}
+		t.Fatal(err)
+	}
+	if err := New().PrepareProfile(context.Background(), prof); err == nil {
+		t.Fatal("accepted a profile home linked into another account")
+	}
+	entries, err := os.ReadDir(otherHome)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "keep" {
+		t.Fatalf("aliased home changed before rejection: %v, %v", entries, err)
 	}
 }

@@ -48,7 +48,9 @@ import (
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/browser"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/claudeassets"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/claudesettings"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/config"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/passthrough"
@@ -195,6 +197,9 @@ func (p *Provider) AuthFiles() []provider.AuthFileSpec {
 
 // PrepareProfile sets up the profile directory structure.
 func (p *Provider) PrepareProfile(ctx context.Context, prof *profile.Profile) error {
+	if err := checkClaudeProfileDirectories(prof); err != nil {
+		return err
+	}
 	// Create pseudo-home directory
 	homePath := prof.HomePath()
 	if err := os.MkdirAll(homePath, 0700); err != nil {
@@ -236,14 +241,7 @@ func (p *Provider) PrepareProfile(ctx context.Context, prof *profile.Profile) er
 		return fmt.Errorf("setup xdg passthroughs: %w", err)
 	}
 
-	// Share non-account Claude assets (skills, plugins, slash commands, agent
-	// definitions) from the real ~/.claude into the profile. Isolation is
-	// per-account credentials, not the user's tooling: without these links a
-	// session inside the profile silently loses every user-level skill and
-	// plugin (issue #69 follow-up finding).
-	if err := shareClaudeUserAssetsForProfile(mgr.RealHome(), prof); err != nil {
-		return err
-	}
+	// Apply required settings and the explicit shared-items policy.
 	if err := p.PrepareRun(ctx, prof); err != nil {
 		return err
 	}
@@ -258,75 +256,66 @@ func (p *Provider) PrepareProfile(ctx context.Context, prof *profile.Profile) er
 	return nil
 }
 
-// sharedClaudeAssetEntries are entries of ~/.claude that carry no account
-// state and should be shared into a profile's isolated .claude directory.
-// Credentials (.credentials.json/.credentials.lock), settings.json
-// (apiKeyHelper may be per-profile), and session state stay isolated.
-var sharedClaudeAssetEntries = []string{"skills", "plugins", "commands", "agents"}
-
-// shareClaudeUserAssetsForProfile links the shared assets into every config
-// dir a Claude Code build may read inside the profile. The links used to go
-// only into the legacy home/.claude, which XDG-aware builds never consult
-// because the profile env points CLAUDE_CONFIG_DIR at xdg_config/claude-code;
-// every user skill and plugin was invisible there (issue #90).
+// shareClaudeUserAssetsForProfile applies the explicit shared-items policy to
+// both config directories read by supported Claude Code builds (issue #90).
+// Reconciliation failures are also enforced by PrepareRun before launch.
 func shareClaudeUserAssetsForProfile(realHome string, prof *profile.Profile) error {
-	for _, dir := range claudeConfigDirsForProfile(prof) {
+	if err := checkClaudeProfileDirectories(prof); err != nil {
+		return err
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		return fmt.Errorf("load Claude shared-items policy: %w", err)
+	}
+	directories := claudeConfigDirsForProfile(prof)
+	for _, dir := range directories {
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			return fmt.Errorf("create %s: %w", dir, err)
 		}
-		if err := shareClaudeUserAssets(realHome, dir); err != nil {
-			return fmt.Errorf("share claude user assets into %s: %w", dir, err)
+	}
+	if _, err := claudeassets.Reconcile(realHome, directories, cfg.Claude); err != nil {
+		return fmt.Errorf("reconcile Claude shared items: %w", err)
+	}
+	return nil
+}
+
+// checkClaudeProfileDirectories rejects aliases inside the profile boundary;
+// an existing home/XDG symlink must not redirect asset writes into another account.
+func checkClaudeProfileDirectories(prof *profile.Profile) error {
+	if prof == nil {
+		return fmt.Errorf("Claude profile is required")
+	}
+	paths := append([]string{prof.BasePath, prof.HomePath(), prof.XDGConfigPath()}, claudeConfigDirsForProfile(prof)...)
+	for _, path := range paths {
+		info, err := os.Lstat(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("Claude profile directory must be private: %s", path)
 		}
 	}
 	return nil
 }
 
-// RefreshProfile re-syncs the shared, non-account assets of an existing
-// profile with the real home. The runner calls it before every isolated run
-// (provider.ProfileRefresher) so profiles created before the XDG config dir
-// received the links heal in place. It never touches credentials or
-// settings.
+// RefreshProfile reconciles explicitly shared tooling for existing isolated
+// profiles. PrepareRun repeats the required check so a best-effort refresh
+// failure cannot leave stale links in a launched process.
 func (p *Provider) RefreshProfile(ctx context.Context, prof *profile.Profile) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	mgr, err := passthrough.NewManager()
 	if err != nil {
 		return fmt.Errorf("create passthrough manager: %w", err)
 	}
-	if prof.HomePath() == mgr.RealHome() {
+	if filepath.Clean(prof.HomePath()) == filepath.Clean(mgr.RealHome()) {
 		return nil // Global (non-isolated) profile: nothing to mirror.
 	}
 	return shareClaudeUserAssetsForProfile(mgr.RealHome(), prof)
-}
-
-// shareClaudeUserAssets symlinks non-account Claude assets from the real
-// ~/.claude into one profile config directory. An entry that already exists
-// in the profile as a real file/dir is left untouched; existing symlinks are
-// refreshed.
-func shareClaudeUserAssets(realHome, profileClaudeDir string) error {
-	realClaude := filepath.Join(realHome, ".claude")
-	for _, name := range sharedClaudeAssetEntries {
-		realPath := filepath.Join(realClaude, name)
-		if _, err := os.Stat(realPath); err != nil {
-			continue // Not present in the real home.
-		}
-
-		linkPath := filepath.Join(profileClaudeDir, name)
-		if info, err := os.Lstat(linkPath); err == nil {
-			if info.Mode()&os.ModeSymlink == 0 {
-				continue // Profile owns a real copy; leave it alone.
-			}
-			if current, err := os.Readlink(linkPath); err == nil && current == realPath {
-				continue
-			}
-			if err := os.Remove(linkPath); err != nil {
-				return fmt.Errorf("refresh %s symlink: %w", name, err)
-			}
-		}
-
-		if err := os.Symlink(realPath, linkPath); err != nil {
-			return fmt.Errorf("link %s: %w", name, err)
-		}
-	}
-	return nil
 }
 
 // setupAPIKeyHelper creates the settings.json with apiKeyHelper configuration.
@@ -389,6 +378,25 @@ exit 1
 
 // Env returns the environment variables for running Claude in this profile's context.
 func (p *Provider) Env(ctx context.Context, prof *profile.Profile) (map[string]string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, err
+	}
+	if prof == nil {
+		return nil, fmt.Errorf("Claude profile is required")
+	}
+	if filepath.Clean(prof.HomePath()) != filepath.Clean(home) {
+		if err := checkClaudeProfileDirectories(prof); err != nil {
+			return nil, err
+		}
+		cfg, err := config.Load()
+		if err != nil {
+			return nil, err
+		}
+		if err := claudeassets.Check(home, claudeConfigDirsForProfile(prof), cfg.Claude); err != nil {
+			return nil, fmt.Errorf("%w; run caam exec claude %q to reconcile this profile before exporting its environment", err, prof.Name)
+		}
+	}
 	configDir, err := prof.ClaudeConfigDir()
 	if err != nil {
 		return nil, err

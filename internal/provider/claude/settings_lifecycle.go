@@ -28,6 +28,9 @@ func (p *Provider) PrepareRun(ctx context.Context, prof *profile.Profile) error 
 	if filepath.Clean(prof.HomePath()) == filepath.Clean(home) {
 		return nil // Vault/global launches already use the live settings.
 	}
+	if err := checkClaudeProfileDirectories(prof); err != nil {
+		return err
+	}
 	configDir, err := prof.ClaudeConfigDir()
 	if err != nil {
 		return err
@@ -74,6 +77,11 @@ func (p *Provider) PrepareRun(ctx context.Context, prof *profile.Profile) error 
 	// Both updates still preflight together and recheck their inputs on apply.
 	updates = append(updates, nativeState, legacy)
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// After all account/settings preflight, enforce asset isolation before any
+	// launch. A best-effort refresh failure must never leave old shared links.
+	if err := shareClaudeUserAssetsForProfile(home, prof); err != nil {
 		return err
 	}
 	return claudesettings.ApplyUpdates(updates)
