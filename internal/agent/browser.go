@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/config"
 	"github.com/chromedp/cdproto/network"
@@ -205,13 +206,18 @@ func (b *Browser) Close() {
 // offered first is used. Returns the code, the account actually used, and
 // any error.
 func (b *Browser) CompleteOAuth(ctx context.Context, oauthURL string, accounts []string) (string, string, error) {
+	expectedState, err := oauthFlowState(oauthURL)
+	if err != nil {
+		return "", "", err
+	}
 	preferredAccount := ""
 	if len(accounts) > 0 {
 		preferredAccount = accounts[0]
 	}
-	// Only log URL details at debug level to avoid exposing tokens
+	// Queries and fragments carry one-time authorization material, even in
+	// debug logs. Host and path are enough to diagnose the current flow step.
 	b.logger.Debug("starting OAuth flow",
-		"url_prefix", truncateURL(oauthURL, 60),
+		"url_prefix", truncateURL(redactOAuthURL(oauthURL), 60),
 		"preferred_account", preferredAccount)
 	b.logger.Info("starting OAuth flow",
 		"has_preferred_account", preferredAccount != "")
@@ -286,7 +292,7 @@ func (b *Browser) CompleteOAuth(ctx context.Context, oauthURL string, accounts [
 	var code string
 	var usedAccount string
 
-	err := chromedp.Run(taskCtx,
+	err = chromedp.Run(taskCtx,
 		// Navigate to OAuth URL
 		chromedp.Navigate(oauthURL),
 		chromedp.WaitReady("body"),
@@ -302,36 +308,35 @@ func (b *Browser) CompleteOAuth(ctx context.Context, oauthURL string, accounts [
 	var lastURL string
 	switchedClaudeAccount := false
 	for attempt := 0; attempt < 10; attempt++ {
-		var currentURL string
-		var pageHTML string
+		var page struct {
+			URL  string `json:"url"`
+			Text string `json:"text"`
+		}
 
 		err = chromedp.Run(taskCtx,
-			chromedp.Location(&currentURL),
-			chromedp.OuterHTML("html", &pageHTML),
+			// Read the URL and visible text from the same document. Scripts,
+			// hidden inputs and HTML attributes are not displayed login codes.
+			chromedp.Evaluate(`({url: location.href, text: document.body ? document.body.innerText : ""})`, &page),
 		)
 		if err != nil {
 			return "", "", fmt.Errorf("get page state: %w", err)
 		}
+		currentURL := page.URL
 		lastURL = currentURL
 
 		b.logger.Debug("page state",
 			"attempt", attempt,
-			"url", truncateURL(currentURL, 80))
+			"url", truncateURL(redactOAuthURL(currentURL), 80))
 
-		// The OAuth callback carries the code in its URL; that is
-		// authoritative and what Claude Code expects pasted ("code#state").
-		if code = codeFromCallbackURL(currentURL); code != "" {
-			b.logger.Info("extracted authorization code from callback URL")
-			return code, usedAccount, nil
+		// A callback or displayed code must belong to the original challenge.
+		// A stale browser response must never be delivered to another pane.
+		code, err = codeForOAuthFlow(currentURL, page.Text, expectedState)
+		if err != nil {
+			return "", "", err
 		}
-		// Otherwise read the code from an Anthropic/Claude code page. Other
-		// pages (Google sign-in, the consent page) are never scraped: their
-		// markup is full of tokens that look like codes.
-		if onCodePage(currentURL) {
-			if code = extractChallengeCode(pageHTML); code != "" {
-				b.logger.Info("extracted challenge code from code page")
-				return code, usedAccount, nil
-			}
+		if code != "" {
+			b.logger.Info("extracted authorization code for the current login challenge")
+			return code, usedAccount, nil
 		}
 
 		// Claude's authorize page approves whichever Claude account the
@@ -700,23 +705,87 @@ func (b *Browser) firstVisible(ctx context.Context, selectors []string) (selecto
 	return found.Selector, found.Identity, nil
 }
 
-// codeFromCallbackURL returns the paste-ready authorization code when rawURL
-// is an OAuth code callback (".../oauth/code/callback?code=...&state=...").
-// Claude Code accepts "code#state" at its paste prompt.
-func codeFromCallbackURL(rawURL string) string {
-	u, err := url.Parse(rawURL)
-	if err != nil || !strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/oauth/code/callback") {
-		return ""
+// oauthFlowState captures the immutable challenge before creating a browser
+// profile or opening Chrome. Duplicate, missing or malformed state cannot bind
+// a response to the requesting pane. Errors deliberately omit the URL and state.
+func oauthFlowState(rawURL string) (string, error) {
+	if err := validateAuthorizeURL(rawURL); err != nil {
+		return "", err
 	}
-	q := u.Query()
-	code := strings.TrimSpace(q.Get("code"))
-	if code == "" {
-		return ""
+	u, _ := url.Parse(rawURL) // validated above
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil || u.Fragment != "" || len(q["state"]) != 1 || !validOAuthValue(q.Get("state")) {
+		return "", errors.New("OAuth authorize URL must contain one nonempty, valid state")
 	}
-	if state := strings.TrimSpace(q.Get("state")); state != "" {
-		return code + "#" + state
+	return q.Get("state"), nil
+}
+
+func validOAuthValue(value string) bool {
+	return value != "" && len(value) <= 16*1024 && strings.IndexFunc(value, func(r rune) bool {
+		return r == '#' || unicode.IsSpace(r) || unicode.IsControl(r)
+	}) < 0
+}
+
+// codeForOAuthFlow accepts only a trusted code page carrying the original
+// state, either in its query or in its displayed "code#state" value. A query
+// error or conflicting state cannot fall through to text scraping.
+func codeForOAuthFlow(rawURL, visibleText, expectedState string) (string, error) {
+	if !onCodePage(rawURL) {
+		return "", nil
 	}
-	return code
+	if !validOAuthValue(expectedState) {
+		return "", errors.New("OAuth login challenge has no valid state")
+	}
+	u, _ := url.Parse(rawURL) // onCodePage parsed and checked it
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return "", errors.New("OAuth code page contains malformed response parameters")
+	}
+	if q.Has("error") {
+		return "", errors.New("OAuth provider declined the login challenge")
+	}
+	stateBound := false
+	if states, present := q["state"]; present {
+		if len(states) != 1 || states[0] != expectedState {
+			return "", errors.New("OAuth response state does not match the current login challenge")
+		}
+		stateBound = true
+	}
+	if codes, present := q["code"]; present {
+		if !strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/oauth/code/callback") ||
+			len(codes) != 1 || !validOAuthValue(codes[0]) || !stateBound {
+			return "", errors.New("OAuth callback lacks an unambiguous code and matching state")
+		}
+		return codes[0] + "#" + expectedState, nil
+	}
+
+	// Do not choose an arbitrary code when the page displays several responses.
+	var displayed string
+	for _, field := range strings.Fields(visibleText) {
+		code, state, pasted := strings.Cut(field, "#")
+		if !pasted {
+			continue
+		}
+		if !validOAuthValue(code) || state != expectedState || (displayed != "" && displayed != code) {
+			return "", errors.New("displayed OAuth code does not uniquely match the current login challenge")
+		}
+		displayed = code
+	}
+	if displayed != "" {
+		return displayed + "#" + expectedState, nil
+	}
+	if code := extractChallengeCode(visibleText); code != "" {
+		for _, candidate := range bareChallengeCodePattern.FindAllString(visibleText, -1) {
+			if candidate != code {
+				return "", errors.New("OAuth code page displays more than one authorization code")
+			}
+		}
+		if !stateBound {
+			return "", errors.New("displayed OAuth code has no matching login state")
+		}
+		return code + "#" + expectedState, nil
+	}
+	return "", nil
 }
 
 // onCodePage reports whether rawURL is an Anthropic or Claude OAuth code page
@@ -725,7 +794,7 @@ func codeFromCallbackURL(rawURL string) string {
 // and identifiers that the code patterns would mistake for a code.
 func onCodePage(rawURL string) bool {
 	u, err := url.Parse(rawURL)
-	if err != nil {
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Port() != "" {
 		return false
 	}
 	host := strings.ToLower(u.Hostname())
@@ -735,11 +804,15 @@ func onCodePage(rawURL string) bool {
 			anthropic = true
 		}
 	}
-	return anthropic && strings.Contains(u.Path, "/oauth/code")
+	return anthropic && codePagePath.MatchString(u.Path)
 }
+
+var codePagePath = regexp.MustCompile(`^(?:/[A-Za-z0-9_-]+)*/oauth/code(?:/[A-Za-z0-9_-]+)*/?$`)
 
 // pastedCodePattern matches a displayed "code#state" authorization code.
 var pastedCodePattern = regexp.MustCompile(`([A-Za-z0-9_-]{16,}#[A-Za-z0-9_-]{8,})`)
+
+var bareChallengeCodePattern = regexp.MustCompile(`\b(?:[A-Z0-9]{4,8}-[A-Z0-9]{4,8}|[A-Z0-9]{8,16})\b`)
 
 // extractChallengeCode finds the challenge code in HTML content.
 func extractChallengeCode(html string) string {
@@ -758,7 +831,7 @@ func extractChallengeCode(html string) string {
 		regexp.MustCompile(`(?i)(?:code|challenge)[^>]*>([A-Z0-9]{4,8}-[A-Z0-9]{4,8})<`),
 		regexp.MustCompile(`(?i)>([A-Z0-9]{4,8}-[A-Z0-9]{4,8})</`),
 		// Alphanumeric code with dashes
-		regexp.MustCompile(`\b([A-Z0-9]{4}-[A-Z0-9]{4})\b`),
+		regexp.MustCompile(`\b([A-Z0-9]{4,8}-[A-Z0-9]{4,8})\b`),
 		// Longer alphanumeric codes
 		regexp.MustCompile(`\b([A-Z0-9]{8,16})\b`),
 	}
@@ -776,7 +849,20 @@ func extractChallengeCode(html string) string {
 	return ""
 }
 
-// truncateURL shortens a URL for logging.
+func redactOAuthURL(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "[invalid URL]"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
+	return u.String()
+}
+
+// truncateURL shortens an already-redacted URL for logging.
 func truncateURL(url string, maxLen int) string {
 	if len(url) <= maxLen {
 		return url

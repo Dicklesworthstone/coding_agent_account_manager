@@ -1,12 +1,14 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"database/sql"
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -542,20 +544,105 @@ func TestFormatSelector(t *testing.T) {
 	}
 }
 
-func TestCodeFromCallbackURL(t *testing.T) {
+func TestCodeForOAuthFlow(t *testing.T) {
+	const state = "expected-state"
+	const code = "fixture-code-12345678"
+	const callback = "https://console.anthropic.com/oauth/code/callback"
+	const page = "https://platform.claude.com/oauth/code/success"
 	tests := []struct {
-		url, want string
+		name, url, text, want string
+		wantError             bool
 	}{
-		{"https://console.anthropic.com/oauth/code/callback?code=aB3_dE-fGh1234567890&state=st4te_XYZ", "aB3_dE-fGh1234567890#st4te_XYZ"},
-		{"https://platform.claude.com/oauth/code/callback/?code=onlycode", "onlycode"},
-		{"https://console.anthropic.com/oauth/code/callback?error=access_denied", ""},
-		{"https://claude.ai/oauth/authorize?code=true&client_id=x", ""},
-		{"https://accounts.google.com/o/oauth2/v2/auth?code=nope", ""},
-		{"::not a url", ""},
+		{"callback", callback + "?code=" + code + "&state=" + state, "", code + "#" + state, false},
+		{"trailing slash", callback + "/?code=" + code + "&state=" + state, "", code + "#" + state, false},
+		{"foreign callback", "https://example.com/oauth/code/callback?code=" + code + "&state=" + state, code + "#" + state, "", false},
+		{"http callback", "http://console.anthropic.com/oauth/code/callback?code=" + code + "&state=" + state, "", "", false},
+		{"authorize page", "https://claude.ai/oauth/authorize?code=true&state=" + state, code + "#" + state, "", false},
+		{"invalid URL", "::not a url", code + "#" + state, "", false},
+		{"wrong state", callback + "?code=" + code + "&state=another-state", code + "#" + state, "", true},
+		{"missing state", callback + "?code=" + code, code + "#" + state, "", true},
+		{"empty state", callback + "?code=" + code + "&state=", code + "#" + state, "", true},
+		{"duplicate state", callback + "?code=" + code + "&state=" + state + "&state=" + state, "", "", true},
+		{"duplicate code", callback + "?code=" + code + "&code=" + code + "&state=" + state, "", "", true},
+		{"empty code", callback + "?code=&state=" + state, code + "#" + state, "", true},
+		{"code contains newline", callback + "?code=" + code + "%0a&state=" + state, "", "", true},
+		{"code contains delimiter", callback + "?code=" + code + "%23other-state&state=" + state, "", "", true},
+		{"malformed query", callback + "?code=" + code + "&state=" + state + "&bad=%xx", "", "", true},
+		{"provider error", callback + "?error=access_denied&code=" + code + "&state=" + state, code + "#" + state, "", true},
+		{"query code outside callback", page + "?code=" + code + "&state=" + state, "", "", true},
+		{"displayed code and state", page, "Paste this code:\n" + code + "#" + state, code + "#" + state, false},
+		{"same code repeated", page, code + "#" + state + "\n" + code + "#" + state, code + "#" + state, false},
+		{"displayed wrong state", page, code + "#another-state", "", true},
+		{"displayed conflicts with query", page + "?state=" + state, code + "#another-state", "", true},
+		{"query conflicts with display", page + "?state=another-state", code + "#" + state, "", true},
+		{"ambiguous displayed codes", page, code + "#" + state + "\nsecond-code-12345678#" + state, "", true},
+		{"short displayed state cannot fall through", page + "?state=" + state, "ABCDEFGH#bad", "", true},
+		{"displayed delimiter cannot fall through", page + "?state=" + state, code + "#" + state + "#another-state", "", true},
+		{"bare bound code", page + "?state=" + state, "Paste this code:\nABCD-1234", "ABCD-1234#" + state, false},
+		{"eight-character dashed code", page + "?state=" + state, "ABCDEFGH-12345678", "ABCDEFGH-12345678#" + state, false},
+		{"ambiguous bare codes", page + "?state=" + state, "ABCD-1234\nWXYZ-5678", "", true},
+		{"bare code repeated", page + "?state=" + state, "ABCD-1234\nABCD-1234", "ABCD-1234#" + state, false},
+		{"bare unbound code", page, "Paste this code:\nABCD-1234", "", true},
+		{"no displayed code", page + "?state=" + state, "Still loading", "", false},
 	}
 	for _, tt := range tests {
-		if got := codeFromCallbackURL(tt.url); got != tt.want {
-			t.Errorf("codeFromCallbackURL(%q) = %q, want %q", tt.url, got, tt.want)
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := codeForOAuthFlow(tt.url, tt.text, state)
+			if got != tt.want || (err != nil) != tt.wantError {
+				t.Fatalf("codeForOAuthFlow = %q, %v; want %q, error=%v", got, err, tt.want, tt.wantError)
+			}
+			if err != nil && (strings.Contains(err.Error(), code) || strings.Contains(err.Error(), state) || strings.Contains(err.Error(), "another-state")) {
+				t.Fatalf("error exposes authorization material: %v", err)
+			}
+		})
+	}
+}
+
+func TestCompleteOAuthRejectsInvalidChallengeBeforeCreatingProfile(t *testing.T) {
+	const authorize = "https://claude.ai/oauth/authorize"
+	for name, raw := range map[string]string{
+		"missing":       authorize,
+		"empty":         authorize + "?state=",
+		"duplicate":     authorize + "?state=private-state&state=private-state",
+		"malformed":     authorize + "?state=private-state&invalid=%xx",
+		"whitespace":    authorize + "?state=private-state%20",
+		"control":       authorize + "?state=private-state%00",
+		"delimiter":     authorize + "?state=private-state%23other",
+		"fragment":      authorize + "?state=private-state#other",
+		"foreign":       "https://example.com/oauth/authorize?state=private-state",
+		"not authorize": "https://claude.ai/login?state=private-state",
+	} {
+		t.Run(name, func(t *testing.T) {
+			profile := filepath.Join(t.TempDir(), "browser-profile")
+			b := NewBrowser(BrowserConfig{UserDataDir: profile, ExecPath: "must-not-start-browser"})
+			code, account, err := b.CompleteOAuth(context.Background(), raw, nil)
+			if err == nil || code != "" || account != "" {
+				t.Fatalf("invalid challenge accepted: code=%q account=%q error=%v", code, account, err)
+			}
+			if strings.Contains(err.Error(), "private-state") {
+				t.Fatalf("challenge exposed in error: %v", err)
+			}
+			if _, err := os.Stat(profile); !os.IsNotExist(err) {
+				t.Fatalf("invalid challenge created browser profile: %v", err)
+			}
+		})
+	}
+	state, err := oauthFlowState(authorize + "?state=opaque%2Bvalue%2Fwith%3Dencoding")
+	if err != nil || state != "opaque+value/with=encoding" {
+		t.Fatalf("opaque challenge was altered: state=%q error=%v", state, err)
+	}
+}
+
+func TestRedactOAuthURL(t *testing.T) {
+	for raw, want := range map[string]string{
+		"https://console.anthropic.com/oauth/code/callback?code=private-code&state=private-state#private-fragment": "https://console.anthropic.com/oauth/code/callback",
+		"https://private-user:private-password@claude.ai/oauth/authorize?state=private-state":                      "https://claude.ai/oauth/authorize",
+		"https://claude.ai/oauth/authorize?":      "https://claude.ai/oauth/authorize",
+		"https://claude.ai/%zz?code=private-code": "[invalid URL]",
+		"private-code": "[invalid URL]",
+	} {
+		if got := redactOAuthURL(raw); got != want {
+			t.Errorf("redacted URL = %q, want %q", got, want)
 		}
 	}
 }
@@ -570,6 +657,11 @@ func TestOnCodePage(t *testing.T) {
 		"https://accounts.google.com/signin/v2/identifier":   false,
 		"https://evil-anthropic.com/oauth/code/callback":     false,
 		"https://claude.ai.evil.example/oauth/code/callback": false,
+		"http://console.anthropic.com/oauth/code/callback":   false,
+		"https://user@claude.ai/oauth/code/callback":         false,
+		"https://claude.ai:8443/oauth/code/callback":         false,
+		"https://claude.ai/oauth/codebook":                   false,
+		"https://claude.ai/oauth/code/../../login":           false,
 	} {
 		if got := onCodePage(raw); got != want {
 			t.Errorf("onCodePage(%q) = %v, want %v", raw, got, want)
@@ -928,6 +1020,83 @@ func fixtureBrowser(t *testing.T, fixture http.Handler) *Browser {
 		chromedp.NoSandbox,
 	}
 	return b
+}
+
+func TestCompleteOAuthInChromeRejectsUnboundResponses(t *testing.T) {
+	const state = "private-state-123"
+	const code = "private-code-12345678"
+	const callback = "https://console.anthropic.com/oauth/code/callback"
+	const page = "https://console.anthropic.com/oauth/code/success"
+	for _, tc := range []struct {
+		name, responseURL, html string
+	}{
+		{"foreign callback", "https://example.com/oauth/code/callback?code=" + code + "&state=" + state, "<p>Completed</p>"},
+		{"stale callback", callback + "?code=" + code + "&state=earlier-state", "<p>Completed</p>"},
+		{"unbound callback", callback + "?code=" + code, "<p>Completed</p>"},
+		{"ambiguous callback", callback + "?code=" + code + "&state=" + state + "&state=earlier-state", "<p>Completed</p>"},
+		{"provider error overrides display", callback + "?error=access_denied&state=" + state, "<code>" + code + "#" + state + "</code>"},
+		{"stale displayed code", page + "?state=" + state, "<code>" + code + "#earlier-state</code>"},
+		{"unbound displayed code", page, "<code>ABCD-1234</code>"},
+		{"hidden codes", page + "?state=" + state, `<script>const oldCode = "` + code + "#" + state + `";</script><input type="hidden" value="` + code + "#" + state + `"><div style="display:none">` + code + "#" + state + `</div><p>Waiting for authorization</p>`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := &oauthFixture{claudeSessionAs: "b@example.com"}
+			b := fixtureBrowser(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/oauth/approve":
+					http.Redirect(w, r, tc.responseURL, http.StatusFound)
+				case "/oauth/code/callback", "/oauth/code/success":
+					w.Header().Set("Content-Type", "text/html; charset=utf-8")
+					fmt.Fprint(w, "<html><body>"+tc.html+"</body></html>")
+				default:
+					fixture.ServeHTTP(w, r)
+				}
+			}))
+			got, account, err := b.CompleteOAuth(context.Background(),
+				"https://claude.ai/oauth/authorize?code=true&state="+state, []string{"b@example.com"})
+			if err == nil || got != "" || account != "" {
+				t.Fatalf("unbound response accepted: code=%q account=%q error=%v", got, account, err)
+			}
+			if strings.Contains(err.Error(), code) || strings.Contains(err.Error(), state) || strings.Contains(err.Error(), "earlier-state") {
+				t.Fatalf("authorization material leaked in error: %v", err)
+			}
+		})
+	}
+}
+
+func TestCompleteOAuthInChromeAcceptsBoundDisplayedCodes(t *testing.T) {
+	const state = "private-state-123"
+	for _, tc := range []struct {
+		name, query, displayed, want string
+	}{
+		{"paste ready", "", "fixture-code-12345678#" + state, "fixture-code-12345678#" + state},
+		{"bare with query state", "?state=" + state, "ABCD-1234", "ABCD-1234#" + state},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := &oauthFixture{claudeSessionAs: "b@example.com"}
+			b := fixtureBrowser(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/oauth/approve":
+					http.Redirect(w, r, "https://console.anthropic.com/oauth/code/success"+tc.query, http.StatusFound)
+				case "/oauth/code/success":
+					w.Header().Set("Content-Type", "text/html; charset=utf-8")
+					fmt.Fprint(w, "<html><body><p>Paste this code:</p><code>"+tc.displayed+"</code></body></html>")
+				default:
+					fixture.ServeHTTP(w, r)
+				}
+			}))
+			var logs bytes.Buffer
+			b.logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			got, account, err := b.CompleteOAuth(context.Background(),
+				"https://claude.ai/oauth/authorize?code=true&state="+state, []string{"b@example.com"})
+			if err != nil || got != tc.want || account != "b@example.com" {
+				t.Fatalf("bound response = %q, %q, %v; want %q and selected account", got, account, err, tc.want)
+			}
+			if strings.Contains(logs.String(), state) || strings.Contains(logs.String(), tc.displayed) {
+				t.Fatal("debug logs exposed authorization material")
+			}
+		})
+	}
 }
 
 func TestCompleteOAuthInChromeSelectsPreferredAccount(t *testing.T) {

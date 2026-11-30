@@ -664,10 +664,14 @@ type AccountUsage struct {
 opens the OAuth URL, and then inspects the page every step until it has a
 code (at most 10 steps, 90 seconds):
 
-1. **Code callback** (`.../oauth/code/callback?code=…&state=…`): the code is
-   taken from the URL as `code#state`, the form Claude Code's paste prompt
-   expects. On other Anthropic/Claude `/oauth/code` pages a displayed
-   `code#state` is read from the page; no other page is ever scraped.
+1. **Code callback** (`.../oauth/code/callback?code=…&state=…`): accept a
+   single code only on an HTTPS Anthropic/Claude code page with the exact
+   state captured from the original authorize URL. Return `code#state`,
+   the form Claude Code's paste prompt expects. On other trusted code pages,
+   read visible text from the same document as the URL: displayed
+   `code#state` must match the original challenge, and a bare code requires
+   matching state in the page query. Scripts, hidden inputs and attributes
+   are not code sources. Other pages are never scraped.
 2. **Claude login** (`claude.ai/login`, when the profile's Claude session is
    missing or expired): clicks "Continue with Google".
 3. **Google account chooser**: clicks the account the strategy prefers (by
@@ -691,6 +695,14 @@ Each click first checks that a matching element is visible, so an absent
 selector costs one page evaluation rather than the flow's deadline. A flow
 that ends on a sign-in page fails with an error naming that page (host and
 path only, never the query) and the remedy, `caam auth-agent signin`.
+
+Missing, duplicate or malformed request state is rejected before creating a
+Chrome profile. Provider errors, conflicting response state and ambiguous codes
+fail the flow without delivering a code, so a stale browser response cannot be
+mistaken for another pane's login. Finish that login manually or start a new
+recovery attempt. URL logs omit user information, query strings and fragments,
+including at debug level. These checks bind the response to its challenge;
+they do not independently prove the Claude account or organization.
 
 `internal/agent/browser_test.go` drives this flow in real Chrome/Chromium
 against local fixture pages served at the real hostnames through a
