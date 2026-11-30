@@ -72,11 +72,24 @@ interval. These are not provider API-call counts or quota percentages. Both Usag
 and Activity distinguish an unavailable database from an available but empty
 history.
 
-Read-only data refreshes every 15 seconds and on demand. A failed read keeps any
-previous result explicitly marked as potentially out of date. Period changes,
-page changes, disconnects, and new sessions cancel obsolete requests and reject
-late responses. Mutations are never retried automatically. After a lost
-acknowledgement, inspect refreshed state before trying again.
+Read-only data refreshes after live change notifications and on demand. One
+authenticated stream is shared across the current tab's pages; its token stays in
+the Authorization header. Notifications invalidate affected resources, and the
+dashboard reads their current state from the API. A burst of notifications becomes
+one refresh per affected resource hook. Reconnecting also refetches current state,
+so it does not depend on replaying missed events.
+
+Periodic checks continue roughly once a minute (60–75 seconds after the last
+refresh) while live updates are healthy, covering coordinator reachability and
+time-based expiry. If streaming is unavailable, checks fall back to every
+15 seconds while reconnect attempts back off. The header shows whether live
+updates are connected. A rejected token clears the connection and asks for a new
+one.
+
+A failed read keeps any previous result explicitly marked as potentially out of
+date. Period changes, page changes, disconnects, and new sessions cancel obsolete
+requests and reject late responses. Mutations are never retried automatically.
+After a lost acknowledgement, inspect refreshed state before trying again.
 
 ## Validation
 
@@ -90,13 +103,18 @@ pnpm test:e2e
 
 Vitest covers API destination and credential boundaries, CLI fragment handoff,
 memory-only sessions, malformed responses, partial failures, stale reads and
-actions, polling, activity availability, and explicit mutation outcomes.
+actions, polling, activity availability, and explicit mutation outcomes. Live
+update coverage includes fragmented UTF-8/SSE framing, bounded parsing, shared
+stream ownership, reconnect/backoff, rejected tokens, reader cancellation,
+coalesced invalidations, and stale REST replies arriving during a refresh.
 
 Playwright preserves the route-mocked connection/action/error scenarios and
 navigation checks. `e2e/live.spec.ts` also runs against a real `caam serve` with
 synthetic credentials in an isolated temporary home. It builds CAAM from this
 repository or uses `CAAM_BIN`, then verifies actual snapshot creation and
-explicitly confirmed replacement without accessing the user's vault.
+explicitly confirmed replacement without accessing the user's vault. It also
+checks that a snapshot saved by another API client appears through live updates,
+before the polling interval, without pressing Refresh.
 
 Build the dashboard before running Playwright. Install Chromium as needed with
 `pnpm exec playwright install chromium`. Set `PLAYWRIGHT_CHROMIUM_EXECUTABLE`

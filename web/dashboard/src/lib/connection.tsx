@@ -3,8 +3,11 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   ApiError,
+  API_RESOURCES,
+  type ApiResource,
   type Connection,
   connectionFromFragment,
+  streamEvents,
   validateConnection,
 } from "./api";
 
@@ -13,6 +16,7 @@ import {
 interface ConnectionSnapshot {
   generation: number;
   conn: Connection | null;
+  updates: "idle" | "connecting" | "live" | "reconnecting";
   /** The optional CLI handoff has been read (false during the first render). */
   loaded: boolean;
   /** The API rejected the token; the user has to reconnect. */
@@ -20,22 +24,159 @@ interface ConnectionSnapshot {
   error?: string;
 }
 
-let snapshot: ConnectionSnapshot = { generation: 0, conn: null, loaded: false, rejected: false };
+let snapshot: ConnectionSnapshot = { generation: 0, conn: null, loaded: false, rejected: false, updates: "idle" };
 const listeners = new Set<() => void>();
 
-function setSnapshot(next: Omit<ConnectionSnapshot, "generation">) {
-  snapshot = { ...next, generation: snapshot.generation + 1 };
+function setSnapshot(next: Omit<ConnectionSnapshot, "generation" | "updates">) {
+  stopEvents();
+  snapshot = { ...next, generation: snapshot.generation + 1, updates: next.conn ? "connecting" : "idle" };
   for (const listener of listeners) {
     listener();
   }
+  syncEvents();
 }
 
 function subscribe(listener: () => void) {
   listeners.add(listener);
-  return () => listeners.delete(listener);
+  syncEvents();
+  return () => {
+    listeners.delete(listener);
+    if (listeners.size === 0) {
+      stopEvents();
+      setUpdates("idle");
+    }
+  };
 }
 
-const serverSnapshot: ConnectionSnapshot = { generation: 0, conn: null, loaded: false, rejected: false };
+const serverSnapshot: ConnectionSnapshot = { generation: 0, conn: null, loaded: false, rejected: false, updates: "idle" };
+
+// One stream belongs to the active in-memory connection, not to any page or
+// resource hook. The last subscriber leaving releases its reader and timers.
+interface EventSession {
+  conn: Connection;
+  failures: number;
+  controller?: AbortController;
+  reconnect?: ReturnType<typeof setTimeout>;
+  watchdog?: ReturnType<typeof setTimeout>;
+}
+let eventSession: EventSession | undefined;
+const resourceVersions: Record<ApiResource, number> = {
+  status: 0, profiles: 0, usage: 0, activity: 0, coordinators: 0,
+};
+const resourceListeners = new Map<ApiResource, Set<() => void>>();
+const pendingResources = new Set<ApiResource>();
+let invalidationTimer: ReturnType<typeof setTimeout> | undefined;
+
+function setUpdates(updates: ConnectionSnapshot["updates"]) {
+  if (snapshot.updates === updates) return;
+  // Stream health must not change the session generation or reset user forms.
+  snapshot = { ...snapshot, updates };
+  for (const listener of listeners) listener();
+}
+
+function invalidateResources(resources: readonly ApiResource[]) {
+  for (const resource of resources) {
+    // Invalidate outstanding reads immediately, even before the coalesced
+    // refresh runs. A delayed REST reply must not overwrite newer state.
+    resourceVersions[resource] += 1;
+    pendingResources.add(resource);
+  }
+  if (pendingResources.size === 0 || invalidationTimer !== undefined) return;
+  invalidationTimer = setTimeout(() => {
+    invalidationTimer = undefined;
+    const resources = [...pendingResources];
+    pendingResources.clear();
+    for (const resource of resources) {
+      for (const listener of resourceListeners.get(resource) ?? []) listener();
+    }
+  }, 100);
+}
+
+function subscribeResource(resource: ApiResource, listener: () => void) {
+  let subscribers = resourceListeners.get(resource);
+  if (!subscribers) {
+    subscribers = new Set();
+    resourceListeners.set(resource, subscribers);
+  }
+  subscribers.add(listener);
+  return () => {
+    subscribers.delete(listener);
+    if (subscribers.size === 0) resourceListeners.delete(resource);
+  };
+}
+
+function stopEvents() {
+  const session = eventSession;
+  eventSession = undefined;
+  if (session) {
+    clearTimeout(session.reconnect);
+    clearTimeout(session.watchdog);
+    session.controller?.abort();
+  }
+  clearTimeout(invalidationTimer);
+  invalidationTimer = undefined;
+  pendingResources.clear();
+}
+
+function activeSession(session: EventSession): boolean {
+  return eventSession === session && isCurrentConnection(session.conn) && listeners.size > 0;
+}
+
+async function runEventAttempt(session: EventSession) {
+  if (!activeSession(session)) return;
+  const controller = new AbortController();
+  session.controller = controller;
+  let openedAt: number | undefined;
+  const armWatchdog = (delay: number) => {
+    clearTimeout(session.watchdog);
+    session.watchdog = setTimeout(() => controller.abort(), delay);
+  };
+  // Bound an unresponsive handshake as well as a silent established stream.
+  armWatchdog(10_000);
+  try {
+    await streamEvents(session.conn, controller.signal, {
+      onOpen: () => {
+        if (!activeSession(session) || controller.signal.aborted) return;
+        openedAt = Date.now();
+        setUpdates("live");
+        invalidateResources(API_RESOURCES);
+        armWatchdog(45_000);
+      },
+      onActivity: () => {
+        if (activeSession(session) && !controller.signal.aborted) armWatchdog(45_000);
+      },
+      onInvalidate: (resources) => {
+        if (activeSession(session) && !controller.signal.aborted) invalidateResources(resources);
+      },
+    });
+  } catch (error) {
+    if (activeSession(session) && !controller.signal.aborted && error instanceof ApiError && error.unauthorized) {
+      rejectConnection(session.conn);
+      return;
+    }
+    // EOF, malformed frames, timeout, and network failure all recover through a
+    // fresh stream and authoritative refetch. Do not expose server payloads.
+  } finally {
+    clearTimeout(session.watchdog);
+  }
+  if (!activeSession(session)) return;
+  // A server repeatedly opening and closing must still back off. Reset the
+  // delay only after an established connection survived multiple heartbeats.
+  if (openedAt !== undefined && Date.now() - openedAt >= 30_000) session.failures = 0;
+  const delay = Math.min(30_000, 1_000 * 2 ** session.failures);
+  session.failures = Math.min(session.failures + 1, 5);
+  setUpdates("reconnecting");
+  session.reconnect = setTimeout(() => { void runEventAttempt(session); }, delay);
+}
+
+function syncEvents() {
+  if (!snapshot.conn || listeners.size === 0 || eventSession?.conn === snapshot.conn) return;
+  const session: EventSession = { conn: snapshot.conn, failures: 0 };
+  eventSession = session;
+  setUpdates("connecting");
+  void runEventAttempt(session);
+}
+
 
 function forgetLegacyConnection() {
   try {
@@ -110,11 +251,13 @@ export interface ApiState<T> {
 }
 
 /**
- * Fetches fetcher's data with the current connection and refreshes it every
- * intervalMs. A rejected token marks the connection for reconnecting.
+ * Refetches authoritative data after coalesced resource invalidations. Healthy
+ * streams retain a 60-second refresh for time-based expiry and coordinator state;
+ * an unavailable stream falls back to intervalMs. A rejected token disconnects.
  * fetcher must be stable (a module-level function or a memoized period query).
  */
 export function useApi<T>(
+  resource: ApiResource,
   fetcher: (conn: Connection, signal: AbortSignal) => Promise<T>,
   intervalMs = 15_000,
 ): ApiState<T> {
@@ -132,8 +275,14 @@ export function useApi<T>(
     }
     let controller: AbortController | undefined;
     let timeout: ReturnType<typeof setTimeout> | undefined;
+    let lastRequestAt = 0;
     const run = () => {
+      if (!isCurrentConnection(conn)) return;
+      lastRequestAt = Date.now();
       const requestGeneration = ++generation.current;
+      const resourceVersion = resourceVersions[resource];
+      const currentRequest = () => requestGeneration === generation.current &&
+        isCurrentConnection(conn) && resourceVersion === resourceVersions[resource];
       controller?.abort();
       clearTimeout(timeout);
       controller = new AbortController();
@@ -142,12 +291,12 @@ export function useApi<T>(
       timeout = setTimeout(() => { timedOut = true; requestController.abort(); }, 10_000);
       fetcher(conn, requestController.signal).then(
         (data) => {
-          if (requestGeneration === generation.current && isCurrentConnection(conn)) {
+          if (currentRequest() && !requestController.signal.aborted) {
             setResult({ data, for: conn, fetcher, tick, checkedAt: new Date().toISOString() });
           }
         },
         (err: unknown) => {
-          if (requestGeneration !== generation.current || !isCurrentConnection(conn)) {
+          if (!currentRequest() || (requestController.signal.aborted && !timedOut)) {
             return;
           }
           const error = timedOut
@@ -169,15 +318,23 @@ export function useApi<T>(
         }
       });
     };
+    const unsubscribe = subscribeResource(resource, () => { setPolling(true); run(); });
     run();
-    const id = setInterval(() => { setPolling(true); run(); }, intervalMs);
+    const id = setInterval(() => {
+      const healthy = snapshot.updates === "live";
+      if (!healthy || Date.now() - lastRequestAt >= Math.max(60_000, intervalMs)) {
+        setPolling(true);
+        run();
+      }
+    }, intervalMs);
     return () => {
+      unsubscribe();
       generation.current += 1;
       controller?.abort();
       clearTimeout(timeout);
       clearInterval(id);
     };
-  }, [conn, fetcher, intervalMs, tick]);
+  }, [conn, fetcher, intervalMs, resource, tick]);
 
   const reload = useCallback(() => setTick((t) => t + 1), []);
   const current = result.for === conn && result.fetcher === fetcher;

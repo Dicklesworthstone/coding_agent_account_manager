@@ -7,7 +7,7 @@ import { disconnect, useApi, useConnection } from "@/lib/connection";
 
 function Settings() {
   const { conn } = useConnection();
-  const status = useApi(api.status);
+  const status = useApi("status", api.status);
 
   return (
     <div className="space-y-6">

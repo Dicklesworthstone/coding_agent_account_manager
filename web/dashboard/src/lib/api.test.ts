@@ -7,6 +7,7 @@ import {
   connectionFromFragment,
   DEFAULT_API_BASE,
   normalizeBaseUrl,
+  streamEvents,
 } from "./api";
 
 afterEach(() => {
@@ -166,5 +167,133 @@ describe("describeEvent", () => {
         details: { error: "refresh failed" },
       }),
     ).toBe("Error on codex a: refresh failed");
+  });
+});
+
+
+function streamCallbacks() {
+  return { onOpen: vi.fn(), onActivity: vi.fn(), onInvalidate: vi.fn() };
+}
+
+function streamResponse(chunks: Uint8Array[], close = true, cancel = vi.fn()) {
+  return new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(chunk);
+      if (close) controller.close();
+    },
+    cancel,
+  }), { headers: { "Content-Type": "text/event-stream; charset=utf-8" } });
+}
+
+describe("authenticated live updates", () => {
+  const conn = { baseUrl: "http://127.0.0.1:7892/", token: "stream-secret" };
+  const frame = "event: resync\ndata: {\"type\":\"resync\",\"data\":{\"resources\":[\"profiles\",\"usage\"]}}\n\n";
+
+  it("sends credentials only in the header and confines the stream to loopback", async () => {
+    const fetcher = vi.fn(async () => streamResponse([]));
+    vi.stubGlobal("fetch", fetcher);
+    await streamEvents(conn, new AbortController().signal, streamCallbacks());
+    const [url, init] = fetcher.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("http://127.0.0.1:7892/api/v1/events");
+    expect(url).not.toContain(conn.token);
+    expect(init).toMatchObject({
+      headers: { Authorization: "Bearer stream-secret", Accept: "text/event-stream" },
+      credentials: "omit", redirect: "error", cache: "no-store", referrerPolicy: "no-referrer",
+    });
+    await expect(streamEvents({ ...conn, baseUrl: "https://example.test" }, new AbortController().signal, streamCallbacks()))
+      .rejects.toThrow(/loopback/);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it("handles UTF-8, CR/LF/CRLF, comments and multiline data split at every byte", async () => {
+    const transcript = "\uFEFF: héartbeat\r\n\r\n" +
+      "event: ping\rdata: {\"time\":\"now\"}\r\r" +
+      "event: resync\r\ndata: {\"type\":\"resync\",\"data\":{\r\n" +
+      "data: \"resources\":[\"profiles\",\"usage\",\"未来\",\"profiles\"]}}\r\n\r\n" +
+      "event: profile_activated\ndata: {\"data\":{\"profile\":\"málaga\"}}\n\n" +
+      "event: future_event\ndata: ignored\n\n";
+    const bytes = new TextEncoder().encode(transcript);
+    const callbacks = streamCallbacks();
+    vi.stubGlobal("fetch", vi.fn(async () => streamResponse(Array.from(bytes, (byte) => Uint8Array.of(byte)))));
+    await streamEvents(conn, new AbortController().signal, callbacks);
+    expect(callbacks.onOpen).toHaveBeenCalledTimes(1);
+    expect(callbacks.onInvalidate.mock.calls).toEqual([
+      [["profiles", "usage"]],
+      [["status", "profiles", "usage", "activity"]],
+    ]);
+  });
+
+  it("accepts a resync frame at every two-chunk split and never needs a replay ID", async () => {
+    const bytes = new TextEncoder().encode("id: ignored\nretry: 1\n" + frame);
+    for (let split = 0; split <= bytes.length; split++) {
+      const callbacks = streamCallbacks();
+      vi.stubGlobal("fetch", vi.fn(async () => streamResponse([bytes.slice(0, split), bytes.slice(split)])));
+      await streamEvents(conn, new AbortController().signal, callbacks);
+      expect(callbacks.onInvalidate.mock.calls, "split " + split).toEqual([[["profiles", "usage"]]]);
+    }
+  });
+
+  it("discards a truncated final event and treats backups only as invalidations", async () => {
+    const callbacks = streamCallbacks();
+    const text = "event: profile_backed_up\ndata: {\"data\":{\"profile\":\"untrusted-payload\"}}\n\n" +
+      frame.slice(0, -1);
+    vi.stubGlobal("fetch", vi.fn(async () => streamResponse([new TextEncoder().encode(text)])));
+    await streamEvents(conn, new AbortController().signal, callbacks);
+    expect(callbacks.onInvalidate.mock.calls).toEqual([[["status", "profiles", "usage", "activity"]]]);
+  });
+
+  it.each([
+    { name: "unterminated line", text: "data: " + "x".repeat(65_537) },
+    { name: "many ignored lines", text: ": ignored field\n".repeat(5_000) },
+  ])("bounds a frame with $name and releases its reader", async ({ text }) => {
+    const cancelled = vi.fn();
+    const callbacks = streamCallbacks();
+    vi.stubGlobal("fetch", vi.fn(async () => streamResponse([new TextEncoder().encode(text)], false, cancelled)));
+    await expect(streamEvents(conn, new AbortController().signal, callbacks)).rejects.toThrow("oversized live update");
+    expect(callbacks.onInvalidate).not.toHaveBeenCalled();
+    expect(cancelled).toHaveBeenCalledTimes(1);
+  });
+
+  it("bounds each frame rather than the lifetime of a valid connection", async () => {
+    const callbacks = streamCallbacks();
+    vi.stubGlobal("fetch", vi.fn(async () => streamResponse([new TextEncoder().encode(frame.repeat(1_000))])));
+    await streamEvents(conn, new AbortController().signal, callbacks);
+    expect(callbacks.onInvalidate).toHaveBeenCalledTimes(1_000);
+  });
+
+  it.each(["not JSON", "{\"data\":{\"resources\":\"profiles\"}}"])("rejects malformed resync data %s", async (data) => {
+    const callbacks = streamCallbacks();
+    vi.stubGlobal("fetch", vi.fn(async () => streamResponse([new TextEncoder().encode("event: resync\ndata: " + data + "\n\n")])));
+    await expect(streamEvents(conn, new AbortController().signal, callbacks)).rejects.toBeInstanceOf(ApiError);
+    expect(callbacks.onInvalidate).not.toHaveBeenCalled();
+  });
+
+  it.each([401, 403])("reports a rejected token on HTTP %s", async (status) => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("private server response", { status })));
+    const error = await streamEvents(conn, new AbortController().signal, streamCallbacks()).catch((error: unknown) => error);
+    expect(error).toBeInstanceOf(ApiError);
+    expect((error as ApiError).unauthorized).toBe(true);
+    expect((error as ApiError).message).not.toContain("private server response");
+  });
+
+  it("rejects an ordinary response instead of treating it as a live stream", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { headers: { "Content-Type": "application/json" } })));
+    await expect(streamEvents(conn, new AbortController().signal, streamCallbacks())).rejects.toThrow("periodic refresh");
+  });
+
+  it("aborts a pending read and releases the body without another event", async () => {
+    const cancelled = vi.fn();
+    const controller = new AbortController();
+    const callbacks = streamCallbacks();
+    let opened!: () => void;
+    const ready = new Promise<void>((resolve) => { opened = resolve; });
+    callbacks.onOpen.mockImplementation(opened);
+    vi.stubGlobal("fetch", vi.fn(async () => streamResponse([], false, cancelled)));
+    const reading = streamEvents(conn, controller.signal, callbacks);
+    await ready;
+    controller.abort();
+    await expect(reading).rejects.toMatchObject({ name: "AbortError" });
+    expect(cancelled).toHaveBeenCalledTimes(1);
+    expect(callbacks.onInvalidate).not.toHaveBeenCalled();
   });
 });

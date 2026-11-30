@@ -16,7 +16,7 @@ const eventIcons: Record<string, React.ReactNode> = {
 };
 
 function Activity() {
-  const activity = useApi(api.activity, 15_000);
+  const activity = useApi("activity", api.activity, 15_000);
   const events = activity.data?.events ?? [];
   const cooldowns = activity.data?.cooldowns ?? [];
 

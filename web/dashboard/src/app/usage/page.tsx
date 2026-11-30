@@ -16,7 +16,7 @@ function Usage() {
   const [period, setPeriod] = useState<Period>("24h");
   const [provider, setProvider] = useState("");
   const fetchUsage = useCallback((conn: Connection, signal: AbortSignal) => api.usage(conn, period, signal), [period]);
-  const usage = useApi(fetchUsage);
+  const usage = useApi("usage", fetchUsage);
   const entries = usage.data?.usage ?? [];
   const providers = Array.from(new Set(entries.map((entry) => entry.tool))).sort();
   const shown = entries.filter((entry) => !provider || entry.tool === provider);

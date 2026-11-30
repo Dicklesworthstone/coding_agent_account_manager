@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type Request } from "@playwright/test";
 
 // The dashboard against a real `caam serve`, run under a throwaway HOME that
 // holds a made-up Claude login. Builds caam from this repository unless
@@ -210,6 +210,42 @@ test.describe("with a running caam serve", () => {
     await expect(page.getByRole("heading", { name: "Connect to caam" })).toBeVisible();
     await expect(page.getByLabel("API token")).toHaveValue("");
     await expect(page.getByRole("table")).toHaveCount(0);
+  });
+
+  test("shows a snapshot saved by another client before the polling interval", async ({ page }) => {
+    const pendingProfiles = new Set<Request>();
+    let lastProfileActivity = Date.now();
+    page.on("request", (request) => {
+      if (request.url() === apiBase + "/api/v1/profiles") {
+        pendingProfiles.add(request);
+        lastProfileActivity = Date.now();
+      }
+    });
+    const settled = (request: Request) => {
+      if (pendingProfiles.delete(request)) lastProfileActivity = Date.now();
+    };
+    page.on("requestfinished", settled);
+    page.on("requestfailed", settled);
+    const link = new URL(dashboardLink);
+    link.pathname = "/profiles";
+    await page.goto(link.href);
+    await expect(page.getByText("Live updates", { exact: true })).toBeVisible();
+    await expect(page.getByRole("cell", { name: "e2e", exact: true })).toBeVisible();
+    // Wait beyond the 100ms coalescing window and for all profile reads to
+    // settle, including aborted initial reads. A late initial load must not
+    // masquerade as a mutation notification.
+    await expect.poll(() => pendingProfiles.size === 0 && Date.now() - lastProfileActivity >= 250).toBe(true);
+    const saved = page.getByRole("cell", { name: "e2e-external-live", exact: true });
+    await expect(saved).toHaveCount(0);
+
+    const response = await fetch(apiBase + "/api/v1/actions/backup", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+      body: JSON.stringify({ tool: "claude", profile: "e2e-external-live" }),
+    });
+    expect(response.ok).toBe(true);
+    expect((await response.json()).success).toBe(true);
+    await expect(saved).toBeVisible({ timeout: 5_000 });
   });
 
   test("asks for a new token after it is rejected", async ({ page }) => {

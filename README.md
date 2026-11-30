@@ -2354,7 +2354,9 @@ Recorded activity reports logged activations, errors, and completed-session
 duration for the last hour, day, week, or month. A session counts in full when
 its completion is recorded. Provider quota and API-call totals are separate
 from this local activity history. Unavailable history and stale data are marked
-explicitly. Read-only sections refresh every 15 seconds and on demand.
+explicitly. Read-only sections refresh after live change notifications and on
+demand. Periodic checks continue every 60–75 seconds while the stream is healthy,
+and every 15 seconds while it reconnects. The header shows the live-update state.
 The recent activity page also lists switches, logins, refreshes, errors, and
 active cooldowns.
 
@@ -2364,8 +2366,10 @@ pings. A `resync` also follows queue overflow so a slow client can recover.
 Treat all change events as notifications to refetch authoritative REST resources;
 the payloads provide operation context, not replacement state. Events have no
 replay cursor or snapshot-order guarantee, so clients should coalesce refreshes
-or cancel stale requests. The dashboard currently uses the polling described
-above.
+or cancel stale requests. The dashboard shares one authenticated stream per tab,
+coalesces notifications, rejects stale REST replies, and refetches current state
+on reconnect. Rejected credentials clear the connection; reconnects never retry
+mutations.
 
 The API observes local changes to saved profiles, native credential files and
 Claude identity sidecars, health metadata, recorded activity, and the auth-agent

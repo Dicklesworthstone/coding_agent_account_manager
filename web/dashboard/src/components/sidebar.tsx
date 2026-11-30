@@ -23,7 +23,7 @@ const navItems: NavItem[] = [
 
 export function Sidebar() {
   const pathname = usePathname();
-  const status = useApi(api.status);
+  const status = useApi("status", api.status);
   const loggedIn = status.data?.tools.filter((t) => t.logged_in) ?? [];
 
   return (

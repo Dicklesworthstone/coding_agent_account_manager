@@ -23,8 +23,8 @@ function matches(profile: ProfileInfo, query: string): boolean {
 
 function Profiles() {
   const { conn } = useConnection();
-  const profiles = useApi(api.profiles);
-  const status = useApi(api.status);
+  const profiles = useApi("profiles", api.profiles);
+  const status = useApi("status", api.status);
   const params = useSearchParams();
   const fromSearch = params.get("q") ?? "";
   const [filter, setFilter] = useState({ fromSearch, text: fromSearch });

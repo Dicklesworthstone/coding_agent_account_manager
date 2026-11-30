@@ -23,9 +23,9 @@ function StatCard({ title, value, detail, icon }: {
 }
 
 function Overview() {
-  const status = useApi(api.status);
-  const profiles = useApi(api.profiles);
-  const coordinators = useApi(api.coordinators);
+  const status = useApi("status", api.status);
+  const profiles = useApi("profiles", api.profiles);
+  const coordinators = useApi("coordinators", api.coordinators);
   const tools = status.data?.tools ?? [];
   const loggedIn = tools.filter((tool) => tool.logged_in).length;
   const vault = (profiles.data?.profiles ?? []).filter((profile) => !profile.system);

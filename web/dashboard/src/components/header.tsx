@@ -7,7 +7,7 @@ import { useConnection } from "@/lib/connection";
 
 export function Header() {
   const router = useRouter();
-  const { conn } = useConnection();
+  const { conn, updates } = useConnection();
   const [query, setQuery] = useState("");
   return (
     <header className="flex min-h-16 shrink-0 items-center justify-between gap-4 border-b border-border bg-surface px-4 py-3 sm:px-6">
@@ -37,10 +37,14 @@ export function Header() {
       {/* Connection */}
       <div className="flex min-w-0 items-center gap-2 text-xs text-muted">
         <span
-          className={`h-2 w-2 rounded-full ${conn ? "bg-success" : "bg-border"}`}
+          className={"h-2 w-2 rounded-full " + (!conn ? "bg-border" : updates === "live" ? "bg-success" : "bg-warning")}
           aria-hidden="true"
         />
-        <span className="truncate">{conn ? conn.baseUrl.replace(/^https?:\/\//, "") : "not connected"}</span>
+        <div className="min-w-0 text-right">
+          <p className="truncate">{conn ? conn.baseUrl.replace(/^https?:\/\//, "") : "not connected"}</p>
+          {conn && <p className="text-xs">{updates === "live" ? "Live updates"
+            : updates === "connecting" ? "Connecting live updates…" : "Periodic refresh · reconnecting"}</p>}
+        </div>
       </div>
     </header>
   );

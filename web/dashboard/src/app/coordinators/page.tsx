@@ -24,7 +24,7 @@ const statusHelp: Record<string, string> = {
 };
 
 function Coordinators() {
-  const coordinators = useApi(api.coordinators);
+  const coordinators = useApi("coordinators", api.coordinators);
   const coords = coordinators.data?.coordinators ?? [];
 
   return (

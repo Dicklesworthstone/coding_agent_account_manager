@@ -1064,6 +1064,41 @@ func TestStateNotificationsDiscoverExternalProfile(t *testing.T) {
 	}
 }
 
+func TestStateNotificationsRespectVaultEntryVisibility(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		profile   string
+		wantEvent bool
+	}{
+		{name: "public profile beginning with a dot", profile: ".work", wantEvent: true},
+		{name: "private backup staging", profile: "_caam-vault-backup~synthetic"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), "vault")
+			authPath := filepath.Join(root, "codex", tc.profile, "auth.json")
+			// Create both layouts before observation, so a parent-directory
+			// creation cannot conceal a missing or unwanted child watch.
+			writeStateFixture(t, authPath, "{\"OPENAI_API_KEY\":\"synthetic-before\"}")
+			vault := authfile.NewVault(root)
+			profiles, err := vault.List("codex")
+			if err != nil || (len(profiles) == 1) != tc.wantEvent {
+				t.Fatalf("fixture does not match public vault visibility: %v, %v", profiles, err)
+			}
+			server := stateNotificationServer(t, NewHandlers(vault, nil, nil))
+			writeStateFixture(t, authPath, "{\"OPENAI_API_KEY\":\"synthetic-native-secret\"}")
+			if tc.wantEvent {
+				awaitStateResync(t, server)
+				return
+			}
+			select {
+			case event := <-server.eventCh:
+				t.Fatalf("private staging content produced an invalidation: %+v", event)
+			case <-time.After(250 * time.Millisecond):
+			}
+		})
+	}
+}
+
 func TestStateNotificationsRearmNativeParentAndAtomicFiles(t *testing.T) {
 	parent := filepath.Join(t.TempDir(), "native", "codex")
 	t.Setenv("CODEX_HOME", parent)

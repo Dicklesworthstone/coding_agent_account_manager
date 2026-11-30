@@ -7,6 +7,15 @@ export interface Connection {
   token: string;
 }
 
+export const API_RESOURCES = ["status", "profiles", "usage", "activity", "coordinators"] as const;
+export type ApiResource = typeof API_RESOURCES[number];
+
+interface EventStreamCallbacks {
+  onOpen: () => void;
+  onActivity: () => void;
+  onInvalidate: (resources: readonly ApiResource[]) => void;
+}
+
 export interface Identity {
   email?: string;
   organization?: string;
@@ -249,6 +258,134 @@ async function request<T>(
 
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function eventResources(type: string, data: string): readonly ApiResource[] {
+  if (type === "profile_activated" || type === "profile_backed_up") {
+    return ["status", "profiles", "usage", "activity"];
+  }
+  if (type !== "resync") return [];
+
+  let value: unknown;
+  try {
+    value = JSON.parse(data);
+  } catch {
+    throw new ApiError(0, "The API returned an unreadable live update.");
+  }
+  if (!record(value) || !record(value.data) || !Array.isArray(value.data.resources) ||
+    !value.data.resources.every((resource) => typeof resource === "string")) {
+    throw new ApiError(0, "The API returned an invalid live update.");
+  }
+  // Resource names are the only event data used by the UI. Events never replace
+  // authoritative REST results, and unknown resources remain forward compatible.
+  const resources = value.data.resources;
+  return API_RESOURCES.filter((resource) => resources.includes(resource));
+}
+
+/**
+ * Reads one authenticated SSE connection. The store owns reconnect/backoff.
+ * Fetch allows a Bearer header without putting credentials in an EventSource URL.
+ * There are no replay cursors: every new connection must refetch current state.
+ */
+export async function streamEvents(
+  connection: Connection,
+  signal: AbortSignal,
+  callbacks: EventStreamCallbacks,
+): Promise<void> {
+  const conn = validateConnection(connection);
+  let response: Response;
+  try {
+    response = await fetch(conn.baseUrl + "/api/v1/events", {
+      headers: { Authorization: "Bearer " + conn.token, Accept: "text/event-stream" },
+      signal,
+      credentials: "omit",
+      redirect: "error",
+      cache: "no-store",
+      referrerPolicy: "no-referrer",
+    });
+  } catch {
+    signal.throwIfAborted();
+    throw new ApiError(0, "Live updates cannot reach the local API.");
+  }
+  if (response.status === 401 || response.status === 403) {
+    void response.body?.cancel().catch(() => {});
+    throw new ApiError(response.status, "caam rejected the token. Paste the current one.");
+  }
+  if (response.status !== 200 || response.headers.get("Content-Type")?.split(";", 1)[0].trim().toLowerCase() !== "text/event-stream" || !response.body) {
+    void response.body?.cancel().catch(() => {});
+    throw new ApiError(response.status, "Live updates are unavailable; periodic refresh will continue.");
+  }
+
+  const reader = response.body.getReader();
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal.addEventListener("abort", cancel, { once: true });
+  const decoder = new TextDecoder();
+  let line = "";
+  let eventType = "";
+  let data: string[] = [];
+  let skipLF = false;
+  let frameSize = 0;
+  const acceptLine = () => {
+    if (line === "") {
+      if (data.length > 0) {
+        const resources = eventResources(eventType, data.join("\n"));
+        if (resources.length > 0) callbacks.onInvalidate(resources);
+      }
+      eventType = "";
+      data = [];
+      frameSize = 0;
+    } else if (!line.startsWith(":")) {
+      const colon = line.indexOf(":");
+      const field = colon < 0 ? line : line.slice(0, colon);
+      let value = colon < 0 ? "" : line.slice(colon + 1);
+      if (value.startsWith(" ")) value = value.slice(1);
+      if (field === "event") eventType = value;
+      if (field === "data") data.push(value);
+      // id/retry fields cannot change this client's replay or retry policy.
+    }
+    line = "";
+  };
+  const acceptText = (text: string) => {
+    for (const char of text) {
+      if (skipLF) {
+        skipLF = false;
+        if (char === "\n") continue;
+      }
+      // Bound each frame to 64K UTF-16 code units, including comments, ignored
+      // fields, and unterminated lines. Decode network bytes in bounded pieces.
+      frameSize += char.length;
+      if (frameSize > 64 * 1024) throw new ApiError(0, "The API returned an oversized live update.");
+      if (char === "\r" || char === "\n") {
+        acceptLine();
+        skipLF = char === "\r";
+      } else {
+        line += char;
+      }
+    }
+  };
+
+  try {
+    signal.throwIfAborted();
+    callbacks.onOpen();
+    while (true) {
+      const { done, value } = await reader.read();
+      signal.throwIfAborted();
+      if (done) {
+        acceptText(decoder.decode());
+        // SSE requires a blank line to dispatch. Discard incomplete EOF data;
+        // the reconnect resync covers any notification lost with this stream.
+        return;
+      }
+      if (value.length > 0) callbacks.onActivity();
+      for (let offset = 0; offset < value.length; offset += 4096) {
+        acceptText(decoder.decode(value.subarray(offset, offset + 4096), { stream: true }));
+      }
+    }
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
 }
 
 function optionalStrings(value: Record<string, unknown>, keys: string[]) {

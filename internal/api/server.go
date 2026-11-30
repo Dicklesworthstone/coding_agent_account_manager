@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/fsnotify/fsnotify"
 )
 
@@ -443,7 +444,7 @@ func (w *stateChangeWatcher) reconcile() error {
 			if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
 				return nil
 			}
-			if path != source.path && strings.HasPrefix(entry.Name(), ".") {
+			if path != source.path && authfile.IsPrivateVaultEntry(entry.Name()) {
 				return filepath.SkipDir
 			}
 			return add(path)

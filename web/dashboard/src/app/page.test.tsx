@@ -1,7 +1,7 @@
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { connect, disconnect, resetConnectionForTests, useConnection } from "@/lib/connection";
-import type { ActivityResponse, ProfileInfo } from "@/lib/api";
+import { connect, disconnect, resetConnectionForTests, useApi, useConnection } from "@/lib/connection";
+import { api, type ActivityResponse, type ApiResource, type ProfileInfo } from "@/lib/api";
 import DashboardPage from "./page";
 import SettingsPage from "./settings/page";
 import UsagePage from "./usage/page";
@@ -249,7 +249,7 @@ describe("Dashboard connection and overview", () => {
     expect(screen.getByText("new-session · work@example.test")).toBeInTheDocument();
   });
 
-  it("polls for outside changes and stops after disconnect", async () => {
+  it("falls back to polling when the event route is unavailable and stops after disconnect", async () => {
     vi.useFakeTimers();
     const data = fixtures();
     const fetcher = mockAPI(data);
@@ -327,5 +327,276 @@ describe("Recorded usage and recent activity", () => {
     const table = await screen.findByRole("table", { name: "Recorded CAAM activity" });
     fireEvent.change(screen.getByRole("combobox", { name: "Provider filter" }), { target: { value: "grok" } });
     expect(within(table).getByText("grok/fresh")).toBeInTheDocument();
+  });
+});
+
+
+function liveFeed() {
+  let writer!: ReadableStreamDefaultController<Uint8Array>;
+  const cancelled = vi.fn();
+  const response = new Response(new ReadableStream<Uint8Array>({
+    start(controller) { writer = controller; },
+    cancel: cancelled,
+  }), { headers: { "Content-Type": "text/event-stream" } });
+  return {
+    response,
+    cancelled,
+    send(text: string) { writer.enqueue(new TextEncoder().encode(text)); },
+    close() { writer.close(); },
+  };
+}
+
+function resyncFrame(...resources: ApiResource[]) {
+  return "event: resync\ndata: " + JSON.stringify({ type: "resync", data: { resources } }) + "\n\n";
+}
+
+function requestCount(fetcher: ReturnType<typeof mockAPI>, path: string) {
+  return fetcher.mock.calls.filter(([input]) => new URL(String(input)).pathname === path).length;
+}
+
+describe("shared live connection and authoritative refresh", () => {
+  it("shares one stream, replaces its token, and aborts when the last subscriber leaves", async () => {
+    vi.useFakeTimers();
+    const first = liveFeed();
+    const second = liveFeed();
+    let feed = first;
+    const fetcher = mockAPI(undefined, (url) => url.pathname === "/api/v1/events" ? feed.response : undefined);
+    connect(conn);
+    const view = render(<><ConnectionObserver /><ConnectionObserver /></>);
+    await act(async () => {});
+    expect(requestCount(fetcher, "/api/v1/events")).toBe(1);
+    const firstSignal = fetcher.mock.calls[0][1]?.signal;
+    view.rerender(<ConnectionObserver />);
+    expect(first.cancelled).not.toHaveBeenCalled();
+    expect(requestCount(fetcher, "/api/v1/events")).toBe(1);
+
+    feed = second;
+    await act(async () => { connect({ ...conn, token: "replacement-stream-token" }); });
+    expect(firstSignal?.aborted).toBe(true);
+    expect(first.cancelled).toHaveBeenCalledTimes(1);
+    expect(requestCount(fetcher, "/api/v1/events")).toBe(2);
+    const [url, init] = fetcher.mock.calls[1];
+    expect(String(url)).not.toContain("replacement-stream-token");
+    expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer replacement-stream-token");
+    view.unmount();
+    await act(async () => {});
+    expect(init?.signal?.aborted).toBe(true);
+    expect(second.cancelled).toHaveBeenCalledTimes(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(requestCount(fetcher, "/api/v1/events")).toBe(2);
+  });
+
+  it("coalesces mutations and resource resyncs and uses only authoritative REST data", async () => {
+    vi.useFakeTimers();
+    const feed = liveFeed();
+    const data = fixtures();
+    const fetcher = mockAPI(data, (url) => url.pathname === "/api/v1/events" ? feed.response : undefined);
+    connect(conn);
+    const view = renderHook(() => ({
+      profiles: useApi("profiles", api.profiles),
+      coordinators: useApi("coordinators", api.coordinators),
+    }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    expect(view.result.current.profiles.data?.profiles[0].name).toBe("work");
+    const profilesBefore = requestCount(fetcher, "/api/v1/profiles");
+    const coordinatorsBefore = requestCount(fetcher, "/api/v1/coordinators");
+    data.profiles.profiles[0].name = "authoritative-profile";
+    await act(async () => {
+      feed.send("event: profile_backed_up\ndata: {\"profile\":\"do-not-render-event-data\"}\n\n" +
+        resyncFrame("profiles").repeat(20));
+    });
+    expect(requestCount(fetcher, "/api/v1/profiles")).toBe(profilesBefore);
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    expect(requestCount(fetcher, "/api/v1/profiles")).toBe(profilesBefore + 1);
+    expect(requestCount(fetcher, "/api/v1/coordinators")).toBe(coordinatorsBefore);
+    expect(view.result.current.profiles.data?.profiles[0].name).toBe("authoritative-profile");
+  });
+
+  it("rejects a stale REST reply even before the coalesced replacement request starts", async () => {
+    vi.useFakeTimers();
+    const feed = liveFeed();
+    const data = fixtures();
+    const pending = pendingResponse();
+    let hold = false;
+    let oldSignal: AbortSignal | null | undefined;
+    const fetcher = mockAPI(data, (url, init) => {
+      if (url.pathname === "/api/v1/events") return feed.response;
+      if (hold && url.pathname === "/api/v1/profiles") {
+        oldSignal = init.signal;
+        return pending.promise;
+      }
+      return undefined;
+    });
+    connect(conn);
+    const view = renderHook(() => useApi("profiles", api.profiles));
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    expect(view.result.current.data?.profiles[0].name).toBe("work");
+    hold = true;
+    act(() => view.result.current.reload());
+    await act(async () => {});
+    const beforeInvalidation = requestCount(fetcher, "/api/v1/profiles");
+    await act(async () => { feed.send(resyncFrame("profiles")); });
+    const stale = fixtures().profiles;
+    stale.profiles[0].name = "stale-reply";
+    await act(async () => { pending.resolve(json(stale)); });
+    expect(requestCount(fetcher, "/api/v1/profiles")).toBe(beforeInvalidation);
+    expect(view.result.current.data?.profiles[0].name).toBe("work");
+    hold = false;
+    data.profiles.profiles[0].name = "fresh-after-invalidation";
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    expect(oldSignal?.aborted).toBe(true);
+    expect(view.result.current.data?.profiles[0].name).toBe("fresh-after-invalidation");
+  });
+
+  it("resyncs after reconnect even when notifications were lost while disconnected", async () => {
+    vi.useFakeTimers();
+    const first = liveFeed();
+    const second = liveFeed();
+    let feed = first;
+    const data = fixtures();
+    const fetcher = mockAPI(data, (url) => url.pathname === "/api/v1/events" ? feed.response : undefined);
+    connect(conn);
+    const view = renderHook(() => ({ status: useApi("status", api.status), connection: useConnection() }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    const generation = view.result.current.connection.generation;
+    expect(view.result.current.status.data?.tools[0].active_profile).toBe("work");
+    data.status.tools[0].active_profile = "changed-offline";
+    feed = second;
+    await act(async () => { first.close(); });
+    expect(view.result.current.connection.updates).toBe("reconnecting");
+    await act(async () => { await vi.advanceTimersByTimeAsync(999); });
+    expect(requestCount(fetcher, "/api/v1/events")).toBe(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(101); });
+    expect(requestCount(fetcher, "/api/v1/events")).toBe(2);
+    expect(view.result.current.connection.updates).toBe("live");
+    expect(view.result.current.connection.generation).toBe(generation);
+    expect(view.result.current.status.data?.tools[0].active_profile).toBe("changed-offline");
+  });
+
+  it("backs off repeated immediate EOFs without resetting forms or retrying after disconnect", async () => {
+    vi.useFakeTimers();
+    const fetcher = mockAPI(undefined, (url) => url.pathname === "/api/v1/events"
+      ? new Response("", { headers: { "Content-Type": "text/event-stream" } }) : undefined);
+    connect(conn);
+    const view = renderHook(() => useConnection());
+    await act(async () => {});
+    const generation = view.result.current.generation;
+    let attempts = 1;
+    for (const delay of [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]) {
+      await act(async () => { await vi.advanceTimersByTimeAsync(delay - 1); });
+      expect(requestCount(fetcher, "/api/v1/events")).toBe(attempts);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(requestCount(fetcher, "/api/v1/events")).toBe(++attempts);
+      expect(view.result.current.generation).toBe(generation);
+    }
+    act(() => disconnect());
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(requestCount(fetcher, "/api/v1/events")).toBe(attempts);
+  });
+
+  it("reconnects a silent stream and cancels its blocked reader", async () => {
+    vi.useFakeTimers();
+    const first = liveFeed();
+    const second = liveFeed();
+    let feed = first;
+    const fetcher = mockAPI(undefined, (url) => url.pathname === "/api/v1/events" ? feed.response : undefined);
+    connect(conn);
+    const view = renderHook(() => useConnection());
+    await act(async () => {});
+    await act(async () => { await vi.advanceTimersByTimeAsync(44_999); });
+    expect(view.result.current.updates).toBe("live");
+    feed = second;
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(first.cancelled).toHaveBeenCalledTimes(1);
+    expect(view.result.current.updates).toBe("reconnecting");
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    expect(requestCount(fetcher, "/api/v1/events")).toBe(2);
+    expect(view.result.current.updates).toBe("live");
+  });
+
+  it.each([401, 403])("clears data and requires reconnect when only the stream returns HTTP %s", async (status) => {
+    vi.useFakeTimers();
+    const fetcher = mockAPI(undefined, (url) => url.pathname === "/api/v1/events" ? json({ error: "invalid token" }, status) : undefined);
+    connect(conn);
+    render(<DashboardPage />);
+    await act(async () => {});
+    expect(screen.getByText("caam rejected the token. Paste the current one.")).toBeInTheDocument();
+    expect(screen.getByLabelText("API token")).toHaveValue("");
+    expect(screen.queryByText("work · work@example.test")).not.toBeInTheDocument();
+    const stoppedAt = fetcher.mock.calls.length;
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(fetcher).toHaveBeenCalledTimes(stoppedAt);
+  });
+
+  it("ignores a rejected old stream after the user changes the token", async () => {
+    vi.useFakeTimers();
+    const old = pendingResponse();
+    const feed = liveFeed();
+    let attempts = 0;
+    const fetcher = mockAPI(undefined, (url) => {
+      if (url.pathname !== "/api/v1/events") return undefined;
+      return ++attempts === 1 ? old.promise : feed.response;
+    });
+    connect(conn);
+    const view = renderHook(() => useConnection());
+    await act(async () => {});
+    const oldSignal = fetcher.mock.calls[0][1]?.signal;
+    await act(async () => { connect({ ...conn, token: "current-token" }); });
+    expect(oldSignal?.aborted).toBe(true);
+    await act(async () => { old.resolve(json({ error: "old token" }, 401)); });
+    expect(view.result.current.conn?.token).toBe("current-token");
+    expect(view.result.current.rejected).toBe(false);
+    expect(view.result.current.updates).toBe("live");
+  });
+
+  it("keeps the 15-second fallback tick after an off-tick live refresh", async () => {
+    vi.useFakeTimers();
+    const feed = liveFeed();
+    const data = fixtures();
+    let unavailable = false;
+    mockAPI(data, (url) => {
+      if (url.pathname !== "/api/v1/events") return undefined;
+      return unavailable ? json({ error: "stream unavailable" }, 503) : feed.response;
+    });
+    connect(conn);
+    const view = renderHook(() => useApi("status", api.status));
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    expect(view.result.current.data?.tools[0].active_profile).toBe("work");
+    unavailable = true;
+    data.status.tools[0].active_profile = "changed-without-stream";
+    await act(async () => { feed.close(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(14_899); });
+    expect(view.result.current.data?.tools[0].active_profile).toBe("work");
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(view.result.current.data?.tools[0].active_profile).toBe("changed-without-stream");
+  });
+
+  it("retains a slower healthy-stream refresh for time-based and coordinator changes", async () => {
+    vi.useFakeTimers();
+    const feed = liveFeed();
+    const data = fixtures();
+    const fetcher = mockAPI(data, (url) => url.pathname === "/api/v1/events" ? feed.response : undefined);
+    connect(conn);
+    const view = renderHook(() => useApi("coordinators", api.coordinators));
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    const before = requestCount(fetcher, "/api/v1/coordinators");
+    data.coordinators.coordinators[0].status = "unreachable";
+    for (let tick = 0; tick < 3; tick++) {
+      await act(async () => {
+        feed.send("event: ping\ndata: {}\n\n");
+        await vi.advanceTimersByTimeAsync(15_000);
+      });
+    }
+    expect(requestCount(fetcher, "/api/v1/coordinators")).toBe(before);
+    // The fallback timer checks the minute cadence every 15 seconds. A recent
+    // invalidation may place the next refresh between 60 and 75 seconds later.
+    for (let tick = 0; tick < 2; tick++) {
+      await act(async () => {
+        feed.send("event: ping\ndata: {}\n\n");
+        await vi.advanceTimersByTimeAsync(15_000);
+      });
+    }
+    expect(requestCount(fetcher, "/api/v1/coordinators")).toBe(before + 1);
+    expect(view.result.current.data?.coordinators[0].status).toBe("unreachable");
   });
 });
