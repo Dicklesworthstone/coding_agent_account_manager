@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/keychain"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/testutil"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
@@ -235,7 +236,19 @@ func TestAddEnrollmentHelperProcess(t *testing.T) {
 	if mode == "invalid" {
 		data = "{}"
 	}
-	if err := os.WriteFile(authPath, []byte(data), 0600); err != nil {
+	if os.Getenv("CAAM_ADD_TEST_PROVIDER") == "agy" && os.Getenv("GEMINI_HOME") != os.Getenv("CAAM_ADD_TEST_GEMINI_HOME") {
+		os.Exit(27)
+	}
+	writeAuth := func() error {
+		if mode == "empty" {
+			return nil
+		}
+		if os.Getenv("CAAM_ADD_TEST_PROVIDER") == "agy" && os.Getenv("CAAM_ADD_TEST_AGY_KEYCHAIN") == "1" {
+			return keychain.WriteAgy([]byte(data))
+		}
+		return os.WriteFile(authPath, []byte(data), 0600)
+	}
+	if err := writeAuth(); err != nil {
 		os.Exit(23)
 	}
 	if marker := os.Getenv("CAAM_ADD_TEST_STARTED"); marker != "" {
@@ -247,7 +260,7 @@ func TestAddEnrollmentHelperProcess(t *testing.T) {
 		// The parent must kill and join this exact writer before restoring.
 		// A merely abandoned goroutine would let this overwrite recovery.
 		time.Sleep(30 * time.Second)
-		if err := os.WriteFile(authPath, []byte(data), 0600); err != nil {
+		if err := writeAuth(); err != nil {
 			os.Exit(25)
 		}
 	}
@@ -492,6 +505,170 @@ func TestAddEnrollmentFirstLoginPolicy(t *testing.T) {
 				require.Contains(t, out.String(), "use /quit to finish Gemini normally")
 			}
 		})
+	}
+}
+
+func TestAddAgyEnrollmentRecovery(t *testing.T) {
+	for _, source := range []string{"file", "keychain"} {
+		for _, tc := range []struct {
+			name       string
+			mode       string
+			noActivate bool
+			cancel     bool
+			timeout    time.Duration
+			wantError  error
+			wantText   string
+			wantSaved  bool
+		}{
+			{name: "complete success", mode: "success", timeout: 5 * time.Second, wantSaved: true},
+			{name: "save without activating", mode: "success", noActivate: true, timeout: 5 * time.Second, wantSaved: true},
+			{name: "nonzero exit with credential", mode: "fail", timeout: 5 * time.Second, wantText: "login process failed"},
+			{name: "zero exit without credential", mode: "empty", timeout: 5 * time.Second, wantText: "complete local authentication source"},
+			{name: "parent cancellation", mode: "wait", cancel: true, timeout: 10 * time.Second, wantError: context.Canceled},
+			{name: "login timeout", mode: "wait", timeout: 2 * time.Second, wantError: context.DeadlineExceeded},
+		} {
+			t.Run(source+"/"+tc.name, func(t *testing.T) {
+				root := t.TempDir()
+				geminiHome := filepath.Join(root, ".gemini")
+				useKeychain := source == "keychain"
+				if useKeychain {
+					testutil.FakeKeychain(t)
+					t.Setenv("HOME", root)
+					t.Setenv("GEMINI_HOME", "")
+				} else {
+					t.Setenv("CAAM_KEYCHAIN", "0")
+					t.Setenv("GEMINI_HOME", geminiHome)
+				}
+				fs := authfile.AntigravityAuthFiles()
+				authPath := filepath.Join(geminiHome, "antigravity-cli", "antigravity-oauth-token")
+				policyPath := filepath.Join(geminiHome, "antigravity-cli", "settings.json")
+				require.NoError(t, os.MkdirAll(filepath.Dir(authPath), 0700))
+				oldAuth := []byte(`{"auth_method":"oauth","token":"SYNTHETIC-AGY-PRIOR"}`)
+				newAuth := []byte(`{"auth_method":"oauth","token":"SYNTHETIC-AGY-ENROLLED"}`)
+				policy := []byte(`{"permissions":{"allow":["Read"]},"enableTelemetry":false,"model":"synthetic-model"}`)
+				require.NoError(t, os.WriteFile(policyPath, policy, 0600))
+				if useKeychain {
+					require.NoError(t, keychain.WriteAgy(oldAuth))
+				} else {
+					require.NoError(t, os.WriteFile(authPath, oldAuth, 0600))
+				}
+				companions := map[string][]byte{
+					"google_accounts.json": []byte(`{"active":"prior@example.com","old":[]}`),
+					"oauth_creds.json":     []byte(`{"access_token":"synthetic-prior-access","refresh_token":"synthetic-prior-refresh"}`),
+				}
+				for name, data := range companions {
+					require.NoError(t, os.WriteFile(filepath.Join(geminiHome, name), data, 0600))
+				}
+
+				oldVault, oldTools, oldCommand := vault, tools, execCommand
+				t.Cleanup(func() { vault, tools, execCommand = oldVault, oldTools, oldCommand })
+				vault = authfile.NewVault(filepath.Join(root, "vault"))
+				tools = map[string]func() authfile.AuthFileSet{"agy": func() authfile.AuthFileSet { return fs }}
+				require.NoError(t, vault.BackupWithOptions(fs, "existing-account", authfile.BackupOptions{}))
+				started := filepath.Join(root, "started")
+				var child *exec.Cmd
+				execCommand = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+					if name != "agy" || len(args) != 0 {
+						t.Errorf("native login = %q %q, want plain agy", name, args)
+					}
+					child = exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAddEnrollmentHelperProcess$")
+					child.Env = append(os.Environ(),
+						"GO_WANT_HELPER_PROCESS=1",
+						"CAAM_ADD_TEST_PROVIDER=agy",
+						"CAAM_ADD_TEST_GEMINI_HOME="+os.Getenv("GEMINI_HOME"),
+						"CAAM_ADD_TEST_AGY_KEYCHAIN=0",
+						"CAAM_ADD_TEST_AUTH_PATH="+authPath,
+						"CAAM_ADD_TEST_AUTH="+string(newAuth),
+						"CAAM_ADD_TEST_POLICY_PATH="+policyPath,
+						"CAAM_ADD_TEST_POLICY="+string(policy),
+						"CAAM_ADD_TEST_MODE="+tc.mode,
+						"CAAM_ADD_TEST_STARTED="+started,
+					)
+					if useKeychain {
+						child.Env = append(child.Env, "CAAM_ADD_TEST_AGY_KEYCHAIN=1")
+					}
+					return child
+				}
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				var cancelledAfterWrite chan bool
+				if tc.cancel {
+					cancelledAfterWrite = make(chan bool, 1)
+					go func() {
+						ticker := time.NewTicker(10 * time.Millisecond)
+						defer ticker.Stop()
+						deadline := time.NewTimer(5 * time.Second)
+						defer deadline.Stop()
+						for {
+							if _, err := os.Stat(started); err == nil {
+								cancel()
+								cancelledAfterWrite <- true
+								return
+							}
+							select {
+							case <-ticker.C:
+							case <-deadline.C:
+								cancel()
+								cancelledAfterWrite <- false
+								return
+							}
+						}
+					}()
+				}
+				cmd, out := addEnrollmentCommand(t, ctx, tc.noActivate, tc.timeout)
+				err := runAdd(cmd, []string{"agy", "new-account"})
+				if tc.wantError != nil {
+					require.ErrorIs(t, err, tc.wantError)
+				} else if tc.wantText != "" {
+					require.ErrorContains(t, err, tc.wantText)
+				} else {
+					require.NoError(t, err)
+				}
+				if tc.cancel {
+					require.True(t, <-cancelledAfterWrite, "cancellation must follow the child's credential write")
+				}
+				require.NotNil(t, child)
+				require.NotNil(t, child.ProcessState, "runAdd must join the native writer before returning")
+				require.Contains(t, out.String(), "exit Antigravity normally")
+				gotPolicy, readErr := os.ReadFile(policyPath)
+				require.NoError(t, readErr)
+				require.Equal(t, policy, gotPolicy, "enrollment and recovery must preserve Antigravity machine policy")
+				activated := tc.wantSaved && !tc.noActivate
+				wantAuth, wantActive := oldAuth, "existing-account"
+				if activated {
+					wantAuth, wantActive = newAuth, "new-account"
+				}
+				var gotAuth []byte
+				if useKeychain {
+					gotAuth, readErr = keychain.ReadAgy()
+				} else {
+					gotAuth, readErr = os.ReadFile(authPath)
+				}
+				require.NoError(t, readErr)
+				require.Equal(t, wantAuth, gotAuth, "the selected native credential must match the intended outcome")
+				for name, before := range companions {
+					got, companionErr := os.ReadFile(filepath.Join(geminiHome, name))
+					if activated {
+						require.True(t, os.IsNotExist(companionErr), "a token-only new login must not retain the preceding account's optional state")
+					} else {
+						require.NoError(t, companionErr)
+						require.Equal(t, before, got, "recovery must restore optional native account state")
+					}
+				}
+				active, activeErr := vault.CurrentProfile(fs)
+				require.NoError(t, activeErr)
+				require.Equal(t, wantActive, active)
+				if tc.wantSaved {
+					saved, savedErr := os.ReadFile(vault.BackupPath("agy", "new-account", "antigravity-oauth-token"))
+					require.NoError(t, savedErr)
+					require.Equal(t, newAuth, saved)
+				} else {
+					_, statErr := os.Stat(vault.ProfilePath("agy", "new-account"))
+					require.True(t, os.IsNotExist(statErr), "failed, cancelled, or timed-out login must not publish the new profile")
+					require.ErrorContains(t, err, "preceding authentication is retained at")
+				}
+			})
+		}
 	}
 }
 

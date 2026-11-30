@@ -40,7 +40,8 @@ This command streamlines adding a new account:
 
 A failed, cancelled, or timed-out enrollment attempts to restore the preserved
 login after the launched process has stopped. Complete the native login command
-normally; for Gemini, use /quit after authentication. Ctrl+C cancels enrollment
+normally; for Gemini, use /quit after authentication. For Antigravity, exit the
+interactive session normally after authentication. Ctrl+C cancels enrollment
 and does not save a new profile. Recovery copies remain available if native state
 changes or automatic restoration fails. This does not contain detached
 descendants or other native clients writing the same credential store.
@@ -55,6 +56,7 @@ Examples:
   caam add claude work-2       # Pre-specify profile name
   caam add codex --device-code # Device code flow (headless)
   caam add codex --no-activate # Don't activate after adding
+  caam add agy work           # Interactive Antigravity Google login
   caam add gemini --timeout 5m # Custom timeout for login flow`,
 	Args: cobra.RangeArgs(1, 2),
 	RunE: runAdd,
@@ -253,6 +255,8 @@ func runAdd(cmd *cobra.Command, args []string) (resultErr error) {
 	fmt.Fprintln(out, "Complete authentication in the terminal/browser.")
 	if tool == "gemini" {
 		fmt.Fprintln(out, "After authentication completes, use /quit to finish Gemini normally.")
+	} else if tool == "agy" {
+		fmt.Fprintln(out, "After authentication completes, exit Antigravity normally to finish enrollment.")
 	}
 	fmt.Fprintln(out, "Press Ctrl+C to cancel enrollment and recover the preceding login.")
 	loginErr := runAddLogin(ctx, tool, deviceCode, timeout)
@@ -416,7 +420,7 @@ func toolLoginCommand(tool string, deviceCode bool) (string, []string, error) {
 	switch tool {
 	case "claude", "opencode":
 		return tool, []string{"auth", "login"}, nil
-	case "gemini":
+	case "gemini", "agy":
 		return tool, nil, nil
 	case "codex":
 		args := []string{"login"}

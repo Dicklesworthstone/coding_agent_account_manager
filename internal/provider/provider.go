@@ -75,7 +75,7 @@ func credentialEnvironmentForOS(providerID string, mode AuthMode, set map[string
 		if !apiKey {
 			unset = append(unset, "OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL")
 		}
-	case "gemini":
+	case "gemini", "agy":
 		unset = append(unset, "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA")
 		if !apiKey {
 			unset = append(unset, "GEMINI_API_KEY", "GOOGLE_API_KEY")
