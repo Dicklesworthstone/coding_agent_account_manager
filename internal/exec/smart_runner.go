@@ -444,6 +444,7 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 	switchOptions := authfile.SwitchOptions{
 		BackupMode:     spmConfig.Safety.AutoBackupBeforeSwitch,
 		MaxAutoBackups: spmConfig.Safety.MaxAutoBackups,
+		CaptureRecovery: true,
 	}
 	r.previousProfile = ""
 
@@ -533,7 +534,7 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 	}
 	defer func() {
 		if r.getState() == HandoffFailed && switchResult != nil && switchResult.RestoreStarted {
-			r.rollback(fileSet, switchOptions)
+			r.rollback(fileSet, switchResult)
 		}
 	}()
 	if err != nil {
@@ -628,21 +629,29 @@ func (r *SmartRunner) waitBeforeHandoff(ctx context.Context, backoff time.Durati
 	}
 }
 
-func (r *SmartRunner) rollback(fileSet authfile.AuthFileSet, opts authfile.SwitchOptions) {
-	if r.previousProfile == "" {
-		r.failWithManual("no preserved outgoing login is available for rollback")
+func (r *SmartRunner) rollback(fileSet authfile.AuthFileSet, switched *authfile.SwitchResult) {
+	// The saved profile name is only a recovery reference. It can have changed
+	// during login, and rereading native auth now could adopt another user's
+	// login as our own. Use the immutable recovery captured by the switch.
+	r.currentProfile = ""
+	if switched == nil || switched.Recovery == nil {
+		r.failWithManual("guarded rollback is unavailable; inspect the preserved outgoing login before recovering manually")
 		return
 	}
-	fmt.Fprintf(os.Stderr, "Rolling back to %s...\n", r.previousProfile)
-	result, err := r.vault.Switch(fileSet, r.previousProfile, opts)
-	if err != nil {
-		r.failWithManual("rollback failed: %v", err)
+	fmt.Fprintln(os.Stderr, "Restoring the captured outgoing login...")
+	if err := r.vault.RecoverSwitch(fileSet, switched.Recovery); err != nil {
+		r.failWithManual("rollback stopped to preserve changed authentication: %v", err)
 		return
 	}
-	for _, warning := range result.Warnings {
-		fmt.Fprintf(os.Stderr, "Warning: %s\n", warning)
+	// Recovery directories are never routable account identities. Resolve the
+	// restored files against the current vault rather than assigning an
+	// _backup_ directory to the running session or its next cooldown.
+	owner, err := r.vault.CurrentProfile(fileSet)
+	if err != nil || owner == "" || authfile.IsSystemProfile(owner) {
+		r.failWithManual("outgoing native authentication was restored, but its named owner is unknown; continue manually")
+		return
 	}
-	r.currentProfile = r.previousProfile
+	r.currentProfile = owner
 	r.detector.Reset()
 	r.setState(Running)
 }

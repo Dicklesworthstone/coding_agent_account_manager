@@ -28,6 +28,11 @@ type SwitchOptions struct {
 	MaxAutoBackups   int
 	PreserveOriginal bool
 
+	// CaptureRecovery prepares returned-error recovery for a Codex or Gemini
+	// handoff. Recovery is bound to the exact files this switch installs and
+	// never adopts credentials subsequently written by a native login process.
+	CaptureRecovery bool
+
 	// ExpectedLive binds an explicit restore to a previously captured native
 	// state. It is compared to the outgoing state captured under the mutation
 	// lock, before preservation or publication. Nil keeps ordinary switching.
@@ -54,11 +59,29 @@ func CaptureLiveAuth(fileSet AuthFileSet) (*LiveAuthSnapshot, error) {
 	if err != nil {
 		return nil, err
 	}
+	return newLiveAuthSnapshot(capturedSet, state), nil
+}
+
+func newLiveAuthSnapshot(fileSet AuthFileSet, state switchState) *LiveAuthSnapshot {
+	capturedSet := fileSet
+	capturedSet.Files = append([]AuthFileSpec(nil), fileSet.Files...)
+	state.files = cloneSwitchFiles(state.files)
+	state.nativeFiles = cloneSwitchFiles(state.nativeFiles)
+	state.keychainCredentials = cloneSwitchFiles(state.keychainCredentials)
 	return &LiveAuthSnapshot{
 		fileSet: capturedSet, state: state,
 		claudeKeychain:   claudeKeychainPath(capturedSet),
 		antigravityStore: agyKeychainPath(capturedSet),
-	}, nil
+	}
+}
+
+func cloneSwitchFiles(files map[string][]byte) map[string][]byte {
+	cloned := make(map[string][]byte, len(files))
+	for name, data := range files {
+		// Captured bytes remain immutable; only the predicted map advances.
+		cloned[name] = data
+	}
+	return cloned
 }
 
 // Validate checks captured local credential material, not a child exit status
@@ -156,6 +179,21 @@ type SwitchResult struct {
 	RestoreStarted       bool               `json:"restore_started,omitempty"`
 	Warnings             []string           `json:"warnings,omitempty"`
 	Identity             *identity.Identity `json:"identity,omitempty"`
+	// Recovery contains credentials and must never be logged or serialized.
+	// It is present only after a requested recovery capture verifies the exact
+	// installed generation. Kept-live and partially failed switches omit it.
+	Recovery *SwitchRecovery `json:"-"`
+}
+
+// SwitchRecovery retains the immutable native predecessor of a completed
+// Codex/Gemini switch. Its installed generation and saved-profile checks are
+// fixed at publication; neither a login result nor a later read can rebind it.
+// This is in-process returned-error recovery, not a crash-recovery journal.
+type SwitchRecovery struct {
+	vaultPath string
+	previous  *LiveAuthSnapshot
+	installed *LiveAuthSnapshot
+	profiles  map[string]switchState
 }
 
 // Serialize switches performed by different Vault instances in the same
@@ -185,6 +223,9 @@ func (v *Vault) Switch(fileSet AuthFileSet, target string, opts SwitchOptions) (
 	}
 	if opts.MaxAutoBackups < 0 {
 		return result, fmt.Errorf("maximum automatic backups cannot be negative")
+	}
+	if opts.CaptureRecovery && fileSet.Tool != "codex" && fileSet.Tool != "gemini" {
+		return result, fmt.Errorf("guarded switch recovery is not supported for %s", fileSet.Tool)
 	}
 
 	switchMu.Lock()
@@ -406,10 +447,29 @@ func (v *Vault) Switch(fileSet AuthFileSet, target string, opts SwitchOptions) (
 			return result, err
 		}
 	}
+	var recovery *SwitchRecovery
+	if opts.CaptureRecovery {
+		recovery, err = v.prepareSwitchRecovery(fileSet, live, incoming, target, outgoing, saved, result.AutoBackup)
+		if err != nil {
+			return result, err
+		}
+	}
 	result.RestoreStarted = true
-	incoming.expectedLive = opts.ExpectedLive
-	if err := v.restoreWithClaudeIdentity(fileSet, target, &incoming); err != nil {
-		return result, fmt.Errorf("restore target: %w", err)
+	if recovery != nil {
+		// Publish the captured bytes while checking the captured native
+		// generation before every write. A late source replacement must not
+		// become either the installed account or our later recovery guard.
+		if err := publishGuardedSwitch(fileSet, recovery.previous, recovery.installed, func() error {
+			return recovery.checkProfiles(v, fileSet)
+		}); err != nil {
+			return result, fmt.Errorf("restore handoff target: %w", err)
+		}
+		result.Recovery = recovery
+	} else {
+		incoming.expectedLive = opts.ExpectedLive
+		if err := v.restoreWithClaudeIdentity(fileSet, target, &incoming); err != nil {
+			return result, fmt.Errorf("restore target: %w", err)
+		}
 	}
 	if result.AutoBackup != "" && opts.MaxAutoBackups > 0 {
 		if err := v.rotateAutoBackups(fileSet.Tool, opts.MaxAutoBackups, result.AutoBackup); err != nil {
@@ -417,6 +477,121 @@ func (v *Vault) Switch(fileSet AuthFileSet, target string, opts SwitchOptions) (
 		}
 	}
 	return result, nil
+}
+
+func (v *Vault) prepareSwitchRecovery(fileSet AuthFileSet, live, incoming switchState, target, outgoing string, saved *switchState, backup string) (*SwitchRecovery, error) {
+	previous := newLiveAuthSnapshot(fileSet, live)
+	if err := previous.Validate(); err != nil {
+		return nil, fmt.Errorf("outgoing native authentication cannot be recovered: %w", err)
+	}
+	installed := newLiveAuthSnapshot(fileSet, live)
+	// These two providers restore captured files verbatim and leave optional
+	// files absent from the target untouched. Predict that exact result before
+	// publication instead of accepting an arbitrary post-switch observation.
+	for name, data := range incoming.files {
+		installed.state.files[name] = data
+		installed.state.nativeFiles[name] = data
+	}
+	recovery := &SwitchRecovery{
+		vaultPath: v.basePath, previous: previous, installed: installed,
+		profiles: map[string]switchState{target: incoming},
+	}
+	if outgoing != "" && saved != nil {
+		recovery.profiles[outgoing] = *saved
+	}
+	if backup != "" {
+		recovery.profiles[backup] = live
+	}
+	if err := recovery.checkProfiles(v, fileSet); err != nil {
+		return nil, err
+	}
+	return recovery, nil
+}
+
+func (recovery *SwitchRecovery) checkProfiles(v *Vault, fileSet AuthFileSet) error {
+	for name, expected := range recovery.profiles {
+		dir, err := v.safeProfileDir(fileSet.Tool, name)
+		if err != nil {
+			return err
+		}
+		current, err := readSwitchStateLimited(fileSet, dir, MaxDiscoveryFileBytes)
+		if err != nil || !sameSwitchFiles(expected.files, current.files) {
+			return fmt.Errorf("saved profile %s changed; refusing handoff recovery", name)
+		}
+	}
+	return nil
+}
+
+// RecoverSwitch restores the captured native predecessor only while both the
+// installed generation and the saved profiles remain unchanged. In particular,
+// a native token renewal, partial login write, user switch or replaced snapshot
+// is never treated as permission to overwrite the new generation. Callers must
+// fall back to manual recovery after any such change.
+func (v *Vault) RecoverSwitch(fileSet AuthFileSet, recovery *SwitchRecovery) error {
+	if recovery == nil || recovery.previous == nil || recovery.installed == nil || recovery.vaultPath != v.basePath {
+		return fmt.Errorf("guarded handoff recovery is unavailable")
+	}
+	if fileSet.Tool != "codex" && fileSet.Tool != "gemini" {
+		return fmt.Errorf("guarded switch recovery is not supported for %s", fileSet.Tool)
+	}
+	switchMu.Lock()
+	defer switchMu.Unlock()
+	release, err := v.lockMutation()
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	return publishGuardedSwitch(fileSet, recovery.installed, recovery.previous, func() error {
+		return recovery.checkProfiles(v, fileSet)
+	})
+}
+
+// The caller holds the managed vault mutation lock. Native clients do not use
+// it, so every publication still checks the complete expected file generation.
+// This intentionally does not promise a transaction across multiple files.
+func publishGuardedSwitch(fileSet AuthFileSet, before, after *LiveAuthSnapshot, checkSources func() error) error {
+	expected := newLiveAuthSnapshot(before.fileSet, before.state)
+	check := func() error {
+		if err := checkSources(); err != nil {
+			return err
+		}
+		return expected.CheckUnchanged(fileSet)
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	for _, spec := range fileSet.Files {
+		name := filepath.Base(spec.Path)
+		desired, existed := after.state.nativeFiles[name]
+		current, present := expected.state.nativeFiles[name]
+		if existed == present && bytes.Equal(desired, current) {
+			continue
+		}
+		// Prior writes intentionally change the generation. Advance only the
+		// predicted bytes we wrote, checking the full remaining state before
+		// every subsequent publication; never recapture a native replacement.
+		if err := check(); err != nil {
+			return err
+		}
+		if existed {
+			if err := os.MkdirAll(filepath.Dir(spec.Path), 0700); err != nil {
+				return fmt.Errorf("create authentication directory: %w", err)
+			}
+			if err := writeSwitchFileWithGuard(spec.Path, desired, false, check); err != nil {
+				return fmt.Errorf("publish %s: %w", name, err)
+			}
+			expected.state.files[name] = desired
+			expected.state.nativeFiles[name] = desired
+		} else {
+			if err := os.Remove(spec.Path); err != nil {
+				return fmt.Errorf("restore absence of %s: %w", name, err)
+			}
+			delete(expected.state.files, name)
+			delete(expected.state.nativeFiles, name)
+		}
+	}
+	return check()
 }
 
 // CurrentProfile identifies the captured live credential without writing a
@@ -1491,6 +1666,13 @@ func (v *Vault) saveSwitchRecovery(fileSet AuthFileSet, state switchState, name 
 }
 
 func writeSwitchFile(path string, data []byte, exclusive bool) error {
+	return writeSwitchFileWithGuard(path, data, exclusive, nil)
+}
+
+// The guard runs after writing and syncing the private temporary file, as close
+// as possible to publication. Native writers still do not share our lock: the
+// final comparison and rename cannot be made atomic with those processes.
+func writeSwitchFileWithGuard(path string, data []byte, exclusive bool, guard func() error) error {
 	var file *os.File
 	var err error
 	if exclusive {
@@ -1516,6 +1698,11 @@ func writeSwitchFile(path string, data []byte, exclusive bool) error {
 		return err
 	}
 	if !exclusive {
+		if guard != nil {
+			if err := guard(); err != nil {
+				return err
+			}
+		}
 		return os.Rename(file.Name(), path)
 	}
 	return nil

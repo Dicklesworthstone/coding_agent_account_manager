@@ -399,16 +399,19 @@ func TestSmartRunnerHandoffPreservesActualCredentialOwner(t *testing.T) {
 		liveOwner       string
 		malformedTarget bool
 		loginFails      bool
+		rotatesLive     bool
 		corruptRollback bool
 		backupMode      string
 	}{
 		{name: "rotated named login", liveOwner: "alice"},
 		{name: "external login does not overwrite startup profile", liveOwner: "carol"},
 		{name: "malformed target does not trigger backup or rollback", liveOwner: "alice", malformedTarget: true},
-		{name: "rollback preserves tokens rotated during failed login", liveOwner: "alice", loginFails: true},
-		{name: "rollback restores actual external login", liveOwner: "carol", loginFails: true},
-		{name: "failed rollback remains failed", liveOwner: "alice", loginFails: true, corruptRollback: true},
-		{name: "disabled unnamed backup cannot claim rollback", liveOwner: "carol", loginFails: true, backupMode: "never"},
+		{name: "rollback restores unchanged named login", liveOwner: "alice", loginFails: true},
+		{name: "rollback restores actual external login without routing a recovery profile", liveOwner: "carol", loginFails: true},
+		{name: "renewed native credential stops rollback", liveOwner: "alice", loginFails: true, rotatesLive: true},
+		{name: "changed saved rollback source remains untouched", liveOwner: "alice", loginFails: true, corruptRollback: true},
+		{name: "disabled backup still permits captured in-process recovery", liveOwner: "carol", loginFails: true, backupMode: "never"},
+		{name: "automatic snapshot does not replace named account identity", liveOwner: "alice", loginFails: true, backupMode: "always"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -458,11 +461,13 @@ func TestSmartRunnerHandoffPreservesActualCredentialOwner(t *testing.T) {
 					loginCalls++
 					assertSmartSwitchFile(t, livePath, bob)
 					if tc.loginFails {
-						writeSmartSwitchFile(t, livePath, rotatedBob)
+						if tc.rotatesLive {
+							writeSmartSwitchFile(t, livePath, rotatedBob)
+						}
 						if tc.corruptRollback {
 							writeSmartSwitchFile(t, alicePath, []byte(`{"tokens":`))
 						}
-						return fmt.Errorf("synthetic login failure after token rotation")
+						return fmt.Errorf("synthetic login failure")
 					}
 					sr.loginDone <- loginResult{success: true}
 					return nil
@@ -492,27 +497,29 @@ func TestSmartRunnerHandoffPreservesActualCredentialOwner(t *testing.T) {
 			if !tc.corruptRollback {
 				assertSmartSwitchFile(t, alicePath, wantAlice)
 			}
+			assertSmartSwitchFile(t, bobPath, bob)
 			if !tc.loginFails {
 				assertSmartSwitchFile(t, livePath, bob)
 				if sr.currentProfile != "bob" || sr.handoffCount != 1 || sr.getState() != Running {
 					t.Fatalf("successful handoff state: current=%s count=%d state=%s", sr.currentProfile, sr.handoffCount, sr.getState())
 				}
-			} else if tc.corruptRollback || tc.backupMode == "never" {
-				assertSmartSwitchFile(t, livePath, rotatedBob)
-				if sr.currentProfile != "bob" || sr.getState() != HandoffFailed {
-					t.Fatalf("failed rollback reported recovery: current=%s state=%s", sr.currentProfile, sr.getState())
+			} else if tc.corruptRollback || tc.rotatesLive {
+				wantLive := bob
+				if tc.rotatesLive {
+					wantLive = rotatedBob
+				}
+				assertSmartSwitchFile(t, livePath, wantLive)
+				if sr.currentProfile != "" || sr.getState() != HandoffFailed || sr.handoffCount != 0 {
+					t.Fatalf("refused rollback attributed an uncertain account: current=%s state=%s", sr.currentProfile, sr.getState())
 				}
 			} else {
 				assertSmartSwitchFile(t, livePath, live)
-				assertSmartSwitchFile(t, bobPath, rotatedBob)
-				if sr.getState() != Running || sr.handoffCount != 0 {
-					t.Fatalf("rollback state: state=%s count=%d", sr.getState(), sr.handoffCount)
+				wantState, wantOwner := Running, "alice"
+				if tc.liveOwner == "carol" {
+					wantState, wantOwner = HandoffFailed, ""
 				}
-				if tc.liveOwner == "alice" && sr.currentProfile != "alice" {
-					t.Fatalf("rollback target = %s, want alice", sr.currentProfile)
-				}
-				if tc.liveOwner == "carol" && !authfile.IsSystemProfile(sr.currentProfile) {
-					t.Fatalf("external login rollback used startup profile: %s", sr.currentProfile)
+				if sr.getState() != wantState || sr.currentProfile != wantOwner || sr.handoffCount != 0 {
+					t.Fatalf("rollback state: state=%s owner=%s count=%d", sr.getState(), sr.currentProfile, sr.handoffCount)
 				}
 			}
 			if tc.liveOwner == "carol" && tc.backupMode != "never" {
@@ -1560,4 +1567,85 @@ func TestSmartRunner_Run_UseGlobalEnv(t *testing.T) {
 			t.Fatalf("provider env missing from isolated run: %v", env)
 		}
 	})
+}
+
+func TestSmartRunnerRollbackRequiresTheInstalledGeneration(t *testing.T) {
+	for _, phase := range []string{"trigger", "negative result", "timeout", "cancellation"} {
+		for _, change := range []string{"unchanged", "native replacement", "native renewal", "saved predecessor", "saved target"} {
+			t.Run(phase+"/"+change, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					ctx, cancel := context.WithCancel(context.Background())
+					defer cancel()
+					sr, livePath, credentials := newSmartRetryRunner(t, []string{"alice", "bob"}, smartRetryPolicy(2, 0))
+					replacement := smartSwitchCredentials("independent", time.Now().UTC())
+					if change == "native renewal" {
+						replacement = smartSwitchCredentials("bob", time.Now().UTC().Add(time.Hour))
+					}
+					var replacedPath string
+					logins := 0
+					sr.loginHandler = &smartSwitchLoginHandler{
+						LoginHandler: handoff.GetHandler("codex"),
+						trigger: func() error {
+							logins++
+							assertSmartSwitchFile(t, livePath, credentials["bob"])
+							switch change {
+							case "native replacement", "native renewal":
+								replacedPath = livePath
+							case "saved predecessor":
+								replacedPath = sr.vault.BackupPath("codex", "alice", "auth.json")
+							case "saved target":
+								replacedPath = sr.vault.BackupPath("codex", "bob", "auth.json")
+							}
+							if replacedPath != "" {
+								writeSmartSwitchFile(t, replacedPath, replacement)
+							}
+							switch phase {
+							case "trigger":
+								return fmt.Errorf("synthetic login trigger failure")
+							case "negative result":
+								sr.loginDone <- loginResult{message: "synthetic login rejection"}
+							case "cancellation":
+								cancel()
+							}
+							return nil
+						},
+					}
+
+					sr.handleRateLimit(ctx)
+					if logins != 1 || sr.handoffAttempts != 1 || sr.handoffCount != 0 {
+						t.Fatalf("unexpected handoff counts: logins=%d attempts=%d successes=%d", logins, sr.handoffAttempts, sr.handoffCount)
+					}
+					if change == "unchanged" {
+						assertSmartSwitchFile(t, livePath, credentials["alice"])
+						if sr.currentProfile != "alice" || sr.getState() != Running {
+							t.Fatalf("ordinary failure did not recover alice: current=%q state=%s", sr.currentProfile, sr.getState())
+						}
+					} else {
+						wantLive := credentials["bob"]
+						if change == "native replacement" || change == "native renewal" {
+							wantLive = replacement
+						}
+						assertSmartSwitchFile(t, livePath, wantLive)
+						assertSmartSwitchFile(t, replacedPath, replacement)
+						if sr.currentProfile != "" || sr.getState() != HandoffFailed {
+							t.Fatalf("changed login was attributed or resumed: current=%q state=%s", sr.currentProfile, sr.getState())
+						}
+						// Another detector callback cannot reuse this episode
+						// or reinterpret the replacement as its own state.
+						sr.handleRateLimit(context.Background())
+						if logins != 1 || sr.handoffAttempts != 1 {
+							t.Fatal("refused recovery was retried with a replacement generation")
+						}
+						assertSmartSwitchFile(t, livePath, wantLive)
+					}
+					if change != "saved predecessor" {
+						assertSmartSwitchFile(t, sr.vault.BackupPath("codex", "alice", "auth.json"), credentials["alice"])
+					}
+					if change != "saved target" {
+						assertSmartSwitchFile(t, sr.vault.BackupPath("codex", "bob", "auth.json"), credentials["bob"])
+					}
+				})
+			})
+		}
+	}
 }

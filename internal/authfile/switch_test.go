@@ -1095,3 +1095,236 @@ func TestCurrentProfileLegacyClaudeUsesCredentialMaterial(t *testing.T) {
 		})
 	}
 }
+
+func switchRecoveryFixture(t *testing.T, tool string) (*Vault, AuthFileSet, string, map[string]string, map[string]string) {
+	t.Helper()
+	root := t.TempDir()
+	liveDir := filepath.Join(root, "native")
+	if err := os.MkdirAll(liveDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	v := NewVault(filepath.Join(root, "vault"))
+	fs := AuthFileSet{Tool: tool}
+	add := func(name string, required bool) {
+		fs.Files = append(fs.Files, AuthFileSpec{Tool: tool, Path: filepath.Join(liveDir, name), Required: required})
+	}
+	prior := map[string]string{
+		"auth.json": `{"tokens":{"access_token":"synthetic-original","refresh_token":"original-refresh","account_id":"original"}}`,
+	}
+	target := map[string]string{
+		"auth.json": `{"tokens":{"access_token":"synthetic-target","refresh_token":"target-refresh","account_id":"target"}}`,
+	}
+	if tool == "gemini" {
+		fs.AllowOptionalOnly = true
+		add("settings.json", true)
+		add("oauth_creds.json", false)
+		add(".env", false)
+		prior = map[string]string{
+			"settings.json":    `{"selectedAuthType":"oauth-personal","theme":"original"}`,
+			"oauth_creds.json": `{"access_token":"synthetic-original","refresh_token":"original-refresh","email":"original@example.com"}`,
+		}
+		target = map[string]string{
+			"settings.json":    `{"selectedAuthType":"oauth-personal","theme":"target"}`,
+			"oauth_creds.json": `{"access_token":"synthetic-target","refresh_token":"target-refresh","email":"target@example.com"}`,
+			".env":            "GEMINI_API_KEY=synthetic-target-key\n",
+		}
+	} else {
+		add("auth.json", true)
+	}
+	for name, data := range prior {
+		writeFixtureFile(t, filepath.Join(liveDir, name), data)
+	}
+	writeSwitchProfile(t, v, tool, "original", prior)
+	writeSwitchProfile(t, v, tool, "target", target)
+	return v, fs, liveDir, prior, target
+}
+
+func TestSwitchRecoveryRestoresExactNativeState(t *testing.T) {
+	for _, tool := range []string{"codex", "gemini"} {
+		for _, mode := range []string{"smart", "always", "never"} {
+			t.Run(tool+"/"+mode, func(t *testing.T) {
+				v, fs, liveDir, prior, target := switchRecoveryFixture(t, tool)
+				result, err := v.Switch(fs, "target", SwitchOptions{BackupMode: mode, CaptureRecovery: true})
+				if err != nil || result.Recovery == nil || !result.RestoreStarted {
+					t.Fatalf("switch did not prepare recovery: %v", err)
+				}
+				for name, want := range target {
+					if got := readFixtureFile(t, filepath.Join(liveDir, name)); got != want {
+						t.Fatalf("switch did not publish captured %s", name)
+					}
+				}
+				data, err := json.Marshal(result)
+				if err != nil || bytes.Contains(data, []byte("synthetic-")) || bytes.Contains(data, []byte("Recovery")) {
+					t.Fatal("switch result serialized recovery credentials")
+				}
+				if err := v.RecoverSwitch(fs, result.Recovery); err != nil {
+					t.Fatal(err)
+				}
+				for _, spec := range fs.Files {
+					name := filepath.Base(spec.Path)
+					if want, existed := prior[name]; existed {
+						if got := readFixtureFile(t, spec.Path); got != want {
+							t.Fatalf("recovery changed original %s", name)
+						}
+					} else if _, err := os.Stat(spec.Path); !os.IsNotExist(err) {
+						t.Fatalf("recovery did not restore absence of %s: %v", name, err)
+					}
+				}
+				owner, err := v.CurrentProfile(fs)
+				if err != nil || owner != "original" {
+					t.Fatalf("recovered owner = %q, %v", owner, err)
+				}
+				if err := v.RecoverSwitch(fs, result.Recovery); err == nil {
+					t.Fatal("a consumed recovery reused the old installed generation")
+				}
+			})
+		}
+	}
+}
+
+func TestSwitchRecoveryRejectsChangedGeneration(t *testing.T) {
+	for _, tool := range []string{"codex", "gemini"} {
+		for _, change := range []string{"native credential", "same account renewal", "saved predecessor", "saved target", "saved recovery", "native absence", "native optional"} {
+			if tool == "codex" && change == "native optional" {
+				continue
+			}
+			t.Run(tool+"/"+change, func(t *testing.T) {
+				v, fs, liveDir, _, target := switchRecoveryFixture(t, tool)
+				result, err := v.Switch(fs, "target", SwitchOptions{BackupMode: "always", CaptureRecovery: true})
+				if err != nil || result.Recovery == nil || result.AutoBackup == "" {
+					t.Fatalf("switch did not prepare recovery: %v", err)
+				}
+				primary := "auth.json"
+				if tool == "gemini" {
+					primary = "oauth_creds.json"
+				}
+				path := filepath.Join(liveDir, primary)
+				replacement := strings.ReplaceAll(target[primary], "target", "independent")
+				switch change {
+				case "same account renewal":
+					replacement = strings.ReplaceAll(target[primary], "synthetic-target", "synthetic-renewed-target")
+				case "saved predecessor":
+					path = v.BackupPath(tool, "original", primary)
+				case "saved target":
+					path = v.BackupPath(tool, "target", primary)
+				case "saved recovery":
+					path = v.BackupPath(tool, result.AutoBackup, primary)
+				case "native optional":
+					path = filepath.Join(liveDir, ".env")
+					replacement = "GEMINI_API_KEY=independent-optional-key\n"
+				case "native absence":
+					if err := os.Rename(path, filepath.Join(liveDir, "moved-credential.json")); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if change != "native absence" {
+					writeFixtureFile(t, path, replacement)
+				}
+				observed, err := CaptureLiveAuth(fs)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for attempt := 0; attempt < 2; attempt++ {
+					if err := v.RecoverSwitch(fs, result.Recovery); err == nil {
+						t.Fatal("changed generation authorized automatic recovery")
+					}
+					if err := observed.CheckUnchanged(fs); err != nil {
+						t.Fatalf("refused recovery changed native authentication: %v", err)
+					}
+				}
+				if change != "native absence" && readFixtureFile(t, path) != replacement {
+					t.Fatal("recovery overwrote the independent replacement")
+				}
+			})
+		}
+	}
+}
+
+func TestGuardedHandoffPublicationRejectsChangedSources(t *testing.T) {
+	for _, source := range []string{"native", "saved target"} {
+		for _, checkpoint := range []int{2, 3, 4} {
+			name := source + "/before first write"
+			if checkpoint == 3 {
+				name = source + "/before first rename"
+			} else if checkpoint == 4 {
+				name = source + "/between writes"
+			}
+			t.Run(name, func(t *testing.T) {
+				v, fs, liveDir, prior, target := switchRecoveryFixture(t, "gemini")
+				live, err := readSwitchState(fs, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				incoming, err := readSwitchState(fs, v.ProfilePath("gemini", "target"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				saved, err := readSwitchState(fs, v.ProfilePath("gemini", "original"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				recovery, err := v.prepareSwitchRecovery(fs, live, incoming, "target", "original", &saved, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				primary := filepath.Join(liveDir, "oauth_creds.json")
+				path := primary
+				if source == "saved target" {
+					path = v.BackupPath("gemini", "target", "oauth_creds.json")
+				}
+				replacement := strings.ReplaceAll(target["oauth_creds.json"], "target", "independent")
+				checks := 0
+				err = v.WithMutationLock(func() error {
+					return publishGuardedSwitch(fs, recovery.previous, recovery.installed, func() error {
+						checks++
+						if checks == checkpoint {
+							writeFixtureFile(t, path, replacement)
+						}
+						return recovery.checkProfiles(v, fs)
+					})
+				})
+				if err == nil {
+					t.Fatal("changed source did not stop captured publication")
+				}
+				wantPrimary := prior["oauth_creds.json"]
+				if source == "native" {
+					wantPrimary = replacement
+				}
+				if got := readFixtureFile(t, primary); got != wantPrimary {
+					t.Fatal("publication adopted or overwrote a replaced credential")
+				}
+				wantSettings := prior["settings.json"]
+				if checkpoint == 4 {
+					wantSettings = target["settings.json"]
+				}
+				if got := readFixtureFile(t, filepath.Join(liveDir, "settings.json")); got != wantSettings {
+					t.Fatal("publication did not stop at the changed generation")
+				}
+				if _, err := os.Stat(filepath.Join(liveDir, ".env")); !os.IsNotExist(err) {
+					t.Fatal("publication continued past a changed source")
+				}
+			})
+		}
+	}
+}
+
+func TestSwitchRecoveryRejectsDifferentSelection(t *testing.T) {
+	v, fs, liveDir, _, target := switchRecoveryFixture(t, "codex")
+	result, err := v.Switch(fs, "target", SwitchOptions{CaptureRecovery: true})
+	if err != nil || result.Recovery == nil {
+		t.Fatalf("switch did not prepare recovery: %v", err)
+	}
+	other := NewVault(filepath.Join(t.TempDir(), "other-vault"))
+	if err := other.RecoverSwitch(fs, result.Recovery); err == nil {
+		t.Fatal("another vault accepted the recovery")
+	}
+	changed := fs
+	changed.Files = append([]AuthFileSpec(nil), fs.Files...)
+	changed.Files[0].Path = filepath.Join(t.TempDir(), "other-auth.json")
+	if err := v.RecoverSwitch(changed, result.Recovery); err == nil {
+		t.Fatal("different native paths accepted the recovery")
+	}
+	if got := readFixtureFile(t, filepath.Join(liveDir, "auth.json")); got != target["auth.json"] {
+		t.Fatal("refused recovery changed the selected native account")
+	}
+}

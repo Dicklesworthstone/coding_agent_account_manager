@@ -1434,9 +1434,26 @@ Recovery copies are immutable. Retention runs after a successful switch;
 `max_auto_backups: 0` keeps all copies. JSON activation results identify the
 outgoing profile, any automatic backup, and any profile updated with live tokens.
 An incomplete workspace switch returns an error and keeps the previously recorded
-workspace name. Automatic handoff rolls back through the same preservation
-operation, so tokens rotated during a failed login are saved before returning to
-the previous account.
+workspace name.
+
+Supported Codex and Gemini interactive handoffs capture the outgoing native
+files and the exact credential state being installed. If login fails, times out,
+or is cancelled, automatic recovery restores that captured state only while the
+installed files and relevant saved profiles remain unchanged. A newer native
+login, token renewal, partial login write, or replaced saved snapshot stops
+recovery and leaves manual instructions. Optional files introduced by the
+handoff are removed when restoring their original absence.
+
+After recovery, CAAM resolves the restored login's actual named owner before
+resuming automatic handling. An unknown owner stays in manual handling;
+`_backup_*` recovery directories never become the session account. The capture
+also supports in-process recovery with `auto_backup_before_switch: never`.
+
+These checks run before each file publication, including immediately before an
+atomic file rename. Native clients do not share CAAM's vault lock, so the final
+comparison and rename are not atomic relative to them. Recovery across several
+files is not a transaction or a crash-recovery journal. A partially failed target
+publication stops automatic recovery rather than adopting an uncertain state.
 
 Rotation applies cooldown and policy checks even when only one user profile
 exists. System snapshots are never automatic rotation candidates. `next --force`
