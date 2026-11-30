@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -42,6 +43,43 @@ func NewHandlers(vault *authfile.Vault, healthStore *health.Storage, db *caamdb.
 		healthStore: healthStore,
 		db:          db,
 	}
+}
+
+// stateChangeSources names local authorities used by the read endpoints.
+// SQLite shared-memory changes are deliberately excluded: reads may update
+// that file, which would otherwise create a refresh-notification loop.
+func (h *Handlers) stateChangeSources() []stateChangeSource {
+	var sources []stateChangeSource
+	if h.vault != nil {
+		sources = append(sources, stateChangeSource{path: h.vault.BasePath(), tree: true})
+	}
+	if h.healthStore != nil {
+		sources = append(sources, stateChangeSource{path: h.healthStore.Path()})
+	}
+	if h.db != nil && h.db.Path() != "" && h.db.Path() != ":memory:" {
+		path := h.db.Path()
+		for _, suffix := range []string{"", "-wal", "-journal"} {
+			sources = append(sources, stateChangeSource{path: path + suffix})
+		}
+	}
+	path := h.agentConfigPath
+	if path == "" {
+		path = agent.DefaultConfigPath()
+	}
+	sources = append(sources, stateChangeSource{path: path})
+	for _, getFileSet := range tools {
+		fileSet := getFileSet()
+		for _, file := range fileSet.Files {
+			sources = append(sources, stateChangeSource{path: file.Path})
+			if fileSet.Tool == "claude" && filepath.Base(file.Path) == ".credentials.json" {
+				directory := filepath.Dir(file.Path)
+				for _, name := range []string{identity.ClaudeIdentityCacheFile, "meta.json"} {
+					sources = append(sources, stateChangeSource{path: filepath.Join(directory, name)})
+				}
+			}
+		}
+	}
+	return sources
 }
 
 // Event represents a server-sent event.

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
@@ -20,6 +21,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/fsnotify/fsnotify"
 )
 
 // Server is the local HTTP API server.
@@ -187,6 +190,8 @@ func (s *Server) Start() error {
 	// SSE connections and their broadcaster must also stop if Serve fails.
 	defer s.closeStreams()
 	go s.broadcastEvents()
+	stopWatching := s.watchStateChanges()
+	defer stopWatching()
 
 	s.logger.Info("API server starting", "addr", addr)
 	return server.Serve(listener)
@@ -282,6 +287,265 @@ func resyncEvent() Event {
 		Data: map[string]any{
 			"resources": []string{"status", "profiles", "usage", "activity", "coordinators"},
 		},
+	}
+}
+
+// stateChangeSource is either one authoritative file or the saved-profile tree.
+// Observation reads directory metadata only; credential contents never enter an
+// event. REST handlers remain responsible for loading and redacting state.
+type stateChangeSource struct {
+	path string
+	tree bool
+}
+
+const maxStateWatchDirectories = 4096
+
+type stateChangeWatcher struct {
+	watcher *fsnotify.Watcher
+	sources []stateChangeSource
+	active  []stateChangeSource
+	dirs    map[string]os.FileInfo
+	limit   int
+}
+
+func newStateChangeWatcher(sources []stateChangeSource) (*stateChangeWatcher, error) {
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		return nil, err
+	}
+	w := &stateChangeWatcher{watcher: watcher, dirs: make(map[string]os.FileInfo), limit: maxStateWatchDirectories}
+	for _, source := range sources {
+		if source.path == "" {
+			continue
+		}
+		path, err := filepath.Abs(source.path)
+		if err != nil {
+			_ = watcher.Close()
+			return nil, err
+		}
+		w.sources = append(w.sources, stateChangeSource{path: filepath.Clean(path), tree: source.tree})
+	}
+	if err := w.reconcile(); err != nil {
+		_ = watcher.Close()
+		return nil, err
+	}
+	return w, nil
+}
+
+// withinStatePath uses path components, never a string-prefix approximation.
+func withinStatePath(root, path string) bool {
+	relative, err := filepath.Rel(root, path)
+	return err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
+}
+
+func (w *stateChangeWatcher) matches(event fsnotify.Event) bool {
+	if event.Op&(fsnotify.Create|fsnotify.Write|fsnotify.Remove|fsnotify.Rename|fsnotify.Chmod) == 0 {
+		return false
+	}
+	path := filepath.Clean(event.Name)
+	for _, source := range w.active {
+		if path == source.path || (source.tree && withinStatePath(source.path, path)) {
+			return true
+		}
+		// A missing parent can appear later, or an existing parent can be
+		// replaced. Its ancestors stay watched so the source can be rearmed.
+		if event.Op&(fsnotify.Create|fsnotify.Remove|fsnotify.Rename|fsnotify.Chmod) != 0 &&
+			withinStatePath(path, source.path) {
+			return true
+		}
+	}
+	return false
+}
+
+// reconcile installs each directory watch before walking its children. A
+// concurrent new child is therefore either discovered by the walk or queued
+// as a filesystem event. Only the configured vault is traversed recursively;
+// symlink children and private staging/recovery directories are not traversed.
+func (w *stateChangeWatcher) reconcile() error {
+	active := make([]stateChangeSource, 0, len(w.sources)*2)
+	for _, source := range w.sources {
+		active = append(active, source)
+		if resolved, err := filepath.EvalSymlinks(source.path); err == nil && resolved != source.path {
+			active = append(active, stateChangeSource{path: resolved, tree: source.tree})
+		}
+	}
+	w.active = active
+	// Remove obsolete aliases before adding a replacement tree. Bound active
+	// directory registrations, including during a reconcile that later fails.
+	for path, previous := range w.dirs {
+		needed := false
+		for _, source := range active {
+			if withinStatePath(path, source.path) || (source.tree && withinStatePath(source.path, path)) {
+				needed = true
+				break
+			}
+		}
+		info, err := os.Stat(path)
+		if !needed || err != nil || !info.IsDir() || !os.SameFile(previous, info) {
+			_ = w.watcher.Remove(path)
+			delete(w.dirs, path)
+		}
+	}
+	desired := make(map[string]bool)
+	add := func(path string) error {
+		if desired[path] {
+			return nil
+		}
+		info, err := os.Stat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("state watch parent is not a directory")
+		}
+		if previous := w.dirs[path]; previous != nil && !os.SameFile(previous, info) {
+			_ = w.watcher.Remove(path)
+			delete(w.dirs, path)
+		}
+		if w.dirs[path] == nil && len(w.dirs) >= w.limit {
+			return fmt.Errorf("state watch directory limit reached")
+		}
+		// Add is idempotent and also rearms watches removed by the OS.
+		if err := w.watcher.Add(path); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		desired[path] = true
+		w.dirs[path] = info
+		return nil
+	}
+	for _, source := range active {
+		// Watching parents handles atomic file replacement. Ancestors also
+		// cover absent sources and whole-directory replacement without a poll.
+		for parent := filepath.Dir(source.path); ; parent = filepath.Dir(parent) {
+			if err := add(parent); err != nil {
+				return err
+			}
+			if filepath.Dir(parent) == parent {
+				break
+			}
+		}
+		if !source.tree {
+			continue
+		}
+		err := filepath.WalkDir(source.path, func(path string, entry fs.DirEntry, err error) error {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
+				return nil
+			}
+			if path != source.path && strings.HasPrefix(entry.Name(), ".") {
+				return filepath.SkipDir
+			}
+			return add(path)
+		})
+		if err != nil {
+			return err
+		}
+	}
+	for path := range w.dirs {
+		if !desired[path] {
+			_ = w.watcher.Remove(path)
+			delete(w.dirs, path)
+		}
+	}
+	return nil
+}
+
+func (w *stateChangeWatcher) forget(path string) {
+	for watched := range w.dirs {
+		if withinStatePath(path, watched) {
+			_ = w.watcher.Remove(watched)
+			delete(w.dirs, watched)
+		}
+	}
+}
+
+// watchStateChanges adds passive invalidation for changes made by other CAAM
+// processes and native CLIs. It never queries providers or reads credential
+// contents. Timed client refresh remains necessary for clock-based state,
+// native keychains, remote coordinator health and unsupported filesystems.
+func (s *Server) watchStateChanges() func() {
+	w, err := newStateChangeWatcher(s.handlers.stateChangeSources())
+	if err != nil {
+		s.logger.Warn("filesystem notifications unavailable; periodic dashboard refresh remains active")
+		return func() {}
+	}
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		defer w.watcher.Close()
+		var timer *time.Timer
+		var tick <-chan time.Time
+		reconcile := false
+		defer func() {
+			if timer != nil {
+				timer.Stop()
+			}
+		}()
+		queue := func() {
+			if timer == nil {
+				timer = time.NewTimer(100 * time.Millisecond)
+				tick = timer.C
+			}
+		}
+		for {
+			select {
+			case <-stop:
+				return
+			case <-s.shutdownCh:
+				return
+			case event, ok := <-w.watcher.Events:
+				if !ok {
+					return
+				}
+				if !w.matches(event) {
+					continue
+				}
+				if event.Op&(fsnotify.Remove|fsnotify.Rename) != 0 {
+					w.forget(filepath.Clean(event.Name))
+				}
+				if event.Op&(fsnotify.Create|fsnotify.Remove|fsnotify.Rename|fsnotify.Chmod) != 0 {
+					reconcile = true
+				}
+				queue()
+			case _, ok := <-w.watcher.Errors:
+				if !ok {
+					return
+				}
+				// An OS queue overflow invalidates every resource. Rebuild
+				// watches as well, since directory events may have been lost.
+				reconcile = true
+				queue()
+			case <-tick:
+				timer, tick = nil, nil
+				if reconcile {
+					if err := w.reconcile(); err != nil {
+						// Do not retain a partial collection of stale watches
+						// after a permission, descriptor or traversal failure.
+						s.logger.Warn("filesystem notifications stopped; periodic dashboard refresh remains active")
+						s.Emit(resyncEvent())
+						return
+					}
+					reconcile = false
+				}
+				s.Emit(resyncEvent())
+			}
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() { close(stop) })
+		<-done
 	}
 }
 

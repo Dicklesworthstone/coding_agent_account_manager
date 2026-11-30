@@ -2367,6 +2367,14 @@ replay cursor or snapshot-order guarantee, so clients should coalesce refreshes
 or cancel stale requests. The dashboard currently uses the polling described
 above.
 
+The API observes local changes to saved profiles, native credential files and
+Claude identity sidecars, health metadata, recorded activity, and the auth-agent
+configuration. It coalesces filesystem notifications into `resync` events without
+reading credentials into the stream or polling providers. Missing directories and
+atomic replacements are tracked, and observation stops with the server. Native
+keychains, elapsed-time changes, remote coordinator health, and filesystems without
+notifications still require periodic refresh.
+
 See [web/dashboard/README.md](web/dashboard/README.md) for production startup,
 connection behavior, and validation commands.
 

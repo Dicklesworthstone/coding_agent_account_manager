@@ -5,17 +5,21 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	caamdb "github.com/Dicklesworthstone/coding_agent_account_manager/internal/db"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 )
 
 func TestSplitPath(t *testing.T) {
@@ -985,5 +989,250 @@ func TestSSERejectsFrameInjection(t *testing.T) {
 	}
 	if w.Body.Len() != 0 {
 		t.Fatal("invalid event type wrote a partial frame")
+	}
+}
+
+func stateNotificationServer(t *testing.T, handlers *Handlers) *Server {
+	t.Helper()
+	server, err := NewServer(Config{TokenPath: filepath.Join(t.TempDir(), "api-token")}, handlers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := server.watchStateChanges()
+	t.Cleanup(func() {
+		_ = server.Stop(context.Background())
+		stop()
+	})
+	return server
+}
+
+func awaitStateResync(t *testing.T, server *Server) {
+	t.Helper()
+	select {
+	case event := <-server.eventCh:
+		if event.Type != "resync" {
+			t.Fatalf("external change emitted %q, want resync", event.Type)
+		}
+		data, err := json.Marshal(event)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, secret := range []string{"synthetic-native-secret", "synthetic-agent-secret", server.Token()} {
+			if bytes.Contains(data, []byte(secret)) {
+				t.Fatal("state notification disclosed source contents or authentication")
+			}
+		}
+		payload, ok := event.Data.(map[string]any)
+		if !ok || len(payload) != 1 {
+			t.Fatalf("state notification contains unexpected data: %T", event.Data)
+		}
+		resources, ok := payload["resources"].([]string)
+		if !ok || strings.Join(resources, ",") != "status,profiles,usage,activity,coordinators" {
+			t.Fatalf("unexpected invalidated resources: %v", payload["resources"])
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("external state change produced no invalidation")
+	}
+}
+
+func writeStateFixture(t *testing.T, path, data string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStateNotificationsDiscoverExternalProfile(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "vault")
+	server := stateNotificationServer(t, NewHandlers(authfile.NewVault(root), nil, nil))
+	// The entire provider/profile tree appears after observation begins.
+	writeStateFixture(t, filepath.Join(root, "codex", "work", "auth.json"),
+		"{\"auth_mode\":\"apikey\",\"OPENAI_API_KEY\":\"synthetic-native-secret\"}")
+	awaitStateResync(t, server)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/profiles?tool=codex", nil)
+	req.Header.Set("Authorization", "Bearer "+server.Token())
+	response := httptest.NewRecorder()
+	server.handler().ServeHTTP(response, req)
+	var profiles ProfilesResponse
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &profiles) != nil ||
+		len(profiles.Profiles) != 1 || profiles.Profiles[0].Name != "work" {
+		t.Fatalf("authoritative profile refetch missed the external profile: %d %s", response.Code, response.Body)
+	}
+}
+
+func TestStateNotificationsRearmNativeParentAndAtomicFiles(t *testing.T) {
+	parent := filepath.Join(t.TempDir(), "native", "codex")
+	t.Setenv("CODEX_HOME", parent)
+	server := stateNotificationServer(t, &Handlers{})
+
+	auth := filepath.Join(parent, "auth.json")
+	writeStateFixture(t, auth, "{\"OPENAI_API_KEY\":\"synthetic-native-secret\"}")
+	awaitStateResync(t, server)
+
+	// Finish any notification already queued by the first multi-step creation.
+	time.Sleep(150 * time.Millisecond)
+	for len(server.eventCh) > 0 {
+		<-server.eventCh
+	}
+	// Replace the whole native home, preserving its previous contents.
+	if err := os.Rename(parent, parent+"-previous"); err != nil {
+		t.Fatal(err)
+	}
+	writeStateFixture(t, auth, "{\"OPENAI_API_KEY\":\"second-native-key\"}")
+	awaitStateResync(t, server)
+	time.Sleep(150 * time.Millisecond)
+	for len(server.eventCh) > 0 {
+		<-server.eventCh
+	}
+
+	// A later atomic replacement must still be observed through the new
+	// directory identity, not the moved-away native home.
+	staged := filepath.Join(parent, "pending-auth")
+	writeStateFixture(t, staged, "{\"OPENAI_API_KEY\":\"third-native-key\"}")
+	if err := os.Rename(staged, auth); err != nil {
+		t.Fatal(err)
+	}
+	awaitStateResync(t, server)
+}
+
+func TestStateNotificationsObserveHealthIdentityAndAgentConfig(t *testing.T) {
+	for _, kind := range []string{"health", "identity", "agent"} {
+		t.Run(kind, func(t *testing.T) {
+			root := t.TempDir()
+			claude := filepath.Join(root, "claude")
+			t.Setenv("CLAUDE_CONFIG_DIR", claude)
+			if err := os.MkdirAll(claude, 0700); err != nil {
+				t.Fatal(err)
+			}
+			healthPath := filepath.Join(root, "health.json")
+			agentPath := filepath.Join(root, "agent.yaml")
+			handlers := NewHandlers(nil, health.NewStorage(healthPath), nil)
+			handlers.agentConfigPath = agentPath
+			server := stateNotificationServer(t, handlers)
+			switch kind {
+			case "health":
+				writeStateFixture(t, healthPath, "{\"version\":1,\"profiles\":{}}")
+			case "identity":
+				writeStateFixture(t, filepath.Join(claude, identity.ClaudeIdentityCacheFile), "{}")
+			case "agent":
+				writeStateFixture(t, agentPath, "token: synthetic-agent-secret\nport: 1\n")
+			}
+			awaitStateResync(t, server)
+		})
+	}
+}
+
+func TestStateNotificationsObserveOtherDatabaseWriter(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "caam.db")
+	reader, err := caamdb.OpenAt(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reader.Close() })
+	writer, err := caamdb.OpenAt(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = writer.Close() })
+	server := stateNotificationServer(t, NewHandlers(nil, nil, reader))
+
+	if err := writer.LogEvent(caamdb.Event{
+		Type: caamdb.EventActivate, Provider: "codex", ProfileName: "work", Timestamp: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	awaitStateResync(t, server)
+	activity, err := server.handlers.GetActivity(10)
+	if err != nil || len(activity.Events) != 1 || activity.Events[0].Profile != "work" {
+		t.Fatalf("authoritative activity refetch missed the other writer: %+v %v", activity, err)
+	}
+	// Reading activity may change SQLite's shared-memory bookkeeping; it
+	// must not produce a self-sustaining request/invalidation loop.
+	time.Sleep(150 * time.Millisecond)
+	for len(server.eventCh) > 0 {
+		<-server.eventCh
+	}
+	if _, err := server.handlers.GetActivity(10); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case event := <-server.eventCh:
+		t.Fatalf("read-only activity produced another notification: %+v", event)
+	case <-time.After(250 * time.Millisecond):
+	}
+}
+
+func TestStateNotificationsIgnoreUnrelatedFilesAndStop(t *testing.T) {
+	root := t.TempDir()
+	native := filepath.Join(root, "codex")
+	t.Setenv("CODEX_HOME", native)
+	writeStateFixture(t, filepath.Join(native, "auth.json"), "{}")
+	server, err := NewServer(Config{TokenPath: filepath.Join(root, "api-token")}, &Handlers{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := server.watchStateChanges()
+	t.Cleanup(stop)
+	writeStateFixture(t, filepath.Join(native, "unrelated-log"), "synthetic-native-secret")
+	select {
+	case event := <-server.eventCh:
+		t.Fatalf("unrelated file produced an invalidation: %+v", event)
+	case <-time.After(250 * time.Millisecond):
+	}
+	_ = server.Stop(context.Background())
+	done := make(chan struct{})
+	go func() {
+		stop()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("filesystem observer did not stop with the server")
+	}
+}
+
+func TestStateWatcherRetargetFailureBoundsActualWatches(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires creating a directory symlink")
+	}
+	root := t.TempDir()
+	first, second := filepath.Join(root, "first"), filepath.Join(root, "second")
+	writeStateFixture(t, filepath.Join(first, "codex", "work", "auth.json"), "{}")
+	for i := 0; i < 8; i++ {
+		writeStateFixture(t, filepath.Join(second, "codex", fmt.Sprintf("profile-%d", i), "auth.json"), "{}")
+	}
+	link := filepath.Join(root, "vault")
+	if err := os.Symlink(first, link); err != nil {
+		t.Fatal(err)
+	}
+	watcher, err := newStateChangeWatcher([]stateChangeSource{{path: link, tree: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer watcher.watcher.Close()
+	watcher.limit = len(watcher.watcher.WatchList()) + 2
+	replacement := filepath.Join(root, "next-vault")
+	if err := os.Symlink(second, replacement); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := watcher.reconcile(); err == nil || !strings.Contains(err.Error(), "directory limit") {
+		t.Fatalf("retargeting to a tree above the descriptor budget: %v", err)
+	}
+	watches := watcher.watcher.WatchList()
+	if len(watches) > watcher.limit {
+		t.Fatalf("failed reconciliation retained %d descriptors, limit %d", len(watches), watcher.limit)
+	}
+	for _, path := range watches {
+		if withinStatePath(first, path) {
+			t.Fatalf("failed retarget retained an obsolete watch: %s", path)
+		}
 	}
 }
