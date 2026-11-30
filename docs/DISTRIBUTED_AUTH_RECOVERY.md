@@ -370,6 +370,26 @@ usage. So `/login` is typed as separate keys (`coordinator.LoginKeys`):
 handoff type the same keys. The resume prompt after a login also goes into a
 prompt line emptied with Ctrl+E Ctrl+U.
 
+#### Guarded code delivery
+
+Before accepting the pane as ready for code delivery, the coordinator requires
+an empty code-entry prompt for the exact OAuth URL recorded by its pending or
+accepted request. A matching URL or paste prompt retained in scrollback is
+insufficient when other work or user input follows it. The coordinator checks
+again after the browser response arrives and before typing the code.
+
+A blank or incomplete terminal redraw pauses delivery for up to `state_timeout`
+(default 30 seconds). A different challenge, a completed or failed login, a
+closed request, or a prompt that remains unavailable ends that attempt and
+leaves the pane for manual recovery. This interruption sends no code, Escape,
+Enter, retry, or resume prompt. An acknowledgement replay of an already accepted
+response cannot revive the retired attempt. A later rate-limit episode can
+start recovery again.
+
+ANSI styling and wrapped OAuth URLs remain supported. The check uses the most
+recent terminal observation; reading a pane and sending input are separate
+operations and cannot exclude simultaneous human input between them.
+
 #### HTTP API
 
 ```

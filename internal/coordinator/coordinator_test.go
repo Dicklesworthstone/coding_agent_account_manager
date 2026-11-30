@@ -831,11 +831,13 @@ func TestE2EPaneDisappears(t *testing.T) {
 	}
 }
 
+const codePromptTestURL = "https://claude.ai/oauth/authorize?code=true&state=code-prompt"
+
 // TestE2EAuthTimeout tests handling of auth timeout.
 func TestE2EAuthTimeout(t *testing.T) {
 	client := &fakePaneClient{
 		panes:  []Pane{{PaneID: 1}},
-		output: "Paste code here if prompted >",
+		output: "Browse to " + codePromptTestURL + "\nPaste code here if prompted >",
 	}
 
 	cfg := DefaultConfig()
@@ -852,6 +854,7 @@ func TestE2EAuthTimeout(t *testing.T) {
 	tracker := NewPaneTracker(1)
 	tracker.SetState(StateAuthPending)
 	tracker.SetRequestID("req-1")
+	tracker.SetOAuthURL(codePromptTestURL)
 	// Set state entered to be in the past to trigger timeout
 	tracker.mu.Lock()
 	tracker.StateEntered = time.Now().Add(-100 * time.Millisecond)
@@ -859,7 +862,7 @@ func TestE2EAuthTimeout(t *testing.T) {
 
 	coord.trackers[1] = tracker
 	// An agent fetched the request and then never answered.
-	coord.requests["req-1"] = &AuthRequest{ID: "req-1", Status: "pending", ClaimedAt: time.Now().Add(-100 * time.Millisecond)}
+	coord.requests["req-1"] = &AuthRequest{ID: "req-1", PaneID: 1, URL: codePromptTestURL, Status: RequestPending, ClaimedAt: time.Now().Add(-100 * time.Millisecond)}
 
 	ctx := context.Background()
 	coord.pollPanes(ctx)
@@ -877,7 +880,7 @@ func TestE2EAuthTimeout(t *testing.T) {
 // prompt instead of timing out and spending its retries; once an agent
 // fetches it, AuthTimeout applies from then.
 func TestUnclaimedRequestWaitsForAgent(t *testing.T) {
-	client := &fakePaneClient{panes: []Pane{{PaneID: 1}}, output: "Paste code here if prompted >"}
+	client := &fakePaneClient{panes: []Pane{{PaneID: 1}}, output: "Browse to " + codePromptTestURL + "\nPaste code here if prompted >"}
 	cfg := DefaultConfig()
 	cfg.AuthTimeout = 50 * time.Millisecond
 	coord := New(cfg)
@@ -891,8 +894,9 @@ func TestUnclaimedRequestWaitsForAgent(t *testing.T) {
 	tracker.mu.Lock()
 	tracker.StateEntered = time.Now().Add(-time.Hour) // asleep for an hour
 	tracker.mu.Unlock()
+	tracker.SetOAuthURL(codePromptTestURL)
 	coord.trackers[1] = tracker
-	coord.requests["req-1"] = &AuthRequest{ID: "req-1", Status: RequestPending}
+	coord.requests["req-1"] = &AuthRequest{ID: "req-1", PaneID: 1, URL: codePromptTestURL, Status: RequestPending}
 
 	ctx := context.Background()
 	coord.pollPanes(ctx)
@@ -1211,7 +1215,7 @@ func newAwaitingCodeCoordinator(t *testing.T) (*Coordinator, *PaneTracker, *fake
 	t.Helper()
 	client := &fakePaneClient{
 		panes:  []Pane{{PaneID: 1}},
-		output: "Paste code here if prompted >",
+		output: "Browse to " + codePromptTestURL + "\nPaste code here if prompted >",
 	}
 	cfg := DefaultConfig()
 	cfg.PaneClient = client
@@ -1221,9 +1225,192 @@ func newAwaitingCodeCoordinator(t *testing.T) (*Coordinator, *PaneTracker, *fake
 	tracker.LastOutput = client.output
 	tracker.SetState(StateAuthPending)
 	tracker.SetRequestID("req-1")
+	tracker.SetOAuthURL(codePromptTestURL)
 	coord.trackers[1] = tracker
-	coord.requests["req-1"] = &AuthRequest{ID: "req-1", PaneID: 1, Status: RequestPending, CreatedAt: time.Now()}
+	coord.requests["req-1"] = &AuthRequest{ID: "req-1", PaneID: 1, URL: codePromptTestURL, Status: RequestPending, CreatedAt: time.Now()}
 	return coord, tracker, client
+}
+
+func TestDelayedAuthCodeNeverTargetsChangedInput(t *testing.T) {
+	oldPrompt := "Browse to " + codePromptTestURL + "\nPaste code here if prompted >"
+	cases := []struct {
+		name   string
+		output string
+	}{
+		{"new challenge", oldPrompt + "\nBrowse to https://claude.ai/oauth/authorize?code=true&state=new\nPaste code here if prompted >"},
+		{"manual success", oldPrompt + "\nLogin successful. Press Enter to continue"},
+		{"cancelled", oldPrompt + "\nLogin cancelled\n❯ "},
+		{"old prompt followed by work", oldPrompt + "\nI am working on the implementation.\n❯ "},
+		{"old prompt followed by empty prompt", oldPrompt + "\n❯ "},
+		{"user started entering code", oldPrompt + "manual-code"},
+		{"missing challenge", "Paste code here if prompted >"},
+	}
+	for _, phase := range []string{"waiting", "accepted", "queued"} {
+		for _, tc := range cases {
+			t.Run(phase+"/"+tc.name, func(t *testing.T) {
+				coord, tracker, client := newAwaitingCodeCoordinator(t)
+				ctx := context.Background()
+				response := AuthResponse{RequestID: "req-1", Code: "PRIVATE-CODE", Account: "a@example.com"}
+				if phase != "waiting" {
+					if err := coord.ReceiveAuthResponse(response); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if phase == "queued" {
+					coord.pollPanes(ctx)
+					if tracker.GetState() != StateCodeReceived {
+						t.Fatalf("state = %v, want CODE_RECEIVED", tracker.GetState())
+					}
+				}
+				client.output = tc.output
+				coord.pollPanes(ctx)
+				if got := client.sentText(); len(got) != 0 {
+					t.Fatalf("changed input received keystrokes: %q", got)
+				}
+				if tracker.GetState() != StateIdle {
+					// Expire the redraw grace deterministically, without sleeping.
+					tracker.SetCooldown("code_prompt_recheck", -time.Second)
+					coord.pollPanes(ctx)
+				}
+				if tracker.GetState() != StateIdle || !tracker.HasGivenUp() || tracker.GetReceivedCode() != "" {
+					t.Fatalf("interrupted attempt not retired: state=%v gave_up=%v", tracker.GetState(), tracker.HasGivenUp())
+				}
+				if len(coord.GetPendingRequests()) != 0 || coord.requests["req-1"] != nil {
+					t.Fatal("interrupted request remains open")
+				}
+				err := coord.ReceiveAuthResponse(response)
+				if phase == "waiting" && !errors.Is(err, ErrAuthRequestClosed) {
+					t.Fatalf("late response = %v, want ErrAuthRequestClosed", err)
+				}
+				if phase != "waiting" && err != nil {
+					t.Fatalf("accepted response replay must remain acknowledgement-only: %v", err)
+				}
+				coord.pollPanes(ctx)
+				if got := client.sentText(); len(got) != 0 {
+					t.Fatalf("retired attempt sent code, dismissal, retry or resume: %q", got)
+				}
+			})
+		}
+	}
+}
+
+func TestCodeDeliveryWaitsForRedrawAndAcceptsWrappedChallenge(t *testing.T) {
+	for _, phase := range []string{"accepted", "queued"} {
+		t.Run(phase, func(t *testing.T) {
+			coord, tracker, client := newAwaitingCodeCoordinator(t)
+			ctx := context.Background()
+			if err := coord.ReceiveAuthResponse(AuthResponse{RequestID: "req-1", Code: "CODE-A"}); err != nil {
+				t.Fatal(err)
+			}
+			wantPausedState := StateAuthPending
+			if phase == "queued" {
+				coord.pollPanes(ctx)
+				wantPausedState = StateCodeReceived
+			}
+			client.output = "\x1b[2J\n\n"
+			coord.pollPanes(ctx)
+			if tracker.GetState() != wantPausedState || tracker.HasGivenUp() || len(client.sentText()) != 0 {
+				t.Fatalf("redraw must pause delivery, state=%v", tracker.GetState())
+			}
+			client.output = "│ \x1b[36mhttps://claude.ai/oauth/authorize?code=true&\x1b[0m\n│ state=code-prompt │\n│ Paste code here if prompted > │\n╰────────────────╯\nEsc to cancel\n"
+			coord.pollPanes(ctx)
+			if phase == "accepted" {
+				if tracker.GetState() != StateCodeReceived {
+					t.Fatalf("matching wrapped challenge did not resume: %v", tracker.GetState())
+				}
+				coord.pollPanes(ctx)
+			}
+			if tracker.GetState() != StateAwaitingConfirm || !slices.Equal(client.sentText(), []string{"CODE-A\n"}) {
+				t.Fatalf("valid prompt: state=%v sent=%q", tracker.GetState(), client.sentText())
+			}
+			tracker.mu.RLock()
+			_, stillWaiting := tracker.Cooldowns["code_prompt_recheck"]
+			tracker.mu.RUnlock()
+			if stillWaiting {
+				t.Fatal("restored prompt retained an old redraw deadline")
+			}
+		})
+	}
+}
+
+func TestCodeDeliveryRequiresOriginalOpenRequest(t *testing.T) {
+	cases := []struct {
+		name   string
+		change func(*Coordinator, *PaneTracker, *fakePaneClient)
+	}{
+		{"changed tracker URL", func(_ *Coordinator, tracker *PaneTracker, client *fakePaneClient) {
+			newURL := "https://claude.ai/oauth/authorize?code=true&state=replaced"
+			tracker.SetOAuthURL(newURL)
+			client.output = "Browse to " + newURL + "\nPaste code here if prompted >"
+		}},
+		{"changed request URL", func(coord *Coordinator, _ *PaneTracker, _ *fakePaneClient) {
+			coord.requests["req-1"].URL = "https://claude.ai/oauth/authorize?code=true&state=replaced"
+		}},
+		{"wrong pane", func(coord *Coordinator, _ *PaneTracker, _ *fakePaneClient) {
+			coord.requests["req-1"].PaneID = 2
+		}},
+		{"expired status", func(coord *Coordinator, _ *PaneTracker, _ *fakePaneClient) {
+			coord.requests["req-1"].Status = RequestExpired
+		}},
+		{"failed status", func(coord *Coordinator, _ *PaneTracker, _ *fakePaneClient) {
+			coord.requests["req-1"].Status = RequestFailed
+		}},
+		{"completed status", func(coord *Coordinator, _ *PaneTracker, _ *fakePaneClient) {
+			coord.requests["req-1"].Status = RequestCompleted
+		}},
+		{"closed request", func(coord *Coordinator, _ *PaneTracker, _ *fakePaneClient) {
+			coord.closeRequest("req-1", RequestExpired)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			coord, tracker, client := newAwaitingCodeCoordinator(t)
+			ctx := context.Background()
+			if err := coord.ReceiveAuthResponse(AuthResponse{RequestID: "req-1", Code: "CODE-A"}); err != nil {
+				t.Fatal(err)
+			}
+			coord.pollPanes(ctx)
+			if tracker.GetState() != StateCodeReceived {
+				t.Fatalf("state = %v, want CODE_RECEIVED", tracker.GetState())
+			}
+			tc.change(coord, tracker, client)
+			coord.pollPanes(ctx)
+			if tracker.GetState() != StateIdle || !tracker.HasGivenUp() || len(client.sentText()) != 0 {
+				t.Fatalf("unbound request was not retired safely: state=%v sent=%q", tracker.GetState(), client.sentText())
+			}
+		})
+	}
+}
+
+func TestInterruptedLoginAllowsLaterRateLimitEpisode(t *testing.T) {
+	coord, tracker, client := newAwaitingCodeCoordinator(t)
+	ctx := context.Background()
+	client.output = "Login successful. Press Enter to continue"
+	coord.pollPanes(ctx)
+	if tracker.GetState() != StateIdle || !tracker.HasGivenUp() || len(client.sentText()) != 0 {
+		t.Fatal("manual recovery must retire the request without touching the pane")
+	}
+
+	client.output = "You've hit your limit · resets 4pm"
+	coord.pollPanes(ctx)
+	if tracker.GetState() != StateRateLimited || tracker.HasGivenUp() || tracker.GetRetryCount() != 0 {
+		t.Fatalf("later limit did not start a fresh episode: state=%v", tracker.GetState())
+	}
+	if want := []string{KeyEndOfLine, KeyKillLine, "/login\n"}; !slices.Equal(client.sentText(), want) {
+		t.Fatalf("later episode sent %q, want %q", client.sentText(), want)
+	}
+
+	newURL := "https://claude.ai/oauth/authorize?code=true&state=later-episode"
+	client.output = "Browse to " + newURL + "\nPaste code here if prompted >"
+	coord.pollPanes(ctx)
+	coord.pollPanes(ctx)
+	pending := coord.GetPendingRequests()
+	if len(pending) != 1 || pending[0].ID == "req-1" || pending[0].URL != newURL || tracker.GetState() != StateAuthPending {
+		t.Fatalf("new episode did not create its own request: pending=%+v state=%v", pending, tracker.GetState())
+	}
+	if err := coord.ReceiveAuthResponse(AuthResponse{RequestID: "req-1", Code: "OLD-CODE"}); !errors.Is(err, ErrAuthRequestClosed) {
+		t.Fatalf("old episode response = %v, want ErrAuthRequestClosed", err)
+	}
 }
 
 func TestReceiveAuthResponseIsReplaySafe(t *testing.T) {

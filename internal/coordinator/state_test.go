@@ -374,9 +374,10 @@ func (f *fakePaneClient) sentText() []string {
 }
 
 func TestCoordinator_AuthPendingProcessesWithoutOutputChange(t *testing.T) {
+	const requestURL = "https://claude.ai/oauth/authorize?code_challenge=abc"
 	client := &fakePaneClient{
 		panes:  []Pane{{PaneID: 1}},
-		output: "Paste code here if prompted >",
+		output: "Browse to " + requestURL + "\nPaste code here if prompted >",
 	}
 
 	cfg := DefaultConfig()
@@ -387,12 +388,13 @@ func TestCoordinator_AuthPendingProcessesWithoutOutputChange(t *testing.T) {
 	tracker.LastOutput = client.output
 	tracker.SetState(StateAuthPending)
 	tracker.SetRequestID("req-1")
+	tracker.SetOAuthURL(requestURL)
 
 	coord.trackers[1] = tracker
 	coord.requests["req-1"] = &AuthRequest{
 		ID:        "req-1",
 		PaneID:    1,
-		URL:       "https://claude.ai/oauth/authorize?code_challenge=abc",
+		URL:       requestURL,
 		CreatedAt: time.Now(),
 		Status:    "pending",
 	}

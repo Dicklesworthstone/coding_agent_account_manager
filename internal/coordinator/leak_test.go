@@ -15,7 +15,8 @@ func TestAuthRequestLeakOnTimeout(t *testing.T) {
 	cfg.StateTimeout = 10 * time.Millisecond
 	cfg.MaxLoginRetries = 0 // exercise the give-up path that resets to IDLE
 	cfg.PaneClient = &fakePaneClient{
-		panes: []Pane{{PaneID: 1}},
+		panes:  []Pane{{PaneID: 1}},
+		output: "Browse to " + codePromptTestURL + "\nPaste code here if prompted >",
 	}
 	coord := New(cfg)
 
@@ -24,6 +25,7 @@ func TestAuthRequestLeakOnTimeout(t *testing.T) {
 	tracker := NewPaneTracker(1)
 	tracker.SetState(StateAuthPending)
 	tracker.SetRequestID(reqID)
+	tracker.SetOAuthURL(codePromptTestURL)
 	// Force state entered to be in the past to trigger timeout
 	tracker.mu.Lock()
 	tracker.StateEntered = time.Now().Add(-1 * time.Second)
@@ -31,7 +33,7 @@ func TestAuthRequestLeakOnTimeout(t *testing.T) {
 
 	coord.trackers[1] = tracker
 	// Claimed by an agent that then never answered.
-	coord.requests[reqID] = &AuthRequest{ID: reqID, Status: "pending", ClaimedAt: time.Now().Add(-1 * time.Second)}
+	coord.requests[reqID] = &AuthRequest{ID: reqID, PaneID: 1, URL: codePromptTestURL, Status: "pending", ClaimedAt: time.Now().Add(-1 * time.Second)}
 
 	ctx := context.Background()
 

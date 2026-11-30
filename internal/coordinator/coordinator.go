@@ -674,6 +674,103 @@ func atBottom(output string, re *regexp.Regexp) bool {
 	return false
 }
 
+// activeCodePromptURL identifies the login challenge whose code entry field is
+// still active. A matching URL or paste prompt elsewhere in scrollback is not
+// enough: subsequent work, a new prompt, or partially entered input means that
+// this is no longer an empty code entry field.
+func activeCodePromptURL(output string) string {
+	lines := strings.Split(StripANSI(output), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		line = strings.Trim(line, boxBorders+"─━╭╮╰╯┌┐└┘┏┓┗┛")
+		line = strings.TrimSpace(line)
+		if line == "" || strings.EqualFold(line, "Esc to cancel") {
+			continue
+		}
+
+		prompt := Patterns.PastePrompt.FindStringIndex(line)
+		if prompt == nil || prompt[0] != 0 {
+			return ""
+		}
+		suffix := strings.TrimSpace(line[prompt[1]:])
+		if suffix != "" && suffix != ">" && suffix != "❯" && suffix != ":" {
+			return ""
+		}
+		return ExtractOAuthURL(strings.Join(lines[:i], "\n"))
+	}
+	return ""
+}
+
+// codePromptReady protects both waiting and delivery. A blank or partially
+// drawn frame can briefly hide the prompt, so pause without typing while it is
+// unavailable. An alternate challenge/screen, or a prompt that stays missing,
+// ends this attempt without injecting a retry into an unknown input surface.
+func (c *Coordinator) codePromptReady(tracker *PaneTracker, output string) bool {
+	const recheck = "code_prompt_recheck"
+	c.mu.RLock()
+	requestURL := ""
+	if req := c.requests[tracker.GetRequestID()]; req != nil && req.PaneID == tracker.PaneID &&
+		(req.Status == RequestPending || req.Status == RequestAccepted) {
+		requestURL = req.URL
+	}
+	c.mu.RUnlock()
+	if requestURL == "" || requestURL != tracker.GetOAuthURL() {
+		c.retireInterruptedAuth(tracker)
+		return false
+	}
+
+	currentURL := activeCodePromptURL(output)
+	if currentURL != "" && currentURL == requestURL {
+		tracker.ClearCooldown(recheck)
+		return true
+	}
+	if currentURL != "" {
+		c.retireInterruptedAuth(tracker)
+		return false
+	}
+	detected, _ := DetectState(output)
+	switch detected {
+	case StateResuming, StateFailed, StateRateLimited, StateAwaitingMethodSelect:
+		c.retireInterruptedAuth(tracker)
+		return false
+	}
+
+	now := time.Now()
+	tracker.mu.Lock()
+	deadline, waiting := tracker.Cooldowns[recheck]
+	if !waiting {
+		deadline = now.Add(c.config.StateTimeout)
+		tracker.Cooldowns[recheck] = deadline
+	}
+	tracker.mu.Unlock()
+	if waiting && !now.Before(deadline) {
+		c.retireInterruptedAuth(tracker)
+	}
+	return false
+}
+
+// retireInterruptedAuth leaves a pane entirely alone once its native login
+// changes. Close the request before clearing the tracker under the acceptance
+// lock, so a concurrently delivered response cannot revive the old attempt.
+// A later rate-limit episode starts a fresh retry budget and clears GaveUp.
+func (c *Coordinator) retireInterruptedAuth(tracker *PaneTracker) {
+	c.mu.Lock()
+	requestID := tracker.GetRequestID()
+	c.closeRequestLocked(requestID, RequestExpired)
+	tracker.Reset()
+	tracker.SetGaveUp(true)
+	tracker.SetErrorMessage("native login prompt changed; automatic recovery stopped")
+	c.mu.Unlock()
+
+	c.logger.Warn("native login changed; leaving pane for manual recovery",
+		"pane_id", tracker.PaneID,
+		"request_id", requestID,
+		"action", "auth_request_interrupted")
+	if c.OnAuthFailed != nil {
+		c.OnAuthFailed(tracker.PaneID, fmt.Errorf("native login prompt changed before code delivery"))
+	}
+}
+
 func (c *Coordinator) handleIdleState(ctx context.Context, pane Pane, tracker *PaneTracker, output string) {
 	detected, metadata := DetectState(output)
 
@@ -1045,6 +1142,10 @@ func (c *Coordinator) handleAwaitingURLState(ctx context.Context, tracker *PaneT
 const agentWaitLogInterval = 10 * time.Minute
 
 func (c *Coordinator) handleAuthPendingState(ctx context.Context, tracker *PaneTracker, output string) {
+	if !c.codePromptReady(tracker, output) {
+		return
+	}
+
 	// Check if we received a code
 	if tracker.GetReceivedCode() != "" {
 		c.logger.Debug("state transition",
@@ -1109,6 +1210,12 @@ func (c *Coordinator) handleCodeReceivedState(ctx context.Context, tracker *Pane
 			"reason", "code_missing",
 			"action", "transition_to_failed")
 		tracker.SetState(StateFailed)
+		return
+	}
+
+	// The pane can change after the response is accepted or between polls.
+	// Recheck the exact challenge immediately before the secret is typed.
+	if !c.codePromptReady(tracker, output) {
 		return
 	}
 
