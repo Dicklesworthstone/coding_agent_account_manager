@@ -2373,3 +2373,85 @@ func TestPublishNewBackupPreservesLastMomentDestination(t *testing.T) {
 		t.Fatalf("new-profile collision created a previous snapshot: %v", err)
 	}
 }
+
+func TestBackupRequiresExpectedLiveGeneration(t *testing.T) {
+	for _, changedFile := range []string{"", "auth.json", "config.toml"} {
+		name := changedFile
+		if name == "" {
+			name = "matching capture"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("CAAM_KEYCHAIN", "0")
+			live := map[string]string{
+				"auth.json":   "{\"access_token\":\"synthetic-enrolled\"}",
+				"config.toml": "model = 'grok-original'\n",
+			}
+			v, fs, liveDir := discoveryFixture(t, "grok", live)
+			expected, err := CaptureLiveAuth(fs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if changedFile != "" {
+				replacement := "{\"access_token\":\"synthetic-independent\"}"
+				if changedFile == "config.toml" {
+					replacement = "model = 'grok-independent'\n"
+				}
+				writeFixtureFile(t, filepath.Join(liveDir, changedFile), replacement)
+				live[changedFile] = replacement
+			}
+			err = v.BackupWithOptions(fs, "enrolled", BackupOptions{ExpectedLive: expected})
+			if changedFile == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				for file, want := range live {
+					if got := readFixtureFile(t, v.BackupPath("grok", "enrolled", file)); got != want {
+						t.Fatalf("matching capture lost saved %s", file)
+					}
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "native authentication changed") {
+				t.Fatalf("stale capture authorized publication: %v", err)
+			}
+			if _, err := os.Stat(v.ProfilePath("grok", "enrolled")); !os.IsNotExist(err) {
+				t.Fatalf("rejected generation published a snapshot: %v", err)
+			}
+			for file, want := range live {
+				if got := readFixtureFile(t, filepath.Join(liveDir, file)); got != want {
+					t.Fatalf("rejected backup changed native %s", file)
+				}
+			}
+		})
+	}
+}
+
+func TestGuardedBackupKeepsNativeKeychainOnly(t *testing.T) {
+	f := newKeychainFixture(t)
+	setClaudeFixtureIdentities(t, f.vault, map[string]identity.Identity{
+		aliceGen1: {AccountID: rotAliceUUID, OrganizationID: rotAliceOrg, Email: rotAliceEmail},
+	})
+	f.storeToken(aliceGen1)
+	if _, err := os.Stat(f.credPath); !os.IsNotExist(err) {
+		t.Fatalf("fixture must start without a credential mirror: %v", err)
+	}
+	expected, err := CaptureLiveAuth(f.fileSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := expected.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.vault.BackupWithOptions(f.fileSet, "keychain-account", BackupOptions{ExpectedLive: expected}); err != nil {
+		t.Fatalf("guarded keychain-only backup failed: %v", err)
+	}
+	if _, err := os.Stat(f.credPath); !os.IsNotExist(err) {
+		t.Fatalf("guarded backup created a native keychain mirror: %v", err)
+	}
+	if got := readFixtureFile(t, f.vault.BackupPath("claude", "keychain-account", claudeCredentialsFile)); got != aliceGen1 {
+		t.Fatal("guarded backup did not retain the authoritative credential")
+	}
+	if err := expected.CheckUnchanged(f.fileSet); err != nil {
+		t.Fatalf("guarded backup changed its native input state: %v", err)
+	}
+}

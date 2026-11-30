@@ -492,6 +492,9 @@ func (v *Vault) BackupPath(tool, profile, filename string) string {
 // BackupOptions controls deliberate replacement of a saved profile.
 type BackupOptions struct {
 	Overwrite bool
+	// ExpectedLive compares the captured native state under the mutation
+	// lock before any new snapshot is staged. Nil keeps ordinary backup.
+	ExpectedLive *LiveAuthSnapshot
 }
 
 // BackupWithOptions serializes a requested backup with other managed switches
@@ -505,7 +508,7 @@ func (v *Vault) BackupWithOptions(fileSet AuthFileSet, profile string, opts Back
 		return err
 	}
 	defer release()
-	return v.backup(fileSet, profile, opts.Overwrite)
+	return v.backup(fileSet, profile, opts.Overwrite, opts.ExpectedLive)
 }
 
 // Backup publishes an exact snapshot of the current auth files. Replacing a
@@ -515,7 +518,7 @@ func (v *Vault) Backup(fileSet AuthFileSet, profile string) error {
 	return v.BackupWithOptions(fileSet, profile, BackupOptions{Overwrite: true})
 }
 
-func (v *Vault) backup(fileSet AuthFileSet, profile string, overwrite bool) error {
+func (v *Vault) backup(fileSet AuthFileSet, profile string, overwrite bool, expected *LiveAuthSnapshot) error {
 	profileDir, err := v.safeProfileDir(fileSet.Tool, profile)
 	if err != nil {
 		return err
@@ -543,16 +546,26 @@ func (v *Vault) backup(fileSet AuthFileSet, profile string, overwrite bool) erro
 	if err != nil {
 		return err
 	}
-	// Validate policy before mirroring a keychain-only login into its live
-	// credential path. Validate the captured settings again below, since native
-	// files can change after this check.
-	if _, err := readClaudeSettingsForBackup(fileSet); err != nil {
+	// Guarded enrollment must not materialize or replace a native mirror
+	// before checking the caller's capture. Ordinary backups retain their
+	// historical mirroring behavior. Captured settings are validated again
+	// after staging, alongside credential shape and completeness checks.
+	if expected != nil {
+		if err := validateClaudeBackupSettingsReadOnly(fileSet); err != nil {
+			return err
+		}
+	} else if _, err := readClaudeSettingsForBackup(fileSet); err != nil {
 		return err
 	}
 
 	captured, err := readSwitchStateLimited(fileSet, "", MaxDiscoveryFileBytes)
 	if err != nil {
 		return fmt.Errorf("capture %s credentials: %w", tool, err)
+	}
+	if expected != nil {
+		if err := expected.checkCaptured(fileSet, captured); err != nil {
+			return err
+		}
 	}
 	capturedSource := captured
 	if _, err := v.verifyClaudeState(fileSet, "", &captured); err != nil {
@@ -661,7 +674,11 @@ func (v *Vault) backup(fileSet AuthFileSet, profile string, overwrite bool) erro
 		}
 		originalPaths = append(originalPaths, spec.Path)
 	}
-	if _, err := readClaudeSettingsForBackup(stagedSet); err != nil {
+	if expected != nil {
+		if err := validateClaudeBackupSettingsReadOnly(stagedSet); err != nil {
+			return err
+		}
+	} else if _, err := readClaudeSettingsForBackup(stagedSet); err != nil {
 		return err
 	}
 	if err := validateCredentialFiles(fileSet, stage); err != nil {
@@ -697,6 +714,11 @@ func (v *Vault) backup(fileSet AuthFileSet, profile string, overwrite bool) erro
 	if tool == "claude" && captured.credentialName == claudeCredentialsFile && !sameClaudeSelectionIdentity(capturedSource, current) {
 		return fmt.Errorf("native Claude identity evidence changed during backup; retry")
 	}
+	if expected != nil {
+		if err := expected.checkCaptured(fileSet, current); err != nil {
+			return err
+		}
+	}
 	currentParent, err := os.Lstat(toolDir)
 	if err != nil || !os.SameFile(parent, currentParent) {
 		return fmt.Errorf("vault provider directory changed during backup; retry")
@@ -728,6 +750,28 @@ func (v *Vault) backup(fileSet AuthFileSet, profile string, overwrite bool) erro
 		return err
 	}
 	retainPrevious = previous != nil
+	return nil
+}
+
+// validateClaudeBackupSettingsReadOnly validates shared policy without pulling
+// a keychain into a native or staged path. Credential artifacts are separately
+// checked from the captured bytes by the normal staging/validation boundary.
+func validateClaudeBackupSettingsReadOnly(fileSet AuthFileSet) error {
+	if fileSet.Tool != "claude" {
+		return nil
+	}
+	policy, err := claudeSettingsPolicy()
+	if err != nil {
+		return err
+	}
+	for _, spec := range fileSet.Files {
+		if !isClaudeSettingsDocument(fileSet.Tool, spec.Path) {
+			continue
+		}
+		if _, err := readClaudeSettingsSnapshot(spec.Path, policy); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -1305,6 +1349,10 @@ func (v *Vault) Restore(fileSet AuthFileSet, profile string) error {
 }
 
 func (v *Vault) restoreWithClaudeIdentity(fileSet AuthFileSet, profile string, selected *switchState) error {
+	var expectedLive *LiveAuthSnapshot
+	if selected != nil {
+		expectedLive = selected.expectedLive
+	}
 	// Fail before settings are scrubbed, the live keychain is mirrored, or a
 	// partial snapshot is copied. A failed activation must preserve the login.
 	if err := v.ValidateProfileCredentials(fileSet, profile); err != nil {
@@ -1351,6 +1399,12 @@ func (v *Vault) restoreWithClaudeIdentity(fileSet AuthFileSet, profile string, s
 		if err != nil {
 			return err
 		}
+		if expectedLive != nil {
+			if err := expectedLive.checkCaptured(fileSet, live); err != nil {
+				return err
+			}
+			live.expectedLive = expectedLive
+		}
 		if err := checkClaudeCredentialIdentityAgreement(incoming, live); err != nil {
 			return err
 		}
@@ -1392,6 +1446,20 @@ func (v *Vault) restoreWithClaudeIdentity(fileSet AuthFileSet, profile string, s
 		return err
 	}
 
+	// Verification and settings preparation can take time. Refuse a changed
+	// native generation before the first restore write; never adopt a fresh
+	// read as a replacement for the caller's expected capture.
+	if expectedLive != nil {
+		if err := expectedLive.CheckUnchanged(fileSet); err != nil {
+			return err
+		}
+		if liveClaude != nil {
+			// Mirroring intentionally changes raw disk presence/serialization.
+			// The selected-credential guard below still checks the captured
+			// authority and settings after that controlled publication.
+			liveClaude.expectedLive = nil
+		}
+	}
 	// Mirror the login keychain onto disk first: on macOS it, not the file, is
 	// what the freshness guard below must compare the snapshot against, and a
 	// keychain caam cannot read is one it cannot write either — better to stop

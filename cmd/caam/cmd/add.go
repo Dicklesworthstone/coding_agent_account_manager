@@ -3,7 +3,10 @@ package cmd
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -29,11 +32,23 @@ var addCmd = &cobra.Command{
 
 This command streamlines adding a new account:
   1. Backs up current auth (if exists) to a timestamped backup
-  2. Clears existing auth files
+  2. Clears the prior login while preserving Claude workflow settings
   3. Launches the tool's login flow
-  4. Waits for you to complete authentication
-  5. Saves the new auth as a profile
-  6. Optionally activates the new profile
+  4. Waits for authentication and captures the local credential state
+  5. Saves the new account without replacing an existing profile
+  6. Activates it, or restores the preceding selection with --no-activate
+
+A failed, cancelled, or timed-out enrollment attempts to restore the preserved
+login after the launched process has stopped. Complete the native login command
+normally; for Gemini, use /quit after authentication. Ctrl+C cancels enrollment
+and does not save a new profile. Recovery copies remain available if native state
+changes or automatic restoration fails. This does not contain detached
+descendants or other native clients writing the same credential store.
+
+For a logged-out non-Claude installation that already has native configuration,
+--no-activate refuses before changes because that policy-only state cannot be
+restored by the credential restore API. Use isolated enrollment or omit the flag.
+Empty native homes and Claude policy-only homes support --no-activate.
 
 Examples:
   caam add claude              # Interactive - prompts for profile name
@@ -55,193 +70,231 @@ func init() {
 	addCmd.Flags().StringSlice("tag", nil, "tags for the new profile (repeatable or comma-separated)")
 }
 
-func runAdd(cmd *cobra.Command, args []string) error {
+func runAdd(cmd *cobra.Command, args []string) (resultErr error) {
 	tool := strings.ToLower(args[0])
 	noActivate, _ := cmd.Flags().GetBool("no-activate")
 	timeout, _ := cmd.Flags().GetDuration("timeout")
 	force, _ := cmd.Flags().GetBool("force")
 	deviceCode, _ := cmd.Flags().GetBool("device-code")
-
+	ctx := cmd.Context()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if timeout <= 0 {
+		return fmt.Errorf("--timeout must be greater than zero")
+	}
 	getFileSet, ok := tools[tool]
 	if !ok {
 		return fmt.Errorf("unknown tool: %s (supported: %s)", tool, supportedToolsList())
 	}
 
-	// Resolve a supported native login before backing up or clearing the
-	// current account. Discovering a missing CLI afterward leaves it logged out.
+	// Construct, but do not start, the same command used for enrollment.
 	bin, loginArgs, err := toolLoginCommand(tool, deviceCode)
 	if err != nil {
 		return err
 	}
-	loginContext := cmd.Context()
-	if loginContext == nil {
-		loginContext = context.Background()
-	}
-	if err := execCommand(loginContext, bin, loginArgs...).Err; err != nil {
+	if err := execCommand(ctx, bin, loginArgs...).Err; err != nil {
 		return fmt.Errorf("find %s login executable: %w", tool, err)
 	}
-
-	// Initialize vault
 	if vault == nil {
 		vault = authfile.NewVault(authfile.DefaultVaultPath())
 	}
-
 	fileSet := getFileSet()
+	out, errOut := cmd.OutOrStdout(), cmd.ErrOrStderr()
+	reader := bufio.NewReader(cmd.InOrStdin())
 
-	// Determine profile name
+	// Resolve the destination before clearing a working login. In particular,
+	// an invalid or duplicate name must not be discovered after authentication.
 	var profileName string
 	if len(args) == 2 {
-		profileName = args[1]
-	}
-
-	// Check if profile name already exists
-	if profileName != "" {
-		profiles, err := vault.List(tool)
-		if err == nil {
-			for _, p := range profiles {
-				if p == profileName {
-					return fmt.Errorf("profile %s/%s already exists (use a different name or delete it first)", tool, profileName)
-				}
+		profileName = strings.TrimSpace(args[1])
+	} else {
+		fmt.Fprint(out, "Profile name [new-account]: ")
+		answer, readErr := reader.ReadString('\n')
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return fmt.Errorf("read profile name: %w", readErr)
+		}
+		profileName = strings.TrimSpace(answer)
+		if profileName == "" {
+			if readErr != nil {
+				return fmt.Errorf("profile name is required when input is unavailable")
 			}
+			profileName = "new-account"
 		}
 	}
+	if err := validateAddProfileName(profileName); err != nil {
+		return err
+	}
+	destination := vault.ProfilePath(tool, profileName)
+	if _, err := os.Lstat(destination); err == nil {
+		return fmt.Errorf("profile %s/%s already exists (use a different name)", tool, profileName)
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("inspect destination profile: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
-	// Check if auth files currently exist
-	hasExistingAuth := authfile.HasAuthFiles(fileSet)
-
+	before, err := authfile.CaptureLiveAuth(fileSet)
+	if err != nil {
+		return fmt.Errorf("capture current %s authentication: %w", tool, err)
+	}
+	authErr := before.Validate()
+	hasExistingAuth := authErr == nil
+	if authErr != nil && !errors.Is(authErr, authfile.ErrNoCredentials) {
+		return fmt.Errorf("current %s authentication cannot be safely preserved: %w", tool, authErr)
+	}
+	if noActivate && !hasExistingAuth && tool != "claude" && before.HasFiles() {
+		return fmt.Errorf("--no-activate cannot restore a logged-out %s installation with existing configuration; no files were changed; use an isolated profile for enrollment or omit --no-activate", tool)
+	}
 	if hasExistingAuth && !force {
-		fmt.Printf("Current %s auth will be backed up and cleared.\n", tool)
-		ok, err := confirmProceed(cmd.InOrStdin(), cmd.OutOrStdout())
+		fmt.Fprintf(out, "Current %s authentication will be preserved before enrollment.\n", tool)
+		proceed, err := confirmProceed(reader, out)
 		if err != nil {
 			return fmt.Errorf("confirm proceed: %w", err)
 		}
-		if !ok {
-			fmt.Println("Cancelled.")
+		if !proceed {
+			fmt.Fprintln(out, "Cancelled.")
 			return nil
 		}
 	}
-
-	// Step 1: Backup current auth if exists
-	if hasExistingAuth {
-		backupName := fmt.Sprintf("_auto_backup_%s", time.Now().Format("20060102_150405"))
-		fmt.Printf("Backing up current auth to %s/%s...\n", tool, backupName)
-		if err := vault.Backup(fileSet, backupName); err != nil {
-			return fmt.Errorf("backup current auth: %w", err)
-		}
-		fmt.Printf("  Backed up to %s/%s\n", tool, backupName)
-		if tool == "claude" {
-			for _, warning := range claudeBackupIdentityWarnings(vault.ProfilePath(tool, backupName)) {
-				fmt.Fprintln(cmd.ErrOrStderr(), "Warning:", warning)
-			}
-		}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
-	// Establish a usable native store before removing the current login.
+	var recoveryProfile string
+	if hasExistingAuth {
+		var nonce [8]byte
+		if _, err := rand.Read(nonce[:]); err != nil {
+			return fmt.Errorf("create recovery name: %w", err)
+		}
+		recoveryProfile = fmt.Sprintf("_auto_backup_%s_%x", time.Now().UTC().Format("20060102_150405.000000000"), nonce)
+		if err := vault.BackupWithOptions(fileSet, recoveryProfile, authfile.BackupOptions{ExpectedLive: before}); err != nil {
+			return fmt.Errorf("preserve current authentication: %w", err)
+		}
+		fmt.Fprintf(out, "Current authentication saved at %s\n", vault.ProfilePath(tool, recoveryProfile))
+	}
+
+	var observed *authfile.LiveAuthSnapshot
+	recoverOnError := false
+	savedProfile := false
+	defer func() {
+		if resultErr == nil {
+			return
+		}
+		if recoverOnError && recoveryProfile != "" {
+			// observed is captured after clearing or after the launched
+			// child has joined. Inability to capture its outcome is not
+			// permission to overwrite a later native login.
+			if observed == nil {
+				resultErr = errors.Join(resultErr, fmt.Errorf("native authentication could not be captured for safe recovery"))
+			} else if err := restoreAddLogin(ctx, cmd, fileSet, recoveryProfile, observed); err != nil {
+				resultErr = errors.Join(resultErr, fmt.Errorf("restore previous login: %w", err))
+			} else {
+				fmt.Fprintln(errOut, "Restored the preceding native login.")
+			}
+		}
+		if recoveryProfile != "" {
+			resultErr = errors.Join(resultErr, fmt.Errorf("preceding authentication is retained at %s", vault.ProfilePath(tool, recoveryProfile)))
+		}
+		if savedProfile {
+			resultErr = errors.Join(resultErr, fmt.Errorf("new account is retained at %s", destination))
+		}
+	}()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// File-store configuration has its own guarded, reversible publication.
 	if tool == "codex" {
 		change, err := codexprovider.ConfigureNativeStore(codexprovider.ResolveHome(), true, "")
 		if err != nil {
 			return fmt.Errorf("configure codex credential store: %w", err)
 		}
 		if change.Applied {
-			fmt.Fprintf(cmd.ErrOrStderr(), "To restore the previous Codex config: caam setup codex-store --rollback %s --apply\n", change.BackupID)
+			fmt.Fprintf(errOut, "To restore the previous Codex config: caam setup codex-store --rollback %s --apply\n", change.BackupID)
 		}
 	}
 
-	// Step 2: Clear auth files
-	fmt.Printf("Clearing %s auth files...\n", tool)
-	for _, spec := range fileSet.Files {
-		if _, err := os.Stat(spec.Path); err == nil {
-			if err := os.Remove(spec.Path); err != nil {
-				return fmt.Errorf("remove %s: %w", spec.Path, err)
+	observed = before
+	if hasExistingAuth {
+		err := vault.WithMutationLock(func() error {
+			if err := ctx.Err(); err != nil {
+				return err
 			}
-		}
-	}
-
-	// Step 3: Launch login flow
-	fmt.Printf("\nLaunching %s login...\n", tool)
-	fmt.Println("Complete the authentication in the terminal/browser.")
-	fmt.Println("Press Ctrl+C when done or if you want to cancel.")
-	fmt.Println()
-
-	// Create context with timeout
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-
-	// Handle signals
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-	done := make(chan error, 1)
-
-	go func() {
-		done <- runToolLogin(ctx, tool, deviceCode)
-	}()
-
-	select {
-	case err := <-done:
-		signal.Stop(sigChan)
-		if err != nil && ctx.Err() != context.Canceled {
-			// Login process exited - check if auth files appeared
-			if !authfile.HasAuthFiles(fileSet) {
-				fmt.Println("\nLogin process exited but no auth files were created.")
-				fmt.Println("The login may have failed. Try again with: caam add " + tool)
-				return fmt.Errorf("login did not create auth files")
+			if err := before.CheckUnchanged(fileSet); err != nil {
+				return err
 			}
-		}
-	case <-sigChan:
-		signal.Stop(sigChan)
-		cancel()
-		fmt.Println("\n\nLogin interrupted.")
-	case <-ctx.Done():
-		signal.Stop(sigChan)
-		fmt.Printf("\nTimeout after %v waiting for login to complete.\n", timeout)
-		return fmt.Errorf("login timed out; retry with 'caam add %s' or use --timeout to increase wait time", tool)
-	}
-
-	// Step 4: Check if auth files appeared
-	if !authfile.HasAuthFiles(fileSet) {
-		fmt.Println("\nNo auth files detected after login.")
-		return fmt.Errorf("login did not create auth files")
-	}
-
-	fmt.Println("\nLogin successful!")
-
-	// Step 5: Prompt for profile name if not provided
-	if profileName == "" {
-		fmt.Print("Profile name: ")
-		reader := bufio.NewReader(os.Stdin)
-		input, _ := reader.ReadString('\n')
-		profileName = strings.TrimSpace(input)
-		if profileName == "" {
-			profileName = "new-account"
+			recoverOnError = true
+			// This canonical logout preserves Claude workflow/Desktop
+			// policy and clears the authoritative keychain as well as files.
+			clearErr := authfile.ClearAuthFiles(fileSet)
+			var captureErr error
+			observed, captureErr = authfile.CaptureLiveAuth(fileSet)
+			return errors.Join(clearErr, captureErr)
+		})
+		if err != nil {
+			return fmt.Errorf("prepare native enrollment: %w", err)
 		}
 	}
-
-	// Validate profile name
-	if strings.HasPrefix(profileName, "_") {
-		return fmt.Errorf("profile names starting with '_' are reserved for system use")
+	// A first login has nothing to clear. Leave a policy-only installation
+	// intact rather than deleting settings just because they are in a fileset.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := observed.CheckUnchanged(fileSet); err != nil {
+		return err
 	}
 
-	// Check again if profile exists (in case user entered same name interactively)
-	profiles, _ := vault.List(tool)
-	for _, p := range profiles {
-		if p == profileName {
-			// Generate unique name
-			profileName = fmt.Sprintf("%s_%s", profileName, time.Now().Format("150405"))
-			fmt.Printf("Profile name already exists, using: %s\n", profileName)
-			break
-		}
+	fmt.Fprintf(out, "\nLaunching %s login...\n", tool)
+	fmt.Fprintln(out, "Complete authentication in the terminal/browser.")
+	if tool == "gemini" {
+		fmt.Fprintln(out, "After authentication completes, use /quit to finish Gemini normally.")
+	}
+	fmt.Fprintln(out, "Press Ctrl+C to cancel enrollment and recover the preceding login.")
+	loginErr := runAddLogin(ctx, tool, deviceCode, timeout)
+	if errors.Is(loginErr, errAddLoginNotJoined) {
+		// A still-running writer must never race automatic restoration.
+		recoverOnError = false
+		return loginErr
+	}
+	observed, err = authfile.CaptureLiveAuth(fileSet)
+	if err != nil {
+		return errors.Join(loginErr, fmt.Errorf("inspect authentication after login: %w", err))
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("login cancelled: %w", err)
+	}
+	if errors.Is(loginErr, context.DeadlineExceeded) {
+		return fmt.Errorf("login timed out after %s: %w", timeout, loginErr)
+	}
+	if loginErr != nil {
+		return fmt.Errorf("login process failed or was cancelled: %w", loginErr)
+	}
+	if err := observed.Validate(); err != nil {
+		return errors.Join(fmt.Errorf("login did not produce a complete local authentication source: %w", err), loginErr)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
-	// Step 6: Save as new profile
-	fmt.Printf("Saving as %s/%s...\n", tool, profileName)
-	if err := vault.Backup(fileSet, profileName); err != nil {
-		return fmt.Errorf("save profile: %w", err)
+	// Validate and publish the same captured generation. A concurrently
+	// replaced native grant cannot be saved under the requested account name.
+	if err := vault.BackupWithOptions(fileSet, profileName, authfile.BackupOptions{ExpectedLive: observed}); err != nil {
+		return fmt.Errorf("save new account: %w", err)
 	}
-	fmt.Printf("  Saved %s/%s\n", tool, profileName)
+	savedProfile = true
+	fmt.Fprintf(out, "Saved %s/%s\n", tool, profileName)
 	if tool == "claude" {
-		for _, warning := range claudeBackupIdentityWarnings(vault.ProfilePath(tool, profileName)) {
-			fmt.Fprintln(cmd.ErrOrStderr(), "Warning:", warning)
+		for _, warning := range claudeBackupIdentityWarnings(destination) {
+			fmt.Fprintln(errOut, "Warning:", warning)
 		}
+	}
+	if tool == "cursor" {
+		fmt.Fprintln(out, "Cursor native keychain metadata may identify the login without exposing its token; saving is not online verification.")
 	}
 
 	description, _ := cmd.Flags().GetString("description")
@@ -254,7 +307,7 @@ func runAdd(cmd *cobra.Command, args []string) error {
 		labels.Description = strings.TrimSpace(description)
 		for _, tag := range tags {
 			if err := labels.AddTag(tag); err != nil {
-				fmt.Fprintf(os.Stderr, "Warning: cannot add tag %q: %v\n", tag, err)
+				fmt.Fprintf(errOut, "Warning: cannot add tag %q: %v\n", tag, err)
 			}
 		}
 		if err := labels.Save(); err != nil {
@@ -262,25 +315,97 @@ func runAdd(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	// Step 7: Optionally activate
-	if !noActivate {
-		fmt.Printf("Activating %s/%s...\n", tool, profileName)
-		switched, err := vault.Switch(fileSet, profileName, loadSwitchOptions())
-		if err != nil {
-			return fmt.Errorf("activate profile: %w", err)
-		}
-		printSwitchPreservation(cmd.OutOrStdout(), tool, switched)
-		fmt.Printf("  Activated %s/%s\n", tool, profileName)
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-
-	fmt.Println()
-	fmt.Println("Done! Your new account has been added.")
-	fmt.Printf("\nQuick commands:\n")
-	fmt.Printf("  caam activate %s %s  # Switch to this profile\n", tool, profileName)
-	fmt.Printf("  caam ls %s            # List all %s profiles\n", tool, tool)
-
+	if noActivate {
+		// The native login already selected the new account. Skipping Switch
+		// alone does not implement --no-activate: return to the prior login,
+		// or to the supported previously logged-out state, after saving it.
+		recoverOnError = false
+		if err := restoreAddLogin(ctx, cmd, fileSet, recoveryProfile, observed); err != nil {
+			return fmt.Errorf("new account saved but previous native selection could not be restored: %w", err)
+		}
+		fmt.Fprintln(out, "Kept the preceding native login selection.")
+	} else {
+		opts := loadSwitchOptions()
+		opts.ExpectedLive = observed
+		switched, err := vault.Switch(fileSet, profileName, opts)
+		if err != nil {
+			return fmt.Errorf("activate new account: %w", err)
+		}
+		printSwitchPreservation(out, tool, switched)
+		recoverOnError = false
+		fmt.Fprintf(out, "Activated %s/%s\n", tool, profileName)
+	}
+	fmt.Fprintf(out, "\nAccount added. Switch to it with: caam activate %s %s\n", tool, profileName)
 	return nil
 }
+
+func validateAddProfileName(name string) error {
+	if name == "" || name == "." || name == ".." {
+		return fmt.Errorf("invalid profile name")
+	}
+	if strings.HasPrefix(name, "_") {
+		return fmt.Errorf("profile names starting with '_' are reserved for system use")
+	}
+	for _, c := range name {
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == '@' || c == '+') {
+			return fmt.Errorf("invalid profile name (use letters, numbers, underscore, hyphen, period, @ or +)")
+		}
+	}
+	return nil
+}
+
+func runAddLogin(ctx context.Context, tool string, deviceCode bool, timeout time.Duration) error {
+	loginCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	signalCtx, stop := signal.NotifyContext(loginCtx, syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	err := runToolLogin(signalCtx, tool, deviceCode)
+	// A signal is cancellation even if the native command exits cleanly in
+	// response. Partial credentials cannot turn an interrupted flow into a
+	// successful enrollment.
+	return errors.Join(loginCtx.Err(), signalCtx.Err(), err)
+}
+
+// restoreAddLogin runs independently of an already-cancelled enrollment. The
+// vault retains its bounded lock/verification waits, preserves outgoing grants,
+// and compares ExpectedLive under its mutation lock before restoration.
+// This coordinates CAAM operations, not detached descendants or other native
+// clients; a changed observed generation is refused rather than overwritten.
+func restoreAddLogin(ctx context.Context, cmd *cobra.Command, fileSet authfile.AuthFileSet, previous string, expected *authfile.LiveAuthSnapshot) error {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	if expected == nil {
+		return fmt.Errorf("native authentication snapshot is unavailable")
+	}
+	if err := expected.CheckUnchanged(fileSet); err != nil {
+		return err
+	}
+	if err := cleanupCtx.Err(); err != nil {
+		return err
+	}
+	if previous == "" {
+		return vault.WithMutationLock(func() error {
+			if err := cleanupCtx.Err(); err != nil {
+				return err
+			}
+			if err := expected.CheckUnchanged(fileSet); err != nil {
+				return err
+			}
+			return authfile.ClearAuthFiles(fileSet)
+		})
+	}
+	result, err := vault.Switch(fileSet, previous, authfile.SwitchOptions{
+		BackupMode: "always", ExpectedLive: expected,
+	})
+	printSwitchPreservation(cmd.ErrOrStderr(), fileSet.Tool, result)
+	return err
+}
+
+var errAddLoginNotJoined = errors.New("native login process did not stop; automatic restoration was skipped")
 
 // toolLoginCommand selects the native enrollment flow shared by preflight and
 // execution. Host login retains its normal credential-store path overrides.
@@ -289,7 +414,9 @@ func toolLoginCommand(tool string, deviceCode bool) (string, []string, error) {
 		return "", nil, fmt.Errorf("--device-code is only supported for codex")
 	}
 	switch tool {
-	case "claude", "gemini", "opencode":
+	case "claude", "opencode":
+		return tool, []string{"auth", "login"}, nil
+	case "gemini":
 		return tool, nil, nil
 	case "codex":
 		args := []string{"login"}
@@ -319,6 +446,29 @@ func runToolLogin(ctx context.Context, tool string, deviceCode bool) error {
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-
-	return cmd.Run()
+	// Bound inherited-pipe waits after the launched process exits. This is
+	// direct-child containment; detached native writers are outside it.
+	cmd.WaitDelay = 2 * time.Second
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		killErr := cmd.Process.Kill()
+		if errors.Is(killErr, os.ErrProcessDone) {
+			killErr = nil
+		}
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		select {
+		case err := <-done:
+			return errors.Join(ctx.Err(), killErr, err)
+		case <-timer.C:
+			return errors.Join(errAddLoginNotJoined, ctx.Err(), killErr)
+		}
+	}
 }

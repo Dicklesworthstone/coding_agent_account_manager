@@ -159,12 +159,12 @@ func TestRunToolLoginCommands(t *testing.T) {
 		unset      []string
 		missing    bool
 	}{
-		{name: "claude interactive", tool: "claude", binaries: []string{"claude"}, wantBin: "claude", unset: []string{"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"}},
+		{name: "claude auth login", tool: "claude", binaries: []string{"claude"}, wantBin: "claude", wantArgs: []string{"auth", "login"}, unset: []string{"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"}},
 		{name: "codex browser", tool: "codex", binaries: []string{"codex"}, wantBin: "codex", wantArgs: []string{"login"}, unset: []string{"OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"}},
 		{name: "codex device code", tool: "codex", deviceCode: true, binaries: []string{"codex"}, wantBin: "codex", wantArgs: []string{"login", "--device-auth"}, unset: []string{"OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"}},
 		{name: "gemini interactive", tool: "gemini", binaries: []string{"gemini"}, wantBin: "gemini", unset: []string{"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"}},
 		{name: "grok browser", tool: "grok", binaries: []string{"grok"}, wantBin: "grok", wantArgs: []string{"login"}, unset: []string{"GROK_API_KEY", "XAI_API_KEY"}},
-		{name: "opencode interactive", tool: "opencode", binaries: []string{"opencode"}, wantBin: "opencode"},
+		{name: "opencode auth login", tool: "opencode", binaries: []string{"opencode"}, wantBin: "opencode", wantArgs: []string{"auth", "login"}},
 		{name: "cursor alias preferred", tool: "cursor", binaries: []string{"cursor-agent", "agent", "cursor"}, wantBin: "cursor-agent", wantArgs: []string{"login"}, unset: []string{"CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"}},
 		{name: "cursor agent fallback", tool: "cursor", binaries: []string{"agent", "cursor"}, wantBin: "agent", wantArgs: []string{"login"}, unset: []string{"CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"}},
 		{name: "cursor desktop is not an agent", tool: "cursor", binaries: []string{"cursor"}, missing: true},

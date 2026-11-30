@@ -855,25 +855,39 @@ caam backup claude alice@gmail.com
 ### 2. Add Another Account
 
 ```bash
-caam clear claude                        # Remove current auth
-claude                                   # Login as bob@gmail.com via /login
-caam backup claude bob@gmail.com         # Save it
-```
-
-For guided enrollment with an automatic backup of the current login:
-
-```bash
+caam add claude bob@gmail.com            # Preserve the current login, then enroll Bob
 caam add cursor work
 caam add codex work --device-code
+caam add codex spare --no-activate       # Save the new account and restore the prior login
 ```
 
-`caam add` checks that the native login command is supported and installed
-before backing up or clearing credentials. Cursor uses `cursor-agent login`
-or `agent login`; the desktop editor alone is insufficient. The login child
-keeps native directory overrides and applies CAAM's provider-specific
-credential filtering. For example, Cursor session tokens/API keys and Codex
-ambient API keys are removed while unrelated provider keys remain available.
-`--device-code` is supported only for Codex.
+`caam add` checks the destination name, timeout, and native login command before
+changing credentials. If a current login is available, it saves a recovery
+snapshot before starting enrollment. A failed, cancelled, or timed-out login
+attempts to restore that preceding login after the launched process stops.
+Recovery snapshots remain available, and errors print their paths. Before guarded
+saves and restores, CAAM checks that the captured native credentials still match
+and refuses to proceed if it detects a changed login.
+
+Finish the native login normally. Claude and OpenCode use `auth login`; Gemini
+uses its interactive flow, followed by `/quit` after authentication. Ctrl+C
+cancels enrollment and does not publish a new account. A successful process exit
+still requires a usable local authentication source before a profile is saved.
+Cursor uses `cursor-agent login` or `agent login`; the desktop editor alone is
+insufficient. Cursor keychain metadata can identify a login without exporting
+its token, so saving it is not online verification.
+
+`--no-activate` saves the new account and then restores the preceding native
+selection. With no preceding login, an existing non-Claude configuration cannot
+yet be restored by this flow; that combination is refused before mutation.
+Use an isolated profile for that case, or omit `--no-activate`. Cancellation
+recovery joins the directly launched process; detached native processes and
+other concurrent native clients are outside that process boundary.
+
+The login child keeps native directory overrides and applies CAAM's
+provider-specific credential filtering. For example, Cursor session tokens/API
+keys and Codex ambient API keys are removed while unrelated provider keys remain
+available. `--device-code` is supported only for Codex.
 
 ### 3. Switch Instantly
 

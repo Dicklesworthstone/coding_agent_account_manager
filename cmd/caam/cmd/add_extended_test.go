@@ -1,12 +1,17 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/testutil"
@@ -131,10 +136,8 @@ func TestAddExtended(t *testing.T) {
 	// We need to provide "claude" and "new-profile" as args
 	// We also set --force to skip confirmation prompts
 	// And --no-activate to simplify assertion
-	addCmd.Flags().Set("force", "true")
-	addCmd.Flags().Set("no-activate", "true")
-
-	err := runAdd(addCmd, []string{"claude", "test-profile"})
+	cmd, _ := addEnrollmentCommand(t, context.Background(), true, 5*time.Second)
+	err := runAdd(cmd, []string{"claude", "test-profile"})
 	require.NoError(t, err)
 	h.EndStep("Execute")
 
@@ -178,6 +181,9 @@ func TestAddExtended(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.True(t, foundFile, "New auth file should be in the vault profile")
+	active, err := os.ReadFile(fakeAuthPath)
+	require.NoError(t, err)
+	assert.JSONEq(t, oldAuthContent, string(active), "--no-activate restores the prior native account")
 	h.EndStep("Verify")
 }
 
@@ -196,12 +202,325 @@ func TestAddCodexKeepsLoginWhenStoreSetupFails(t *testing.T) {
 		return exec.CommandContext(ctx, os.Args[0], "-test.run=^$")
 	}
 	vault = authfile.NewVault(t.TempDir())
-	cmd := &cobra.Command{}
-	cmd.Flags().Bool("force", true, "")
+	cmd, _ := addEnrollmentCommand(t, context.Background(), false, 5*time.Second)
 
 	err := runAdd(cmd, []string{"codex", "another"})
 	require.ErrorContains(t, err, "configure codex credential store")
 	got, err := os.ReadFile(authPath)
 	require.NoError(t, err)
 	require.Equal(t, original, got)
+}
+
+func addTestJSONEqual(a, b []byte) bool {
+	var left, right interface{}
+	return json.Unmarshal(a, &left) == nil && json.Unmarshal(b, &right) == nil && reflect.DeepEqual(left, right)
+}
+
+func TestAddEnrollmentHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_HELPER_PROCESS") != "1" {
+		return
+	}
+	authPath := os.Getenv("CAAM_ADD_TEST_AUTH_PATH")
+	if authPath == "" {
+		os.Exit(21)
+	}
+	if policyPath := os.Getenv("CAAM_ADD_TEST_POLICY_PATH"); policyPath != "" {
+		data, err := os.ReadFile(policyPath)
+		if err != nil || !addTestJSONEqual(data, []byte(os.Getenv("CAAM_ADD_TEST_POLICY"))) {
+			os.Exit(22)
+		}
+	}
+	mode := os.Getenv("CAAM_ADD_TEST_MODE")
+	data := os.Getenv("CAAM_ADD_TEST_AUTH")
+	if mode == "invalid" {
+		data = "{}"
+	}
+	if err := os.WriteFile(authPath, []byte(data), 0600); err != nil {
+		os.Exit(23)
+	}
+	if marker := os.Getenv("CAAM_ADD_TEST_STARTED"); marker != "" {
+		if err := os.WriteFile(marker, []byte("ready"), 0600); err != nil {
+			os.Exit(24)
+		}
+	}
+	if mode == "wait" {
+		// The parent must kill and join this exact writer before restoring.
+		// A merely abandoned goroutine would let this overwrite recovery.
+		time.Sleep(30 * time.Second)
+		if err := os.WriteFile(authPath, []byte(data), 0600); err != nil {
+			os.Exit(25)
+		}
+	}
+	if mode == "fail" {
+		os.Exit(26)
+	}
+	os.Exit(0)
+}
+
+func addEnrollmentCommand(t *testing.T, ctx context.Context, noActivate bool, timeout time.Duration) (*cobra.Command, *bytes.Buffer) {
+	t.Helper()
+	cmd := &cobra.Command{}
+	cmd.SetContext(ctx)
+	cmd.Flags().Bool("force", true, "")
+	cmd.Flags().Bool("no-activate", noActivate, "")
+	cmd.Flags().Bool("device-code", false, "")
+	cmd.Flags().Duration("timeout", timeout, "")
+	cmd.Flags().String("description", "", "")
+	cmd.Flags().StringSlice("tag", nil, "")
+	out := &bytes.Buffer{}
+	cmd.SetOut(out)
+	cmd.SetErr(out)
+	cmd.SetIn(strings.NewReader(""))
+	return cmd, out
+}
+
+func TestAddEnrollmentRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		mode       string
+		noActivate bool
+		cancel     bool
+		timeout    time.Duration
+		wantError  error
+		wantText   string
+		wantSaved  bool
+	}{
+		{name: "complete success", mode: "success", timeout: 5 * time.Second, wantSaved: true},
+		{name: "save without activating", mode: "success", noActivate: true, timeout: 5 * time.Second, wantSaved: true},
+		{name: "nonzero exit with credential", mode: "fail", timeout: 5 * time.Second, wantText: "login process failed"},
+		{name: "zero exit without credential", mode: "invalid", timeout: 5 * time.Second, wantText: "complete local authentication source"},
+		{name: "parent cancellation", mode: "wait", cancel: true, timeout: 10 * time.Second, wantError: context.Canceled},
+		{name: "login timeout", mode: "wait", timeout: 2 * time.Second, wantError: context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("CAAM_KEYCHAIN", "0")
+			authPath := filepath.Join(root, ".claude.json")
+			policyPath := filepath.Join(root, "settings.json")
+			oldAuth := []byte("{\"sessionKey\":\"synthetic-old-session\"}")
+			newAuth := []byte("{\"sessionKey\":\"synthetic-new-session\"}")
+			policy := []byte("{\"permissions\":{\"allow\":[\"Read\"]},\"model\":\"sonnet\"}")
+			require.NoError(t, os.WriteFile(authPath, oldAuth, 0600))
+			require.NoError(t, os.WriteFile(policyPath, policy, 0600))
+			fs := authfile.AuthFileSet{
+				Tool: "claude",
+				Files: []authfile.AuthFileSpec{
+					{Tool: "claude", Path: authPath, Required: true},
+					{Tool: "claude", Path: policyPath},
+				},
+			}
+			oldVault, oldTools, oldCommand := vault, tools, execCommand
+			t.Cleanup(func() { vault, tools, execCommand = oldVault, oldTools, oldCommand })
+			vault = authfile.NewVault(filepath.Join(root, "vault"))
+			tools = map[string]func() authfile.AuthFileSet{"claude": func() authfile.AuthFileSet { return fs }}
+			require.NoError(t, vault.BackupWithOptions(fs, "existing-account", authfile.BackupOptions{}))
+			started := filepath.Join(root, "started")
+			var child *exec.Cmd
+			execCommand = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+				if name != "claude" || strings.Join(args, " ") != "auth login" {
+					t.Errorf("native login = %q %q, want claude auth login", name, args)
+				}
+				child = exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAddEnrollmentHelperProcess$")
+				child.Env = append(os.Environ(),
+					"GO_WANT_HELPER_PROCESS=1",
+					"CAAM_ADD_TEST_AUTH_PATH="+authPath,
+					"CAAM_ADD_TEST_AUTH="+string(newAuth),
+					"CAAM_ADD_TEST_POLICY_PATH="+policyPath,
+					"CAAM_ADD_TEST_POLICY="+string(policy),
+					"CAAM_ADD_TEST_MODE="+tc.mode,
+					"CAAM_ADD_TEST_STARTED="+started,
+				)
+				return child
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var cancelledAfterWrite chan bool
+			if tc.cancel {
+				cancelledAfterWrite = make(chan bool, 1)
+				go func() {
+					ticker := time.NewTicker(10 * time.Millisecond)
+					defer ticker.Stop()
+					deadline := time.NewTimer(5 * time.Second)
+					defer deadline.Stop()
+					for {
+						if _, err := os.Stat(started); err == nil {
+							cancel()
+							cancelledAfterWrite <- true
+							return
+						}
+						select {
+						case <-ticker.C:
+						case <-deadline.C:
+							cancel()
+							cancelledAfterWrite <- false
+							return
+						}
+					}
+				}()
+			}
+			cmd, out := addEnrollmentCommand(t, ctx, tc.noActivate, tc.timeout)
+			err := runAdd(cmd, []string{"claude", "new-account"})
+			if tc.wantError != nil {
+				require.ErrorIs(t, err, tc.wantError)
+			} else if tc.wantText != "" {
+				require.ErrorContains(t, err, tc.wantText)
+			} else {
+				require.NoError(t, err)
+			}
+			if tc.cancel {
+				require.True(t, <-cancelledAfterWrite, "cancellation must follow the child's credential write")
+			}
+			require.NotNil(t, child)
+			require.NotNil(t, child.ProcessState, "runAdd must join its native child before returning")
+			require.Contains(t, out.String(), "Press Ctrl+C to cancel enrollment")
+			require.NotContains(t, out.String(), "Press Ctrl+C after completing")
+			gotPolicy, readErr := os.ReadFile(policyPath)
+			require.NoError(t, readErr)
+			require.JSONEq(t, string(policy), string(gotPolicy), "logout and recovery must preserve workflow policy")
+			gotAuth, readErr := os.ReadFile(authPath)
+			require.NoError(t, readErr)
+			wantAuth := oldAuth
+			if tc.wantSaved && !tc.noActivate {
+				wantAuth = newAuth
+			}
+			require.JSONEq(t, string(wantAuth), string(gotAuth))
+			active, activeErr := vault.CurrentProfile(fs)
+			require.NoError(t, activeErr)
+			wantActive := "existing-account"
+			if tc.wantSaved && !tc.noActivate {
+				wantActive = "new-account"
+			}
+			require.Equal(t, wantActive, active, "recovery must retain the visible account, not select a hidden backup")
+			savedPath := vault.BackupPath("claude", "new-account", ".claude.json")
+			if tc.wantSaved {
+				saved, err := os.ReadFile(savedPath)
+				require.NoError(t, err)
+				require.JSONEq(t, string(newAuth), string(saved))
+			} else {
+				_, statErr := os.Stat(vault.ProfilePath("claude", "new-account"))
+				require.True(t, os.IsNotExist(statErr), "failed login must not publish the requested profile")
+				require.ErrorContains(t, err, "preceding authentication is retained at")
+			}
+			profiles, listErr := vault.List("claude")
+			require.NoError(t, listErr)
+			foundPrior := false
+			for _, profile := range profiles {
+				if !strings.HasPrefix(profile, "_auto_backup_") {
+					continue
+				}
+				data, readErr := os.ReadFile(vault.BackupPath("claude", profile, ".claude.json"))
+				require.NoError(t, readErr)
+				if addTestJSONEqual(data, oldAuth) {
+					foundPrior = true
+				}
+			}
+			require.True(t, foundPrior, "the previous grant must remain independently recoverable")
+		})
+	}
+}
+
+func TestAddEnrollmentFirstLoginPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		tool       string
+		policy     string
+		noActivate bool
+		mode       string
+		refused    bool
+	}{
+		{name: "Claude policy with no activation", tool: "claude", policy: "{\"permissions\":{\"allow\":[\"Read\"]}}", noActivate: true, mode: "success"},
+		{name: "empty Gemini home with no activation", tool: "gemini", noActivate: true, mode: "success"},
+		{name: "Gemini policy with no activation", tool: "gemini", policy: "{\"model\":{\"name\":\"gemini-test\"}}", noActivate: true, refused: true},
+		{name: "Gemini policy failed first login", tool: "gemini", policy: "{\"model\":{\"name\":\"gemini-test\"}}", mode: "fail"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("CAAM_KEYCHAIN", "0")
+			authName, authData := "oauth_creds.json", "{\"access_token\":\"synthetic-new-access\",\"refresh_token\":\"synthetic-new-refresh\"}"
+			if tc.tool == "claude" {
+				authName, authData = ".claude.json", "{\"sessionKey\":\"synthetic-new-session\"}"
+			}
+			authPath, policyPath := filepath.Join(root, authName), filepath.Join(root, "settings.json")
+			fs := authfile.AuthFileSet{Tool: tc.tool, AllowOptionalOnly: true, Files: []authfile.AuthFileSpec{
+				{Tool: tc.tool, Path: authPath, Required: true},
+				{Tool: tc.tool, Path: policyPath},
+			}}
+			if tc.policy != "" {
+				require.NoError(t, os.WriteFile(policyPath, []byte(tc.policy), 0600))
+			}
+			oldVault, oldTools, oldCommand := vault, tools, execCommand
+			t.Cleanup(func() { vault, tools, execCommand = oldVault, oldTools, oldCommand })
+			vault = authfile.NewVault(filepath.Join(root, "vault"))
+			tools = map[string]func() authfile.AuthFileSet{tc.tool: func() authfile.AuthFileSet { return fs }}
+			var child *exec.Cmd
+			execCommand = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+				child = exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAddEnrollmentHelperProcess$")
+				child.Env = append(os.Environ(), "GO_WANT_HELPER_PROCESS=1",
+					"CAAM_ADD_TEST_AUTH_PATH="+authPath, "CAAM_ADD_TEST_AUTH="+authData,
+					"CAAM_ADD_TEST_MODE="+tc.mode)
+				if tc.policy != "" {
+					child.Env = append(child.Env, "CAAM_ADD_TEST_POLICY_PATH="+policyPath, "CAAM_ADD_TEST_POLICY="+tc.policy)
+				}
+				return child
+			}
+			cmd, out := addEnrollmentCommand(t, context.Background(), tc.noActivate, 5*time.Second)
+			err := runAdd(cmd, []string{tc.tool, "new-account"})
+			if tc.refused {
+				require.ErrorContains(t, err, "--no-activate cannot restore a logged-out")
+				require.Nil(t, child.Process, "policy-only preflight refusal must not start native login")
+				_, statErr := os.Stat(vault.BasePath())
+				require.True(t, os.IsNotExist(statErr), "refusal must precede vault mutations")
+			} else if tc.mode == "fail" {
+				require.ErrorContains(t, err, "login process failed")
+				require.NotNil(t, child.ProcessState)
+			} else {
+				require.NoError(t, err)
+				require.NotNil(t, child.ProcessState)
+				loggedOut, captureErr := authfile.CaptureLiveAuth(fs)
+				require.NoError(t, captureErr)
+				require.ErrorIs(t, loggedOut.Validate(), authfile.ErrNoCredentials, "--no-activate must restore the logged-out state")
+				saved, readErr := os.ReadFile(vault.BackupPath(tc.tool, "new-account", authName))
+				require.NoError(t, readErr)
+				require.JSONEq(t, authData, string(saved))
+			}
+			if tc.policy != "" {
+				got, readErr := os.ReadFile(policyPath)
+				require.NoError(t, readErr)
+				require.JSONEq(t, tc.policy, string(got))
+			}
+			if tc.tool == "gemini" && !tc.refused {
+				require.Contains(t, out.String(), "use /quit to finish Gemini normally")
+			}
+		})
+	}
+}
+
+func TestAddRecoveryRefusesAnInterveningCredential(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("CAAM_KEYCHAIN", "0")
+	authPath := filepath.Join(root, "auth.json")
+	prior := []byte("{\"auth_mode\":\"apikey\",\"OPENAI_API_KEY\":\"synthetic-prior\"}")
+	observedAuth := []byte("{\"auth_mode\":\"apikey\",\"OPENAI_API_KEY\":\"synthetic-observed\"}")
+	independent := []byte("{\"auth_mode\":\"apikey\",\"OPENAI_API_KEY\":\"synthetic-independent\"}")
+	fs := authfile.AuthFileSet{Tool: "codex", Files: []authfile.AuthFileSpec{{Tool: "codex", Path: authPath, Required: true}}}
+	oldVault := vault
+	t.Cleanup(func() { vault = oldVault })
+	vault = authfile.NewVault(filepath.Join(root, "vault"))
+	require.NoError(t, os.WriteFile(authPath, prior, 0600))
+	require.NoError(t, vault.BackupWithOptions(fs, "prior", authfile.BackupOptions{}))
+	require.NoError(t, os.WriteFile(authPath, observedAuth, 0600))
+	observed, err := authfile.CaptureLiveAuth(fs)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(authPath, independent, 0600))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cmd, _ := addEnrollmentCommand(t, ctx, false, time.Second)
+	err = restoreAddLogin(ctx, cmd, fs, "prior", observed)
+	require.ErrorContains(t, err, "native authentication changed")
+	got, readErr := os.ReadFile(authPath)
+	require.NoError(t, readErr)
+	require.Equal(t, independent, got, "recovery cannot overwrite another native login")
+	profiles, err := vault.List("codex")
+	require.NoError(t, err)
+	require.Equal(t, []string{"prior"}, profiles)
 }

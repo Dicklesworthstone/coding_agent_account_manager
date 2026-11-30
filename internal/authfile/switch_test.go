@@ -825,3 +825,273 @@ func TestSwitchRestoreFailureNamesRecoveryCopy(t *testing.T) {
 		t.Fatal("restore failure lost the outgoing keychain credential")
 	}
 }
+
+func TestSwitchRequiresExpectedLiveGeneration(t *testing.T) {
+	for _, changedFile := range []string{"", "auth.json", "config.toml"} {
+		name := changedFile
+		if name == "" {
+			name = "matching capture"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("CAAM_KEYCHAIN", "0")
+			live := map[string]string{
+				"auth.json":   "{\"access_token\":\"synthetic-outgoing\"}",
+				"config.toml": "model = 'grok-original'\n",
+			}
+			target := map[string]string{
+				"auth.json":   "{\"access_token\":\"synthetic-target\"}",
+				"config.toml": "model = 'grok-target'\n",
+			}
+			v, fs, liveDir := discoveryFixture(t, "grok", live)
+			writeSwitchProfile(t, v, "grok", "target", target)
+			expected, err := CaptureLiveAuth(fs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if changedFile != "" {
+				replacement := "{\"access_token\":\"synthetic-independent\"}"
+				if changedFile == "config.toml" {
+					replacement = "model = 'grok-independent'\n"
+				}
+				writeFixtureFile(t, filepath.Join(liveDir, changedFile), replacement)
+				live[changedFile] = replacement
+			}
+			result, err := v.Switch(fs, "target", SwitchOptions{ExpectedLive: expected})
+			if changedFile == "" {
+				if err != nil || !result.RestoreStarted {
+					t.Fatalf("matching capture blocked switching: %+v, %v", result, err)
+				}
+				for file, want := range target {
+					if got := readFixtureFile(t, filepath.Join(liveDir, file)); got != want {
+						t.Fatalf("matching capture did not activate %s", file)
+					}
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "native authentication changed") || result.RestoreStarted {
+				t.Fatalf("stale capture authorized a switch: %+v, %v", result, err)
+			}
+			for file, want := range live {
+				if got := readFixtureFile(t, filepath.Join(liveDir, file)); got != want {
+					t.Fatalf("rejected switch changed native %s", file)
+				}
+			}
+			for file, want := range target {
+				if got := readFixtureFile(t, v.BackupPath("grok", "target", file)); got != want {
+					t.Fatalf("rejected switch changed saved %s", file)
+				}
+			}
+			profiles, err := v.List("grok")
+			if err != nil || !reflect.DeepEqual(profiles, []string{"target"}) {
+				t.Fatalf("rejected switch published an outgoing snapshot: %v, %v", profiles, err)
+			}
+		})
+	}
+}
+
+func TestLiveAuthSnapshotBindsHiddenMirrorAndKeychainPresence(t *testing.T) {
+	t.Run("same grant with different serialization", func(t *testing.T) {
+		f := newKeychainFixture(t)
+		f.storeToken(aliceGen1)
+		var pretty bytes.Buffer
+		if err := json.Indent(&pretty, []byte(aliceGen1), "", "  "); err != nil {
+			t.Fatal(err)
+		}
+		writeFixtureFile(t, f.credPath, pretty.String())
+		snapshot, err := CaptureLiveAuth(f.fileSet)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := snapshot.Validate(); err != nil {
+			t.Fatalf("serialization differences falsely imply another grant: %v", err)
+		}
+	})
+	t.Run("mirror changes beneath unchanged authority", func(t *testing.T) {
+		f := newKeychainFixture(t)
+		f.storeToken(aliceGen1)
+		writeFixtureFile(t, f.credPath, aliceGen1)
+		expected, err := CaptureLiveAuth(f.fileSet)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := expected.Validate(); err != nil {
+			t.Fatalf("matching mirror is a valid captured login: %v", err)
+		}
+		writeFixtureFile(t, f.credPath, aliceGen2)
+		if err := expected.CheckUnchanged(f.fileSet); err == nil {
+			t.Fatal("unchanged selected keychain concealed a replaced native mirror")
+		}
+		if err := f.vault.BackupWithOptions(f.fileSet, "must-not-publish", BackupOptions{ExpectedLive: expected}); err == nil {
+			t.Fatal("stale hidden mirror authorized snapshot publication")
+		}
+		if _, err := os.Stat(f.vault.ProfilePath("claude", "must-not-publish")); !os.IsNotExist(err) {
+			t.Fatalf("guarded snapshot was published: %v", err)
+		}
+		if got := readFixtureFile(t, f.credPath); got != aliceGen2 {
+			t.Fatal("rejected capture changed the independently replaced mirror")
+		}
+		conflicting, err := CaptureLiveAuth(f.fileSet)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := conflicting.Validate(); err == nil || !strings.Contains(err.Error(), "mirror differs") {
+			t.Fatalf("enrollment accepted a divergent grant it cannot preserve: %v", err)
+		}
+	})
+	t.Run("same credential gains keychain authority", func(t *testing.T) {
+		f := newKeychainFixture(t)
+		if err := clearClaudeKeychain(f.fileSet); err != nil {
+			t.Fatal(err)
+		}
+		writeFixtureFile(t, f.credPath, aliceGen1)
+		expected, err := CaptureLiveAuth(f.fileSet)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.storeToken(aliceGen1)
+		if err := expected.CheckUnchanged(f.fileSet); err == nil {
+			t.Fatal("a newly selected keychain authority must change the capture")
+		}
+	})
+}
+
+func TestLiveAuthSnapshotValidatesCursorNativeFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		files    map[string]string
+		wantAuth bool
+	}{
+		{name: "keychain metadata", files: map[string]string{"cli-config.json": "{\"authInfo\":{\"email\":\"synthetic@example.test\"}}"}, wantAuth: true},
+		{name: "policy only", files: map[string]string{"cli-config.json": "{\"model\":\"synthetic-model\"}"}},
+		{name: "empty primary blocks stale metadata", files: map[string]string{"auth.json": "{}", "cli-config.json": "{\"authInfo\":{\"email\":\"old@example.test\"}}"}},
+		{name: "file credential", files: map[string]string{"auth.json": "{\"apiKey\":\"synthetic-cursor-key\"}"}, wantAuth: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("CAAM_KEYCHAIN", "0")
+			_, fs, _ := discoveryFixture(t, "cursor", tc.files)
+			snapshot, err := CaptureLiveAuth(fs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if valid := snapshot.Validate() == nil; valid != tc.wantAuth {
+				t.Fatalf("captured Cursor credential availability = %v, want %v", valid, tc.wantAuth)
+			}
+		})
+	}
+}
+
+func TestGuardedRestoreRejectsMirrorChangeDuringVerification(t *testing.T) {
+	f := newKeychainFixture(t)
+	setClaudeFixtureIdentities(t, f.vault, map[string]identity.Identity{
+		aliceGen1: {AccountID: rotAliceUUID, OrganizationID: rotAliceOrg, Email: rotAliceEmail},
+		bobGen1:   {AccountID: rotBobUUID, OrganizationID: rotAliceOrg},
+	})
+	f.storeToken(bobGen1)
+	writeFixtureFile(t, f.credPath, bobGen1)
+	writeSwitchProfile(t, f.vault, "claude", "target", map[string]string{claudeCredentialsFile: aliceGen1})
+	incoming, err := readSwitchState(f.fileSet, f.vault.ProfilePath("claude", "target"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding, err := f.vault.ClaudeIdentityVerifier(context.Background(), []byte(aliceGen1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	incoming.setClaudeIdentity(binding)
+	expected, err := CaptureLiveAuth(f.fileSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	incoming.expectedLive = expected
+	verify := f.vault.ClaudeIdentityVerifier
+	replaced := false
+	f.vault.ClaudeIdentityVerifier = func(ctx context.Context, data []byte) (*identity.ClaudeIdentityBinding, error) {
+		if bytes.Equal(data, []byte(bobGen1)) {
+			// Simulate a native writer during the inner restore's provider
+			// verification. The selected keychain grant stays unchanged.
+			writeFixtureFile(t, f.credPath, aliceGen2)
+			replaced = true
+		}
+		return verify(ctx, data)
+	}
+	err = f.vault.restoreWithClaudeIdentity(f.fileSet, "target", &incoming)
+	if !replaced {
+		t.Fatal("fixture did not reach inner outgoing verification")
+	}
+	if err == nil || !strings.Contains(err.Error(), "native authentication changed") {
+		t.Fatalf("inner restore accepted a newly replaced mirror: %v", err)
+	}
+	if got := readFixtureFile(t, f.credPath); got != aliceGen2 {
+		t.Fatal("guarded restore mirrored over the independent credential")
+	}
+	current, readErr := readSwitchState(f.fileSet, "")
+	if readErr != nil || !bytes.Equal(current.files[claudeCredentialsFile], []byte(bobGen1)) {
+		t.Fatalf("guarded restore changed native keychain authority: %v", readErr)
+	}
+	if got := readFixtureFile(t, f.vault.BackupPath("claude", "target", claudeCredentialsFile)); got != aliceGen1 {
+		t.Fatal("guarded restore changed the saved target")
+	}
+}
+
+func TestCurrentProfileLegacyClaudeUsesCredentialMaterial(t *testing.T) {
+	const saved = `{"sessionKey":"synthetic-legacy-session","oauthAccount":{"emailAddress":"old@example.test"},"model":"saved-model"}`
+	for _, tc := range []struct {
+		name      string
+		live      string
+		duplicate bool
+		want      string
+	}{
+		{
+			name: "restored JSON serialization",
+			live: "{\n  \"sessionKey\": \"synthetic-legacy-session\",\n  \"oauthAccount\": {\"emailAddress\": \"old@example.test\"},\n  \"model\": \"saved-model\"\n}\n",
+			want: "existing-account",
+		},
+		{
+			name: "shared policy and unverified labels drift",
+			live: `{"model":"live-model","sessionKey":"synthetic-legacy-session","oauthAccount":{"emailAddress":"unverified@example.test"},"projects":{"/repo":{"allowedTools":["Read"]}}}`,
+			want: "existing-account",
+		},
+		{
+			name: "matching labels cannot substitute another grant",
+			live: `{"sessionKey":"synthetic-other-session","oauthAccount":{"emailAddress":"old@example.test"},"model":"saved-model"}`,
+		},
+		{
+			name: "labels and policy without credentials",
+			live: `{"oauthAccount":{"emailAddress":"old@example.test"},"model":"saved-model"}`,
+		},
+		{
+			name:      "duplicate grants are ambiguous despite different policy",
+			live:      `{"sessionKey":"synthetic-legacy-session","model":"live-model"}`,
+			duplicate: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("CAAM_KEYCHAIN", "0")
+			v, fs, liveDir := discoveryFixture(t, "claude", map[string]string{claudeSettingsFile: saved})
+			writeSwitchProfile(t, v, "claude", "existing-account", map[string]string{claudeSettingsFile: saved})
+			writeSwitchProfile(t, v, "claude", "_auto_backup_previous", map[string]string{claudeSettingsFile: saved})
+			if tc.duplicate {
+				writeSwitchProfile(t, v, "claude", "another-account", map[string]string{claudeSettingsFile: `{"sessionKey":"synthetic-legacy-session","model":"other-model"}`})
+			}
+			before, err := CaptureLiveAuth(fs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			livePath := filepath.Join(liveDir, claudeSettingsFile)
+			writeFixtureFile(t, livePath, tc.live)
+			owner, err := v.CurrentProfile(fs)
+			if err != nil || owner != tc.want {
+				t.Fatalf("legacy owner = %q, want %q: %v", owner, tc.want, err)
+			}
+			if got := readFixtureFile(t, livePath); got != tc.live {
+				t.Fatal("ownership detection changed native state")
+			}
+			if got := readFixtureFile(t, v.BackupPath("claude", "existing-account", claudeSettingsFile)); got != saved {
+				t.Fatal("ownership detection rewrote the saved profile")
+			}
+			if err := before.CheckUnchanged(fs); err == nil {
+				t.Fatal("semantic ownership matching weakened the raw generation fence")
+			}
+		})
+	}
+}

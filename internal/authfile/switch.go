@@ -27,6 +27,121 @@ type SwitchOptions struct {
 	BackupMode       string
 	MaxAutoBackups   int
 	PreserveOriginal bool
+
+	// ExpectedLive binds an explicit restore to a previously captured native
+	// state. It is compared to the outgoing state captured under the mutation
+	// lock, before preservation or publication. Nil keeps ordinary switching.
+	ExpectedLive *LiveAuthSnapshot
+}
+
+// LiveAuthSnapshot is an opaque, read-only capture of the selected native
+// credential authority and every configured artifact. It contains credentials
+// and must never be logged. It is not a remotely verified account identity.
+type LiveAuthSnapshot struct {
+	fileSet          AuthFileSet
+	state            switchState
+	claudeKeychain   string
+	antigravityStore string
+}
+
+// CaptureLiveAuth observes native state without mirroring keychains, creating
+// files, or exchanging tokens. Missing credentials are a valid capture; Validate
+// distinguishes that state from a complete local authentication source.
+func CaptureLiveAuth(fileSet AuthFileSet) (*LiveAuthSnapshot, error) {
+	capturedSet := fileSet
+	capturedSet.Files = append([]AuthFileSpec(nil), fileSet.Files...)
+	state, err := readSwitchStateLimited(capturedSet, "", MaxDiscoveryFileBytes)
+	if err != nil {
+		return nil, err
+	}
+	return &LiveAuthSnapshot{
+		fileSet: capturedSet, state: state,
+		claudeKeychain:   claudeKeychainPath(capturedSet),
+		antigravityStore: agyKeychainPath(capturedSet),
+	}, nil
+}
+
+// Validate checks captured local credential material, not a child exit status
+// or remote identity. Cursor's existing metadata-only native-keychain fallback
+// remains available; it does not prove that a keychain token is usable.
+func (s *LiveAuthSnapshot) Validate() error {
+	if s == nil {
+		return fmt.Errorf("native authentication snapshot is unavailable")
+	}
+	// Backup exports the selected keychain authority. It cannot recover a
+	// separate grant hidden in the on-disk mirror, so enrollment must not
+	// clear that divergent mirror merely because the selected login is valid.
+	for name, authority := range s.state.keychainCredentials {
+		mirror, present := s.state.nativeFiles[name]
+		if !present || bytes.Equal(mirror, authority) {
+			continue
+		}
+		if s.fileSet.Tool == "claude" {
+			mirrorFingerprint, mirrorErr := identity.ClaudeCredentialFingerprint(mirror)
+			authorityFingerprint, authorityErr := identity.ClaudeCredentialFingerprint(authority)
+			if mirrorErr == nil && authorityErr == nil && mirrorFingerprint != "" && mirrorFingerprint == authorityFingerprint {
+				continue // Same token pair with harmless serialization differences.
+			}
+		}
+		return fmt.Errorf("%w: native %s credential mirror differs from the authoritative keychain; reconcile native authentication before enrollment", ErrInvalidCredentials, s.fileSet.Tool)
+	}
+	if s.fileSet.Tool == "cursor" {
+		if data, present := s.state.files["auth.json"]; present {
+			return ValidateCredentialData("cursor", "auth.json", data)
+		}
+		if data, present := s.state.files["cli-config.json"]; present {
+			ok, err := CursorConfigAuthInfo(data)
+			if err != nil {
+				return fmt.Errorf("%w: invalid Cursor authentication metadata", ErrInvalidCredentials)
+			}
+			if ok {
+				return nil
+			}
+		}
+		return ErrNoCredentials
+	}
+	_, err := inspectDiscovery(s.fileSet, s.state)
+	return err
+}
+
+// HasFiles includes policy-only artifacts, so enrollment can avoid deleting
+// an existing configuration when no restorable login was captured.
+func (s *LiveAuthSnapshot) HasFiles() bool {
+	return s != nil && len(s.state.files) != 0
+}
+
+// CheckUnchanged is intended for a short read/check/clear operation under
+// WithMutationLock. Native clients do not take that lock; callers must still
+// use the captured-state ExpectedLive guard for later backup or restoration.
+func (s *LiveAuthSnapshot) CheckUnchanged(fileSet AuthFileSet) error {
+	current, err := readSwitchStateLimited(fileSet, "", MaxDiscoveryFileBytes)
+	if err != nil {
+		return fmt.Errorf("cannot confirm unchanged native authentication: %w", err)
+	}
+	return s.checkCaptured(fileSet, current)
+}
+
+func (s *LiveAuthSnapshot) checkCaptured(fileSet AuthFileSet, current switchState) error {
+	if s == nil || s.fileSet.Tool != fileSet.Tool ||
+		s.fileSet.AllowOptionalOnly != fileSet.AllowOptionalOnly ||
+		len(s.fileSet.Files) != len(fileSet.Files) ||
+		s.claudeKeychain != claudeKeychainPath(fileSet) ||
+		s.antigravityStore != agyKeychainPath(fileSet) {
+		return fmt.Errorf("native authentication selection changed; refusing enrollment mutation")
+	}
+	for i, spec := range fileSet.Files {
+		before := s.fileSet.Files[i]
+		if before.Tool != spec.Tool || before.Path != spec.Path || before.Required != spec.Required {
+			return fmt.Errorf("native authentication paths changed; refusing enrollment mutation")
+		}
+	}
+	if !sameSwitchFiles(s.state.files, current.files) ||
+		!sameSwitchFiles(s.state.nativeFiles, current.nativeFiles) ||
+		!sameSwitchFiles(s.state.keychainCredentials, current.keychainCredentials) ||
+		(s.fileSet.Tool == "claude" && !sameClaudeSelectionIdentity(s.state, current)) {
+		return fmt.Errorf("native authentication changed; refusing enrollment mutation")
+	}
+	return nil
 }
 
 // SwitchResult describes preservation and activation without exposing secrets.
@@ -132,6 +247,12 @@ func (v *Vault) Switch(fileSet AuthFileSet, target string, opts SwitchOptions) (
 	live, err := readSwitchState(fileSet, "")
 	if err != nil {
 		return result, fmt.Errorf("read outgoing auth: %w", err)
+	}
+	if opts.ExpectedLive != nil {
+		if err := opts.ExpectedLive.checkCaptured(fileSet, live); err != nil {
+			return result, err
+		}
+		live.expectedLive = opts.ExpectedLive
 	}
 	if err := checkClaudeCredentialIdentityAgreement(incoming, live); err != nil {
 		return result, err
@@ -286,6 +407,7 @@ func (v *Vault) Switch(fileSet AuthFileSet, target string, opts SwitchOptions) (
 		}
 	}
 	result.RestoreStarted = true
+	incoming.expectedLive = opts.ExpectedLive
 	if err := v.restoreWithClaudeIdentity(fileSet, target, &incoming); err != nil {
 		return result, fmt.Errorf("restore target: %w", err)
 	}
@@ -314,7 +436,7 @@ func (v *Vault) currentProfile(fileSet AuthFileSet, live switchState) (string, e
 	if err != nil {
 		return "", err
 	}
-	if fileSet.Tool == "claude" && live.credentialName == claudeCredentialsFile {
+	if fileSet.Tool == "claude" && (live.credentialName == claudeCredentialsFile || live.credentialName == claudeSettingsFile) {
 		// A native login can change while the vault is being scanned. A
 		// credential or proof change invalidates the result; independently
 		// rewritten .claude.json labels never choose an active account.
@@ -672,17 +794,22 @@ func (a switchAccount) matches(b switchAccount) bool {
 }
 
 type switchState struct {
-	files            map[string][]byte
-	provider         string
-	authMethod       string
-	selectedKey      string
-	credentialName   string
-	credential       []byte
-	account          switchAccount
-	freshness        time.Time
-	complete         bool
-	identityConflict bool
-	claudeIdentity   *identity.ClaudeIdentityBinding
+	// The selected/exported files may overlay a native mirror with keychain
+	// authority. Keep the raw stores separately for opt-in enrollment guards.
+	nativeFiles         map[string][]byte
+	keychainCredentials map[string][]byte
+	expectedLive        *LiveAuthSnapshot
+	files               map[string][]byte
+	provider            string
+	authMethod          string
+	selectedKey         string
+	credentialName      string
+	credential          []byte
+	account             switchAccount
+	freshness           time.Time
+	complete            bool
+	identityConflict    bool
+	claudeIdentity      *identity.ClaudeIdentityBinding
 }
 
 func (s switchState) hasAuth() bool { return len(bytes.TrimSpace(s.credential)) != 0 }
@@ -698,6 +825,15 @@ func (s switchState) sameCredential(other switchState) bool {
 		a, err := identity.ClaudeCredentialFingerprint(s.credential)
 		b, otherErr := identity.ClaudeCredentialFingerprint(other.credential)
 		return err == nil && otherErr == nil && a != "" && a == b
+	}
+	if s.provider == "claude" && s.credentialName == claudeSettingsFile && other.credentialName == claudeSettingsFile {
+		// Restoring the legacy mixed document preserves workflow policy and
+		// normalizes JSON. Only its validated authentication material proves
+		// credential equality; policy and unverified account labels do not.
+		// Generation and publication guards still compare the complete bytes.
+		a, err := discoveryMaterial("claude", claudeSettingsFile, s.credential)
+		b, otherErr := discoveryMaterial("claude", claudeSettingsFile, other.credential)
+		return err == nil && otherErr == nil && len(a) != 0 && bytes.Equal(a, b)
 	}
 	if s.account != (switchAccount{}) && other.account != (switchAccount{}) && !s.account.matches(other.account) {
 		return false
@@ -731,6 +867,11 @@ func (s switchState) checkUnchanged(fileSet AuthFileSet) error {
 	current, err := readSwitchState(fileSet, "")
 	if err != nil || !sameSwitchFiles(s.files, current.files) {
 		return fmt.Errorf("live auth changed during switch; retry after the native CLI finishes updating it")
+	}
+	if s.expectedLive != nil {
+		if err := s.expectedLive.checkCaptured(fileSet, current); err != nil {
+			return err
+		}
 	}
 	return checkClaudeCredentialIdentityAgreement(s, current)
 }
@@ -835,6 +976,13 @@ func readSwitchStateLimited(fileSet AuthFileSet, profileDir string, maxFileBytes
 		}
 		state.files[name] = data
 	}
+	if profileDir == "" {
+		state.nativeFiles = make(map[string][]byte, len(state.files))
+		for name, data := range state.files {
+			state.nativeFiles[name] = data
+		}
+		state.keychainCredentials = make(map[string][]byte)
+	}
 	if profileDir == "" && claudeKeychainPath(fileSet) != "" {
 		data, err := keychain.ReadClaude()
 		if err == nil {
@@ -842,6 +990,7 @@ func readSwitchStateLimited(fileSet AuthFileSet, profileDir string, maxFileBytes
 				return state, fmt.Errorf("%w: Claude keychain credential exceeds discovery size limit", ErrInvalidCredentials)
 			}
 			state.files[claudeCredentialsFile] = data
+			state.keychainCredentials[claudeCredentialsFile] = data
 		} else if !errors.Is(err, keychain.ErrNoKeychain) && !errors.Is(err, keychain.ErrNotFound) {
 			return state, fmt.Errorf("read outgoing Claude keychain: %w", err)
 		}
@@ -853,6 +1002,7 @@ func readSwitchStateLimited(fileSet AuthFileSet, profileDir string, maxFileBytes
 				return state, fmt.Errorf("%w: Antigravity keychain credential exceeds discovery size limit", ErrInvalidCredentials)
 			}
 			state.files[agyTokenFile] = data
+			state.keychainCredentials[agyTokenFile] = data
 		} else if !errors.Is(err, keychain.ErrNoKeychain) && !errors.Is(err, keychain.ErrNotFound) {
 			return state, fmt.Errorf("read outgoing Antigravity keychain: %w", err)
 		}
@@ -1157,6 +1307,7 @@ func (v *Vault) switchOwnerLimited(fileSet AuthFileSet, live switchState, maxFil
 	// order nor a copied token can resolve contradictory ownership proofs.
 	sort.SliceStable(profiles, func(i, j int) bool { return !IsSystemProfile(profiles[i]) && IsSystemProfile(profiles[j]) })
 	modernClaude := fileSet.Tool == "claude" && live.credentialName == claudeCredentialsFile
+	legacyClaude := fileSet.Tool == "claude" && live.credentialName == claudeSettingsFile
 	var exactOwner string
 	var exactSaved *switchState
 	exactAmbiguous := false
@@ -1197,7 +1348,7 @@ func (v *Vault) switchOwnerLimited(fileSet AuthFileSet, live switchState, maxFil
 				exactBinding = candidate.claudeIdentity
 			}
 			if !IsSystemProfile(name) {
-				if !modernClaude {
+				if !modernClaude && !legacyClaude {
 					return name, &candidate, nil
 				}
 				if exactOwner != "" {
@@ -1221,7 +1372,7 @@ func (v *Vault) switchOwnerLimited(fileSet AuthFileSet, live switchState, maxFil
 		}
 	}
 	finish := func(name string, saved *switchState) (string, *switchState, error) {
-		if modernClaude && saved != nil {
+		if (modernClaude || legacyClaude) && saved != nil {
 			dir, err := v.safeProfileDir(fileSet.Tool, name)
 			if err != nil {
 				return "", nil, err

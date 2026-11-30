@@ -253,7 +253,7 @@ func runActiveValidationJSON(t *testing.T, ctx context.Context, timeout time.Dur
 func TestValidateActiveProbesSelectedSavedCredentialsWithoutMutation(t *testing.T) {
 	for _, tc := range []struct {
 		name, tool, file, body, host, path, credentialHeader, credentialValue, response string
-		accessOnly                                                                   bool
+		accessOnly                                                                      bool
 	}{
 		{
 			name: "Codex OAuth", tool: "codex", file: "auth.json",
