@@ -185,18 +185,19 @@ func layoutFor(provider string) (*providerLayout, error) {
 	}
 }
 
-// Claude shallow sessions on macOS must not expose the host login Keychain.
-// Other providers preserve their existing HOME layouts.
+// Claude shallow sessions on macOS must not expose the host login Keychain
+// or preferences that select it through an absolute path. Other providers
+// preserve their existing HOME layouts.
 func claudeRealDirs() []string {
 	if runtime.GOOS == "darwin" {
-		return []string{".claude", "Library"}
+		return []string{".claude", "Library", "Library/Preferences"}
 	}
 	return []string{".claude"}
 }
 
 func claudeInnerSymlinkRoots() []string {
 	if runtime.GOOS == "darwin" {
-		return []string{".claude", "Library"}
+		return []string{".claude", "Library", "Library/Preferences"}
 	}
 	return []string{".claude"}
 }
@@ -1142,6 +1143,11 @@ func (m *Manager) populateInnerSymlinks(home, dirName string, layout *providerLa
 		}
 		return fmt.Errorf("stat %s: %w", srcDir, err)
 	}
+	if layout.provider == "claude" && dirName == "Library/Preferences" {
+		if err := m.validateClaudeLibrarySource(srcDir); err != nil {
+			return err
+		}
+	}
 
 	skip := map[string]bool{}
 	for _, p := range layout.realEntries {
@@ -1170,21 +1176,30 @@ func (m *Manager) populateInnerSymlinks(home, dirName string, layout *providerLa
 		if skip[name] || (runtime.GOOS == "windows" && isWindowsReservedName(name)) {
 			continue
 		}
+		// Only macOS Claude layouts populate this private directory. A
+		// security preference can name the host Keychain by absolute path,
+		// bypassing the absence of Library/Keychains (issue #138).
+		if layout.provider == "claude" && dirName == "Library/Preferences" &&
+			strings.EqualFold(name, "com.apple.security.plist") {
+			continue
+		}
 		src := filepath.Join(srcDir, name)
 		dst := filepath.Join(dstDir, name)
 		// An existing local directory or file belongs to the profile.
 		// Never replace it or follow it during a Library repair.
-		if dirName == "Library" && layout.provider == "claude" {
+		if layout.provider == "claude" && (dirName == "Library" || dirName == "Library/Preferences") {
 			if _, err := os.Lstat(dst); err == nil {
 				continue
 			} else if !errors.Is(err, os.ErrNotExist) {
 				return fmt.Errorf("inspect private Library entry %s: %w", dst, err)
 			}
-			// Repair validates existing profile links before backfilling. A
-			// new host entry must pass the same boundary before this spawn
-			// can admit it, including when creating a profile from scratch.
-			if err := m.validateClaudeLibrarySource(src); err != nil {
-				return err
+			// Keep the existing Library-level alias guard. Ordinary
+			// preference entries, including temporarily dangling app links,
+			// retain their existing passthrough behavior.
+			if dirName == "Library" {
+				if err := m.validateClaudeLibrarySource(src); err != nil {
+					return err
+				}
 			}
 		}
 		if err := atomicSymlink(src, dst); err != nil {
@@ -1246,6 +1261,20 @@ func (m *Manager) ValidateClaudeKeychainBoundary(name string) error {
 	return m.validateClaudeLibrary(home)
 }
 
+// validateClaudeKeychainPreferences deliberately does not parse or print the
+// preference document. Both XML and binary plists may select the host's login
+// Keychain by absolute path, independently of Library/Keychains. Existing
+// preferences are left untouched; newly created profiles withhold this file.
+func validateClaudeKeychainPreferences(home string) error {
+	path := filepath.Join(home, "Library", "Preferences", "com.apple.security.plist")
+	if _, err := os.Lstat(path); err == nil {
+		return fmt.Errorf("unsafe shallow Library/Preferences/com.apple.security.plist can select the host Keychain; create a new Claude shallow profile with this CAAM version; existing preferences were left untouched")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("inspect shallow Keychain preferences: %w", err)
+	}
+	return nil
+}
+
 // validateClaudeLibrary inspects only the current profile layout. A missing
 // Library is safe and stays absent; unlinked host resources cannot affect a
 // read-only environment export.
@@ -1257,6 +1286,9 @@ func (m *Manager) validateClaudeLibrary(home string) error {
 	}
 	if err != nil {
 		return fmt.Errorf("inspect shallow Library: %w", err)
+	}
+	if err := validateClaudeKeychainPreferences(home); err != nil {
+		return err
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("unsafe shallow Library symlink; repair the legacy layout with `caam shallow-spawn %s -- true` using the same --base or CAAM_SHALLOW_HOMES_DIR override", filepath.Base(home))
@@ -1298,6 +1330,11 @@ func (m *Manager) validateClaudeLibrary(home string) error {
 func (m *Manager) RepairClaudeKeychainBoundary(name string) error {
 	home, err := m.claudeKeychainHome(name)
 	if err != nil || home == "" {
+		return err
+	}
+	// Refuse the absolute-path bypass before changing a legacy Library
+	// symlink or backfilling resources. Never edit the host's preferences.
+	if err := validateClaudeKeychainPreferences(home); err != nil {
 		return err
 	}
 	lib := filepath.Join(home, "Library")
@@ -1361,7 +1398,25 @@ func (m *Manager) RepairClaudeKeychainBoundary(name string) error {
 	if err := m.populateInnerSymlinks(home, "Library", layout); err != nil {
 		return fmt.Errorf("populate noncredential Library resources: %w", err)
 	}
-	return nil
+	preferences := filepath.Join(lib, "Preferences")
+	preferencesInfo, err := os.Lstat(preferences)
+	if errors.Is(err, os.ErrNotExist) {
+		if err := os.Mkdir(preferences, 0o700); err != nil {
+			return fmt.Errorf("create private Library Preferences: %w", err)
+		}
+		preferencesInfo, err = os.Lstat(preferences)
+	}
+	if err != nil {
+		return fmt.Errorf("inspect shallow Library Preferences: %w", err)
+	}
+	// Older profiles may still link harmless host preferences. Never write
+	// through those links; only backfill a real, profile-owned directory.
+	if preferencesInfo.IsDir() {
+		if err := m.populateInnerSymlinks(home, "Library/Preferences", layout); err != nil {
+			return fmt.Errorf("populate noncredential Library preferences: %w", err)
+		}
+	}
+	return m.validateClaudeLibrary(home)
 }
 
 // RepairSkillShare backfills user-installed skills from the real HOME into an

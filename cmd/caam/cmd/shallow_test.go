@@ -605,6 +605,9 @@ func TestShallowSpawnPrintEnvPreservesProviderLibraryPassthrough(t *testing.T) {
 		t.Run(provider, func(t *testing.T) {
 			base, realHome := shallowEnv(t)
 			seedShallowHostLibrary(t, realHome)
+			if err := os.WriteFile(filepath.Join(realHome, "Library", "Preferences", "com.apple.security.plist"), []byte("host-keychain-selection"), 0o600); err != nil {
+				t.Fatal(err)
+			}
 			if _, _, err := runCmdCaptured(t, "shallow-profile", "create", "alice", "--tool", provider); err != nil {
 				t.Fatal(err)
 			}
@@ -1612,5 +1615,151 @@ func TestShallowProfileSyncConfigCommand(t *testing.T) {
 	}
 	if _, _, err := runCmdCaptured(t, "shallow-profile", "sync-config", "cx", "--all"); err == nil {
 		t.Error("sync-config with both a name and --all must be an error")
+	}
+}
+
+// These are filesystem and command-boundary tests. They do not invoke native
+// security(1), a real login Keychain, or a provider CLI.
+func TestShallowSpawnRejectsClaudeKeychainPreferences(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("native macOS shallow layout")
+	}
+	for _, layout := range []string{"linked-preferences", "private-preference", "legacy-library"} {
+		t.Run(layout, func(t *testing.T) {
+			base, realHome := shallowEnv(t)
+			hostKeychain := seedShallowHostLibrary(t, realHome)
+			if _, _, err := runCmdCaptured(t, "shallow-profile", "create", "alice"); err != nil {
+				t.Fatal(err)
+			}
+			hostPreferences := filepath.Join(realHome, "Library", "Preferences")
+			document := []byte("<plist><dict><key>DefaultKeychain</key><string>" + hostKeychain +
+				"</string><key>private-marker</key><string>do-not-echo-preferences</string></dict></plist>")
+			if err := os.WriteFile(filepath.Join(hostPreferences, "com.apple.security.plist"), document, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			profileHome := filepath.Join(base, "alice")
+			preferences := filepath.Join(profileHome, "Library", "Preferences")
+			switch layout {
+			case "linked-preferences":
+				if err := os.Rename(preferences, filepath.Join(profileHome, ".test-original-Preferences")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(hostPreferences, preferences); err != nil {
+					t.Fatal(err)
+				}
+			case "private-preference":
+				if err := os.WriteFile(filepath.Join(preferences, "com.apple.security.plist"), document, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			case "legacy-library":
+				makeLegacyShallowLibrary(t, profileHome, realHome)
+			}
+			called := false
+			originalExec := spawnExec
+			spawnExec = func(_ string, _ []string, _ []string) error {
+				called = true
+				return nil
+			}
+			t.Cleanup(func() { spawnExec = originalExec })
+			beforeProfile := snapshotShallowTestTree(t, profileHome)
+			beforeHost := snapshotShallowTestTree(t, realHome)
+			for _, mode := range []struct {
+				name       string
+				flags      []string
+				printEnv   bool
+				jsonOutput bool
+			}{
+				{name: "normal"},
+				{name: "no-sync-config", flags: []string{"--no-sync-config"}},
+				{name: "shell-export", flags: []string{"--print-env"}, printEnv: true},
+				{name: "json-export", flags: []string{"--print-env", "--json"}, printEnv: true, jsonOutput: true},
+			} {
+				t.Run(mode.name, func(t *testing.T) {
+					args := append([]string{"shallow-spawn", "alice"}, mode.flags...)
+					if !mode.printEnv {
+						args = append(args, "--", "sh", "-c", "true")
+					}
+					stdout, stderr, err := runCmdCaptured(t, args...)
+					if err == nil || !strings.Contains(err.Error(), "com.apple.security.plist") ||
+						!strings.Contains(err.Error(), "new Claude shallow profile") {
+						t.Fatalf("unsafe launch/export was not refused with recovery guidance: %v", err)
+					}
+					if mode.printEnv && !mode.jsonOutput {
+						if !strings.HasPrefix(stdout, "false  # caam:") || strings.Contains(stdout, "export HOME=") {
+							t.Fatalf("failed shell export emitted environment changes: %q", stdout)
+						}
+					} else if stdout != "" {
+						t.Fatalf("failed launch/export emitted output: %q", stdout)
+					}
+					if strings.Contains(stdout+stderr+err.Error(), "do-not-echo-preferences") ||
+						strings.Contains(stdout+stderr+err.Error(), hostKeychain) {
+						t.Fatal("refusal disclosed security preference contents")
+					}
+					if called || !maps.Equal(beforeProfile, snapshotShallowTestTree(t, profileHome)) ||
+						!maps.Equal(beforeHost, snapshotShallowTestTree(t, realHome)) {
+						t.Fatal("refusal executed a child or changed the profile/host")
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestShallowSpawnWithholdsHostKeychainPreferences(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("native macOS shallow layout")
+	}
+	base, realHome := shallowEnv(t)
+	hostKeychain := seedShallowHostLibrary(t, realHome)
+	hostPreferences := filepath.Join(realHome, "Library", "Preferences")
+	for name, value := range map[string]string{
+		"com.apple.security.plist": hostKeychain,
+		"app.plist":                "shared-application-preference",
+	} {
+		if err := os.WriteFile(filepath.Join(hostPreferences, name), []byte(value), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	beforeHost := snapshotShallowTestTree(t, realHome)
+	if _, _, err := runCmdCaptured(t, "shallow-profile", "create", "alice"); err != nil {
+		t.Fatalf("create on a host with pinned Keychain preferences: %v", err)
+	}
+	profileHome := filepath.Join(base, "alice")
+	calls := 0
+	originalExec := spawnExec
+	spawnExec = func(_ string, _ []string, env []string) error {
+		calls++
+		if !slices.Contains(env, "HOME="+profileHome) {
+			t.Fatal("child received the wrong HOME")
+		}
+		preferences := filepath.Join(profileHome, "Library", "Preferences")
+		if _, err := os.Lstat(filepath.Join(preferences, "com.apple.security.plist")); !os.IsNotExist(err) {
+			t.Fatalf("child can reach the host Keychain preferences: %v", err)
+		}
+		if data, err := os.ReadFile(filepath.Join(preferences, "app.plist")); err != nil || string(data) != "shared-application-preference" {
+			t.Fatalf("ordinary application preferences were lost: %q %v", data, err)
+		}
+		return nil
+	}
+	t.Cleanup(func() { spawnExec = originalExec })
+	for _, args := range [][]string{
+		{"shallow-spawn", "alice", "--", "sh", "-c", "true"},
+		{"shallow-spawn", "alice", "--no-sync-config", "--", "sh", "-c", "true"},
+	} {
+		if _, _, err := runCmdCaptured(t, args...); err != nil {
+			t.Fatalf("safe new profile could not launch: %v", err)
+		}
+	}
+	if calls != 2 {
+		t.Fatalf("exec calls = %d, want 2", calls)
+	}
+	beforeProfile := snapshotShallowTestTree(t, profileHome)
+	stdout, _, err := runCmdCaptured(t, "shallow-spawn", "alice", "--print-env")
+	if err != nil || !strings.Contains(stdout, "HOME="+profileHome) {
+		t.Fatalf("safe new profile could not export its environment: %q %v", stdout, err)
+	}
+	if calls != 2 || !maps.Equal(beforeProfile, snapshotShallowTestTree(t, profileHome)) ||
+		!maps.Equal(beforeHost, snapshotShallowTestTree(t, realHome)) {
+		t.Fatal("preparation changed the host or export changed the profile")
 	}
 }

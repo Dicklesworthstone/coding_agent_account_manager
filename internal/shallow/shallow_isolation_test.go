@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -273,7 +274,7 @@ func TestLegacyClaudeLibraryMigrationDoesNotTouchHostKeychain(t *testing.T) {
 		t.Fatal(err)
 	}
 	lib := filepath.Join(path, "Library")
-	if err := os.Remove(lib); err != nil {
+	if err := os.Rename(lib, filepath.Join(path, ".test-original-Library")); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(filepath.Join(home, "Library"), lib); err != nil {
@@ -314,6 +315,9 @@ func TestLibraryLayoutIsScopedToMacOSClaude(t *testing.T) {
 	for _, provider := range SupportedProviders() {
 		t.Run(provider, func(t *testing.T) {
 			mgr, _ := claudeLibrarySourceFixture(t)
+			writeFile(t, filepath.Join(mgr.RealHome(), "Library", "Preferences", "com.apple.security.plist"), "host-keychain-selection")
+			writeFile(t, filepath.Join(mgr.RealHome(), "Library", "Preferences", "app.plist"), "shared-app-preferences")
+			beforeHost := snapshotClaudeLibraryTree(t, mgr.RealHome())
 			profile, err := mgr.Create("p", CreateOptions{Provider: provider})
 			if err != nil {
 				t.Fatal(err)
@@ -330,6 +334,25 @@ func TestLibraryLayoutIsScopedToMacOSClaude(t *testing.T) {
 				if _, err := os.Lstat(filepath.Join(library, "Keychains")); !os.IsNotExist(err) {
 					t.Fatalf("macOS Claude Library exposes Keychains: %v", err)
 				}
+				preferences := filepath.Join(library, "Preferences")
+				if info, err := os.Lstat(preferences); err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+					t.Fatalf("macOS Claude Preferences is not private: %v %v", info, err)
+				}
+				if _, err := os.Lstat(filepath.Join(preferences, "com.apple.security.plist")); !os.IsNotExist(err) {
+					t.Fatalf("macOS Claude exposes host Keychain preferences: %v", err)
+				}
+				if got := readFile(t, filepath.Join(preferences, "app.plist")); got != "shared-app-preferences" {
+					t.Fatalf("ordinary preferences were withheld: %q", got)
+				}
+				if err := mgr.RepairClaudeKeychainBoundary("p"); err != nil {
+					t.Fatalf("new profile on a host with pinned Keychains cannot launch: %v", err)
+				}
+				if err := mgr.ValidateClaudeKeychainBoundary("p"); err != nil {
+					t.Fatalf("new profile cannot export its environment: %v", err)
+				}
+				if !maps.Equal(beforeHost, snapshotClaudeLibraryTree(t, mgr.RealHome())) {
+					t.Fatal("profile preparation changed host preferences or Keychains")
+				}
 				return
 			}
 			if info.Mode()&os.ModeSymlink == 0 {
@@ -337,6 +360,15 @@ func TestLibraryLayoutIsScopedToMacOSClaude(t *testing.T) {
 			}
 			if got := readFile(t, filepath.Join(library, "Keychains", "login.keychain-db")); got != "host-secret" {
 				t.Fatalf("Library passthrough no longer resolves to its existing source: %q", got)
+			}
+			if got := readFile(t, filepath.Join(library, "Preferences", "com.apple.security.plist")); got != "host-keychain-selection" {
+				t.Fatalf("another platform/provider lost its Keychain preferences: %q", got)
+			}
+			if err := mgr.ValidateClaudeKeychainBoundary("p"); err != nil {
+				t.Fatalf("macOS Claude preference guard affected another platform/provider: %v", err)
+			}
+			if !maps.Equal(beforeHost, snapshotClaudeLibraryTree(t, mgr.RealHome())) {
+				t.Fatal("profile creation changed the host")
 			}
 		})
 	}
@@ -622,6 +654,132 @@ func TestValidateClaudeLibraryReadOnly(t *testing.T) {
 			}
 			if !maps.Equal(beforeHost, snapshotClaudeLibraryTree(t, mgr.RealHome())) {
 				t.Error("validation modified the host Library")
+			}
+		})
+	}
+}
+
+// Exercise the private Preferences layout without requiring native macOS.
+// This proves filesystem selection, not Security framework behavior.
+func TestClaudeLibraryPreferencesWithholdKeychainSelection(t *testing.T) {
+	for _, name := range []string{"com.apple.security.plist", "COM.APPLE.SECURITY.PLIST"} {
+		t.Run(name, func(t *testing.T) {
+			mgr, profile := claudeLibrarySourceFixture(t)
+			hostPreferences := filepath.Join(mgr.RealHome(), "Library", "Preferences")
+			writeFile(t, filepath.Join(hostPreferences, name), "synthetic-absolute-keychain-selection")
+			writeFile(t, filepath.Join(hostPreferences, "app.plist"), "shared-app-preferences")
+			preferences := filepath.Join(profile, "Library", "Preferences")
+			if err := os.MkdirAll(preferences, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			layout := &providerLayout{
+				provider:    "claude",
+				realDirs:    []string{"Library", "Library/Preferences"},
+				realEntries: []string{"Library/Keychains"},
+			}
+			beforeHost := snapshotClaudeLibraryTree(t, mgr.RealHome())
+			for _, dir := range []string{"Library", "Library/Preferences"} {
+				if err := mgr.populateInnerSymlinks(profile, dir, layout); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if info, err := os.Lstat(preferences); err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+				t.Fatalf("Preferences was not kept private: %v %v", info, err)
+			}
+			if _, err := os.Lstat(filepath.Join(preferences, name)); !os.IsNotExist(err) {
+				t.Fatalf("host Keychain selection was linked into the profile: %v", err)
+			}
+			if got := readFile(t, filepath.Join(preferences, "app.plist")); got != "shared-app-preferences" {
+				t.Fatalf("ordinary preference did not pass through: %q", got)
+			}
+			if err := mgr.validateClaudeLibrary(profile); err != nil {
+				t.Fatalf("new private Preferences layout was refused: %v", err)
+			}
+			if !maps.Equal(beforeHost, snapshotClaudeLibraryTree(t, mgr.RealHome())) {
+				t.Fatal("mirroring changed host preferences or Keychains")
+			}
+
+			// Backfill only new shared entries; a private preference remains
+			// private even when the host later writes the same filename.
+			writeFile(t, filepath.Join(preferences, "local.plist"), "profile-owned")
+			writeFile(t, filepath.Join(hostPreferences, "local.plist"), "host-owned")
+			writeFile(t, filepath.Join(hostPreferences, "later.plist"), "later-shared")
+			if err := os.Symlink("not-yet-created", filepath.Join(hostPreferences, "deferred.plist")); err != nil {
+				t.Fatal(err)
+			}
+			beforeHost = snapshotClaudeLibraryTree(t, mgr.RealHome())
+			if err := mgr.populateInnerSymlinks(profile, "Library/Preferences", layout); err != nil {
+				t.Fatal(err)
+			}
+			if got := readFile(t, filepath.Join(preferences, "local.plist")); got != "profile-owned" {
+				t.Fatalf("private preferences were replaced during backfill: %q", got)
+			}
+			if got := readFile(t, filepath.Join(preferences, "later.plist")); got != "later-shared" {
+				t.Fatalf("new ordinary preference was not shared: %q", got)
+			}
+			if target, err := os.Readlink(filepath.Join(preferences, "deferred.plist")); err != nil || target != filepath.Join(hostPreferences, "deferred.plist") {
+				t.Fatalf("ordinary dangling app preference was not preserved: %q %v", target, err)
+			}
+			if !maps.Equal(beforeHost, snapshotClaudeLibraryTree(t, mgr.RealHome())) {
+				t.Fatal("backfill changed host preferences")
+			}
+		})
+	}
+}
+
+func TestClaudeLibraryRejectsKeychainPreferencesReadOnly(t *testing.T) {
+	for _, name := range []string{"shared-preferences", "private-preference", "linked-preference", "dangling-preference", "preference-directory"} {
+		t.Run(name, func(t *testing.T) {
+			mgr, profile := claudeLibrarySourceFixture(t)
+			preferences := filepath.Join(profile, "Library", "Preferences")
+			hostPreferences := filepath.Join(mgr.RealHome(), "Library", "Preferences")
+			hostKeychain := filepath.Join(mgr.RealHome(), "Library", "Keychains", "login.keychain-db")
+			hostSelection := filepath.Join(hostPreferences, "com.apple.security.plist")
+			selection := filepath.Join(preferences, "com.apple.security.plist")
+			document := "<plist><dict><key>DefaultKeychain</key><string>" + hostKeychain +
+				"</string><key>private-marker</key><string>do-not-echo-preferences</string></dict></plist>"
+			writeFile(t, hostSelection, document)
+			if err := os.MkdirAll(filepath.Dir(preferences), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if name == "shared-preferences" {
+				if err := os.Symlink(hostPreferences, preferences); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := os.MkdirAll(preferences, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				switch name {
+				case "private-preference":
+					writeFile(t, selection, document)
+				case "linked-preference":
+					if err := os.Symlink(hostSelection, selection); err != nil {
+						t.Fatal(err)
+					}
+				case "dangling-preference":
+					if err := os.Symlink("missing", selection); err != nil {
+						t.Fatal(err)
+					}
+				case "preference-directory":
+					if err := os.Mkdir(selection, 0o700); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			beforeProfile := snapshotClaudeLibraryTree(t, profile)
+			beforeHost := snapshotClaudeLibraryTree(t, mgr.RealHome())
+			err := mgr.validateClaudeLibrary(profile)
+			if err == nil || !strings.Contains(err.Error(), "com.apple.security.plist") ||
+				!strings.Contains(err.Error(), "new Claude shallow profile") {
+				t.Fatalf("Keychain selection did not fail with recovery guidance: %v", err)
+			}
+			if strings.Contains(err.Error(), "do-not-echo-preferences") || strings.Contains(err.Error(), hostKeychain) {
+				t.Fatal("validation disclosed preference contents")
+			}
+			if !maps.Equal(beforeProfile, snapshotClaudeLibraryTree(t, profile)) ||
+				!maps.Equal(beforeHost, snapshotClaudeLibraryTree(t, mgr.RealHome())) {
+				t.Fatal("validation changed the profile or host preferences")
 			}
 		})
 	}

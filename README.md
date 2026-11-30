@@ -251,6 +251,7 @@ Layout under `~/orch-homes/<name>/` — **claude** (the `codex` and `agy` real-f
 | `.claude.json` | **real file** | Claude Code rewrites this on every run (it holds the login identity); a symlink would mutate the user's real settings under the shallow identity. Seeded from your real `~/.claude.json` minus the account-bound keys (`oauthAccount`, usage/entitlement caches), and the shared preference keys (theme, editor mode, notification channel, user/project `mcpServers`, project trust and `allowedTools`) are refreshed from the real file on every `shallow-spawn` — the main lane is the source of truth for configuration; pass `--no-sync-config` to keep a profile's own values. |
 | `.claude/projects/`, `.claude/todos/`, `.claude/shell-snapshots/` | symlink → `~/.claude/...` | Conversation history is shared. |
 | `Library/` (macOS only) | **real directory** | Shares non-Keychain children of `~/Library`; `Library/Keychains` is excluded so Claude Code's HOME-based lookup does not select the host login Keychain. |
+| `Library/Preferences/` (macOS Claude) | **real directory for new profiles** | Shares ordinary app preferences individually; `com.apple.security.plist` is excluded because it can select the host Keychain by absolute path. |
 | `.bashrc`, `.zshrc`, `.gitconfig`, `.ssh/`, `.cargo/`, `.bun/`, `.config/`, `.docker/`, ... | symlink → `~/...` | Dev tooling, shell, git, ssh — all pass through. |
 
 Per-provider real (private) files — everything else under the provider's home is symlinked through, so non-auth state (sessions, history, caches) stays shared:
@@ -402,21 +403,34 @@ store.
 
 #### macOS: upgrading existing Claude shallow profiles
 
-Claude shallow profiles use a private `Library` directory on macOS, with
-non-Keychain children linked from your real HOME and `Library/Keychains`
-excluded. Older caam builds linked the entire `Library` directory, allowing
-Claude Code to select the real login Keychain instead of the profile's
+New Claude shallow profiles use private `Library` and `Library/Preferences`
+directories on macOS. Non-Keychain resources and ordinary app preferences
+are linked from your real HOME. `Library/Keychains` and the preference file
+`Library/Preferences/com.apple.security.plist` are excluded: the latter can
+select the host login Keychain by absolute path even when the former is absent.
+Older caam builds linked the entire `Library` or `Preferences` directory,
+allowing Claude Code to select the real login Keychain instead of the profile's
 credentials.
 
-Normal `shallow-spawn` repairs that old layout before starting a child,
-including with `--no-sync-config`. It stages the complete replacement before
+Normal `shallow-spawn` repairs an old whole-Library symlink before starting a
+child when no unsafe preference is exposed, including with `--no-sync-config`.
+It stages the complete replacement before
 moving the old symlink to `.caam-legacy-Library`, without modifying the
 symlink's target. If a private `Library` already contains a `Keychains`
 entry or an existing symlink resolving into the host Keychain, launch stops
 and the entry is left untouched. New host entries are also checked before
-they are linked into a profile: aliases into Keychains and links that cannot
-be resolved stop creation or spawn. Existing private files and directories
-keep their contents.
+they are linked into a profile: Library-level aliases into Keychains and links
+that cannot be resolved stop creation or spawn. Existing private files and
+directories keep their contents. Ordinary preference links retain their
+passthrough behavior, including temporarily dangling links.
+
+If an existing profile exposes `Library/Preferences/com.apple.security.plist`,
+normal launch, `--no-sync-config`, and environment export refuse it before
+changing the layout. CAAM neither reads the preference contents nor rewrites or
+removes the file. Create a new Claude shallow profile with this build and seed
+its credentials explicitly from the intended vault account. The old profile
+and host preferences stay intact. Older Preferences links without this file
+remain usable, but are checked again on each launch or export.
 
 `--print-env` remains read-only and does not repair existing profiles. It
 refuses an unsafe macOS Claude `Library` layout before printing any environment
@@ -439,8 +453,10 @@ layouts.
 > Keychain, tools launched inside a shallow Claude session that rely on the
 > default macOS Keychain (`security default-keychain`, `gh` with keyring
 > storage, `git`'s `osxkeychain` credential helper, and interactive Claude
-> `/login`) have no default keychain unless your real
-> `~/Library/Preferences/com.apple.security.plist` pins absolute keychain paths.
+> `/login`) can have no default keychain. Pinned host preferences are withheld
+> from new profiles and refused in existing profiles because they bypass
+> account isolation. Full native Keychain support for these tools remains open
+> in [issue #138](https://github.com/Dicklesworthstone/coding_agent_account_manager/issues/138).
 > Do **not** click "Reset To Defaults" if macOS prompts during `/login`. Instead,
 > seed Claude shallow credentials with
 > `caam shallow-profile create <name> --from-vault claude/<profile>`, and use
@@ -566,7 +582,7 @@ launch. `--print-env` stays read-only.
 - `~/.claude/settings.json` — API key mode via `apiKeyHelper`
 - `~/Library/Application Support/Claude/config.json` — macOS: Claude Desktop's encrypted OAuth token cache (only its `oauth:tokenCache*` fields are tracked, so recent Claude Code builds can't reassert the previous account after a switch)
 
-**macOS login keychain:** on a Mac, Claude Code keeps the OAuth blob as a generic password in the login keychain (service `Claude Code-credentials`) and only falls back to `~/.claude/.credentials.json` when the keychain is unreachable. caam treats the keychain as authoritative and that file as its 0600 mirror: `backup` reads the item into the profile, `activate` writes the profile's token back into it, and `logout` removes it. A locked keychain, or a denied access prompt, fails `backup` and `activate` loudly rather than reporting a switch that did not happen. `caam doctor` reports the item's readability; `CAAM_KEYCHAIN=0` turns the bridge off and falls back to the file. On macOS, Claude shallow profiles use a private `Library` directory that excludes `Keychains`, keeping the real login Keychain out of Claude Code's HOME-based lookup. Normal `shallow-spawn` repairs older layouts; wrappers using `--print-env` need the [one-time normal spawn described above](#macos-upgrading-existing-claude-shallow-profiles).
+**macOS login keychain:** on a Mac, Claude Code keeps the OAuth blob as a generic password in the login keychain (service `Claude Code-credentials`) and only falls back to `~/.claude/.credentials.json` when the keychain is unreachable. caam treats the keychain as authoritative and that file as its 0600 mirror: `backup` reads the item into the profile, `activate` writes the profile's token back into it, and `logout` removes it. A locked keychain, or a denied access prompt, fails `backup` and `activate` loudly rather than reporting a switch that did not happen. `caam doctor` reports the item's readability; `CAAM_KEYCHAIN=0` turns the bridge off and falls back to the file. On macOS, new Claude shallow profiles use private `Library` and `Library/Preferences` directories that exclude `Keychains` and `com.apple.security.plist`, keeping the host login Keychain out of HOME-based selection. Normal `shallow-spawn` repairs older whole-Library links when they expose no unsafe preference; profiles exposing the security preference require a new profile. See the [upgrade and environment-export guidance above](#macos-upgrading-existing-claude-shallow-profiles).
 
 **Login Command:** Inside Claude Code, type `/login`
 
