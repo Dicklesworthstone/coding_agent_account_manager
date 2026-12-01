@@ -417,6 +417,7 @@ func runAuthImport(cmd *cobra.Command, args []string) error {
 
 	// Determine source file
 	var sourcePath string
+	var detected *provider.AuthDetection
 	if source != "" {
 		// Use explicit source path
 		sourcePath = source
@@ -440,13 +441,14 @@ func runAuthImport(cmd *cobra.Command, args []string) error {
 			return err
 		}
 		sourcePath = loc.Path
+		detected = detection
 	}
 
 	ctx := cmd.Context()
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	result, err := importAuthProfile(ctx, prov, name, sourcePath, description, force)
+	result, err := importAuthProfile(ctx, prov, name, sourcePath, description, force, guardDetectedImport(detected))
 	if jsonOutput {
 		return outputImportResult(cmd, result)
 	}
@@ -473,6 +475,15 @@ func runAuthImport(cmd *cobra.Command, args []string) error {
 	fmt.Fprintf(out, "  Or activate profile: eval \"$(caam env %s %s)\"\n", tool, name)
 
 	return nil
+}
+
+func guardDetectedImport(d *provider.AuthDetection) func(*profile.Profile) ([]string, error) {
+	return func(prof *profile.Profile) ([]string, error) {
+		if d == nil || d.GuardImport == nil {
+			return nil, nil
+		}
+		return nil, d.GuardImport(prof)
+	}
 }
 
 // importAuthProfile is the shared intake path for explicit imports and setup.

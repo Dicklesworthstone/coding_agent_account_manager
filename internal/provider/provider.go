@@ -180,6 +180,9 @@ type AuthDetection struct {
 	Locations []AuthLocation // All detected auth file locations
 	Primary   *AuthLocation  // Recommended/most recent location
 	Warning   string         // Any issues (e.g., "multiple auth files found")
+	// GuardImport verifies that a staged automatic import represents the
+	// detected login and can register a final source check before publication.
+	GuardImport func(*profile.Profile) error `json:"-"`
 }
 
 // DetectAuthJSON describes a native, single-file login, including an invalid

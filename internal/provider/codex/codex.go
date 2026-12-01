@@ -19,6 +19,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -123,9 +124,7 @@ func fileStoreConfig(current storeConfig) ([]byte, error) {
 		return nil, fmt.Errorf("inspect config.toml credential store: %w", err)
 	}
 	if start >= 0 {
-		value := string(data[start:end])
-		decoded, _ := strconv.Unquote(value)
-		if decoded == "file" || value == `'file'` {
+		if isFileStoreValue(string(data[start:end])) {
 			return data, nil
 		}
 		updated := string(data[:start]) + `"file"` + string(data[end:])
@@ -157,6 +156,66 @@ func fileStoreConfig(current storeConfig) ([]byte, error) {
 	newLines = append(newLines, settingLine)
 	newLines = append(newLines, lines[insertAt:]...)
 	return []byte(strings.Join(newLines, "\n")), nil
+}
+
+// isFileStoreValue compares a validated TOML string with the native file
+// storage mode, including literal, basic and multiline spellings.
+func isFileStoreValue(value string) bool {
+	quote := value[0]
+	multi := strings.HasPrefix(value, strings.Repeat(string(quote), 3))
+	if multi {
+		value = value[3 : len(value)-3]
+		value = strings.TrimPrefix(strings.TrimPrefix(value, "\r"), "\n")
+	} else {
+		value = value[1 : len(value)-1]
+	}
+	if quote == '\'' {
+		return value == "file"
+	}
+	want := "file"
+	for len(value) > 0 {
+		if multi && value[0] == '\\' {
+			rest := strings.TrimLeft(value[1:], " \t\r\n")
+			if len(rest) < len(value)-1 {
+				value = rest
+				continue
+			}
+		}
+		r, _, rest, err := strconv.UnquoteChar(value, '"')
+		if err != nil || len(want) == 0 || r != rune(want[0]) {
+			return false
+		}
+		value, want = rest, want[1:]
+	}
+	return want == ""
+}
+
+// Native discovery can inspect a linked dotfile. Setup, which replaces the
+// config on disk, intentionally has stricter symlink rules.
+func checkNativeFileStore(home string) error {
+	configPath := filepath.Join(home, "config.toml")
+	path, err := filepath.EvalSymlinks(configPath)
+	if os.IsNotExist(err) {
+		// A dangling link is a configured source that we cannot inspect.
+		if _, statErr := os.Lstat(configPath); os.IsNotExist(statErr) {
+			return nil // Codex defaults to file storage without a config.
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("resolve native Codex config: %w", err)
+	}
+	data, _, err := readStoreFile(path, maxStoreConfigBytes)
+	if err != nil {
+		return fmt.Errorf("read native Codex config: %w", err)
+	}
+	start, end, err := codexCredentialStoreValue(string(data))
+	if err != nil {
+		return fmt.Errorf("inspect native Codex credential store: %w", err)
+	}
+	if start >= 0 && !isFileStoreValue(string(data[start:end])) {
+		return errors.New("native Codex config does not select file credential storage; preview 'caam setup codex-store' or use 'caam auth import codex --source <file>' for an explicitly chosen login")
+	}
+	return nil
 }
 
 // codexCredentialStoreValue finds the root setting's value without re-emitting
@@ -693,6 +752,9 @@ func (p *Provider) DetectExistingAuth() (*provider.AuthDetection, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve Codex credential path: %w", err)
 	}
+	if err := checkNativeFileStore(filepath.Dir(path)); err != nil {
+		return nil, err
+	}
 	loc := provider.AuthLocation{Path: path, Description: description}
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -712,10 +774,38 @@ func (p *Provider) DetectExistingAuth() (*provider.AuthDetection, error) {
 			loc.IsValid = true
 			detection.Found = true
 			detection.Primary = &loc
+			detection.GuardImport = detectedImportGuard(path, sha256.Sum256(data))
 		}
 	}
 	detection.Locations = append(detection.Locations, loc)
 	return detection, nil
+}
+
+// Bind an automatic import to the observed file. The staged bytes must
+// match even if the native source switches away and back during capture.
+func detectedImportGuard(path string, fingerprint [sha256.Size]byte) func(*profile.Profile) error {
+	checkCredential := func(file string) error {
+		current, err := readCodexCredentialSource(file)
+		if err != nil {
+			return err
+		}
+		if sha256.Sum256(current) != fingerprint {
+			return errors.New("Codex credential changed since detection; retry import")
+		}
+		return nil
+	}
+	return func(prof *profile.Profile) error {
+		if err := checkCredential(filepath.Join(prof.CodexHomePath(), "auth.json")); err != nil {
+			return err
+		}
+		prof.GuardImportSource(func() error {
+			if err := checkNativeFileStore(filepath.Dir(path)); err != nil {
+				return err
+			}
+			return checkCredential(path)
+		})
+		return nil
+	}
 }
 
 // ImportAuth validates one captured source and publishes its original bytes at

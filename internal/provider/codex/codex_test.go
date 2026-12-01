@@ -1091,6 +1091,87 @@ func TestFullProfileLifecycle(t *testing.T) {
 // DetectExistingAuth Tests
 // =============================================================================
 
+func TestNativeDiscoveryHonorsConfiguredStore(t *testing.T) {
+	for _, tc := range []struct {
+		name, config string
+		usable       bool
+	}{
+		{"default", "", true},
+		{"explicit file", "cli_auth_credentials_store='file'", true},
+		{"quoted unicode", `"cli_auth_credentials_store"="fi\u006ce"`, true},
+		{"multiline literal", "cli_auth_credentials_store='''\nfile'''", true},
+		{"multiline basic", "cli_auth_credentials_store=\"\"\"fi\\\n  le\"\"\"", true},
+		{"nested setting", "[profiles.work]\ncli_auth_credentials_store='keyring'", true},
+		{"keyring", "cli_auth_credentials_store='keyring'", false},
+		{"ephemeral", "cli_auth_credentials_store='ephemeral'", false},
+		{"ambiguous auto", "cli_auth_credentials_store='auto'", false},
+		{"unknown", "cli_auth_credentials_store='synthetic-secret-setting'", false},
+		{"malformed", "cli_auth_credentials_store={", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("CODEX_HOME", home)
+			auth := []byte(`{"auth_mode":"apikey","OPENAI_API_KEY":"synthetic-secret-key"}`)
+			if err := os.WriteFile(filepath.Join(home, "auth.json"), auth, 0600); err != nil {
+				t.Fatal(err)
+			}
+			configPath := filepath.Join(home, "config.toml")
+			if err := os.WriteFile(configPath, []byte(tc.config), 0600); err != nil {
+				t.Fatal(err)
+			}
+			d, err := New().DetectExistingAuth()
+			if tc.usable {
+				if err != nil || d == nil || !d.Found || d.Primary == nil {
+					t.Fatalf("file-backed login unavailable: %+v, %v", d, err)
+				}
+			} else if err == nil || (d != nil && d.Found) || strings.Contains(err.Error(), "synthetic-secret") {
+				t.Fatalf("non-file or ambiguous store selected a credential or exposed its contents: %+v, %v", d, err)
+			}
+			got, err := os.ReadFile(configPath)
+			if err != nil || string(got) != tc.config {
+				t.Fatalf("discovery changed configuration: %v", err)
+			}
+		})
+	}
+}
+
+func TestNativeDiscoveryWithLinkedStoreConfig(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	if err := os.WriteFile(filepath.Join(home, "auth.json"), []byte(`{"OPENAI_API_KEY":"synthetic-key"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check := func(wantFile bool) {
+		t.Helper()
+		d, err := New().DetectExistingAuth()
+		if wantFile {
+			if err != nil || d == nil || !d.Found {
+				t.Fatalf("expected file-backed login: %+v, %v", d, err)
+			}
+		} else if err == nil || (d != nil && d.Found) {
+			t.Fatalf("unavailable config selected a credential: %+v, %v", d, err)
+		}
+	}
+
+	check(true) // No native settings file; Codex uses its default.
+	target := filepath.Join(t.TempDir(), "dotfile.toml")
+	if err := os.Symlink(target, filepath.Join(home, "config.toml")); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		t.Fatal(err)
+	}
+	check(false)
+	if err := os.WriteFile(target, []byte("cli_auth_credentials_store='file'"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	if err := os.WriteFile(target, []byte("cli_auth_credentials_store='keyring'"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+}
+
 func TestDetectExistingAuth(t *testing.T) {
 	setupEnv := func(t *testing.T) string {
 		home := t.TempDir()

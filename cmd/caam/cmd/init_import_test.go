@@ -111,6 +111,56 @@ func TestInitImportContinuesAfterAnotherProviderFails(t *testing.T) {
 	}
 }
 
+func TestCodexOnboardingRechecksSelectedNativeLogin(t *testing.T) {
+	for _, change := range []string{"store", "account"} {
+		t.Run(change, func(t *testing.T) {
+			setupInitImport(t)
+			detections := seedInitCredentials(t)
+			dir := os.Getenv("CODEX_HOME")
+			if change == "store" {
+				writeInitCredential(t, filepath.Join(dir, "config.toml"), "cli_auth_credentials_store = 'keyring'\n")
+			} else {
+				writeInitCredential(t, filepath.Join(dir, "auth.json"), `{"OPENAI_API_KEY":"another-synthetic-account"}`)
+			}
+			count, err := importDetectedAuth(context.Background(), detections, nil)
+			if err == nil || count != 1 || profileStore.Exists("codex", "default") || !profileStore.Exists("gemini", "default") {
+				t.Fatalf("import after native %s changed: count=%d, err=%v", change, count, err)
+			}
+		})
+	}
+}
+
+func TestCodexOnboardingNonFileStoreRequiresExplicitSource(t *testing.T) {
+	setupInitImport(t)
+	dir := os.Getenv("CODEX_HOME")
+	source := filepath.Join(dir, "auth.json")
+	writeInitCredential(t, source, initCodexCredential)
+	writeInitCredential(t, filepath.Join(dir, "config.toml"), "cli_auth_credentials_store = 'auto'\n")
+	agents := []provider.Provider{codex.New()}
+	report := runAuthDetection(agents)
+	if report.Summary.ErrorCount != 1 || report.Summary.FoundCount != 0 || !strings.Contains(report.Results[0].Error, "setup codex-store") {
+		t.Fatalf("detection did not explain unavailable native store: %+v", report)
+	}
+	var out bytes.Buffer
+	if err := previewInit(context.Background(), &out, agents, false, true); err == nil || strings.Contains(out.String(), "attempt_import") {
+		t.Fatalf("preview selected inactive credential: %s, %v", out.String(), err)
+	}
+	cmd := &cobra.Command{}
+	cmd.SetContext(context.Background())
+	cmd.SetOut(&out)
+	cmd.Flags().String("name", "chosen", "")
+	cmd.Flags().String("source", "", "")
+	if err := runAuthImport(cmd, []string{"codex"}); err == nil || profileStore.Exists("codex", "chosen") {
+		t.Fatalf("implicit import used ambiguous login: %v", err)
+	}
+	if err := cmd.Flags().Set("source", source); err != nil {
+		t.Fatal(err)
+	}
+	if err := runAuthImport(cmd, []string{"codex"}); err != nil || !profileStore.Exists("codex", "chosen") {
+		t.Fatalf("explicit import did not select requested login: %v", err)
+	}
+}
+
 func TestInitImportPersistsActualGeminiMode(t *testing.T) {
 	for _, mode := range []provider.AuthMode{provider.AuthModeAPIKey, provider.AuthModeVertexADC} {
 		t.Run(string(mode), func(t *testing.T) {

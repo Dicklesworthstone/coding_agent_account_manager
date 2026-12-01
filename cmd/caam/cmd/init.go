@@ -921,7 +921,7 @@ func importDetectedAuth(ctx context.Context, detections []ProviderAuthDetection,
 			continue
 		}
 		fmt.Printf("  Importing %s auth as '%s'...\n", d.DisplayName, profileName)
-		_, err = importAuthProfile(ctx, prov, profileName, loc.Path, "Imported during caam init", false)
+		_, err = importAuthProfile(ctx, prov, profileName, loc.Path, "Imported during caam init", false, guardDetectedImport(d.Detection))
 		if err != nil {
 			fmt.Printf("  [!] Error importing auth: %v\n", err)
 			failures = append(failures, fmt.Errorf("import %s auth: %w", d.ProviderID, err))
