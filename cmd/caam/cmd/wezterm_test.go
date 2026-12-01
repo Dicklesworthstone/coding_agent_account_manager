@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"regexp"
@@ -135,7 +136,7 @@ func TestRunWeztermLoginAllNonInteractiveRequiresYes(t *testing.T) {
 	weztermListPanesFunc = func() ([]weztermPane, error) {
 		return []weztermPane{{ID: 1, Title: "one"}}, nil
 	}
-	weztermGetTextFunc = func(int) (string, error) { return "You've hit your limit", nil }
+	weztermGetTextFunc = func(int) (string, error) { return "You've hit your limit · resets 2pm", nil }
 	weztermSendTextFunc = func(int, string) error { return nil }
 	weztermIsTerminal = func(int) bool { return false }
 
@@ -154,19 +155,19 @@ func TestRunWeztermLoginAllNonInteractiveRequiresYes(t *testing.T) {
 }
 
 func TestRunWeztermLoginAllSendSummary(t *testing.T) {
-	savedSettle, savedGap := loginMenuSettle, weztermKeyGap
-	loginMenuSettle, weztermKeyGap = 0, 0
-	defer func() { loginMenuSettle, weztermKeyGap = savedSettle, savedGap }()
+	savedGap := weztermKeyGap
+	weztermKeyGap = 0
+	defer func() { weztermKeyGap = savedGap }()
 	savedLookup := weztermLookupFunc
 	savedList := weztermListPanesFunc
 	savedGet := weztermGetTextFunc
-	savedSend := weztermSendTextFunc
+	savedScreen, savedSend := weztermLoginScreen, weztermLoginSend
 	savedIsTerminal := weztermIsTerminal
 	defer func() {
 		weztermLookupFunc = savedLookup
 		weztermListPanesFunc = savedList
 		weztermGetTextFunc = savedGet
-		weztermSendTextFunc = savedSend
+		weztermLoginScreen, weztermLoginSend = savedScreen, savedSend
 		weztermIsTerminal = savedIsTerminal
 	}()
 
@@ -176,13 +177,19 @@ func TestRunWeztermLoginAllSendSummary(t *testing.T) {
 		return []weztermPane{{ID: 1, Title: "one"}, {ID: 2, Title: "two"}}, nil
 	}
 	weztermGetTextFunc = func(paneID int) (string, error) {
-		if paneID == 1 {
-			// Claude Code's usage-limit menu, with paid extra usage highlighted.
+		return "Claude Code", nil
+	}
+	weztermLoginScreen = func(_ context.Context, paneID int) (string, error) {
+		if paneID == 1 && len(sentPayloads) == 0 {
+			// The paid usage menu appeared after discovery.
 			return "  ⎿  You've hit your limit · resets 3pm\n\n   What do you want to do?\n\n   ❯ 1. Switch to usage credits\n     2. Stop and wait for limit to reset\n\n   Esc to cancel\n", nil
 		}
-		return "You've hit your limit", nil
+		if paneID == 1 && len(sentPayloads) >= 4 {
+			return "Select login method:\n❯ 1. Anthropic Console account · API usage billing\n  2. Claude account with subscription · Pro, Max, Team, or Enterprise", nil
+		}
+		return "Claude Code", nil
 	}
-	weztermSendTextFunc = func(paneID int, payload string) error {
+	weztermLoginSend = func(_ context.Context, paneID int, payload string) error {
 		sentPayloads = append(sentPayloads, payload)
 		if paneID == 2 {
 			return errors.New("send failed")
@@ -201,15 +208,15 @@ func TestRunWeztermLoginAllSendSummary(t *testing.T) {
 	cmd.Flags().Bool("subscription", true, "")
 	cmd.Flags().String("match", "", "")
 
-	if err := runWeztermLoginAll(cmd, []string{"claude"}); err != nil {
-		t.Fatalf("runWeztermLoginAll error: %v", err)
+	if err := runWeztermLoginAll(cmd, []string{"claude"}); err == nil {
+		t.Fatal("partial batch failure returned success")
 	}
 
 	// Pane 1's usage-limit menu is closed with Esc (its Enter would buy extra
 	// usage), the prompt line emptied, /login submitted, and the menu choice
 	// sent on its own as the digit alone; pane 2 fails on its first send.
 	want := []string{
-		coordinator.KeyEscape, coordinator.KeyEndOfLine, coordinator.KeyKillLine, "/login\n", "1",
+		coordinator.KeyEscape, coordinator.KeyEndOfLine, coordinator.KeyKillLine, "/login\n", "2",
 		coordinator.KeyEndOfLine,
 	}
 	if strings.Join(sentPayloads, "|") != strings.Join(want, "|") {
@@ -222,6 +229,106 @@ func TestRunWeztermLoginAllSendSummary(t *testing.T) {
 	}
 	if !strings.Contains(out, "1 succeeded") || !strings.Contains(out, "1 failed") {
 		t.Fatalf("expected success/failure counts, got: %s", out)
+	}
+}
+
+func TestLoginAllProtectsChangedScreens(t *testing.T) {
+	const menu = "Select login method:\n  1. Claude account with subscription\n❯ 2. Anthropic Console account"
+	const paid = "Claude Code\nWhat do you want to do?\n❯ 1. Switch to usage credits"
+	for _, tc := range []struct {
+		name         string
+		screens      []string
+		subscription bool
+		wantKeys     []string
+	}{
+		{"target disappeared", []string{"bash $"}, false, nil},
+		{"different tool at limit", []string{"Codex CLI\nYou've hit your limit · resets 2pm"}, false, nil},
+		{"generic limit in shell log", []string{"ERROR HTTP 429 too many requests"}, false, nil},
+		{"target changed between keys", []string{"Claude Code", "bash $"}, false, []string{coordinator.KeyEndOfLine}},
+		{"paid menu persisted", []string{paid, paid}, true, []string{coordinator.KeyEscape}},
+		{"paid menu before submit", []string{"Claude Code", "Claude Code", paid}, false, []string{coordinator.KeyEndOfLine, coordinator.KeyKillLine}},
+		{"paid menu before subscription", []string{menu, paid}, true, nil},
+		{"OAuth code prompt", []string{"Claude Code\nPaste code here if prompted >"}, true, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			get, send, gap := weztermLoginScreen, weztermLoginSend, weztermKeyGap
+			t.Cleanup(func() { weztermLoginScreen, weztermLoginSend, weztermKeyGap = get, send, gap })
+			weztermKeyGap = 0
+			reads := 0
+			weztermLoginScreen = func(context.Context, int) (string, error) {
+				if reads >= len(tc.screens) {
+					t.Fatal("unexpected screen read")
+				}
+				reads++
+				return tc.screens[reads-1], nil
+			}
+			var sent []string
+			weztermLoginSend = func(_ context.Context, _ int, key string) error {
+				sent = append(sent, key)
+				return nil
+			}
+			err := loginWeztermTarget(context.Background(), 3, "claude", nil, false, tc.subscription)
+			if err == nil || strings.Join(sent, "|") != strings.Join(tc.wantKeys, "|") {
+				t.Fatalf("sent %q, err=%v; wanted %q and a refused action", sent, err, tc.wantKeys)
+			}
+		})
+	}
+}
+
+func TestLoginAllMenuMustBeCurrentAndUnambiguous(t *testing.T) {
+	const menu = "Select login method:\n❯ 1. Claude account with subscription · Pro, Max\n  2. Anthropic Console account"
+	const narrow = `Select login method:
+
+  1. Anthropic Console account · API usage
+     billing
+
+❯ 2. Claude account with subscription · Pro,
+     Max, Team, or Enterprise
+
+  3. 3rd-party platform · Amazon Bedrock,
+     Microsoft Foundry, or Vertex AI
+
+  Enter to confirm · Esc to cancel`
+	if digit := subscriptionMenuDigit(narrow); digit != "2" {
+		t.Errorf("wrapped native menu selected %q, want 2", digit)
+	}
+	for _, screen := range []string{
+		menu + "\nuser@host $",
+		narrow + "\nuser@host $",
+		strings.Replace(narrow, "Microsoft Foundry, or Vertex AI", "user@host $", 1),
+		menu + "\n3. Claude account with subscription",
+		menu + "\n1. Another account",
+		"Discussing Select login method:\n1. Claude account with subscription",
+		"Select login method:\n1. Anthropic Console account",
+	} {
+		if digit := subscriptionMenuDigit(screen); digit != "" {
+			t.Errorf("unexpected digit %q for %q", digit, screen)
+		}
+	}
+}
+
+func TestLoginAllCancelsWhileAwaitingMenu(t *testing.T) {
+	get, send, gap := weztermLoginScreen, weztermLoginSend, weztermKeyGap
+	t.Cleanup(func() { weztermLoginScreen, weztermLoginSend, weztermKeyGap = get, send, gap })
+	weztermKeyGap = 0
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	submitted := false
+	weztermLoginScreen = func(context.Context, int) (string, error) {
+		if submitted {
+			cancel()
+		}
+		return "Claude Code", nil
+	}
+	weztermLoginSend = func(_ context.Context, _ int, key string) error {
+		if submitted {
+			t.Fatalf("unexpected key after submission: %q", key)
+		}
+		submitted = key == "/login\n"
+		return nil
+	}
+	if err := loginWeztermTarget(ctx, 1, "claude", nil, false, true); !errors.Is(err, context.Canceled) || !submitted {
+		t.Fatalf("expected cancellation while waiting for menu: %v", err)
 	}
 }
 

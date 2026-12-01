@@ -446,10 +446,16 @@ and are ideal for batch recovery on a single host.
 
 ### Pane Matching & Safety
 
-By default, `login-all` and `oauth-urls` scan each pane and match in this order:
+`login-all` looks for the requested tool's name or provider markers. For
+Claude it also recognizes a native limit banner with a reset time. A generic
+HTTP 429 message alone is insufficient. After confirmation it checks the
+visible pane again before each keystroke. `--subscription` waits for Claude's
+login-method menu and types the number beside “Claude account with subscription”.
+If a pane changes, a usage-limit menu stays open, or a send fails, the command
+reports per-pane failures and exits nonzero while continuing other targets.
 
-1. **Rate-limit markers** ("you've hit your limit", "rate limit", `429`, etc.)
-2. **Tool markers** (e.g., "claude", "codex", "gemini")
+`oauth-urls` uses a broader scan. It checks recent output for rate-limit
+markers (including `429`) and then tool markers before looking for an OAuth URL.
 
 Overrides and safety flags:
 

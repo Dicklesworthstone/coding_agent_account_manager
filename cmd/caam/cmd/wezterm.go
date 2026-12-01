@@ -104,7 +104,7 @@ func init() {
 	weztermLoginAllCmd.Flags().Bool("force", false, "skip confirmation prompt")
 	weztermLoginAllCmd.Flags().Bool("yes", false, "skip confirmation prompt (alias for --force)")
 	weztermLoginAllCmd.Flags().Bool("dry-run", false, "show target panes without sending")
-	weztermLoginAllCmd.Flags().Bool("subscription", false, "also send '1' to choose subscription login")
+	weztermLoginAllCmd.Flags().Bool("subscription", false, "select the visible Claude subscription login option")
 	weztermLoginAllCmd.Flags().String("match", "", "regex pattern to match panes (overrides default)")
 
 	weztermOAuthReportCmd.Flags().Bool("all", false, "scan all panes (skip matching)")
@@ -127,7 +127,6 @@ type weztermPane struct {
 type weztermTarget struct {
 	Pane   weztermPane
 	Reason string
-	Text   string // the pane's screen when it was scanned
 }
 
 var (
@@ -159,6 +158,9 @@ func runWeztermLoginAll(cmd *cobra.Command, args []string) error {
 	yes = yes || force
 	dryRun, _ := cmd.Flags().GetBool("dry-run")
 	subscription, _ := cmd.Flags().GetBool("subscription")
+	if subscription && tool != "claude" {
+		return fmt.Errorf("--subscription requires Claude")
+	}
 	matchOverride, _ := cmd.Flags().GetString("match")
 
 	logger := weztermDebugLogger()
@@ -182,8 +184,7 @@ func runWeztermLoginAll(cmd *cobra.Command, args []string) error {
 	var targets []weztermTarget
 	for _, pane := range panes {
 		if all {
-			text, _ := weztermGetTextFunc(pane.ID)
-			targets = append(targets, weztermTarget{Pane: pane, Reason: "all", Text: text})
+			targets = append(targets, weztermTarget{Pane: pane, Reason: "all"})
 			continue
 		}
 		text, err := weztermGetTextFunc(pane.ID)
@@ -193,12 +194,12 @@ func runWeztermLoginAll(cmd *cobra.Command, args []string) error {
 			}
 			continue
 		}
-		match := matchWeztermPane(tool, text, matcher)
+		match := matchLoginTarget(tool, text, matcher)
 		if logger != nil {
 			logger.Debug("pane scan", "pane_id", pane.ID, "title", pane.Title, "matched", match.Matched, "reason", match.Reason, "tool", tool)
 		}
 		if match.Matched {
-			targets = append(targets, weztermTarget{Pane: pane, Reason: match.Reason, Text: text})
+			targets = append(targets, weztermTarget{Pane: pane, Reason: match.Reason})
 		}
 	}
 
@@ -230,22 +231,12 @@ func runWeztermLoginAll(cmd *cobra.Command, args []string) error {
 
 	successCount := 0
 	failCount := 0
+	ctx := cmd.Context()
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	for _, target := range targets {
-		keys := []string{"/login\n"}
-		if tool == "claude" {
-			// Closes Claude Code's usage-limit menu, whose Enter can buy
-			// extra usage, and empties the prompt line first.
-			keys = coordinator.LoginKeys(cleanWeztermText(target.Text))
-		}
-		err := sendWeztermKeys(target.Pane.ID, keys)
-		// The "1" choosing the subscription login is sent separately: the
-		// login menu has to be on screen before it arrives. It goes without
-		// Enter, which Claude Code's menu does not need and which would reach
-		// the OAuth code prompt that replaces it.
-		if err == nil && subscription {
-			time.Sleep(loginMenuSettle)
-			err = weztermSendTextFunc(target.Pane.ID, "1")
-		}
+		err := loginWeztermTarget(ctx, target.Pane.ID, tool, matcher, all, subscription)
 		if err != nil {
 			failCount++
 			fmt.Fprintf(cmd.ErrOrStderr(), "pane %d: %v\n", target.Pane.ID, err)
@@ -256,10 +247,212 @@ func runWeztermLoginAll(cmd *cobra.Command, args []string) error {
 
 	if failCount > 0 {
 		fmt.Fprintf(cmd.OutOrStdout(), "Targeted %d pane(s): %d succeeded, %d failed.\n", len(targets), successCount, failCount)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return fmt.Errorf("login failed for %d pane(s)", failCount)
 	} else {
 		fmt.Fprintf(cmd.OutOrStdout(), "Targeted %d pane(s): %d succeeded.\n", len(targets), successCount)
 	}
 	return nil
+}
+
+var (
+	weztermLoginScreen = func(ctx context.Context, id int) (string, error) {
+		return coordinator.NewWezTermClient().GetText(ctx, id, 0)
+	}
+	weztermLoginSend = func(ctx context.Context, id int, key string) error {
+		return coordinator.NewWezTermClient().SendText(ctx, id, key, true)
+	}
+	loginOption       = regexp.MustCompile(`^(?:[❯>]\s*)?([1-9])\.\s+(.+)$`)
+	subscriptionLabel = regexp.MustCompile(`(?i)^Claude account with subscription(?:$|\s*[·(])`)
+	paidUsageOption   = regexp.MustCompile(`(?im)^\s*(?:[❯>]\s*)?[1-9]\.\s*(?:switch to usage credits|add funds|upgrade your plan|stop and wait for limit to reset)\b`)
+)
+
+func loginUsageMenuOpen(screen string) bool {
+	return coordinator.RateLimitMenuOpen(screen) || paidUsageOption.MatchString(screen)
+}
+
+// Rate limits occur in every provider and in ordinary shell logs. Automatic
+// login requires the requested tool on screen or Claude's native limit banner.
+func matchLoginTarget(tool, text string, override *regexp.Regexp) matchResult {
+	if override != nil {
+		return matchWeztermPane(tool, text, override)
+	}
+	screen := cleanWeztermText(text)
+	lower := strings.ToLower(screen)
+	switch tool {
+	case "claude":
+		if matchesAny(claudeMarkers, lower) {
+			return matchResult{true, "tool_marker"}
+		}
+		if !matchesAny(codexMarkers, lower) && !matchesAny(geminiMarkers, lower) &&
+			!strings.Contains(lower, "opencode") && !strings.Contains(lower, "cursor") &&
+			coordinator.Patterns.RateLimit.MatchString(screen) {
+			return matchResult{true, "rate_limit"}
+		}
+	case "codex":
+		if matchesAny(codexMarkers, lower) {
+			return matchResult{true, "tool_marker"}
+		}
+	case "gemini":
+		if matchesAny(geminiMarkers, lower) {
+			return matchResult{true, "tool_marker"}
+		}
+	case "opencode", "cursor":
+		if strings.Contains(lower, tool) {
+			return matchResult{true, "tool_marker"}
+		}
+	}
+	return matchResult{false, "no_match"}
+}
+
+// Read the visible menu from the bottom up. An old menu followed by a shell
+// prompt, conversation, or another dialog cannot authorize a keystroke.
+func subscriptionMenuDigit(screen string) string {
+	lines := strings.Split(screen, "\n")
+	digit := ""
+	continuation := ""
+	atFooter := true
+	seen := make(map[string]bool)
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		if atFooter && (strings.EqualFold(line, "Esc to cancel") || strings.EqualFold(line, "Enter to confirm · Esc to cancel")) {
+			atFooter = false
+			continue
+		}
+		atFooter = false
+		if strings.EqualFold(line, "Select login method:") {
+			if continuation != "" {
+				return ""
+			}
+			return digit
+		}
+		option := loginOption.FindStringSubmatch(line)
+		if option == nil {
+			// Keep the possible wrapped suffix bounded by the longest
+			// supported label. Arbitrary terminal output cannot extend it.
+			if len(line)+len(continuation) > 100 {
+				return ""
+			}
+			continuation = strings.TrimSpace(line + " " + continuation)
+			continue
+		}
+		label := option[2]
+		if continuation != "" {
+			label = strings.Join(strings.Fields(label+" "+continuation), " ")
+			switch strings.ToLower(label) {
+			case "claude account with subscription · pro, max, team, or enterprise",
+				"anthropic console account · api usage billing",
+				"3rd-party platform · amazon bedrock, microsoft foundry, or vertex ai":
+			default:
+				return ""
+			}
+			continuation = ""
+		}
+		if seen[option[1]] {
+			return ""
+		}
+		seen[option[1]] = true
+		if subscriptionLabel.MatchString(label) {
+			if digit != "" {
+				return ""
+			}
+			digit = option[1]
+		}
+	}
+	return ""
+}
+
+func waitLoginScreen(ctx context.Context, interval time.Duration) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(interval):
+		return ctx.Err()
+	}
+}
+
+func loginWeztermTarget(parent context.Context, paneID int, tool string, matcher *regexp.Regexp, all, subscription bool) error {
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	defer cancel()
+	read := func() (string, error) {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		screen, err := weztermLoginScreen(ctx, paneID)
+		return cleanWeztermText(screen), err
+	}
+	screen, err := read()
+	if err != nil {
+		return err
+	}
+	keys := []string{"/login\n"}
+	if tool == "claude" {
+		keys = coordinator.LoginKeys(screen)
+		if !coordinator.RateLimitMenuOpen(screen) && paidUsageOption.MatchString(screen) {
+			return errors.New("cannot identify an unobstructed Claude prompt")
+		}
+	}
+	for i, key := range keys {
+		if i > 0 {
+			if err := waitLoginScreen(ctx, weztermKeyGap); err != nil {
+				return err
+			}
+			screen, err = read()
+			if err != nil {
+				return err
+			}
+		}
+		if !all && !matchLoginTarget(tool, screen, matcher).Matched {
+			return errors.New("visible pane no longer matches the login target")
+		}
+		if loginUsageMenuOpen(screen) && key != coordinator.KeyEscape {
+			return errors.New("usage-limit menu is still open")
+		}
+		if tool == "claude" {
+			state, _ := coordinator.DetectState(screen)
+			if state == coordinator.StateAwaitingMethodSelect {
+				if !subscription && subscriptionMenuDigit(screen) == "" {
+					return errors.New("cannot confirm the current login-method menu")
+				}
+				break
+			}
+			if state == coordinator.StateAwaitingURL {
+				return errors.New("pane is already awaiting OAuth completion")
+			}
+		}
+		if err := weztermLoginSend(ctx, paneID, key); err != nil {
+			return err
+		}
+	}
+	if !subscription {
+		return nil
+	}
+	for {
+		screen, err = read()
+		if err != nil {
+			return fmt.Errorf("wait for Claude subscription login menu: %w", err)
+		}
+		if loginUsageMenuOpen(screen) {
+			return errors.New("usage-limit menu is open; cannot select a login method")
+		}
+		state, _ := coordinator.DetectState(screen)
+		if state == coordinator.StateAwaitingMethodSelect {
+			if digit := subscriptionMenuDigit(screen); digit != "" {
+				return weztermLoginSend(ctx, paneID, digit)
+			}
+		}
+		if state == coordinator.StateAwaitingURL || state == coordinator.StateFailed {
+			return errors.New("pane left the login-method selection screen")
+		}
+		if err := waitLoginScreen(ctx, 200*time.Millisecond); err != nil {
+			return fmt.Errorf("wait for Claude subscription login menu: %w", err)
+		}
+	}
 }
 
 func runWeztermOAuthReport(cmd *cobra.Command, args []string) error {
@@ -559,9 +752,6 @@ func weztermGetText(paneID int) (string, error) {
 	}
 	return string(out), nil
 }
-
-// loginMenuSettle is the pause between /login and choosing a login method.
-var loginMenuSettle = time.Second
 
 // weztermKeyGap is the pause between keys typed one at a time.
 var weztermKeyGap = coordinator.KeyGap
