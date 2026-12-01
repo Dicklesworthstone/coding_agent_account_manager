@@ -808,97 +808,133 @@ fi`
 }
 
 func TestRunReloadsImportedAuthModeAfterLock(t *testing.T) {
-	store := profile.NewStore(t.TempDir())
-	stale, err := store.Create("codex", "work", "api-key")
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The caller has already selected this profile when an import publishes a
-	// different credential mode. Run must use the now-locked replacement.
-	_, err = store.Import(context.Background(), "codex", "work", "oauth", true, func(current *profile.Profile) error {
-		current.Description = "published OAuth account"
-		return os.WriteFile(filepath.Join(current.CodexHomePath(), "auth.json"), []byte("synthetic-imported-oauth"), 0600)
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("OPENAI_API_KEY", "synthetic-ambient-key")
-	t.Setenv("CODEX_API_KEY", "synthetic-ambient-key")
-	t.Setenv("OPENAI_BASE_URL", "https://synthetic.invalid")
-	capture := filepath.Join(t.TempDir(), "native-account")
-	prov := &preparingProvider{
-		mockProvider: mockProvider{id: "codex", defaultBin: "sh", envVars: map[string]string{"CODEX_HOME": stale.CodexHomePath()}},
-		prepare: func(current *profile.Profile) error {
-			if current.AuthMode != "oauth" || current.Description != "published OAuth account" || !current.IsLocked() {
-				return errors.New("launch preparation received stale or unlocked metadata")
+	for _, smart := range []bool{false, true} {
+		t.Run(map[bool]string{false: "basic", true: "smart"}[smart], func(t *testing.T) {
+			store := profile.NewStore(t.TempDir())
+			stale, err := store.Create("codex", "work", "api-key")
+			if err != nil {
+				t.Fatal(err)
 			}
-			return nil
-		},
-	}
-	script := `test -z "$OPENAI_API_KEY$CODEX_API_KEY$OPENAI_BASE_URL" || exit 8
+			stale.AccountLabel = "replaced account"
+			stale.Tags = []string{"previous"}
+			stale.Metadata["previous-setting"] = "removed by import"
+			if err := stale.Save(); err != nil {
+				t.Fatal(err)
+			}
+			// The caller has already selected this profile when an import publishes a
+			// different credential mode. Run must use the now-locked replacement.
+			_, err = store.Import(context.Background(), "codex", "work", "oauth", true, func(current *profile.Profile) error {
+				current.Description = "published OAuth account"
+				return os.WriteFile(filepath.Join(current.CodexHomePath(), "auth.json"), []byte("synthetic-imported-oauth"), 0600)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("OPENAI_API_KEY", "synthetic-ambient-key")
+			t.Setenv("CODEX_API_KEY", "synthetic-ambient-key")
+			t.Setenv("OPENAI_BASE_URL", "https://synthetic.invalid")
+			capture := filepath.Join(t.TempDir(), "native-account")
+			prov := &preparingProvider{
+				mockProvider: mockProvider{id: "codex", defaultBin: "sh", envVars: map[string]string{"CODEX_HOME": stale.CodexHomePath()}},
+				prepare: func(current *profile.Profile) error {
+					if current.AuthMode != "oauth" || current.Description != "published OAuth account" || !current.IsLocked() {
+						return errors.New("launch preparation received stale or unlocked metadata")
+					}
+					return nil
+				},
+			}
+			script := `test -z "$OPENAI_API_KEY$CODEX_API_KEY$OPENAI_BASE_URL" || exit 8
 cat "$CODEX_HOME/auth.json" > "$CAAM_TEST_ACCOUNT_CAPTURE"`
-	if err := NewRunner(provider.NewRegistry()).Run(context.Background(), RunOptions{
-		Profile: stale, Provider: prov, Args: []string{"-c", script}, Env: map[string]string{"CAAM_TEST_ACCOUNT_CAPTURE": capture},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	got, err := os.ReadFile(capture)
-	if err != nil || string(got) != "synthetic-imported-oauth" {
-		t.Fatalf("native process did not use the published account: %q, %v", got, err)
-	}
-	current, err := store.Load("codex", "work")
-	if err != nil || current.AuthMode != "oauth" || stale.AuthMode != "oauth" || current.IsLocked() || prov.called != 1 {
-		t.Fatalf("run restored stale metadata or retained its lock: %+v, %v", current, err)
+			runner := NewRunner(provider.NewRegistry())
+			run := runner.Run
+			if smart {
+				run = NewSmartRunner(runner, SmartRunnerOptions{}).Run
+			}
+			if err := run(context.Background(), RunOptions{
+				Profile: stale, Provider: prov, Args: []string{"-c", script}, Env: map[string]string{"CAAM_TEST_ACCOUNT_CAPTURE": capture},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(capture)
+			if err != nil || string(got) != "synthetic-imported-oauth" {
+				t.Fatalf("native process did not use the published account: %q, %v", got, err)
+			}
+			current, err := store.Load("codex", "work")
+			if err != nil || current.AuthMode != "oauth" || stale.AuthMode != "oauth" || current.IsLocked() || prov.called != 1 {
+				t.Fatalf("run restored stale metadata or retained its lock: %+v, %v", current, err)
+			}
+			if current.AccountLabel != "" || len(current.Tags) != 0 || current.Metadata["previous-setting"] != "" {
+				t.Fatalf("run resurrected deleted profile metadata: %+v", current)
+			}
+		})
 	}
 }
 
 func TestRunRejectsChangedRegisteredIdentity(t *testing.T) {
-	for _, change := range []string{"name", "provider", "path", "malformed"} {
-		t.Run(change, func(t *testing.T) {
-			store := profile.NewStore(t.TempDir())
-			selected, err := store.Create("codex", "work", "oauth")
-			if err != nil {
-				t.Fatal(err)
-			}
-			current := *selected
-			switch change {
-			case "name":
-				current.Name = "other-account"
-			case "provider":
-				current.Provider = "gemini"
-			case "path":
-				current.BasePath = t.TempDir()
-			}
-			body, err := json.Marshal(current)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if change == "malformed" {
-				body = []byte("{invalid")
-			}
-			if err := os.WriteFile(selected.MetaPath(), body, 0600); err != nil {
-				t.Fatal(err)
-			}
-			prov := &preparingProvider{mockProvider: mockProvider{id: "codex", defaultBin: "false"}, prepare: func(*profile.Profile) error { return nil }}
-			err = NewRunner(provider.NewRegistry()).Run(context.Background(), RunOptions{Profile: selected, Provider: prov})
-			if err == nil || !strings.Contains(err.Error(), "reload locked profile") || prov.called != 0 || selected.IsLocked() {
-				t.Fatalf("changed registered identity reached preparation or kept a lock: %v, calls=%d", err, prov.called)
+	for _, smart := range []bool{false, true} {
+		t.Run(map[bool]string{false: "basic", true: "smart"}[smart], func(t *testing.T) {
+			for _, change := range []string{"name", "provider", "path", "malformed"} {
+				t.Run(change, func(t *testing.T) {
+					store := profile.NewStore(t.TempDir())
+					selected, err := store.Create("codex", "work", "oauth")
+					if err != nil {
+						t.Fatal(err)
+					}
+					current := *selected
+					switch change {
+					case "name":
+						current.Name = "other-account"
+					case "provider":
+						current.Provider = "gemini"
+					case "path":
+						current.BasePath = t.TempDir()
+					}
+					body, err := json.Marshal(current)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if change == "malformed" {
+						body = []byte("{invalid")
+					}
+					if err := os.WriteFile(selected.MetaPath(), body, 0600); err != nil {
+						t.Fatal(err)
+					}
+					prov := &preparingProvider{mockProvider: mockProvider{id: "codex", defaultBin: "false"}, prepare: func(*profile.Profile) error { return nil }}
+					runner := NewRunner(provider.NewRegistry())
+					run := runner.Run
+					if smart {
+						run = NewSmartRunner(runner, SmartRunnerOptions{}).Run
+					}
+					err = run(context.Background(), RunOptions{Profile: selected, Provider: prov})
+					if err == nil || !strings.Contains(err.Error(), "reload locked profile") || prov.called != 0 || selected.IsLocked() {
+						t.Fatalf("changed registered identity reached preparation or kept a lock: %v, calls=%d", err, prov.called)
+					}
+				})
 			}
 		})
 	}
 }
 
 func TestRunPreservesLockedTransientAuthMode(t *testing.T) {
-	t.Setenv("OPENAI_API_KEY", "synthetic-explicit-api-mode")
-	transient := &profile.Profile{Name: "ephemeral", Provider: "codex", AuthMode: "api-key", BasePath: t.TempDir()}
-	prov := &mockProvider{id: "codex", defaultBin: "sh"}
-	if err := NewRunner(provider.NewRegistry()).Run(context.Background(), RunOptions{
-		Profile: transient, Provider: prov, Args: []string{"-c", `test "$OPENAI_API_KEY" = synthetic-explicit-api-mode`},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if transient.AuthMode != "api-key" || transient.IsLocked() {
-		t.Fatal("transient profile configuration or lock lifecycle changed")
+	for _, smart := range []bool{false, true} {
+		t.Run(map[bool]string{false: "basic", true: "smart"}[smart], func(t *testing.T) {
+			t.Setenv("OPENAI_API_KEY", "synthetic-explicit-api-mode")
+			transient := &profile.Profile{Name: "ephemeral", Provider: "codex", AuthMode: "api-key", BasePath: t.TempDir()}
+			prov := &mockProvider{id: "codex", defaultBin: "sh"}
+			runner := NewRunner(provider.NewRegistry())
+			run := runner.Run
+			if smart {
+				run = NewSmartRunner(runner, SmartRunnerOptions{}).Run
+			}
+			if err := run(context.Background(), RunOptions{
+				Profile: transient, Provider: prov, Args: []string{"-c", `test "$OPENAI_API_KEY" = synthetic-explicit-api-mode`},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if transient.AuthMode != "api-key" || transient.IsLocked() {
+				t.Fatal("transient profile configuration or lock lifecycle changed")
+			}
+		})
 	}
 }
 

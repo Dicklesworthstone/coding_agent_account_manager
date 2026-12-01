@@ -837,6 +837,97 @@ func TestSmartRunner_RecordsRateLimitWithoutHandoff(t *testing.T) {
 	}
 }
 
+func TestSmartRunner_CooldownHonorsRetryAfter(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		localCooldown time.Duration
+		retryAfter    string
+		existing      time.Duration
+		wantDuration  time.Duration
+	}{
+		{"server extends local cooldown", time.Minute, "Retry-After: 3600", 0, time.Hour},
+		{"server applies with local cooldown disabled", 0, "Retry-After: 3600", 0, time.Hour},
+		{"local cooldown is longer", 2 * time.Hour, "Retry-After: 3600", 0, 2 * time.Hour},
+		{"existing cooldown is longer", time.Minute, "Retry-After: 3600", 3 * time.Hour, 3 * time.Hour},
+		{"malformed header keeps local cooldown", time.Minute, "Retry-After: tomorrow", 0, time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := smartRetryPolicy(0, 0)
+			cfg.CooldownDuration = config.Duration(tc.localCooldown)
+			sr, livePath, credentials := newSmartRetryRunner(t, []string{"alice"}, cfg)
+			db, err := caamdb.OpenAt(filepath.Join(t.TempDir(), "caam.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			sr.db = db
+			sr.authPool = authpool.NewAuthPool()
+			sr.authPool.AddProfile("codex", "alice")
+			sr.loginHandler = handoff.GetHandler("codex")
+			start := time.Now()
+			if tc.existing > 0 {
+				sr.authPool.SetCooldown("codex", "alice", tc.existing)
+				if _, err := db.SetCooldown("codex", "alice", start, tc.existing, "previous limit"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			sr.detector.Check(tc.retryAfter)
+			sr.handleRateLimit(context.Background())
+			end := time.Now()
+			cooldown, err := db.ActiveCooldown("codex", "alice", end)
+			if err != nil || cooldown == nil {
+				t.Fatalf("server deadline was not persisted: %+v, %v", cooldown, err)
+			}
+			// SQLite stores whole seconds; the in-memory pool retains the
+			// exact deadline. Neither may shorten the configured/server limit.
+			minimum := start.Add(tc.wantDuration).Truncate(time.Second)
+			maximum := end.Add(tc.wantDuration)
+			for store, until := range map[string]time.Time{
+				"database": cooldown.CooldownUntil,
+				"pool":     sr.authPool.GetProfile("codex", "alice").CooldownUntil,
+			} {
+				if until.Before(minimum) || until.After(maximum) {
+					t.Errorf("%s cooldown deadline = %s, want within [%s, %s]", store, until, minimum, maximum)
+				}
+			}
+			if sr.handoffAttempts != 0 || sr.currentProfile != "alice" {
+				t.Fatal("recording cooldown launched a disabled handoff")
+			}
+			assertSmartSwitchFile(t, livePath, credentials["alice"])
+		})
+	}
+}
+
+func TestSmartRunner_ServerCooldownPreventsEarlyReselection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := smartRetryPolicy(0, 0)
+		cfg.CooldownDuration = config.Duration(time.Minute)
+		sr, _, _ := newSmartRetryRunner(t, []string{"alice"}, cfg)
+		db, err := caamdb.OpenAt(filepath.Join(t.TempDir(), "caam.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		sr.db = db
+		sr.authPool = authpool.NewAuthPool()
+		sr.authPool.AddProfile("codex", "alice")
+		sr.loginHandler = handoff.GetHandler("codex")
+		sr.detector.Check("Retry-After: 3600")
+		sr.handleRateLimit(context.Background())
+		time.Sleep(2 * time.Minute)
+		if !sr.authPool.GetProfile("codex", "alice").IsInCooldown() {
+			t.Fatal("pool exposed the account after only the shorter local cooldown")
+		}
+		for _, algorithm := range []rotation.Algorithm{rotation.AlgorithmSmart, rotation.AlgorithmRandom, rotation.AlgorithmRoundRobin} {
+			selector := rotation.NewSelector(algorithm, nil, db)
+			selector.SetVaultPath(sr.vault.BasePath())
+			if selection, err := selector.Select("codex", []string{"alice"}, ""); err == nil || selection != nil {
+				t.Errorf("%s selected a server-limited account: %+v, %v", algorithm, selection, err)
+			}
+		}
+	})
+}
+
 func TestSmartRunner_CancelBackoffBeforeChangingAuth(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -1374,7 +1465,17 @@ func TestSmartRunner_RetryAfterOutputDelaysHandoff(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				sr, livePath, credentials := newSmartRetryRunner(t, []string{"alice", "bob"}, smartRetryPolicy(3, tc.backoff))
+				cfg := smartRetryPolicy(3, tc.backoff)
+				cfg.CooldownDuration = config.Duration(time.Second)
+				sr, livePath, credentials := newSmartRetryRunner(t, []string{"alice", "bob"}, cfg)
+				db, err := caamdb.OpenAt(filepath.Join(t.TempDir(), "caam.db"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer db.Close()
+				sr.db = db
+				sr.authPool = authpool.NewAuthPool()
+				sr.authPool.AddProfile("codex", "alice")
 				called := false
 				sr.loginHandler = &smartSwitchLoginHandler{
 					LoginHandler: handoff.GetHandler("codex"),
@@ -1399,6 +1500,69 @@ func TestSmartRunner_RetryAfterOutputDelaysHandoff(t *testing.T) {
 				}
 				if called || sr.handoffAttempts != 0 || sr.getState() != HandoffFailed || sr.detector.RetryAfter().IsZero() {
 					t.Fatal("complete Retry-After output did not delay the handoff until cancellation")
+				}
+				cooldown, err := db.ActiveCooldown("codex", "alice", time.Now())
+				if err != nil || cooldown == nil || cooldown.CooldownUntil.Before(sr.detector.RetryAfter().Truncate(time.Second)) {
+					t.Fatalf("late server header did not extend persistent cooldown: %+v, %v", cooldown, err)
+				}
+				if sr.authPool.GetProfile("codex", "alice").CooldownUntil.Before(sr.detector.RetryAfter()) {
+					t.Fatal("late server header did not extend pool cooldown")
+				}
+				assertSmartSwitchFile(t, livePath, credentials["alice"])
+			})
+		})
+	}
+}
+
+func TestSmartRunner_LateRetryAfterWithoutHandoff(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		retries  int
+		profiles []string
+		cooldown time.Duration
+	}{
+		{"disabled retries", 0, []string{"alice", "bob"}, time.Second},
+		{"no backup", 3, []string{"alice"}, time.Second},
+		{"disabled retries and local cooldown", 0, []string{"alice", "bob"}, 0},
+		{"no backup or local cooldown", 3, []string{"alice"}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cfg := smartRetryPolicy(tc.retries, 0)
+				cfg.CooldownDuration = config.Duration(tc.cooldown)
+				sr, livePath, credentials := newSmartRetryRunner(t, tc.profiles, cfg)
+				db, err := caamdb.OpenAt(filepath.Join(t.TempDir(), "caam.db"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer db.Close()
+				sr.db = db
+				sr.authPool = authpool.NewAuthPool()
+				sr.authPool.AddProfile("codex", "alice")
+				sr.loginHandler = handoff.GetHandler("codex")
+				reads := 0
+				done := make(chan struct{})
+				sr.monitorOutput(context.Background(), &smartRetryOutputController{
+					output: []string{"HTTP 429 Too Many Requests\n", "Retry-Af", "ter: 3600\n"},
+					beforeRead: func() {
+						if reads == 1 && sr.getState() != HandoffFailed {
+							t.Fatal("fixture did not finish selection before the late header")
+						}
+						reads++
+					},
+				}, done, nil)
+				<-done
+				sr.wg.Wait()
+				deadline := sr.detector.RetryAfter()
+				cooldown, err := db.ActiveCooldown("codex", "alice", time.Now())
+				if deadline.IsZero() || err != nil || cooldown == nil || cooldown.CooldownUntil.Before(deadline.Truncate(time.Second)) {
+					t.Fatalf("late header was lost after selection stopped: deadline=%s cooldown=%+v err=%v", deadline, cooldown, err)
+				}
+				if sr.authPool.GetProfile("codex", "alice").CooldownUntil.Before(deadline) {
+					t.Fatal("pool omitted the late server deadline")
+				}
+				if sr.currentProfile != "alice" || sr.handoffAttempts != 0 || sr.getState() != HandoffFailed {
+					t.Fatal("late header restarted a failed handoff")
 				}
 				assertSmartSwitchFile(t, livePath, credentials["alice"])
 			})

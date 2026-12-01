@@ -55,6 +55,15 @@ type SmartRunner struct {
 	// Cooldown duration to apply when rate limit is detected
 	cooldownDuration time.Duration
 
+	// Serialize publication of a limit episode's deadline. Headers can arrive
+	// after handoff selection starts; they must extend the original account's
+	// cooldown without restarting its configured duration on every output packet.
+	cooldownMu       sync.Mutex
+	limitedProfile   string
+	limitedAt        time.Time
+	cooldownUntil    time.Time
+	cooldownWatching bool
+
 	// State (protected by mu)
 	mu              sync.Mutex
 	currentProfile  string
@@ -250,6 +259,9 @@ func (r *SmartRunner) Run(ctx context.Context, opts RunOptions) (err error) {
 			return fmt.Errorf("lock profile: %w", err)
 		}
 		defer opts.Profile.Unlock()
+		if err := reloadLockedProfile(opts.Profile, opts.Provider.ID()); err != nil {
+			return fmt.Errorf("reload locked profile: %w", err)
+		}
 	}
 
 	// Get env. Honor UseGlobalEnv exactly like Runner.Run does (issue #64):
@@ -388,6 +400,9 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 	r.rateLimitHit = true
 	r.triedProfiles[currentProfile] = true
 	attempt := r.handoffAttempts
+	// Bind later headers before the monitor can observe RateLimited. A
+	// previous episode may have belonged to a different account.
+	r.startRateLimitCooldown(currentProfile)
 	r.mu.Unlock()
 
 	if r.db != nil {
@@ -403,16 +418,7 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 	// A known-limited account stays unavailable even if there is no backup,
 	// retries are disabled, or a later handoff fails. The in-session tried set
 	// also protects callers that do not have a database or persistent cooldown.
-	if r.cooldownDuration > 0 {
-		if r.authPool != nil {
-			r.authPool.SetCooldown(r.loginHandler.Provider(), currentProfile, r.cooldownDuration)
-		}
-		if r.db != nil {
-			if _, err := r.db.SetCooldown(r.loginHandler.Provider(), currentProfile, time.Now(), r.cooldownDuration, "auto-detected via SmartRunner"); err != nil {
-				fmt.Fprintf(os.Stderr, "Warning: failed to record rate limit cooldown: %v\n", err)
-			}
-		}
-	}
+	r.extendRateLimitCooldown()
 	if !r.retryConfig.ShouldRetry(attempt) {
 		r.failWithManual("retry budget exhausted after %d handoff attempts", attempt)
 		return
@@ -606,6 +612,59 @@ func (r *SmartRunner) retryAfter() time.Time {
 	return r.detector.RetryAfter()
 }
 
+func (r *SmartRunner) startRateLimitCooldown(profile string) {
+	r.cooldownMu.Lock()
+	defer r.cooldownMu.Unlock()
+	r.limitedProfile = profile
+	r.limitedAt = time.Now()
+	r.cooldownUntil = time.Time{}
+	r.cooldownWatching = true
+}
+
+func (r *SmartRunner) watchingRateLimitCooldown() bool {
+	r.cooldownMu.Lock()
+	defer r.cooldownMu.Unlock()
+	return r.cooldownWatching
+}
+
+func (r *SmartRunner) extendRateLimitCooldown() {
+	r.cooldownMu.Lock()
+	defer r.cooldownMu.Unlock()
+	r.recordRateLimitCooldownLocked()
+}
+
+// Both the persisted selector and the in-memory pool must respect the server's
+// longer deadline, even when the local cooldown or automatic retries are zero.
+// Keep the original hit time so fragmented headers record one limit episode.
+func (r *SmartRunner) recordRateLimitCooldownLocked() {
+	if !r.cooldownWatching || r.limitedProfile == "" || r.limitedAt.IsZero() {
+		return
+	}
+	now := time.Now()
+	until := r.limitedAt.Add(r.cooldownDuration)
+	if retryAfter := r.retryAfter(); retryAfter.After(until) {
+		until = retryAfter
+	}
+	if !until.After(now) || !until.After(r.cooldownUntil) {
+		return
+	}
+	providerID := r.loginHandler.Provider()
+	if r.authPool != nil {
+		if previous := r.authPool.GetProfile(providerID, r.limitedProfile); previous != nil && previous.CooldownUntil.After(until) {
+			until = previous.CooldownUntil
+		}
+		r.authPool.SetCooldown(providerID, r.limitedProfile, until.Sub(now))
+	}
+	if r.db != nil {
+		// SetCooldown retains history; ActiveCooldown selects the longest
+		// active deadline, including one recorded by another CAAM process.
+		if _, err := r.db.SetCooldown(providerID, r.limitedProfile, r.limitedAt, until.Sub(r.limitedAt), "auto-detected via SmartRunner"); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: failed to record rate limit cooldown: %v\n", err)
+		}
+	}
+	r.cooldownUntil = until
+}
+
 // Keep backoff interruptible while the child continues to own its terminal.
 // A Retry-After header received during the wait may extend its deadline.
 func (r *SmartRunner) waitBeforeHandoff(ctx context.Context, backoff time.Duration) error {
@@ -684,6 +743,14 @@ func (r *SmartRunner) notifyHandoff(from, to string, msg ...string) {
 
 func (r *SmartRunner) setState(s HandoffState) {
 	r.mu.Lock()
+	if s == SwappingAuth || s == Running {
+		// Once credentials may have changed, later output cannot extend the
+		// outgoing account's limit episode. A failed pre-switch selection,
+		// including disabled retries, still accepts trailing server headers.
+		r.cooldownMu.Lock()
+		r.cooldownWatching = false
+		r.cooldownMu.Unlock()
+	}
 	if s == LoggingIn {
 		// A new login may start without an intervening output packet. Its
 		// buffered text and queued outcome must not belong to the old attempt.
@@ -798,6 +865,9 @@ func (r *SmartRunner) monitorOutput(ctx context.Context, ctrl pty.Controller, do
 	}
 	defer func() {
 		writer.Flush()
+		if state := r.getState(); state == RateLimited || state == SelectingBackup || state == HandoffFailed {
+			r.extendRateLimitCooldown()
+		}
 		dispatch()
 	}()
 
@@ -832,10 +902,13 @@ func (r *SmartRunner) monitorOutput(ctx context.Context, ctrl pty.Controller, do
 				// the error line are visible to the retry wait.
 				writer.Write([]byte(output))
 				dispatch()
-			} else if state == RateLimited || state == SelectingBackup {
-				// The process still owns its terminal during backoff. Keep
-				// collecting headers that may extend the server's deadline.
+			} else if state == RateLimited || state == SelectingBackup ||
+				(state == HandoffFailed && r.watchingRateLimitCooldown()) {
+				// The process still owns its original account during backoff
+				// or after selection fails. Keep trailing server headers even
+				// when there is no backup or automatic retries are disabled.
 				writer.Write([]byte(output))
+				r.extendRateLimitCooldown()
 			} else if state == LoggingIn && !loginReported {
 				observeLogin(output, generation)
 			}
