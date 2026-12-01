@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -14,12 +15,27 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/keychain"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/testutil"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// Include every shared preference reported lost in #142, plus an unknown key
+// so enrollment cannot silently reduce settings to a fixed allowlist.
+const addClaudeWorkflowSettings = `{
+  "skipDangerousModePermissionPrompt": true,
+  "model": "opus",
+  "effort": "high",
+  "modelSettings": {"effort": "high"},
+  "advisorModel": "sonnet",
+  "enabledPlugins": {"review@example": true, "disabled@example": false},
+  "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "./check-tools.sh"}]}]},
+  "permissions": {"allow": ["Read"], "deny": ["Bash(rm *)"]},
+  "futureWorkflowSetting": {"enabled": true, "values": ["alpha", "beta"]}
+}`
 
 // TestAddHelperProcess is the entry point for the mock process.
 // It is called by execCommand when mocking is enabled.
@@ -239,12 +255,26 @@ func TestAddEnrollmentHelperProcess(t *testing.T) {
 	if os.Getenv("CAAM_ADD_TEST_PROVIDER") == "agy" && os.Getenv("GEMINI_HOME") != os.Getenv("CAAM_ADD_TEST_GEMINI_HOME") {
 		os.Exit(27)
 	}
+	if os.Getenv("CAAM_ADD_TEST_EXPECT_LOGGED_OUT") == "1" {
+		if _, err := os.Stat(authPath); !os.IsNotExist(err) {
+			os.Exit(28)
+		}
+	}
+	useClaudeKeychain := os.Getenv("CAAM_ADD_TEST_CLAUDE_KEYCHAIN") == "1"
+	if useClaudeKeychain {
+		if _, err := keychain.ReadClaude(); !errors.Is(err, keychain.ErrNotFound) {
+			os.Exit(29)
+		}
+	}
 	writeAuth := func() error {
 		if mode == "empty" {
 			return nil
 		}
 		if os.Getenv("CAAM_ADD_TEST_PROVIDER") == "agy" && os.Getenv("CAAM_ADD_TEST_AGY_KEYCHAIN") == "1" {
 			return keychain.WriteAgy([]byte(data))
+		}
+		if useClaudeKeychain {
+			return keychain.WriteClaude([]byte(data))
 		}
 		return os.WriteFile(authPath, []byte(data), 0600)
 	}
@@ -312,7 +342,7 @@ func TestAddEnrollmentRecovery(t *testing.T) {
 			policyPath := filepath.Join(root, "settings.json")
 			oldAuth := []byte("{\"sessionKey\":\"synthetic-old-session\"}")
 			newAuth := []byte("{\"sessionKey\":\"synthetic-new-session\"}")
-			policy := []byte("{\"permissions\":{\"allow\":[\"Read\"]},\"model\":\"sonnet\"}")
+			policy := []byte(addClaudeWorkflowSettings)
 			require.NoError(t, os.WriteFile(authPath, oldAuth, 0600))
 			require.NoError(t, os.WriteFile(policyPath, policy, 0600))
 			fs := authfile.AuthFileSet{
@@ -432,6 +462,144 @@ func TestAddEnrollmentRecovery(t *testing.T) {
 	}
 }
 
+func TestAddClaudeOAuthEnrollmentPreservesSettings(t *testing.T) {
+	for _, source := range []string{"file", "keychain"} {
+		for _, tc := range []struct {
+			name       string
+			noActivate bool
+			sharedEnv  bool
+		}{
+			{name: "activate with private environment"},
+			{name: "no activation with private environment", noActivate: true},
+			{name: "activate with shared environment", sharedEnv: true},
+			{name: "no activation with shared environment", noActivate: true, sharedEnv: true},
+		} {
+			t.Run(source+"/"+tc.name, func(t *testing.T) {
+				root := t.TempDir()
+				t.Setenv("HOME", root)
+				t.Setenv("USERPROFILE", root)
+				t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, ".config"))
+				t.Setenv("CAAM_HOME", filepath.Join(root, "caam"))
+				t.Setenv("CLAUDE_CONFIG_DIR", "")
+				t.Setenv("CAAM_KEYCHAIN", "0")
+				useKeychain := source == "keychain"
+				if useKeychain {
+					testutil.FakeKeychain(t)
+				}
+				fs := authfile.ClaudeAuthFiles()
+				authPath := filepath.Join(root, ".claude", ".credentials.json")
+				policyPath := filepath.Join(root, ".claude", "settings.json")
+				var previous, enrolling map[string]json.RawMessage
+				require.NoError(t, json.Unmarshal([]byte(addClaudeWorkflowSettings), &previous))
+				require.NoError(t, json.Unmarshal([]byte(addClaudeWorkflowSettings), &enrolling))
+				previous["apiKeyHelper"] = json.RawMessage(`"synthetic-old-helper"`)
+				previous["env"] = json.RawMessage(`{"EDITOR":"vim","ANTHROPIC_MODEL":"opus","ANTHROPIC_AUTH_TOKEN":"SYNTHETIC-OLD-ENV","PRIVATE_GATEWAY":"old-gateway"}`)
+				if tc.sharedEnv {
+					writeNativeTestCredential(t, filepath.Join(root, ".config", "caam", "config.json"),
+						`{"claude_settings":{"shared_env_keys":["EDITOR","ANTHROPIC_MODEL"]}}`)
+					enrolling["env"] = json.RawMessage(`{"EDITOR":"vim","ANTHROPIC_MODEL":"opus"}`)
+				}
+				oldSettings, err := json.Marshal(previous)
+				require.NoError(t, err)
+				newSettings, err := json.Marshal(enrolling)
+				require.NoError(t, err)
+				writeNativeTestCredential(t, policyPath, string(oldSettings))
+				expiresAt := time.Now().Add(3 * time.Hour).UnixMilli()
+				oldAuth := []byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"SYNTHETIC-OLD-ACCESS","refreshToken":"SYNTHETIC-OLD-REFRESH","expiresAt":%d}}`, expiresAt))
+				newAuth := []byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"SYNTHETIC-NEW-ACCESS","refreshToken":"SYNTHETIC-NEW-REFRESH","expiresAt":%d}}`, expiresAt))
+				if useKeychain {
+					// Start with a keychain-only login. Enrollment must capture it
+					// before logout and clear the authority before the child runs.
+					require.NoError(t, keychain.WriteClaude(oldAuth))
+					require.NoFileExists(t, authPath)
+				} else {
+					writeNativeTestCredential(t, authPath, string(oldAuth))
+				}
+				oldVault, oldTools, oldCommand := vault, tools, execCommand
+				t.Cleanup(func() { vault, tools, execCommand = oldVault, oldTools, oldCommand })
+				vault = authfile.NewVault(filepath.Join(root, "vault"))
+				tools = map[string]func() authfile.AuthFileSet{"claude": func() authfile.AuthFileSet { return fs }}
+				vault.ClaudeIdentityVerifier = func(_ context.Context, data []byte) (*identity.ClaudeIdentityBinding, error) {
+					for name, credential := range map[string][]byte{"preceding": oldAuth, "enrolled": newAuth} {
+						if bytes.Equal(data, credential) {
+							binding := claudeCLIIdentityBinding(t, data, "org-"+name, name)
+							binding.Identity.AccountID = name
+							return binding, nil
+						}
+					}
+					return nil, errors.New("unexpected synthetic enrollment credential")
+				}
+				var child *exec.Cmd
+				execCommand = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+					require.Equal(t, "claude", name)
+					require.Equal(t, []string{"auth", "login"}, args)
+					child = exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAddEnrollmentHelperProcess$")
+					child.Env = append(os.Environ(),
+						"GO_WANT_HELPER_PROCESS=1",
+						"CAAM_ADD_TEST_AUTH_PATH="+authPath,
+						"CAAM_ADD_TEST_AUTH="+string(newAuth),
+						"CAAM_ADD_TEST_POLICY_PATH="+policyPath,
+						"CAAM_ADD_TEST_POLICY="+string(newSettings),
+						"CAAM_ADD_TEST_EXPECT_LOGGED_OUT=1",
+						"CAAM_ADD_TEST_MODE=success",
+						"CAAM_ADD_TEST_PROVIDER=claude",
+						"CAAM_ADD_TEST_CLAUDE_KEYCHAIN=0",
+					)
+					if useKeychain {
+						child.Env = append(child.Env, "CAAM_ADD_TEST_CLAUDE_KEYCHAIN=1")
+					}
+					return child
+				}
+				cmd, _ := addEnrollmentCommand(t, context.Background(), tc.noActivate, 5*time.Second)
+				require.NoError(t, runAdd(cmd, []string{"claude", "new-account"}))
+				require.NotNil(t, child.ProcessState, "enrollment must join the native writer")
+				wantAuth, wantSettings := newAuth, newSettings
+				if tc.noActivate {
+					wantAuth, wantSettings = oldAuth, oldSettings
+				}
+				// A keychain-only login need not materialize its optional mirror.
+				gotAuth, err := os.ReadFile(authPath)
+				if !useKeychain || !os.IsNotExist(err) {
+					require.NoError(t, err)
+					require.JSONEq(t, string(wantAuth), string(gotAuth))
+				}
+				gotSettings, err := os.ReadFile(policyPath)
+				require.NoError(t, err)
+				require.JSONEq(t, string(wantSettings), string(gotSettings))
+				if useKeychain {
+					selected, err := keychain.ReadClaude()
+					require.NoError(t, err)
+					require.JSONEq(t, string(wantAuth), string(selected))
+				}
+				savedAuth, err := os.ReadFile(vault.BackupPath("claude", "new-account", ".credentials.json"))
+				require.NoError(t, err)
+				require.JSONEq(t, string(newAuth), string(savedAuth))
+				savedSettings, err := os.ReadFile(vault.BackupPath("claude", "new-account", "settings.json"))
+				require.NoError(t, err)
+				require.JSONEq(t, string(newSettings), string(savedSettings), "the new account must not inherit the preceding helper or private environment")
+				profiles, err := vault.List("claude")
+				require.NoError(t, err)
+				foundPrior := false
+				for _, profile := range profiles {
+					if !strings.HasPrefix(profile, "_auto_backup_") {
+						continue
+					}
+					credential, err := os.ReadFile(vault.BackupPath("claude", profile, ".credentials.json"))
+					require.NoError(t, err)
+					if !addTestJSONEqual(credential, oldAuth) {
+						continue
+					}
+					settings, err := os.ReadFile(vault.BackupPath("claude", profile, "settings.json"))
+					require.NoError(t, err)
+					require.Equal(t, oldSettings, settings, "recovery must retain the complete original settings snapshot")
+					foundPrior = true
+				}
+				require.True(t, foundPrior, "the preceding account and its settings must remain recoverable")
+			})
+		}
+	}
+}
+
 func TestAddEnrollmentFirstLoginPolicy(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -441,7 +609,7 @@ func TestAddEnrollmentFirstLoginPolicy(t *testing.T) {
 		mode       string
 		refused    bool
 	}{
-		{name: "Claude policy with no activation", tool: "claude", policy: "{\"permissions\":{\"allow\":[\"Read\"]}}", noActivate: true, mode: "success"},
+		{name: "Claude policy with no activation", tool: "claude", policy: addClaudeWorkflowSettings, noActivate: true, mode: "success"},
 		{name: "empty Gemini home with no activation", tool: "gemini", noActivate: true, mode: "success"},
 		{name: "Gemini policy with no activation", tool: "gemini", policy: "{\"model\":{\"name\":\"gemini-test\"}}", noActivate: true, refused: true},
 		{name: "Gemini policy failed first login", tool: "gemini", policy: "{\"model\":{\"name\":\"gemini-test\"}}", mode: "fail"},
