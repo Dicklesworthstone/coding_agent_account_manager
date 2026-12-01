@@ -13,6 +13,8 @@ import (
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/claudesettings"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/keychain"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/testutil"
 )
 
 func writeClaudeSettingsTestFile(t *testing.T, path, body string) {
@@ -458,5 +460,226 @@ func TestClaudeLegacyMCPRoundTripAndLogout(t *testing.T) {
 	}
 	if HasAuthFiles(fileSet) {
 		t.Fatal("retained MCP/settings policy counted as auth")
+	}
+}
+
+func TestRestoreLoggedOutClaudePreservesPolicy(t *testing.T) {
+	for _, source := range []string{"file", "keychain"} {
+		for _, mode := range []string{"shared", "per-profile"} {
+			t.Run(source+"/"+mode, func(t *testing.T) {
+				home := t.TempDir()
+				t.Setenv("HOME", home)
+				t.Setenv("USERPROFILE", home)
+				t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+				t.Setenv("CLAUDE_CONFIG_DIR", "")
+				t.Setenv("CAAM_KEYCHAIN", "0")
+				if source == "keychain" {
+					testutil.FakeKeychain(t)
+				}
+				fs := ClaudeAuthFiles()
+				settings := filepath.Join(home, ".claude", "settings.json")
+				legacy := filepath.Join(home, ".claude.json")
+				desktop := claudeDesktopConfigPath(home)
+				credential := filepath.Join(home, ".claude", claudeCredentialsFile)
+				saveClaudeSettingsTestPolicy(t, claudesettings.Policy{Mode: mode, ProfileKeys: []string{"hooks"}, SharedEnvKeys: []string{"EDITOR"}})
+				writeClaudeSettingsTestFile(t, settings, `{"skipDangerousModePermissionPrompt":true,"model":"before","obsoletePolicy":true,"forceLoginMethod":"claudeai","hooks":{"Stop":["old-private"]},"env":{"EDITOR":"before","PRIVATE_MODE":"before"}}`)
+				writeClaudeSettingsTestFile(t, legacy, `{"userID":"installation","model":"before","hooks":{"Stop":["old-private"]},"env":{"EDITOR":"legacy-before"},"unknownCache":"preceding-state"}`)
+				writeClaudeSettingsTestFile(t, desktop, `{"theme":"dark"}`)
+				previous, err := CaptureLiveAuth(fs)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := previous.ValidateLoggedOutRecovery(); err != nil {
+					t.Fatal(err)
+				}
+				writeClaudeSettingsTestFile(t, settings, `{"skipDangerousModePermissionPrompt":true,"model":"after","permissions":{"allow":[]},"hooks":{"Stop":["new-private"]},"apiKeyHelper":"synthetic-new-helper","env":{"EDITOR":"after","PRIVATE_MODE":"new-account","ANTHROPIC_AUTH_TOKEN":"synthetic-new-token"}}`)
+				writeClaudeSettingsTestFile(t, legacy, `{"model":"after","permissions":{"allow":[]},"hooks":{"Stop":["new-private"]},"sessionKey":"synthetic-new-session","env":{"EDITOR":"legacy-after"}}`)
+				writeClaudeSettingsTestFile(t, desktop, `{"theme":"light","oauth:tokenCacheV2":"synthetic-new-cache"}`)
+				if source == "keychain" {
+					if err := keychain.WriteClaude([]byte(keychainCreds("enrollment"))); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					writeClaudeSettingsTestFile(t, credential, keychainCreds("enrollment"))
+				}
+				expected, err := CaptureLiveAuth(fs)
+				if err != nil {
+					t.Fatal(err)
+				}
+				vault := NewVault(filepath.Join(home, "vault"))
+				if err := vault.WithMutationLock(func() error { return RestoreLoggedOutAuth(fs, previous, expected) }); err != nil {
+					t.Fatal(err)
+				}
+				for path, want := range map[string]string{
+					settings: `{"skipDangerousModePermissionPrompt":true,"model":"after","permissions":{"allow":[]},"forceLoginMethod":"claudeai","hooks":{"Stop":["old-private"]},"env":{"EDITOR":"after","PRIVATE_MODE":"before"}}`,
+					legacy:   `{"userID":"installation","model":"after","permissions":{"allow":[]},"hooks":{"Stop":["old-private"]},"env":{"EDITOR":"legacy-before"},"unknownCache":"preceding-state"}`,
+					desktop:  `{"theme":"light"}`,
+				} {
+					var wantObject map[string]interface{}
+					if err := json.Unmarshal([]byte(want), &wantObject); err != nil {
+						t.Fatal(err)
+					}
+					if got := readJSONMap(t, path); !reflect.DeepEqual(got, wantObject) {
+						t.Fatalf("recovery changed the wrong policy fields in %s: got %v, want %v", filepath.Base(path), got, wantObject)
+					}
+				}
+				if _, err := os.Stat(credential); !os.IsNotExist(err) {
+					t.Fatalf("first-login credential remains after recovery: %v", err)
+				}
+				if source == "keychain" {
+					if _, err := keychain.ReadClaude(); !errors.Is(err, keychain.ErrNotFound) {
+						t.Fatalf("first-login keychain item remains after recovery: %v", err)
+					}
+				}
+				restored, err := CaptureLiveAuth(fs)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := restored.Validate(); !errors.Is(err, ErrNoCredentials) {
+					t.Fatalf("recovery did not restore a logged-out installation: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestLoggedOutRecoveryPreflightRejectsUnsafeState(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		filename string
+		data     string
+	}{
+		{name: "empty primary", filename: claudeCredentialsFile, data: `{}`},
+		{name: "incomplete primary", filename: claudeCredentialsFile, data: `{"claudeAiOauth":{"refreshToken":"synthetic-old-refresh"}}`},
+		{name: "incomplete fallback", filename: "auth.json", data: `{"refresh_token":"synthetic-old-refresh"}`},
+		{name: "legacy token", filename: claudeSettingsFile, data: `{"sessionKey":"synthetic-old-session"}`},
+		{name: "legacy helper", filename: claudeSettingsFile, data: `{"apiKeyHelper":"synthetic-old-helper"}`},
+		{name: "legacy environment credential", filename: claudeSettingsFile, data: `{"env":{"ANTHROPIC_AUTH_TOKEN":"synthetic-old-token"}}`},
+		{name: "legacy cloud helper", filename: claudeSettingsFile, data: `{"awsCredentialExport":"synthetic-old-export"}`},
+		{name: "malformed settings", filename: "settings.json", data: `{broken`},
+		{name: "settings store redirect", filename: "settings.json", data: `{"env":{"CLAUDE_CONFIG_DIR":"alternate-store"}}`},
+		{name: "malformed legacy projects", filename: claudeSettingsFile, data: `{"projects":{"/repo":[]}}`},
+		{name: "desktop credential", filename: "config.json", data: `{"theme":"dark","oauth:tokenCacheV2":"synthetic-old-cache"}`},
+		{name: "unknown preceding artifact", filename: "extra.json", data: `{"privateState":"preserve-me"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+			t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+			t.Setenv("CLAUDE_CONFIG_DIR", "")
+			t.Setenv("CAAM_KEYCHAIN", "0")
+			fs := ClaudeAuthFiles()
+			var path string
+			for _, spec := range fs.Files {
+				if filepath.Base(spec.Path) == tc.filename {
+					path = spec.Path
+				}
+			}
+			if path == "" {
+				path = filepath.Join(home, tc.filename)
+				fs.Files = append(fs.Files, AuthFileSpec{Tool: "claude", Path: path})
+			}
+			writeClaudeSettingsTestFile(t, path, tc.data)
+			previous, err := CaptureLiveAuth(fs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := previous.ValidateLoggedOutRecovery(); err == nil {
+				t.Fatal("unsafe predecessor was accepted for logged-out recovery")
+			}
+			if got, err := os.ReadFile(path); err != nil || string(got) != tc.data {
+				t.Fatalf("read-only preflight changed the preceding state: %v", err)
+			}
+		})
+	}
+}
+
+func TestRestoreLoggedOutAuthRefusesChangedGenerationAndSelection(t *testing.T) {
+	for _, change := range []string{"credential", "settings", "selection", "malformed enrolled settings"} {
+		t.Run(change, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+			t.Setenv("CAAM_KEYCHAIN", "0")
+			credential, settings := filepath.Join(home, claudeCredentialsFile), filepath.Join(home, "settings.json")
+			fs := AuthFileSet{Tool: "claude", AllowOptionalOnly: true, Files: []AuthFileSpec{
+				{Tool: "claude", Path: credential, Required: true}, {Tool: "claude", Path: settings},
+			}}
+			writeClaudeSettingsTestFile(t, settings, `{"model":"before","env":{"EDITOR":"vim"}}`)
+			previous, err := CaptureLiveAuth(fs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantCredential := keychainCreds("enrolled")
+			wantSettings := `{"model":"enrolled"}`
+			if change == "malformed enrolled settings" {
+				wantSettings = `{"env":null}`
+			}
+			writeClaudeSettingsTestFile(t, credential, wantCredential)
+			writeClaudeSettingsTestFile(t, settings, wantSettings)
+			expected, err := CaptureLiveAuth(fs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch change {
+			case "credential":
+				wantCredential = keychainCreds("newer-native")
+				writeClaudeSettingsTestFile(t, credential, wantCredential)
+			case "settings":
+				wantSettings = `{"model":"newer-native","permissions":{"deny":["Bash"]}}`
+				writeClaudeSettingsTestFile(t, settings, wantSettings)
+			case "selection":
+				fs.Files = append([]AuthFileSpec(nil), fs.Files...)
+				fs.Files[0].Path = filepath.Join(home, "different", claudeCredentialsFile)
+			}
+			vault := NewVault(filepath.Join(home, "vault"))
+			if err := vault.WithMutationLock(func() error { return RestoreLoggedOutAuth(fs, previous, expected) }); err == nil {
+				t.Fatal("unsafe recovery was accepted")
+			}
+			for path, want := range map[string]string{credential: wantCredential, settings: wantSettings} {
+				if got, err := os.ReadFile(path); err != nil || string(got) != want {
+					t.Fatalf("failed recovery changed %s: %v", filepath.Base(path), err)
+				}
+			}
+		})
+	}
+}
+
+func TestRestoreLoggedOutAuthSupportsEmptyNonClaudeHomes(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CAAM_KEYCHAIN", "0")
+	credential, settings := filepath.Join(home, "oauth_creds.json"), filepath.Join(home, "settings.json")
+	fs := AuthFileSet{Tool: "gemini", AllowOptionalOnly: true, Files: []AuthFileSpec{
+		{Tool: "gemini", Path: credential}, {Tool: "gemini", Path: settings, Required: true},
+	}}
+	previous, err := CaptureLiveAuth(fs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := previous.ValidateLoggedOutRecovery(); err != nil {
+		t.Fatal(err)
+	}
+	writeClaudeSettingsTestFile(t, credential, `{"access_token":"synthetic-enrolled"}`)
+	writeClaudeSettingsTestFile(t, settings, `{"security":{"auth":{"selectedType":"oauth-personal"}}}`)
+	expected, err := CaptureLiveAuth(fs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vault := NewVault(filepath.Join(home, "vault"))
+	if err := vault.WithMutationLock(func() error { return RestoreLoggedOutAuth(fs, previous, expected) }); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{credential, settings} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("new enrollment artifact was retained: %v", err)
+		}
+	}
+	writeClaudeSettingsTestFile(t, settings, `{"model":{"name":"preserved-policy"}}`)
+	policyOnly, err := CaptureLiveAuth(fs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := policyOnly.ValidateLoggedOutRecovery(); err == nil {
+		t.Fatal("unsupported non-Claude policy was accepted for destructive cleanup")
 	}
 }

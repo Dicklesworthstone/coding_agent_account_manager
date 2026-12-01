@@ -1957,6 +1957,14 @@ func ClearAuthFiles(fileSet AuthFileSet) error {
 	if err := clearClaudeUserSettings(fileSet); err != nil {
 		return err
 	}
+	return clearAuthFilesAfterSettings(fileSet)
+}
+
+// Mixed Claude settings must already have been scrubbed or recovered. Keep
+// this phase separate so enrollment recovery does not scrub restored policy a
+// second time. As in ordinary logout, a later raw-file/keychain failure can
+// leave a partial clear; this is not a transaction with the settings batch.
+func clearAuthFilesAfterSettings(fileSet AuthFileSet) error {
 	for _, spec := range fileSet.Files {
 		if isClaudeSettingsDocument(fileSet.Tool, spec.Path) {
 			continue // Auth was scrubbed above; keep live workflow policy.

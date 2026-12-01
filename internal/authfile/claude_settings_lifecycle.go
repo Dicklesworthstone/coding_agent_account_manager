@@ -2,6 +2,8 @@ package authfile
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -370,6 +372,133 @@ func clearClaudeUserSettings(fileSet AuthFileSet) error {
 		updates = append(updates, update)
 	}
 	return claudesettings.ApplyUpdates(updates)
+}
+
+// ValidateLoggedOutRecovery is the read-only enrollment preflight for a
+// captured installation without a login. Only empty non-Claude homes and
+// Claude policy-only homes can be recovered this way. Incomplete raw artifacts
+// and hidden alternate grants are not permission to delete the preceding state.
+func (s *LiveAuthSnapshot) ValidateLoggedOutRecovery() error {
+	if s == nil {
+		return fmt.Errorf("preceding native authentication snapshot is unavailable")
+	}
+	if err := s.checkSelection(s.fileSet); err != nil {
+		return err
+	}
+	if err := s.Validate(); err == nil {
+		return fmt.Errorf("logged-out recovery requires a preceding installation without credentials")
+	} else if !errors.Is(err, ErrNoCredentials) {
+		return fmt.Errorf("preceding native authentication cannot be safely recovered: %w", err)
+	}
+	if len(s.state.keychainCredentials) != 0 {
+		return fmt.Errorf("logged-out recovery cannot discard a preceding keychain item")
+	}
+	if s.fileSet.Tool != "claude" {
+		if s.HasFiles() {
+			return fmt.Errorf("logged-out recovery cannot restore existing %s configuration", s.fileSet.Tool)
+		}
+		return nil
+	}
+	policy, err := claudeSettingsPolicy()
+	if err != nil {
+		return err
+	}
+	policy.Mode = "shared"
+	for _, spec := range s.fileSet.Files {
+		name := filepath.Base(spec.Path)
+		data, present := s.state.files[name]
+		if !present {
+			continue
+		}
+		if !isClaudeSettingsDocument("claude", spec.Path) && !isClaudeDesktopConfig("claude", spec.Path) {
+			return fmt.Errorf("logged-out recovery cannot discard preceding %s; reconcile incomplete native authentication before enrollment", name)
+		}
+		hasAuth, err := ClaudeCredentialMaterial(data, name)
+		if err != nil {
+			return fmt.Errorf("validate preceding %s: %w", name, err)
+		}
+		if hasAuth {
+			return fmt.Errorf("preceding %s contains an alternate credential", name)
+		}
+		if !isClaudeSettingsDocument("claude", spec.Path) {
+			continue // Desktop preferences are preserved by the canonical scrub.
+		}
+		// Legacy state can carry helpers/environment as well as its native
+		// token fields; inspecting only its primary format would miss them.
+		hasAuth, err = ClaudeCredentialMaterial(data, "settings.json")
+		if err != nil {
+			return fmt.Errorf("validate preceding %s account settings: %w", name, err)
+		}
+		if hasAuth {
+			return fmt.Errorf("preceding %s contains an alternate credential or helper", name)
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(data, &fields); err != nil {
+			return fmt.Errorf("validate preceding %s: %w", name, err)
+		}
+		if helper, err := nonemptyCredentialString(fields, "awsAuthRefresh", "awsCredentialExport", "otelHeadersHelper"); err != nil {
+			return fmt.Errorf("validate preceding %s helpers: %w", name, err)
+		} else if helper {
+			return fmt.Errorf("preceding %s contains an authentication helper", name)
+		}
+		merge := claudesettings.Merge
+		if name == ".claude.json" {
+			merge = claudesettings.MergeLegacy
+		}
+		if _, err := merge(data, data, policy); err != nil {
+			return fmt.Errorf("validate preceding %s policy: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// RestoreLoggedOutAuth restores an eligible credentialless predecessor after
+// enrollment. The caller must hold Vault.WithMutationLock and join the native
+// child before capturing expected. A changed generation is refused. Claude's
+// prior account-scoped policy is merged with current shared policy before the
+// normal raw-file/Desktop/keychain clear. Settings use their existing recovery
+// batch; later clear failures may leave partial native state, as in logout.
+// Native clients do not take the lock: these are optimistic edit checks, not
+// a transaction across settings, credential files and external keychains.
+func RestoreLoggedOutAuth(fileSet AuthFileSet, previous, expected *LiveAuthSnapshot) error {
+	if err := previous.ValidateLoggedOutRecovery(); err != nil {
+		return err
+	}
+	if err := previous.checkSelection(fileSet); err != nil {
+		return err
+	}
+	if expected == nil {
+		return fmt.Errorf("native authentication snapshot is unavailable")
+	}
+	if err := expected.CheckUnchanged(fileSet); err != nil {
+		return err
+	}
+	if fileSet.Tool == "claude" {
+		policy, err := claudeSettingsPolicy()
+		if err != nil {
+			return err
+		}
+		var updates []*claudesettings.Update
+		for _, spec := range fileSet.Files {
+			if !isClaudeSettingsDocument(fileSet.Tool, spec.Path) {
+				continue
+			}
+			name := filepath.Base(spec.Path)
+			update, err := claudesettings.PrepareLoggedOutRecovery(spec.Path,
+				expected.state.nativeFiles[name], previous.state.nativeFiles[name], policy)
+			if err != nil {
+				return fmt.Errorf("prepare logged-out Claude policy recovery: %w", err)
+			}
+			updates = append(updates, update)
+		}
+		if err := expected.CheckUnchanged(fileSet); err != nil {
+			return err
+		}
+		if err := claudesettings.ApplyUpdates(updates); err != nil {
+			return err
+		}
+	}
+	return clearAuthFilesAfterSettings(fileSet)
 }
 
 func hasClaudeUserSettingsAuth(path string) bool {

@@ -39,7 +39,10 @@ This command streamlines adding a new account:
   6. Activates it, or restores the preceding selection with --no-activate
 
 A failed, cancelled, or timed-out enrollment attempts to restore the preserved
-login after the launched process has stopped. Complete the native login command
+login after the launched process has stopped. A first login into an empty home
+or a Claude home containing only settings also attempts to restore the preceding
+logged-out state. Existing incomplete Claude credential files are refused before
+enrollment so cleanup cannot discard them. Complete the native login command
 normally; for Gemini, use /quit after authentication. For Antigravity, exit the
 interactive session normally after authentication. Ctrl+C cancels enrollment
 and does not save a new profile. Recovery copies remain available if native state
@@ -149,7 +152,13 @@ func runAdd(cmd *cobra.Command, args []string) (resultErr error) {
 	if authErr != nil && !errors.Is(authErr, authfile.ErrNoCredentials) {
 		return fmt.Errorf("current %s authentication cannot be safely preserved: %w", tool, authErr)
 	}
-	if noActivate && !hasExistingAuth && tool != "claude" && before.HasFiles() {
+	restoreLoggedOut := !hasExistingAuth && (tool == "claude" || !before.HasFiles())
+	if restoreLoggedOut {
+		if err := before.ValidateLoggedOutRecovery(); err != nil {
+			return fmt.Errorf("current %s logged-out state cannot be safely preserved: %w", tool, err)
+		}
+	}
+	if noActivate && !hasExistingAuth && !restoreLoggedOut {
 		return fmt.Errorf("--no-activate cannot restore a logged-out %s installation with existing configuration; no files were changed; use an isolated profile for enrollment or omit --no-activate", tool)
 	}
 	if hasExistingAuth && !force {
@@ -187,16 +196,18 @@ func runAdd(cmd *cobra.Command, args []string) (resultErr error) {
 		if resultErr == nil {
 			return
 		}
-		if recoverOnError && recoveryProfile != "" {
+		if recoverOnError {
 			// observed is captured after clearing or after the launched
 			// child has joined. Inability to capture its outcome is not
 			// permission to overwrite a later native login.
 			if observed == nil {
 				resultErr = errors.Join(resultErr, fmt.Errorf("native authentication could not be captured for safe recovery"))
-			} else if err := restoreAddLogin(ctx, cmd, fileSet, recoveryProfile, observed); err != nil {
+			} else if err := restoreAddLogin(ctx, cmd, fileSet, recoveryProfile, before, observed); err != nil {
 				resultErr = errors.Join(resultErr, fmt.Errorf("restore previous login: %w", err))
-			} else {
+			} else if hasExistingAuth {
 				fmt.Fprintln(errOut, "Restored the preceding native login.")
+			} else {
+				fmt.Fprintln(errOut, "Restored the preceding logged-out state.")
 			}
 		}
 		if recoveryProfile != "" {
@@ -259,6 +270,12 @@ func runAdd(cmd *cobra.Command, args []string) (resultErr error) {
 		fmt.Fprintln(out, "After authentication completes, exit Antigravity normally to finish enrollment.")
 	}
 	fmt.Fprintln(out, "Press Ctrl+C to cancel enrollment and recover the preceding login.")
+	// A failed native command can still write valid credentials. First-login
+	// recovery must remove that partial selection just as --no-activate does,
+	// retaining the original credentialless policy rather than clearing it.
+	if restoreLoggedOut {
+		recoverOnError = true
+	}
 	loginErr := runAddLogin(ctx, tool, deviceCode, timeout)
 	if errors.Is(loginErr, errAddLoginNotJoined) {
 		// A still-running writer must never race automatic restoration.
@@ -327,7 +344,7 @@ func runAdd(cmd *cobra.Command, args []string) (resultErr error) {
 		// alone does not implement --no-activate: return to the prior login,
 		// or to the supported previously logged-out state, after saving it.
 		recoverOnError = false
-		if err := restoreAddLogin(ctx, cmd, fileSet, recoveryProfile, observed); err != nil {
+		if err := restoreAddLogin(ctx, cmd, fileSet, recoveryProfile, before, observed); err != nil {
 			return fmt.Errorf("new account saved but previous native selection could not be restored: %w", err)
 		}
 		fmt.Fprintln(out, "Kept the preceding native login selection.")
@@ -379,7 +396,7 @@ func runAddLogin(ctx context.Context, tool string, deviceCode bool, timeout time
 // and compares ExpectedLive under its mutation lock before restoration.
 // This coordinates CAAM operations, not detached descendants or other native
 // clients; a changed observed generation is refused rather than overwritten.
-func restoreAddLogin(ctx context.Context, cmd *cobra.Command, fileSet authfile.AuthFileSet, previous string, expected *authfile.LiveAuthSnapshot) error {
+func restoreAddLogin(ctx context.Context, cmd *cobra.Command, fileSet authfile.AuthFileSet, previous string, before, expected *authfile.LiveAuthSnapshot) error {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
 	if expected == nil {
@@ -396,10 +413,7 @@ func restoreAddLogin(ctx context.Context, cmd *cobra.Command, fileSet authfile.A
 			if err := cleanupCtx.Err(); err != nil {
 				return err
 			}
-			if err := expected.CheckUnchanged(fileSet); err != nil {
-				return err
-			}
-			return authfile.ClearAuthFiles(fileSet)
+			return authfile.RestoreLoggedOutAuth(fileSet, before, expected)
 		})
 	}
 	result, err := vault.Switch(fileSet, previous, authfile.SwitchOptions{

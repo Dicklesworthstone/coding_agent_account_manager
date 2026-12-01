@@ -422,6 +422,37 @@ func PrepareClear(path string, p Policy) (*Update, error) {
 	return PrepareRestore("", path, p)
 }
 
+// PrepareLoggedOutRecovery restores captured account-scoped policy after a
+// first enrollment while retaining current shared policy. Field deletions in an
+// existing document remain authoritative; a missing document bootstraps from
+// previous, as in Merge.
+// The caller must establish that previous carries no credentials and guard the
+// complete native generation. current is that capture, not a later reread. As
+// with logout, activation's per-profile mode does not roll back shared policy.
+func PrepareLoggedOutRecovery(path string, current, previous []byte, p Policy) (*Update, error) {
+	if err := p.Validate(); err != nil {
+		return nil, err
+	}
+	p.Mode = "shared"
+	merge := Merge
+	switch filepath.Base(path) {
+	case "settings.json":
+	case ".claude.json":
+		merge = MergeLegacy
+	default:
+		return nil, fmt.Errorf("logged-out recovery requires a Claude settings document")
+	}
+	after, err := merge(current, previous, p)
+	if err != nil {
+		return nil, err
+	}
+	update, err := preparedUpdate(path, bytes.Clone(current), after)
+	if err != nil {
+		return nil, err
+	}
+	return update, update.checkUnchanged()
+}
+
 // Apply checks all source and destination inputs, then writes via a private,
 // fsynced temporary file and atomic rename. Sources are rechecked after staging
 // too: a revoked permission or rotated helper must not be silently reinstalled.

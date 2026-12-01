@@ -918,6 +918,17 @@ Recovery snapshots remain available, and errors print their paths. Before guarde
 saves and restores, CAAM checks that the captured native credentials still match
 and refuses to proceed if it detects a changed login.
 
+First enrollment into an empty native home or a Claude home containing only
+settings also attempts to recover the preceding logged-out state after failure,
+removing credentials left by the failed login.
+Claude recovery and `--no-activate` retain the original noncredential private
+settings, including account-scoped environment values and settings named in
+`profile_keys`, while keeping current shared workflow preferences. Shared-field
+deletions within an existing document remain effective; a missing document can
+be recovered from the preceding settings snapshot.
+Incomplete preexisting Claude credential files or alternate authentication
+helpers are refused before first enrollment so recovery cannot discard them.
+
 Finish the native login normally. Claude and OpenCode use `auth login`; Gemini
 uses its interactive flow, followed by `/quit` after authentication. Ctrl+C
 cancels enrollment and does not publish a new account. A successful process exit

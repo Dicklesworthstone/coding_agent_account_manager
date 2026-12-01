@@ -281,6 +281,11 @@ func TestAddEnrollmentHelperProcess(t *testing.T) {
 	if err := writeAuth(); err != nil {
 		os.Exit(23)
 	}
+	if policy := os.Getenv("CAAM_ADD_TEST_POLICY_AFTER"); policy != "" {
+		if err := os.WriteFile(os.Getenv("CAAM_ADD_TEST_POLICY_PATH"), []byte(policy), 0600); err != nil {
+			os.Exit(30)
+		}
+	}
 	if marker := os.Getenv("CAAM_ADD_TEST_STARTED"); marker != "" {
 		if err := os.WriteFile(marker, []byte("ready"), 0600); err != nil {
 			os.Exit(24)
@@ -676,6 +681,160 @@ func TestAddEnrollmentFirstLoginPolicy(t *testing.T) {
 	}
 }
 
+func TestAddLoggedOutEnrollmentRecovery(t *testing.T) {
+	const nativePolicy = `{"skipDangerousModePermissionPrompt":true,"model":"sonnet","newSharedSetting":"keep-native-edit","env":{"EDITOR":"emacs"},"forceLoginMethod":"console","hooks":{"Stop":[]}}`
+	const restoredPolicy = `{"skipDangerousModePermissionPrompt":true,"model":"sonnet","newSharedSetting":"keep-native-edit","env":{"EDITOR":"vim"},"forceLoginMethod":"claudeai","forceLoginOrgUUID":"synthetic-org","hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"./check-tools.sh"}]}]}}`
+	for _, tool := range []string{"claude", "gemini"} {
+		for _, tc := range []struct {
+			name       string
+			mode       string
+			noActivate bool
+			cancel     bool
+			timeout    time.Duration
+			wantError  error
+			wantText   string
+			wantSaved  bool
+		}{
+			{name: "save without activating", mode: "success", noActivate: true, timeout: 5 * time.Second, wantSaved: true},
+			{name: "nonzero exit with credential", mode: "fail", timeout: 5 * time.Second, wantText: "login process failed"},
+			{name: "zero exit with invalid credential", mode: "invalid", timeout: 5 * time.Second, wantText: "complete local authentication source"},
+			{name: "parent cancellation after write", mode: "wait", cancel: true, timeout: 10 * time.Second, wantError: context.Canceled},
+			{name: "timeout after write", mode: "wait", timeout: 2 * time.Second, wantError: context.DeadlineExceeded},
+		} {
+			t.Run(tool+"/"+tc.name, func(t *testing.T) {
+				root := t.TempDir()
+				t.Setenv("HOME", root)
+				t.Setenv("USERPROFILE", root)
+				t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, ".config"))
+				t.Setenv("CAAM_HOME", filepath.Join(root, "caam"))
+				t.Setenv("CLAUDE_CONFIG_DIR", "")
+				t.Setenv("GEMINI_HOME", "")
+				t.Setenv("CAAM_KEYCHAIN", "0")
+				fs := authfile.GeminiAuthFiles()
+				authPath := filepath.Join(root, ".gemini", "oauth_creds.json")
+				authData := []byte(`{"access_token":"SYNTHETIC-FIRST-ACCESS","refresh_token":"SYNTHETIC-FIRST-REFRESH"}`)
+				policyPath := filepath.Join(root, ".claude", "settings.json")
+				var originalPolicy []byte
+				if tool == "claude" {
+					fs = authfile.ClaudeAuthFiles()
+					authPath = filepath.Join(root, ".claude", ".credentials.json")
+					authData = []byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"SYNTHETIC-FIRST-ACCESS","refreshToken":"SYNTHETIC-FIRST-REFRESH","expiresAt":%d}}`, time.Now().Add(time.Hour).UnixMilli()))
+					var policy map[string]json.RawMessage
+					require.NoError(t, json.Unmarshal([]byte(addClaudeWorkflowSettings), &policy))
+					policy["env"] = json.RawMessage(`{"EDITOR":"vim"}`)
+					policy["forceLoginMethod"] = json.RawMessage(`"claudeai"`)
+					policy["forceLoginOrgUUID"] = json.RawMessage(`"synthetic-org"`)
+					var err error
+					originalPolicy, err = json.Marshal(policy)
+					require.NoError(t, err)
+					writeNativeTestCredential(t, policyPath, string(originalPolicy))
+					writeNativeTestCredential(t, filepath.Join(root, ".config", "caam", "config.json"), `{"claude_settings":{"profile_keys":["hooks"]}}`)
+				}
+				require.NoError(t, os.MkdirAll(filepath.Dir(authPath), 0700))
+				oldVault, oldTools, oldCommand := vault, tools, execCommand
+				t.Cleanup(func() { vault, tools, execCommand = oldVault, oldTools, oldCommand })
+				vault = authfile.NewVault(filepath.Join(root, "vault"))
+				tools = map[string]func() authfile.AuthFileSet{tool: func() authfile.AuthFileSet { return fs }}
+				vault.ClaudeIdentityVerifier = func(_ context.Context, data []byte) (*identity.ClaudeIdentityBinding, error) {
+					if !bytes.Equal(data, authData) {
+						return nil, errors.New("unexpected synthetic first-login credential")
+					}
+					return claudeCLIIdentityBinding(t, data, "new-org", "New organization"), nil
+				}
+				started := filepath.Join(root, "started")
+				var child *exec.Cmd
+				execCommand = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+					require.Equal(t, tool, name)
+					child = exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAddEnrollmentHelperProcess$")
+					child.Env = append(os.Environ(),
+						"GO_WANT_HELPER_PROCESS=1",
+						"CAAM_ADD_TEST_AUTH_PATH="+authPath,
+						"CAAM_ADD_TEST_AUTH="+string(authData),
+						"CAAM_ADD_TEST_MODE="+tc.mode,
+						"CAAM_ADD_TEST_PROVIDER="+tool,
+						"CAAM_ADD_TEST_CLAUDE_KEYCHAIN=0",
+						"CAAM_ADD_TEST_EXPECT_LOGGED_OUT=1",
+						"CAAM_ADD_TEST_STARTED="+started,
+					)
+					if tool == "claude" {
+						// Model a native edit and deletion of shared policy during
+						// login. Recovery restores private preferences without
+						// resurrecting the shared preferences the native writer removed.
+						child.Env = append(child.Env,
+							"CAAM_ADD_TEST_POLICY_PATH="+policyPath,
+							"CAAM_ADD_TEST_POLICY="+string(originalPolicy),
+							"CAAM_ADD_TEST_POLICY_AFTER="+nativePolicy,
+						)
+					}
+					return child
+				}
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				var cancelledAfterWrite chan bool
+				if tc.cancel {
+					cancelledAfterWrite = make(chan bool, 1)
+					go func() {
+						ticker := time.NewTicker(10 * time.Millisecond)
+						defer ticker.Stop()
+						deadline := time.NewTimer(5 * time.Second)
+						defer deadline.Stop()
+						for {
+							if _, err := os.Stat(started); err == nil {
+								cancel()
+								cancelledAfterWrite <- true
+								return
+							}
+							select {
+							case <-ticker.C:
+							case <-deadline.C:
+								cancel()
+								cancelledAfterWrite <- false
+								return
+							}
+						}
+					}()
+				}
+				cmd, _ := addEnrollmentCommand(t, ctx, tc.noActivate, tc.timeout)
+				err := runAdd(cmd, []string{tool, "new-account"})
+				if tc.wantError != nil {
+					require.ErrorIs(t, err, tc.wantError)
+				} else if tc.wantText != "" {
+					require.ErrorContains(t, err, tc.wantText)
+				} else {
+					require.NoError(t, err)
+				}
+				if tc.cancel {
+					require.True(t, <-cancelledAfterWrite, "cancellation must follow the child's writes")
+				}
+				require.NotNil(t, child.ProcessState, "recovery must join the native writer")
+				require.FileExists(t, started, "every outcome must follow the child's writes, including timeout")
+				loggedOut, err := authfile.CaptureLiveAuth(fs)
+				require.NoError(t, err)
+				require.ErrorIs(t, loggedOut.Validate(), authfile.ErrNoCredentials, "first-login recovery must restore the logged-out selection")
+				require.NoFileExists(t, authPath, "new or incomplete credentials must not remain selected")
+				if tool == "claude" {
+					policy, err := os.ReadFile(policyPath)
+					require.NoError(t, err)
+					require.JSONEq(t, restoredPolicy, string(policy), "restore private preferences while keeping current shared edits and deletions")
+				}
+				if tc.wantSaved {
+					saved, err := os.ReadFile(vault.BackupPath(tool, "new-account", filepath.Base(authPath)))
+					require.NoError(t, err)
+					require.JSONEq(t, string(authData), string(saved))
+					if tool == "claude" {
+						policy, err := os.ReadFile(vault.BackupPath(tool, "new-account", "settings.json"))
+						require.NoError(t, err)
+						require.JSONEq(t, nativePolicy, string(policy), "the enrolled profile keeps its own private settings")
+					}
+				} else {
+					_, err := os.Stat(vault.ProfilePath(tool, "new-account"))
+					require.True(t, os.IsNotExist(err), "failed enrollment must not publish the requested profile")
+				}
+			})
+		}
+	}
+}
+
 func TestAddAgyEnrollmentRecovery(t *testing.T) {
 	for _, source := range []string{"file", "keychain"} {
 		for _, tc := range []struct {
@@ -860,7 +1019,7 @@ func TestAddRecoveryRefusesAnInterveningCredential(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	cmd, _ := addEnrollmentCommand(t, ctx, false, time.Second)
-	err = restoreAddLogin(ctx, cmd, fs, "prior", observed)
+	err = restoreAddLogin(ctx, cmd, fs, "prior", nil, observed)
 	require.ErrorContains(t, err, "native authentication changed")
 	got, readErr := os.ReadFile(authPath)
 	require.NoError(t, readErr)

@@ -400,3 +400,137 @@ func TestRepeatedRefreshDoesNotReplacePrivateSettings(t *testing.T) {
 		t.Fatalf("unchanged settings were replaced: %v", err)
 	}
 }
+
+func TestLoggedOutRecoveryKeepsPrivatePolicyAndCurrentSharedPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		previous string
+		current  string
+		want     string
+	}{
+		{
+			name:     "settings.json",
+			previous: `{"model":"old","obsolete":true,"permissions":{"allow":["Bash"]},"hooks":{"Stop":["old-private"]},"forceLoginMethod":"claudeai","env":{"EDITOR":"old-editor","PRIVATE_MODE":"old-private"}}`,
+			current:  `{"model":"new","permissions":{"allow":[]},"hooks":{"Stop":["new-private"]},"apiKeyHelper":"synthetic-new-helper","env":{"EDITOR":"new-editor","PRIVATE_MODE":"new-private","ANTHROPIC_API_KEY":"synthetic-new-key"},"futurePolicy":1}`,
+			want:     `{"model":"new","permissions":{"allow":[]},"hooks":{"Stop":["old-private"]},"forceLoginMethod":"claudeai","env":{"EDITOR":"new-editor","PRIVATE_MODE":"old-private"},"futurePolicy":1}`,
+		},
+		{
+			name:     ".claude.json",
+			previous: `{"userID":"installation","model":"old","permissions":{"allow":["Bash"]},"hooks":{"Stop":["old-private"]},"env":{"EDITOR":"old-editor"},"unknownCache":"before-login"}`,
+			current:  `{"model":"new","permissions":{"allow":[]},"hooks":{"Stop":["new-private"]},"env":{"EDITOR":"new-editor"},"sessionKey":"synthetic-new-session","oauthAccount":{"accountUuid":"new-account"}}`,
+			want:     `{"userID":"installation","model":"new","permissions":{"allow":[]},"hooks":{"Stop":["old-private"]},"env":{"EDITOR":"old-editor"},"unknownCache":"before-login"}`,
+		},
+	} {
+		for _, mode := range []string{"shared", "per-profile"} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), tc.name)
+				writeSettings(t, path, tc.current)
+				current, previous := []byte(tc.current), []byte(tc.previous)
+				update, err := PrepareLoggedOutRecovery(path, current, previous,
+					Policy{Mode: mode, ProfileKeys: []string{"hooks"}, SharedEnvKeys: []string{"EDITOR"}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				// A prepared recovery owns its buffers, including the native
+				// generation used by the check immediately before publication.
+				for i := range current {
+					current[i] = 'x'
+				}
+				for i := range previous {
+					previous[i] = 'x'
+				}
+				if err := ApplyUpdates([]*Update{update}); err != nil {
+					t.Fatal(err)
+				}
+				got, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				assertJSON(t, got, tc.want)
+			})
+		}
+	}
+}
+
+func TestLoggedOutRecoveryDistinguishesMissingAndEmptySettings(t *testing.T) {
+	const previous = `{"model":"before","permissions":{"allow":["Bash"]},"env":{"EDITOR":"vim"}}`
+	for _, name := range []string{"settings.json", ".claude.json"} {
+		for _, tc := range []struct {
+			name     string
+			current  []byte
+			previous []byte
+			want     string
+		}{
+			{name: "missing recovers original policy", previous: []byte(previous), want: previous},
+			{name: "empty preserves shared deletions", current: []byte(`{}`), previous: []byte(previous), want: `{"env":{"EDITOR":"vim"}}`},
+			{name: "both missing remain absent"},
+		} {
+			t.Run(name+"/"+tc.name, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), name)
+				if tc.current != nil {
+					writeSettings(t, path, string(tc.current))
+				}
+				update, err := PrepareLoggedOutRecovery(path, tc.current, tc.previous, Policy{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := ApplyUpdates([]*Update{update}); err != nil {
+					t.Fatal(err)
+				}
+				got, err := os.ReadFile(path)
+				if tc.want == "" {
+					if !os.IsNotExist(err) {
+						t.Fatalf("absent settings were created: %v", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				assertJSON(t, got, tc.want)
+			})
+		}
+	}
+}
+
+func TestLoggedOutRecoveryRefusesMalformedOrChangedSettings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	const current = `{"model":"current","apiKeyHelper":"synthetic-current"}`
+	writeSettings(t, path, current)
+	for _, tc := range []struct {
+		previous string
+		policy   Policy
+	}{
+		{previous: `{broken`},
+		{previous: `{"env":null}`},
+		{previous: `{"env":{"CLAUDE_CONFIG_DIR":"different-store"}}`},
+		{previous: `{}`, policy: Policy{Mode: "typo"}},
+	} {
+		if _, err := PrepareLoggedOutRecovery(path, []byte(current), []byte(tc.previous), tc.policy); err == nil {
+			t.Fatal("invalid prior settings or policy accepted for recovery")
+		}
+	}
+	if _, err := PrepareLoggedOutRecovery(filepath.Join(t.TempDir(), "auth.json"), nil, nil, Policy{}); err == nil {
+		t.Fatal("raw credentials accepted as a mixed settings document")
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != current {
+		t.Fatalf("failed preparation changed settings: %v", err)
+	}
+	update, err := PrepareLoggedOutRecovery(path, []byte(current), []byte(`{"env":{"EDITOR":"vim"}}`), Policy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const edited = `{"model":"edited","apiKeyHelper":"synthetic-later"}`
+	writeSettings(t, path, edited)
+	if _, err := PrepareLoggedOutRecovery(path, []byte(current), nil, Policy{}); err == nil {
+		t.Fatal("preparation adopted a native change after the caller's capture")
+	}
+	if err := ApplyUpdates([]*Update{update}); err == nil {
+		t.Fatal("publication overwrote a native change after preparation")
+	}
+	got, err = os.ReadFile(path)
+	if err != nil || string(got) != edited {
+		t.Fatalf("failed recovery changed the newer settings: %v", err)
+	}
+}

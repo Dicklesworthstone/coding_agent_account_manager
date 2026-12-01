@@ -145,6 +145,19 @@ func (s *LiveAuthSnapshot) CheckUnchanged(fileSet AuthFileSet) error {
 }
 
 func (s *LiveAuthSnapshot) checkCaptured(fileSet AuthFileSet, current switchState) error {
+	if err := s.checkSelection(fileSet); err != nil {
+		return err
+	}
+	if !sameSwitchFiles(s.state.files, current.files) ||
+		!sameSwitchFiles(s.state.nativeFiles, current.nativeFiles) ||
+		!sameSwitchFiles(s.state.keychainCredentials, current.keychainCredentials) ||
+		(s.fileSet.Tool == "claude" && !sameClaudeSelectionIdentity(s.state, current)) {
+		return fmt.Errorf("native authentication changed; refusing enrollment mutation")
+	}
+	return nil
+}
+
+func (s *LiveAuthSnapshot) checkSelection(fileSet AuthFileSet) error {
 	if s == nil || s.fileSet.Tool != fileSet.Tool ||
 		s.fileSet.AllowOptionalOnly != fileSet.AllowOptionalOnly ||
 		len(s.fileSet.Files) != len(fileSet.Files) ||
@@ -157,12 +170,6 @@ func (s *LiveAuthSnapshot) checkCaptured(fileSet AuthFileSet, current switchStat
 		if before.Tool != spec.Tool || before.Path != spec.Path || before.Required != spec.Required {
 			return fmt.Errorf("native authentication paths changed; refusing enrollment mutation")
 		}
-	}
-	if !sameSwitchFiles(s.state.files, current.files) ||
-		!sameSwitchFiles(s.state.nativeFiles, current.nativeFiles) ||
-		!sameSwitchFiles(s.state.keychainCredentials, current.keychainCredentials) ||
-		(s.fileSet.Tool == "claude" && !sameClaudeSelectionIdentity(s.state, current)) {
-		return fmt.Errorf("native authentication changed; refusing enrollment mutation")
 	}
 	return nil
 }
