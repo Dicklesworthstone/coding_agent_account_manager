@@ -2,7 +2,7 @@ package cmd
 
 import (
 	"bytes"
-	"encoding/json"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -533,25 +533,13 @@ func isURLChar(r rune) bool {
 }
 
 func weztermListPanes() ([]weztermPane, error) {
-	cmd := exec.Command("wezterm", "cli", "list", "--format", "json")
-	out, err := cmd.Output()
+	listed, err := coordinator.NewWezTermClient().ListPanes(context.Background())
 	if err != nil {
-		return nil, fmt.Errorf("wezterm cli list failed: %w", err)
+		return nil, err
 	}
-
-	var raw []map[string]any
-	if err := json.Unmarshal(out, &raw); err != nil {
-		return nil, fmt.Errorf("parse wezterm list json: %w", err)
-	}
-
-	var panes []weztermPane
-	for _, item := range raw {
-		id := getIntField(item, "pane_id", "paneId")
-		if id == 0 {
-			continue
-		}
-		title := getStringField(item, "title", "tab_title", "domain_name", "workspace")
-		panes = append(panes, weztermPane{ID: id, Title: title})
+	panes := make([]weztermPane, 0, len(listed))
+	for _, pane := range listed {
+		panes = append(panes, weztermPane{ID: pane.PaneID, Title: pane.Title})
 	}
 	return panes, nil
 }
@@ -606,41 +594,6 @@ func weztermSendText(paneID int, text string) error {
 		return err
 	}
 	return nil
-}
-
-func getIntField(m map[string]any, keys ...string) int {
-	for _, key := range keys {
-		if v, ok := m[key]; ok {
-			switch n := v.(type) {
-			case float64:
-				return int(n)
-			case int:
-				return n
-			case int64:
-				return int(n)
-			case json.Number:
-				if i, err := n.Int64(); err == nil {
-					return int(i)
-				}
-			case string:
-				if i, err := strconv.Atoi(n); err == nil {
-					return i
-				}
-			}
-		}
-	}
-	return 0
-}
-
-func getStringField(m map[string]any, keys ...string) string {
-	for _, key := range keys {
-		if v, ok := m[key]; ok {
-			if s, ok := v.(string); ok {
-				return strings.TrimSpace(s)
-			}
-		}
-	}
-	return ""
 }
 
 // RecoverState represents the state of a pane in the recovery flow.

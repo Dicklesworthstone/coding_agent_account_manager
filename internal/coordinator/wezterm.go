@@ -54,11 +54,58 @@ func (c *WezTermClient) ListPanes(ctx context.Context) ([]Pane, error) {
 		return nil, fmt.Errorf("wezterm cli list: %w (stderr: %s)", err, stderr.String())
 	}
 
-	var panes []Pane
-	if err := json.Unmarshal(stdout.Bytes(), &panes); err != nil {
+	return decodeWezTermPanes(stdout.Bytes())
+}
+
+// The mux wire format has a nested size object. Keep it separate from Pane,
+// which is also serialized by the coordinator API for both terminal backends.
+func decodeWezTermPanes(data []byte) ([]Pane, error) {
+	var rows []struct {
+		Pane
+		ID         json.RawMessage `json:"pane_id"`
+		LegacyID   json.RawMessage `json:"paneId"`
+		TabTitle   string          `json:"tab_title"`
+		DomainName string          `json:"domain_name"`
+		Size       struct {
+			Rows int `json:"rows"`
+			Cols int `json:"cols"`
+		} `json:"size"`
+	}
+	if err := json.Unmarshal(data, &rows); err != nil {
 		return nil, fmt.Errorf("parse pane list: %w", err)
 	}
 
+	panes := make([]Pane, 0, len(rows))
+	seen := make(map[int]bool, len(rows))
+	for _, row := range rows {
+		raw := row.ID
+		if raw == nil {
+			raw = row.LegacyID
+		}
+		// An explicit zero is a real pane. Missing, negative, fractional or
+		// overflowing IDs cannot safely identify a destination for keystrokes.
+		var number json.Number
+		if err := json.Unmarshal(raw, &number); err != nil {
+			continue
+		}
+		id, err := strconv.Atoi(number.String())
+		if err != nil || id < 0 || seen[id] {
+			continue
+		}
+		seen[id] = true
+		pane := row.Pane
+		pane.PaneID = id
+		pane.Rows, pane.Cols = row.Size.Rows, row.Size.Cols
+		if pane.Title == "" {
+			for _, title := range []string{row.TabTitle, row.DomainName, pane.WorkspaceID} {
+				if title != "" {
+					pane.Title = title
+					break
+				}
+			}
+		}
+		panes = append(panes, pane)
+	}
 	return panes, nil
 }
 

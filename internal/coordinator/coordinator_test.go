@@ -22,6 +22,33 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 )
 
+func TestWezTermMuxPaneInventory(t *testing.T) {
+	// WezTerm's documented list --format json output includes pane 0 and a
+	// nested size. The coordinator also uses Pane for its own HTTP API.
+	panes, err := decodeWezTermPanes([]byte(`[
+		{"pane_id":0,"tab_id":2,"window_id":3,"workspace":"default","title":"editor","size":{"rows":24,"cols":80,"pixel_width":640}},
+		{"paneId":"7","tab_title":"build","foreground_process_id":42},
+		{"title":"missing ID"}, {"pane_id":null}, {"pane_id":-1},
+		{"pane_id":1.5}, {"pane_id":"18446744073709551616"}, {"pane_id":0}
+	]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(panes) != 2 {
+		t.Fatalf("inventory: %+v", panes)
+	}
+	first := panes[0]
+	if first.PaneID != 0 || first.Rows != 24 || first.Cols != 80 || first.WindowID != 3 || first.TabID != 2 || first.Title != "editor" {
+		t.Errorf("pane zero: %+v", first)
+	}
+	if next := panes[1]; next.PaneID != 7 || next.Title != "build" || next.ForegroundPID != 42 {
+		t.Errorf("second pane: %+v", next)
+	}
+	if _, err := decodeWezTermPanes([]byte(`[{"pane_id":17}`)); err == nil {
+		t.Fatal("accepted incomplete pane inventory")
+	}
+}
+
 // TestCooldownBasics tests basic cooldown functionality.
 func TestCooldownBasics(t *testing.T) {
 	tracker := NewPaneTracker(1)
