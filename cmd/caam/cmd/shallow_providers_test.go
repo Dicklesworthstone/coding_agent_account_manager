@@ -220,6 +220,102 @@ func TestShallowSpawnPrintEnvCodex(t *testing.T) {
 	}
 }
 
+func TestShallowCodexStoreSelectionBeforeLaunchAndExport(t *testing.T) {
+	for _, skipSync := range []bool{false, true} {
+		t.Run(fmt.Sprintf("skip-sync=%t", skipSync), func(t *testing.T) {
+			base, _ := shallowEnv(t)
+			if _, _, err := runCmdCaptured(t, "shallow-profile", "create", "seat", "--tool", "codex", "--json"); err != nil {
+				t.Fatal(err)
+			}
+			dir := filepath.Join(base, "seat", ".codex")
+			cfg := filepath.Join(dir, "config.toml")
+			const original = "cli_auth_credentials_store = 'keyring' # local choice\nmodel = 'local'\n"
+			if err := os.WriteFile(cfg, []byte(original), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			credential := filepath.Join(dir, "auth.json")
+			if err := os.WriteFile(credential, []byte("synthetic-saved-login"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			before := snapshotShallowTestTree(t, base)
+			stdout, _, err := runCmdCaptured(t, "shallow-spawn", "seat", "--print-env", "--json")
+			if err == nil || stdout != "" || !maps.Equal(before, snapshotShallowTestTree(t, base)) {
+				t.Fatalf("invalid store export changed profile or emitted an environment: err=%v stdout=%q", err, stdout)
+			}
+
+			oldExec, oldCheck := spawnExec, shallowCodexDaemonCheck
+			t.Cleanup(func() { spawnExec, shallowCodexDaemonCheck = oldExec, oldCheck })
+			shallowCodexDaemonCheck = func(string, bool, string) codexDaemonWarning { return codexDaemonWarning{} }
+			calls := 0
+			spawnExec = func(_ string, _ []string, _ []string) error {
+				calls++
+				got, err := os.ReadFile(cfg)
+				if err != nil || string(got) != strings.Replace(original, "'keyring'", "\"file\"", 1) {
+					t.Errorf("wrong Codex config at exec: %q, %v", got, err)
+				}
+				return nil
+			}
+			args := []string{"shallow-spawn", "seat"}
+			if skipSync {
+				args = append(args, "--no-sync-config")
+			}
+			if _, _, err := runCmdCaptured(t, args...); err != nil || calls != 1 {
+				t.Fatalf("launch calls=%d, err=%v", calls, err)
+			}
+			if got, err := os.ReadFile(credential); err != nil || string(got) != "synthetic-saved-login" {
+				t.Fatalf("credential changed during preparation: %v", err)
+			}
+			if _, _, err := runCmdCaptured(t, "shallow-spawn", "seat", "--print-env", "--json"); err != nil {
+				t.Fatalf("prepared profile cannot export: %v", err)
+			}
+		})
+	}
+}
+
+func TestShallowCodexSharedStoreRefused(t *testing.T) {
+	for _, tc := range []struct {
+		relative string
+		hardlink bool
+	}{
+		{".codex", false},
+		{".codex/config.toml", false},
+		{".codex/auth.json", false},
+		{".codex/config.toml", true},
+		{".codex/auth.json", true},
+	} {
+		t.Run(fmt.Sprintf("%s/hardlink=%t", tc.relative, tc.hardlink), func(t *testing.T) {
+			base, _ := shallowEnv(t)
+			if _, _, err := runCmdCaptured(t, "shallow-profile", "create", "seat", "--tool", "codex", "--json"); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(base, "seat", filepath.FromSlash(tc.relative))
+			target := filepath.Join(t.TempDir(), "shared")
+			if err := os.Rename(path, target); err != nil {
+				t.Fatal(err)
+			}
+			link := os.Symlink
+			if tc.hardlink {
+				link = os.Link
+			}
+			if err := link(target, path); err != nil {
+				t.Skipf("link unavailable: %v", err)
+			}
+			oldExec, oldCheck := spawnExec, shallowCodexDaemonCheck
+			t.Cleanup(func() { spawnExec, shallowCodexDaemonCheck = oldExec, oldCheck })
+			spawnExec = func(string, []string, []string) error { t.Fatal("launched shared store"); return nil }
+			shallowCodexDaemonCheck = func(string, bool, string) codexDaemonWarning {
+				t.Fatal("inspected daemon before rejecting shared store")
+				return codexDaemonWarning{}
+			}
+			for _, flags := range [][]string{nil, {"--no-sync-config"}, {"--print-env", "--json"}} {
+				if _, _, err := runCmdCaptured(t, append([]string{"shallow-spawn", "seat"}, flags...)...); err == nil {
+					t.Fatalf("accepted shared store with flags %v", flags)
+				}
+			}
+		})
+	}
+}
+
 func TestShallowSpawnPrintEnvAgy(t *testing.T) {
 	base, _ := shallowEnv(t)
 	stageVaultFile(t, "agy", "carol", "antigravity-oauth-token", "T")

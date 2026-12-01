@@ -541,25 +541,8 @@ func checkGeminiEnrollmentFiles(fileSet AuthFileSet) error {
 		if err != nil {
 			return err
 		}
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("Gemini enrollment recovery requires a regular file at %s", spec.Path)
-		}
-		file, err := os.OpenFile(spec.Path, os.O_RDONLY|mutationLockOpenFlags, 0)
-		if err != nil {
-			return err
-		}
-		opened, statErr := file.Stat()
-		if statErr != nil || !os.SameFile(info, opened) {
-			file.Close()
-			return fmt.Errorf("Gemini enrollment file changed during inspection: %s", spec.Path)
-		}
-		links, err := mutationLockLinkCount(file, opened)
-		file.Close()
-		if err != nil {
-			return err
-		}
-		if links != 1 {
-			return fmt.Errorf("Gemini enrollment recovery requires an unshared file at %s", spec.Path)
+		if err := CheckSingleFileLink(spec.Path, info); err != nil {
+			return fmt.Errorf("Gemini enrollment recovery: %w", err)
 		}
 	}
 	return nil

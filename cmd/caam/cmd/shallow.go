@@ -612,7 +612,7 @@ func init() {
 	shallowSpawnCmd.Flags().Bool("json", false, "with --print-env: print data-only environment changes with set and unset fields")
 	shallowSpawnCmd.Flags().Bool("reload-daemon", false, "for codex: SIGTERM a running codex app-server/mcp-server daemon so the switched auth takes effect (it respawns on next use)")
 	shallowSpawnCmd.Flags().String("effort", "", "for codex: model reasoning effort (e.g. minimal|low|medium|high|xhigh), injected as '-c model_reasoning_effort=<effort>' since codex has no --effort flag")
-	shallowSpawnCmd.Flags().Bool("no-sync-config", false, "skip shared Claude/Codex policy refresh before exec; Claude settings must still be valid and private")
+	shallowSpawnCmd.Flags().Bool("no-sync-config", false, "skip shared Claude/Codex policy refresh; private Claude settings and file-based Codex credential storage are still enforced")
 	shallowSpawnCmd.Flags().Bool("create", false, "create the shallow profile (with EMPTY credentials) if it does not exist yet, then start the session; without this a name that does not exist is an error, so a typo cannot silently become a new identity")
 	shallowSpawnCmd.Flags().String("tool", "", "provider layout to use with --create: claude (default), codex, or agy. On an existing profile of a different provider it is an error, not a no-op.")
 	shallowSpawnCmd.Flags().Bool("allow-agent-view", false, "for claude: keep Claude Code's Agent View / background supervisor enabled instead of injecting CLAUDE_CODE_DISABLE_AGENT_VIEW=1 (opts back into Agent View, accepting that its cross-session supervisor daemon can bypass per-identity auth isolation — see issue #49)")
@@ -991,6 +991,13 @@ func runShallowSpawn(cmd *cobra.Command, args []string) (runErr error) {
 	if wantTool != "" && shallow.NormalizeProvider(wantTool) != shallow.NormalizeProvider(provider) {
 		return fmt.Errorf("shallow profile %q is a %s profile; --tool %s does not apply (drop --tool, or create a separate profile with `caam shallow-profile create <name> --tool %s`)",
 			name, provider, wantTool, wantTool)
+	}
+	// Keep the Codex store private on every launch, before any workflow or
+	// skill synchronization touches the profile. Environment export is read-only.
+	if shallow.NormalizeProvider(provider) == "codex" {
+		if err := mgr.PrepareCodexStore(name, printEnv); err != nil {
+			return fmt.Errorf("prepare Codex credential store for %q: %w", name, err)
+		}
 	}
 	// Agent View policy (#49): disable Claude Code's cross-session background
 	// supervisor for shallow claude sessions unless the user opted back in with

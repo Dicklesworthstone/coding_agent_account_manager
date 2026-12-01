@@ -1,12 +1,17 @@
 package shallow
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/codex"
 )
 
 // Key policy for a shallow codex profile's <home>/.codex/config.toml
@@ -82,18 +87,77 @@ var codexContainerTables = map[string]bool{
 	"profiles":        true,
 }
 
+// codexPrivateHome checks the directories before any config or skill repair
+// can follow a replaced profile into another account's HOME.
+func (m *Manager) codexPrivateHome(name string) (string, error) {
+	home, err := m.HomeFor(name)
+	if err != nil {
+		return "", err
+	}
+	if err := m.assertSafeProfileHome(home); err != nil {
+		return "", err
+	}
+	dir := filepath.Join(home, ".codex")
+	for _, path := range []string{home, dir} {
+		info, err := os.Lstat(path)
+		if err != nil {
+			return "", err
+		}
+		if !info.IsDir() {
+			return "", fmt.Errorf("Codex profile requires a private directory at %s", path)
+		}
+	}
+	for _, file := range []string{"auth.json", "config.toml"} {
+		path := filepath.Join(dir, file)
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if !info.Mode().IsRegular() {
+			return "", fmt.Errorf("%s must be a regular file, not a symlink or special file", path)
+		}
+		if err := authfile.CheckSingleFileLink(path, info); err != nil {
+			return "", err
+		}
+	}
+	return dir, nil
+}
+
+// PrepareCodexStore enforces file-backed credentials independently of shared
+// workflow configuration. A read-only export cannot repair a changed store.
+func (m *Manager) PrepareCodexStore(name string, readOnly bool) error {
+	dir, err := m.codexPrivateHome(name)
+	if err != nil {
+		return err
+	}
+	if !readOnly {
+		return codex.EnsureFileCredentialStore(dir)
+	}
+	data, err := codex.ReadStoreConfigFile(filepath.Join(dir, "config.toml"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	updated, err := codex.WithFileCredentialStore(data)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(updated, data) {
+		return fmt.Errorf("Codex profile %q must select file credential storage; run shallow-spawn without --print-env to prepare it", name)
+	}
+	return nil
+}
+
 // SyncCodexConfig refreshes the shared settings of a codex shallow profile's
 // config.toml from the user's real ~/.codex/config.toml.
 //
-// It is a no-op for non-codex profiles and when the real HOME has no
-// config.toml. It returns the names of the root keys and table units it
+// It is a no-op for non-codex profiles. The store selection is enforced even
+// when the host config is absent. It returns the root keys and table units it
 // changed, sorted — names only, never values. Nothing is written when there is
 // no change, so a second sync is a genuine no-op.
 func (m *Manager) SyncCodexConfig(name string) ([]string, error) {
-	home, err := m.HomeFor(name)
-	if err != nil {
-		return nil, err
-	}
 	provider, err := m.ResolveProvider(name)
 	if err != nil {
 		return nil, err
@@ -102,33 +166,24 @@ func (m *Manager) SyncCodexConfig(name string) ([]string, error) {
 		return nil, nil
 	}
 
-	realRaw, err := os.ReadFile(filepath.Join(m.realHome, ".codex", "config.toml"))
+	dir, err := m.codexPrivateHome(name)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
+		return nil, err
+	}
+	// Operators can manage their host dotfile through a symlink. The profile
+	// destination, in contrast, must always be a private regular file.
+	var realRaw []byte
+	realPath, err := filepath.EvalSymlinks(filepath.Join(m.realHome, ".codex", "config.toml"))
+	if err == nil {
+		realRaw, err = codex.ReadStoreConfigFile(realPath)
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("read real .codex/config.toml: %w", err)
 	}
-
-	// The profile's config must be a real, private file. A symlink would turn
-	// this into a write to the user's real config.
-	profilePath := filepath.Join(home, ".codex", "config.toml")
-	st, err := os.Lstat(profilePath)
-	switch {
-	case err == nil && st.Mode()&os.ModeSymlink != 0:
-		return nil, fmt.Errorf("%s is a symlink; refusing to refresh a shared file", profilePath)
-	case err == nil && !st.Mode().IsRegular():
-		return nil, fmt.Errorf("%s is not a regular file", profilePath)
-	case err != nil && !errors.Is(err, os.ErrNotExist):
-		return nil, fmt.Errorf("stat profile config.toml: %w", err)
-	}
-
-	var profileRaw []byte
-	if err == nil {
-		profileRaw, err = os.ReadFile(profilePath)
-		if err != nil {
-			return nil, fmt.Errorf("read profile config.toml: %w", err)
-		}
+	profilePath := filepath.Join(dir, "config.toml")
+	profileRaw, err := codex.ReadStoreConfigFile(profilePath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("read profile config.toml: %w", err)
 	}
 
 	merged, changed, err := mergeCodexConfig(realRaw, profileRaw)
@@ -137,9 +192,6 @@ func (m *Manager) SyncCodexConfig(name string) ([]string, error) {
 	}
 	if len(changed) == 0 {
 		return nil, nil
-	}
-	if err := os.MkdirAll(filepath.Dir(profilePath), 0o700); err != nil {
-		return nil, fmt.Errorf("create profile .codex: %w", err)
 	}
 	if err := writeFileAtomic(profilePath, merged, 0o600); err != nil {
 		return nil, fmt.Errorf("write profile config.toml: %w", err)
@@ -163,12 +215,6 @@ func mergeCodexConfig(realRaw, profileRaw []byte) ([]byte, []string, error) {
 	mergeCodexRoot(real, profile, changedSet)
 	mergeCodexSections(real, profile, changedSet)
 
-	changed := make([]string, 0, len(changedSet))
-	for k := range changedSet {
-		changed = append(changed, k)
-	}
-	sort.Strings(changed)
-
 	// Blocks are concatenated, so every piece except the last must end in a
 	// newline or two regions would run together — a real config.toml need not
 	// end with one. Only missing separators are added, so a file that is
@@ -183,11 +229,33 @@ func mergeCodexConfig(realRaw, profileRaw []byte) ([]byte, []string, error) {
 		last := len(profile.sections) - 1
 		profile.sections[last].text = ensureTrailingNewline(profile.sections[last].text)
 	}
-	return []byte(profile.render()), changed, nil
+	rendered := []byte(profile.render())
+	managed, err := codex.WithFileCredentialStore(rendered)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !bytes.Equal(rendered, managed) {
+		changedSet[codexCredentialStoreKey] = true
+	}
+	changed := make([]string, 0, len(changedSet))
+	for k := range changedSet {
+		changed = append(changed, k)
+	}
+	sort.Strings(changed)
+	return managed, changed, nil
 }
 
-// mergeCodexRoot refreshes the root (pre-header) keys, real side winning, and
-// forces the credential-store setting.
+// isCodexStoreKey recognizes the same top-level key when the user's host
+// TOML quotes or escapes its name. Never merge the host store selection.
+func isCodexStoreKey(key string) bool {
+	if key == codexCredentialStoreKey || key == "'"+codexCredentialStoreKey+"'" {
+		return true
+	}
+	decoded, err := strconv.Unquote(key)
+	return err == nil && decoded == codexCredentialStoreKey
+}
+
+// mergeCodexRoot refreshes shared root settings, preserving the profile store.
 func mergeCodexRoot(real, profile *tomlDoc, changed map[string]bool) {
 	profEntries := parseRootEntries(profile.root.text)
 	byKey := map[string]int{}
@@ -198,7 +266,7 @@ func mergeCodexRoot(real, profile *tomlDoc, changed map[string]bool) {
 	}
 
 	for _, e := range parseRootEntries(real.root.text) {
-		if e.key == "" || e.key == codexCredentialStoreKey {
+		if e.key == "" || isCodexStoreKey(e.key) {
 			// caam owns the credential store; the real config's value for it
 			// is irrelevant and must never be copied.
 			continue
@@ -216,19 +284,6 @@ func mergeCodexRoot(real, profile *tomlDoc, changed map[string]bool) {
 		profEntries = appendRootEntry(profEntries, rootEntry{key: e.key, text: ensureTrailingNewline(e.text)})
 		byKey[e.key] = len(profEntries) - 1
 		changed[e.key] = true
-	}
-
-	// Enforce file-based credential storage. Everything before the first table
-	// header is root scope, so appending here is always a top-level key.
-	enforced := codexCredentialStoreLine + "\n"
-	if idx, ok := byKey[codexCredentialStoreKey]; ok {
-		if !tomlTextEqual(profEntries[idx].text, enforced) {
-			profEntries[idx].text = enforced
-			changed[codexCredentialStoreKey] = true
-		}
-	} else {
-		profEntries = appendRootEntry(profEntries, rootEntry{key: codexCredentialStoreKey, text: enforced})
-		changed[codexCredentialStoreKey] = true
 	}
 
 	var b strings.Builder

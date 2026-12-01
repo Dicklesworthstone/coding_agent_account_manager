@@ -82,6 +82,26 @@ func readStoreConfig(path string) (storeConfig, error) {
 	return storeConfig{Exists: err == nil, Mode: mode, Data: data}, err
 }
 
+// ReadStoreConfigFile reads a bounded regular config file for a managed profile.
+func ReadStoreConfigFile(path string) ([]byte, error) {
+	data, _, err := readStoreFile(path, maxStoreConfigBytes)
+	return data, err
+}
+
+// WithFileCredentialStore edits only the root store selection. Callers can
+// compare the result with the input to validate a read-only launch, or check
+// a candidate configuration before publishing it.
+func WithFileCredentialStore(data []byte) ([]byte, error) {
+	if len(data) > maxStoreConfigBytes {
+		return nil, errors.New("Codex config exceeds size limit")
+	}
+	updated, err := fileStoreConfig(storeConfig{Exists: true, Data: data})
+	if len(updated) > maxStoreConfigBytes {
+		return nil, errors.New("updated Codex config would exceed size limit")
+	}
+	return updated, err
+}
+
 type storeBackup struct {
 	Version    int         `json:"version"`
 	ConfigPath string      `json:"config_path"`

@@ -133,6 +133,34 @@ func openVaultMutationLock(basePath string) (_ *vaultMutationLock, resultErr err
 	return nil, errors.New("vault mutation lock changed while creating")
 }
 
+// CheckSingleFileLink checks that a previously inspected regular file has a
+// single directory entry. On Windows the link count requires an open handle.
+func CheckSingleFileLink(path string, observed os.FileInfo) error {
+	if !observed.Mode().IsRegular() {
+		return fmt.Errorf("%s must be a regular file", path)
+	}
+	file, err := os.OpenFile(path, os.O_RDONLY|mutationLockOpenFlags, 0)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(observed, opened) {
+		return fmt.Errorf("%s changed during inspection", path)
+	}
+	links, err := mutationLockLinkCount(file, opened)
+	if err != nil {
+		return fmt.Errorf("inspect file links for %s: %w", path, err)
+	}
+	if links != 1 {
+		return fmt.Errorf("%s must be a private file with a single link", path)
+	}
+	return nil
+}
+
 func (lock *vaultMutationLock) unchanged() error {
 	// Both spellings must still address the captured directory. This also
 	// makes two configured aliases use one lock without trusting a retargeted

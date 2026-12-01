@@ -214,6 +214,36 @@ hide_rate_limit_model_nudge = true
 	}
 }
 
+func TestSyncCodexStoreWithoutHostPolicyAndWithQuotedHostKey(t *testing.T) {
+	mgr, home, realHome := codexFixture(t, "")
+	config := filepath.Join(home, ".codex", "config.toml")
+	original := "'cli_auth_credentials_store' = 'keyring' # local store\n[projects.work]\ntrust_level = 'trusted'\n"
+	writeFile(t, config, original)
+	changed, err := mgr.SyncCodexConfig("cx")
+	if err != nil || !containsString(changed, codexCredentialStoreKey) {
+		t.Fatalf("enforce local store with no host config: changed=%v err=%v", changed, err)
+	}
+	repaired := strings.Replace(original, "'keyring'", "\"file\"", 1)
+	if got := readFile(t, config); got != repaired {
+		t.Fatalf("repair modified unrelated local settings: %q", got)
+	}
+	host := filepath.Join(realHome, ".codex", "config.toml")
+	writeFile(t, host, "\"cli_auth_credentials_stor\\u0065\" = 'keyring'\nmodel = 'shared'\n")
+	if _, err := mgr.SyncCodexConfig("cx"); err != nil {
+		t.Fatal(err)
+	}
+	got := readFile(t, config)
+	if !strings.Contains(got, "model = 'shared'") || strings.Contains(got, "keyring") || !strings.Contains(got, "trust_level = 'trusted'") {
+		t.Fatalf("shared policy selected host storage or replaced local trust: %q", got)
+	}
+	if err := mgr.PrepareCodexStore("cx", true); err != nil {
+		t.Fatalf("merged config has ambiguous root credential selection: %v", err)
+	}
+	if changed, err := mgr.SyncCodexConfig("cx"); err != nil || len(changed) != 0 {
+		t.Fatalf("second reconciliation: changed=%v err=%v", changed, err)
+	}
+}
+
 // TestSyncCodexConfigNeverUpdatesProfileLocalFromReal: creation seeds the
 // profile from the real config (issue #46), so a profile legitimately starts
 // with the operator's hook and project trust. What sync must never do is
