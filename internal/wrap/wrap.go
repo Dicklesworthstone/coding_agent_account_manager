@@ -260,14 +260,14 @@ func (w *Wrapper) Run(ctx context.Context) *Result {
 		}
 	}
 
-	profiles, err := w.vault.List(w.config.Provider)
+	profiles, err := w.vault.ListCandidates(w.config.Provider)
 	if err != nil {
 		result.Err = fmt.Errorf("list profiles: %w", err)
 		result.ExitCode = 1
 		return result
 	}
 
-	if len(profiles) == 0 {
+	if len(profiles) == 0 && w.config.InitialProfile == "" {
 		result.Err = fmt.Errorf("no profiles available for %s", w.config.Provider)
 		result.ExitCode = 1
 		return result
@@ -280,27 +280,34 @@ func (w *Wrapper) Run(ctx context.Context) *Result {
 	selector.SetVaultPath(w.vault.BasePath())
 
 	currentProfile := w.config.InitialProfile
+	var selection *rotation.Result
 	if currentProfile != "" {
-		// Apply the same credential and cooldown eligibility checks without
-		// silently replacing the caller's chosen initial account.
-		profiles = []string{currentProfile}
-	} else if w.config.BeforeSelection != nil {
-		if err := w.config.BeforeSelection(ctx, profiles); err != nil {
-			result.Err = fmt.Errorf("check initial profile eligibility: %w", err)
+		// A caller-selected account may be hidden. It still needs the same
+		// credential, quota, and cooldown checks as automatic candidates.
+		if err := selector.CheckExplicit(w.config.Provider, currentProfile); err != nil {
+			result.Err = fmt.Errorf("select profile: %w", err)
+			result.ExitCode = 1
 			return result
 		}
+	} else {
+		if w.config.BeforeSelection != nil {
+			if err := w.config.BeforeSelection(ctx, profiles); err != nil {
+				result.Err = fmt.Errorf("check initial profile eligibility: %w", err)
+				return result
+			}
+		}
+		selection, err = selector.Select(w.config.Provider, profiles, "")
+		if err != nil {
+			result.Err = fmt.Errorf("select profile: %w", err)
+			result.ExitCode = 1
+			return result
+		}
+		if selection == nil || selection.Selected == "" {
+			result.Err = fmt.Errorf("no profile selected for %s", w.config.Provider)
+			return result
+		}
+		currentProfile = selection.Selected
 	}
-	selection, err := selector.Select(w.config.Provider, profiles, "")
-	if err != nil {
-		result.Err = fmt.Errorf("select profile: %w", err)
-		result.ExitCode = 1
-		return result
-	}
-	if selection == nil || selection.Selected == "" {
-		result.Err = fmt.Errorf("no profile selected for %s", w.config.Provider)
-		return result
-	}
-	currentProfile = selection.Selected
 
 	input, err := prepareInput(ctx, w.config.Stdin, w.config.ReplayStdin)
 	if err != nil {
@@ -324,8 +331,14 @@ func (w *Wrapper) Run(ctx context.Context) *Result {
 		}
 		// A token or quota can change while waiting; eligibility is checked again
 		// immediately before Switch, which validates the actual file bytes.
-		if _, err := selector.Select(w.config.Provider, []string{currentProfile}, ""); err != nil {
-			result.Err = fmt.Errorf("profile is no longer launchable: %w", err)
+		var eligibilityErr error
+		if w.config.InitialProfile != "" && !result.RateLimitHit {
+			eligibilityErr = selector.CheckExplicit(w.config.Provider, currentProfile)
+		} else {
+			_, eligibilityErr = selector.Select(w.config.Provider, []string{currentProfile}, "")
+		}
+		if eligibilityErr != nil {
+			result.Err = fmt.Errorf("profile is no longer launchable: %w", eligibilityErr)
 			return result
 		}
 		if err := input.Rewind(); err != nil {
@@ -365,14 +378,14 @@ func (w *Wrapper) Run(ctx context.Context) *Result {
 			result.Err = fmt.Errorf("cannot safely retry consumed or untracked stdin; redirect input from a file (< file) to enable replay")
 			return result
 		}
-		profiles, err = w.vault.List(w.config.Provider)
+		profiles, err = w.vault.ListCandidates(w.config.Provider)
 		if err != nil {
 			result.Err = fmt.Errorf("list backup profiles: %w", err)
 			return result
 		}
 		candidates := make([]string, 0, len(profiles))
 		for _, name := range profiles {
-			if !exhausted[name] && !authfile.IsSystemProfile(name) {
+			if !exhausted[name] && authfile.IsAutoSelectableProfile(name) {
 				candidates = append(candidates, name)
 			}
 		}

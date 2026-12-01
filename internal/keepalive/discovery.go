@@ -205,7 +205,7 @@ func Discover(ctx context.Context, opts DiscoverOptions) ([]Grant, error) {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			if authfile.IsSystemProfile(prof.Name) {
+			if !authfile.IsAutoSelectableProfile(prof.Name) {
 				continue
 			}
 			providerID, err := mgr.ResolveProvider(prof.Name)
@@ -280,7 +280,7 @@ func discoverIsolated(ctx context.Context, basePath, providerID string, vaultPat
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if !entry.IsDir() || authfile.IsSystemProfile(entry.Name()) {
+		if !entry.IsDir() || !authfile.IsAutoSelectableProfile(entry.Name()) {
 			continue
 		}
 		base := filepath.Join(basePath, providerID, entry.Name())

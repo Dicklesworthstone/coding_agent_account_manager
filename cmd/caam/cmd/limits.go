@@ -478,7 +478,7 @@ func nativeProfilesWithoutCredentialNotes(vaultDir, provider string, loaded map[
 	var notes []string
 	for _, entry := range entries {
 		name := entry.Name()
-		if !entry.IsDir() || strings.HasPrefix(name, ".") || authfile.IsSystemProfile(name) {
+		if !entry.IsDir() || !authfile.IsAutoSelectableProfile(name) {
 			continue
 		}
 		if _, ok := loaded[name]; ok {

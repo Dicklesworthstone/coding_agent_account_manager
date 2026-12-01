@@ -185,6 +185,32 @@ func capturePeerProfile(t *testing.T, path string) *vaulttransfer.Snapshot {
 	return snapshot
 }
 
+func TestGuardedSyncExplicitHiddenProfilePreservesName(t *testing.T) {
+	local, remote := filepath.Join(t.TempDir(), "local"), filepath.Join(t.TempDir(), "remote")
+	newer := peerGrant("new", time.Now().Add(2*time.Hour))
+	source := writePeerProfile(t, local, ".personal", newer, "team", "meta.json")
+	destination := writePeerProfile(t, remote, ".personal", peerGrant("old", time.Now().Add(time.Hour)), "team", "meta.json")
+	before := capturePeerProfile(t, source)
+	syncer := &Syncer{
+		vaultPath: local, remoteVaultPath: remote,
+		policy:   NewPolicyResolver(map[string]string{"claude": string(ModeReplicate)}, nil),
+		peerDial: peerProcessDial(t, nil, nil),
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	result, err := syncer.syncProfileOperation(ctx, nil, NewMachine("peer", "localhost"), ProfileRef{Provider: "claude", Profile: ".personal"})
+	if err != nil || result == nil || !result.Success || result.Error != nil {
+		t.Fatalf("explicit hidden profile did not synchronize: result=%+v error=%v", result, err)
+	}
+	data, err := os.ReadFile(filepath.Join(destination, ".credentials.json"))
+	if err != nil || !bytes.Equal(data, newer) {
+		t.Fatalf("hidden destination did not receive the selected grant: %v", err)
+	}
+	if err := before.Check(); err != nil {
+		t.Fatalf("sync changed the source hidden profile: %v", err)
+	}
+}
+
 func TestGuardedSyncRejectsSharedEmailOrganizationsBeforeFreshness(t *testing.T) {
 	base := time.Now().Add(time.Hour)
 	for _, timing := range []string{"push", "pull", "equal", "unknown"} {

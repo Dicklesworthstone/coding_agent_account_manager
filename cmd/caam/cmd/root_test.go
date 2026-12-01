@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/config"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 	"github.com/spf13/cobra"
@@ -459,6 +460,48 @@ func TestValidToolNames(t *testing.T) {
 	for _, tool := range invalidTools {
 		if _, ok := tools[tool]; ok {
 			t.Errorf("Expected tool %q to be invalid", tool)
+		}
+	}
+}
+
+func TestAllProfilesCooldownIgnoresInternalEntries(t *testing.T) {
+	setupRobotCredentialEnv(t)
+	for _, name := range []string{"work", "_original", "_backup_saved", "_caam-vault-backup~saved", ".caam_import_partial", ".import_tmp_work_123", ".staged-profile", ".personal"} {
+		writeNativeTestCredential(t, vault.BackupPath("codex", name, "auth.json"), `{"OPENAI_API_KEY":"SYNTHETIC-SAVED"}`)
+	}
+	db, err := getDB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.SetCooldown("codex", "work", time.Now(), 30*time.Minute, "synthetic cooldown"); err != nil {
+		t.Fatal(err)
+	}
+	all, remaining, next := checkAllProfilesCooldown("codex")
+	if !all || remaining <= 0 || next != "work" {
+		t.Fatalf("internal entries changed cooldown advice: all=%t remaining=%s next=%q", all, remaining, next)
+	}
+}
+
+func TestDefaultProfileKeepsExplicitHiddenNamesButRejectsTransactions(t *testing.T) {
+	setupDoctorValidationStores(t)
+	previous := cfg
+	cfg = config.DefaultConfig()
+	t.Cleanup(func() { cfg = previous })
+	writeNativeTestCredential(t, vault.BackupPath("codex", ".personal", "auth.json"), `{"OPENAI_API_KEY":"SYNTHETIC-PERSONAL"}`)
+	if _, err := captureStdout(t, func() error { return useCmd.RunE(useCmd, []string{"codex", ".personal"}) }); err != nil {
+		t.Fatalf("explicit hidden user profile cannot be a default: %v", err)
+	}
+	for _, name := range []string{".caam_import_partial", ".import_tmp_work_123"} {
+		// An isolated profile with the same reserved name must not make the
+		// optional fallback accept a private vault transaction as a default.
+		if _, err := profileStore.Create("codex", name, "api-key"); err != nil {
+			t.Fatal(err)
+		}
+		if err := useCmd.RunE(useCmd, []string{"codex", name}); err == nil {
+			t.Fatalf("private transaction became a default: %q", name)
+		}
+		if cfg.GetDefault("codex") != ".personal" {
+			t.Fatal("rejected default changed the selected user profile")
 		}
 	}
 }

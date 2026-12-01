@@ -143,13 +143,19 @@ func runValidate(cmd *cobra.Command, args []string) error {
 	}
 
 	results := []ValidationOutput{}
+	listProfiles := vault.ListCandidates
+	if profileFilter != "" {
+		// Explicit user profiles, including ordinary hidden names, remain
+		// inspectable without admitting them to bulk credential probes.
+		listProfiles = vault.List
+	}
 
 	for _, tool := range supportedTools() {
 		if toolFilter != "" && tool != toolFilter {
 			continue
 		}
 
-		profiles, err := vault.List(tool)
+		profiles, err := listProfiles(tool)
 		if err != nil {
 			return fmt.Errorf("list %s profiles: %w", tool, err)
 		}

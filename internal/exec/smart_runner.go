@@ -442,8 +442,8 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 		return
 	}
 	switchOptions := authfile.SwitchOptions{
-		BackupMode:     spmConfig.Safety.AutoBackupBeforeSwitch,
-		MaxAutoBackups: spmConfig.Safety.MaxAutoBackups,
+		BackupMode:      spmConfig.Safety.AutoBackupBeforeSwitch,
+		MaxAutoBackups:  spmConfig.Safety.MaxAutoBackups,
 		CaptureRecovery: true,
 	}
 	r.previousProfile = ""
@@ -452,7 +452,7 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 	r.setState(SelectingBackup)
 
 	// Get all profiles
-	profiles, err := r.vault.List(r.loginHandler.Provider())
+	profiles, err := r.vault.ListCandidates(r.loginHandler.Provider())
 	if err != nil {
 		r.failWithManual("failed to list profiles: %v", err)
 		return

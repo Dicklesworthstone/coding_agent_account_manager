@@ -67,6 +67,9 @@ func Preflight(provider, profile string, vault *authfile.Vault) error {
 		return &UnsupportedError{Provider: provider, Reason: "provider not supported"}
 	}
 
+	if !authfile.IsUserProfile(profile) {
+		return &UnsupportedError{Provider: provider, Reason: "refresh requires an exact user profile name; system and recovery snapshots cannot be refreshed; restore credentials into a named account first"}
+	}
 	vaultPath := vault.ProfilePath(provider, profile)
 	switch provider {
 	case "codex":

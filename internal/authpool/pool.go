@@ -113,8 +113,12 @@ func profileKey(provider, name string) string {
 	return provider + ":" + name
 }
 
-// AddProfile adds a profile to the pool or updates if exists.
+// AddProfile adds a profile to the pool or updates if exists. System and hidden
+// entries are not automatic accounts and return nil without entering the pool.
 func (p *AuthPool) AddProfile(provider, name string) *PooledProfile {
+	if !authfile.IsAutoSelectableProfile(name) {
+		return nil
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -244,6 +248,9 @@ func (p *AuthPool) reserveRefresh(provider, name string) (PoolStatus, uint64, bo
 // sources that renew natively or have no automatic renewal. Callers holding
 // the pool lock use the same check immediately before reserving a worker.
 func (p *PooledProfile) refreshEligibilityError() error {
+	if !authfile.IsAutoSelectableProfile(p.ProfileName) {
+		return fmt.Errorf("%w: system and hidden entries cannot be refreshed by the pool", refresh.ErrUnsupported)
+	}
 	if p.vaultChecked && p.credentialStatus == PoolStatusError && !p.refreshable {
 		return fmt.Errorf("%s/%s: %s", p.Provider, p.ProfileName, p.ErrorMessage)
 	}
@@ -474,7 +481,7 @@ func (p *AuthPool) GetReadyProfiles(provider string) []*PooledProfile {
 		if provider != "" && profile.Provider != provider {
 			continue
 		}
-		if profile.Status == PoolStatusReady {
+		if authfile.IsAutoSelectableProfile(profile.ProfileName) && profile.Status == PoolStatusReady {
 			result = append(result, profile.Clone())
 		}
 	}
@@ -500,7 +507,7 @@ func (p *AuthPool) GetProfilesNeedingRefresh(provider string) []*PooledProfile {
 		if provider != "" && profile.Provider != provider {
 			continue
 		}
-		if profile.inFlight || profile.IsInCooldown() || (profile.vaultChecked && !profile.refreshable) {
+		if !authfile.IsAutoSelectableProfile(profile.ProfileName) || profile.inFlight || profile.IsInCooldown() || (profile.vaultChecked && !profile.refreshable) {
 			continue
 		}
 		if profile.Status.NeedsRefresh() || profile.IsExpiringSoon(p.refreshThreshold) {
@@ -640,7 +647,7 @@ func (p *AuthPool) LoadFromVault(ctx context.Context) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if authfile.IsSystemProfile(name) {
+			if !authfile.IsAutoSelectableProfile(name) {
 				continue
 			}
 			key := profileKey(provider, name)

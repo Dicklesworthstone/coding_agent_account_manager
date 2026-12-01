@@ -57,6 +57,9 @@ type Entry struct {
 // Reserved recovery directories can never become transfer destinations.
 func ValidateProfileRef(provider, profile string) error {
 	for _, segment := range []string{provider, profile} {
+		if authfile.IsPrivateVaultEntry(segment) {
+			return fmt.Errorf("private vault transactions cannot be transferred")
+		}
 		if err := ValidatePathSegment(segment); err != nil {
 			return fmt.Errorf("invalid profile reference")
 		}
@@ -67,7 +70,7 @@ func ValidateProfileRef(provider, profile string) error {
 			}
 		}
 	}
-	if authfile.IsSystemProfile(profile) || strings.HasPrefix(profile, ".caam_import_") || strings.HasPrefix(profile, ".import_tmp_") {
+	if authfile.IsSystemProfile(profile) {
 		return fmt.Errorf("system and recovery profiles cannot be transferred")
 	}
 	return nil

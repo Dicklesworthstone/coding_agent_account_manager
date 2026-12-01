@@ -23,6 +23,50 @@ func (f poolRefreshFunc) Refresh(ctx context.Context, provider, name string) (ti
 	return f(ctx, provider, name)
 }
 
+func TestMonitorNeverDispatchesInternalPoolEntries(t *testing.T) {
+	pool := NewAuthPool()
+	internal := []string{"_original", "_backup_saved", "_caam-vault-backup~saved", ".caam_import_partial", ".import_tmp_work_123", ".staged-profile", ".personal"}
+	// Simulate stale in-memory membership, so eligibility remains safe even
+	// before the next vault reconciliation or persisted-state reload.
+	for _, name := range internal {
+		pool.profiles[profileKey("codex", name)] = &PooledProfile{
+			Provider: "codex", ProfileName: name, Status: PoolStatusReady,
+			TokenExpiry: time.Now().Add(-time.Hour), Priority: 100,
+		}
+	}
+	var calls atomic.Int32
+	refresher := poolRefreshFunc(func(context.Context, string, string) (time.Time, error) {
+		calls.Add(1)
+		return time.Now().Add(time.Hour), nil
+	})
+	monitor := NewMonitor(pool, refresher, DefaultMonitorConfig())
+	defer monitor.Stop()
+	if pool.SelectBest("codex") != nil || len(pool.GetReadyProfiles("")) != 0 || len(pool.GetProfilesNeedingRefresh("")) != 0 {
+		t.Fatal("stale internal membership became a candidate")
+	}
+	for _, name := range internal {
+		if _, reserved := pool.TryMarkRefreshing("codex", name); reserved {
+			t.Fatalf("stale internal entry reserved refresh: %q", name)
+		}
+		if err := monitor.ForceRefresh(context.Background(), "codex", name); !refresh.IsSkipped(err) {
+			t.Fatalf("forced pool refresh did not skip %q: %v", name, err)
+		}
+	}
+	if _, err := monitor.RefreshAll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 0 {
+		t.Fatal("internal credential reached the refresher")
+	}
+	if len(pool.toPersistedState().Profiles) != 0 {
+		t.Fatal("stale internal membership was persisted again")
+	}
+	pool.AddProfile("codex", "work")
+	if err := monitor.ForceRefresh(context.Background(), "codex", "work"); err != nil || calls.Load() != 1 {
+		t.Fatalf("ordinary account cannot refresh: calls=%d error=%v", calls.Load(), err)
+	}
+}
+
 func TestMonitorColdStartAndLaterVaultArrival(t *testing.T) {
 	root := t.TempDir()
 	vault := authfile.NewVault(filepath.Join(root, "vault"))

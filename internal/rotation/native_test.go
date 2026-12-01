@@ -118,3 +118,20 @@ func TestQuotaCandidatesDistinguishesOptOutFromFailedRead(t *testing.T) {
 		}
 	}
 }
+
+func TestQuotaCandidatesExcludeInternalEntriesWithoutQuotaOptIn(t *testing.T) {
+	profiles := []string{"_original", "_caam-vault-backup~saved", ".caam_import_partial", ".import_tmp_work_123", ".staged-profile", "work"}
+	measured := make(map[string]*UsageInfo)
+	for _, name := range profiles {
+		measured[name] = &UsageInfo{AvailScore: 100}
+	}
+	for _, data := range []map[string]*UsageInfo{nil, measured} {
+		got, err := QuotaCandidates("codex", profiles, data)
+		if err != nil || !reflect.DeepEqual(got, []string{"work"}) {
+			t.Fatalf("internal quota candidates survived: %v, %v", got, err)
+		}
+	}
+	if len(profiles) != 6 || profiles[0] != "_original" {
+		t.Fatal("filter changed the caller's inventory")
+	}
+}

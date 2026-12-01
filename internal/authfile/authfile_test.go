@@ -576,9 +576,26 @@ func TestVaultBackupWorksAcrossFilesystemVaultSymlink(t *testing.T) {
 
 func TestPrivateVaultEntriesDoNotHideLegitimateProfiles(t *testing.T) {
 	vault := NewVault(t.TempDir())
-	for _, name := range []string{"work", "_caam-vault-backup-old", ".caam-vault-backup-old", vaultBackupPrefix + "synthetic"} {
+	for _, name := range []string{"work", "_caam-vault-backup-old", ".caam-vault-backup-old"} {
 		if err := os.MkdirAll(vault.ProfilePath("codex", name), 0700); err != nil {
 			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{
+		vaultBackupPrefix + "synthetic", "_CAAM-VAULT-BACKUP~synthetic",
+		".caam_import_partial", ".CAAM_IMPORT_backup_partial", ".import_tmp_work_123", ".IMPORT_TMP_work_123",
+	} {
+		if err := os.MkdirAll(vault.ProfilePath("codex", name), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(vault.ProfilePath(name, "partial"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := vault.safeProfileDir("codex", name); err == nil {
+			t.Fatalf("private transaction is addressable as a vault profile: %q", name)
+		}
+		if _, err := vault.safeToolDir(name); err == nil {
+			t.Fatalf("private transaction is addressable as a vault provider: %q", name)
 		}
 	}
 	profiles, err := vault.List("codex")
@@ -586,8 +603,160 @@ func TestPrivateVaultEntriesDoNotHideLegitimateProfiles(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(profiles, want) {
 		t.Fatalf("private exclusion hid a valid name or exposed a transaction: %v, %v", profiles, err)
 	}
-	if _, err := vault.safeProfileDir("codex", vaultBackupPrefix+"synthetic"); err == nil {
-		t.Fatal("private transaction is addressable as a vault profile")
+	all, err := vault.ListAll()
+	if err != nil || len(all) != 1 || !reflect.DeepEqual(all["codex"], want) {
+		t.Fatalf("private provider or profile entered administrative inventory: %v, %v", all, err)
+	}
+	for _, name := range []string{".caam_import", ".import_tmp", ".staged-profile", ".caam-vault-backup-old"} {
+		if IsPrivateVaultEntry(name) {
+			t.Fatalf("ordinary hidden profile was reserved as a transaction: %q", name)
+		}
+	}
+}
+
+func TestVaultCandidatesExcludeHiddenSystemAndInvalidNames(t *testing.T) {
+	vault := NewVault(t.TempDir())
+	for _, tc := range []struct {
+		name string
+		want bool
+		user bool
+	}{
+		{name: "work", want: true, user: true},
+		{name: "personal.account", want: true, user: true},
+		{name: "user+tag@example.com", want: true, user: true},
+		{name: "_original"},
+		{name: "_backup_20261201"},
+		{name: ".personal", user: true},
+		{name: ".staged-profile", user: true},
+		{name: ".caam-vault-backup-old", user: true},
+		{name: ".caam_import", user: true},
+		{name: ".import_tmp", user: true},
+		{name: ".CAAM_IMPORT_partial"},
+		{name: ".IMPORT_TMP_work_123"},
+		{name: vaultBackupPrefix + "private"},
+		{name: " work"},
+		{name: "work "},
+		{name: "two words"},
+		{name: "bad~name"},
+	} {
+		if got := IsAutoSelectableProfile(tc.name); got != tc.want {
+			t.Errorf("automatic candidacy for %q = %v, want %v", tc.name, got, tc.want)
+		}
+		if got := IsUserProfile(tc.name); got != tc.user {
+			t.Errorf("explicit account eligibility for %q = %v, want %v", tc.name, got, tc.user)
+		}
+		if err := os.MkdirAll(vault.ProfilePath("codex", tc.name), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"", ".", "..", "../work", `other\work`} {
+		if IsAutoSelectableProfile(name) || IsUserProfile(name) {
+			t.Errorf("invalid name entered account selection: %q", name)
+		}
+	}
+	profiles, err := vault.ListCandidates("codex")
+	want := []string{"personal.account", "user+tag@example.com", "work"}
+	if err != nil || !reflect.DeepEqual(profiles, want) {
+		t.Fatalf("automatic candidates = %v, %v; want %v", profiles, err, want)
+	}
+	if missing, err := vault.ListCandidates("gemini"); err != nil || len(missing) != 0 {
+		t.Fatalf("absent provider candidates = %v, %v", missing, err)
+	}
+	if _, err := vault.ListCandidates("../codex"); err == nil {
+		t.Fatal("automatic inventory accepted an escaping provider")
+	}
+}
+
+func TestPrivateVaultRequestsPreserveCredentials(t *testing.T) {
+	for _, name := range []string{
+		vaultBackupPrefix + "private", "_CAAM-VAULT-BACKUP~private",
+		".caam_import_partial", ".CAAM_IMPORT_backup_partial", ".import_tmp_work_123", ".IMPORT_TMP_work_123",
+	} {
+		for _, operation := range []string{"backup", "restore", "copy source", "copy destination", "switch"} {
+			t.Run(name+"/"+operation, func(t *testing.T) {
+				root := t.TempDir()
+				vault := NewVault(filepath.Join(root, "vault"))
+				live := filepath.Join(root, "live", "auth.json")
+				files := AuthFileSet{Tool: "codex", Files: []AuthFileSpec{{Tool: "codex", Path: live, Required: true}}}
+				contents := map[string]string{
+					live: `{"access_token":"synthetic-live"}`,
+					vault.BackupPath("codex", name, "auth.json"):   `{"access_token":"synthetic-private"}`,
+					vault.BackupPath("codex", "work", "auth.json"): `{"access_token":"synthetic-saved"}`,
+				}
+				for path, data := range contents {
+					if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+						t.Fatal(err)
+					}
+					writeFixtureFile(t, path, data)
+				}
+				var err error
+				switch operation {
+				case "backup":
+					err = vault.Backup(files, name)
+				case "restore":
+					err = vault.Restore(files, name)
+				case "copy source":
+					err = vault.CopyProfile("codex", name, "copied")
+				case "copy destination":
+					err = vault.CopyProfile("codex", "work", name)
+				case "switch":
+					_, err = vault.Switch(files, name, SwitchOptions{BackupMode: "always", PreserveOriginal: true})
+				}
+				if err == nil || !strings.Contains(err.Error(), "private vault transactions") {
+					t.Fatalf("private request was not refused at the name boundary: %v", err)
+				}
+				for path, data := range contents {
+					if got := readFixtureFile(t, path); got != data {
+						t.Fatalf("refused request changed credential file %s", filepath.Base(path))
+					}
+				}
+				for _, unexpected := range []string{"copied", originalProfileName} {
+					if _, err := os.Stat(vault.ProfilePath("codex", unexpected)); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("refused request created %s: %v", unexpected, err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestExplicitHiddenProfileKeepsRestoreAndOwnership(t *testing.T) {
+	root := t.TempDir()
+	vault := NewVault(filepath.Join(root, "vault"))
+	live := filepath.Join(root, "live", "auth.json")
+	files := AuthFileSet{Tool: "codex", Files: []AuthFileSpec{{Tool: "codex", Path: live, Required: true}}}
+	const saved = `{"access_token":"synthetic-hidden-account"}`
+	if err := os.MkdirAll(filepath.Dir(live), 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeFixtureFile(t, live, saved)
+	for _, name := range []string{vaultBackupPrefix + "partial", ".caam_import_partial", ".IMPORT_TMP_work_123"} {
+		if err := os.MkdirAll(vault.ProfilePath("codex", name), 0700); err != nil {
+			t.Fatal(err)
+		}
+		writeFixtureFile(t, vault.BackupPath("codex", name, "auth.json"), saved)
+	}
+	if owner, err := vault.CurrentProfile(files); err != nil || owner != "" {
+		t.Fatalf("private transaction claimed live credential ownership: %q, %v", owner, err)
+	}
+	if err := vault.Backup(files, ".personal"); err != nil {
+		t.Fatalf("explicit backup of an ordinary hidden profile: %v", err)
+	}
+	if owner, err := vault.CurrentProfile(files); err != nil || owner != ".personal" {
+		t.Fatalf("ordinary hidden profile lost ownership recognition: %q, %v", owner, err)
+	}
+	if candidates, err := vault.ListCandidates("codex"); err != nil || len(candidates) != 0 {
+		t.Fatalf("explicit hidden profile entered automatic candidates: %v, %v", candidates, err)
+	}
+	writeFixtureFile(t, live, `{"access_token":"synthetic-other-account"}`)
+	if err := vault.Restore(files, ".personal"); err != nil {
+		t.Fatalf("explicit restore of an ordinary hidden profile: %v", err)
+	}
+	if got := readFixtureFile(t, live); got != saved {
+		t.Fatal("explicit hidden restore did not restore the saved credential")
+	}
+	if owner, err := vault.CurrentProfile(files); err != nil || owner != ".personal" {
+		t.Fatalf("restored hidden profile lost ownership recognition: %q, %v", owner, err)
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/spf13/cobra"
 )
 
@@ -26,6 +27,9 @@ Use 'caam which' to see current defaults.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		provider := strings.ToLower(args[0])
 		profileName := args[1]
+		if authfile.IsPrivateVaultEntry(strings.TrimSpace(profileName)) {
+			return fmt.Errorf("private vault transaction entries cannot be default profiles")
+		}
 
 		// Validate provider
 		if _, ok := tools[provider]; !ok {

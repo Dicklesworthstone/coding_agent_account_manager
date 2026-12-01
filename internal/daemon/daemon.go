@@ -685,7 +685,7 @@ func (d *Daemon) checkAndRefresh() {
 	var wg sync.WaitGroup
 
 	for _, provider := range providers {
-		profiles, err := d.vault.List(provider)
+		profiles, err := d.vault.ListCandidates(provider)
 		if err != nil {
 			if d.isVerbose() {
 				d.logger.Printf("Could not list %s profiles: %v", provider, err)
@@ -1116,7 +1116,7 @@ func (d *Daemon) warnCursorSession(profile string, ph *health.ProfileHealth, now
 // providers. A session that needs a human login must still warn well before
 // the pool's short refresh threshold.
 func (d *Daemon) checkCursorSessions() {
-	profiles, err := d.vault.List("cursor")
+	profiles, err := d.vault.ListCandidates("cursor")
 	if err == nil {
 		for _, profile := range profiles {
 			if !authfile.IsSystemProfile(profile) {

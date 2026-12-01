@@ -86,21 +86,25 @@ func TestSmartRunner_E2E(t *testing.T) {
 	geminiHome := filepath.Join(rootDir, "gemini-home")
 	require.NoError(t, os.MkdirAll(geminiHome, 0755))
 	h.SetEnv("GEMINI_HOME", geminiHome)
-	// Seed a live auth file so the handoff has a current state to back up before
-	// swapping to the backup profile.
+	// Seed a complete synthetic login so the handoff has a valid current state
+	// to preserve. Account labels alone are not authentication credentials.
 	require.NoError(t, os.WriteFile(filepath.Join(geminiHome, "settings.json"),
 		[]byte(`{"selectedAuthType":"oauth-personal","account":"active@example.com"}`), 0600))
+	credential := func(name string) []byte {
+		return fmt.Appendf(nil, `{"access_token":"synthetic-%s-access","refresh_token":"synthetic-%s-refresh","expiry_date":4102444800000}`, name, name)
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(geminiHome, "oauth_creds.json"), credential("active"), 0600))
 
 	// Setup profiles for the gemini provider (claude is bypassed by SmartRunner).
 	// Profile 1 (Current): "active"
 	// Profile 2 (Backup): "backup"
-	// settings.json is gemini's required auth file; give each profile distinct
-	// content so round-robin selection treats them as different identities.
+	// Each saved profile has a distinct credential, independent of its label.
 	createProfile := func(name string) {
 		dir := filepath.Join(vaultDir, "gemini", name)
 		require.NoError(t, os.MkdirAll(dir, 0755))
 		content := fmt.Sprintf(`{"selectedAuthType":"oauth-personal","account":"%s@example.com"}`, name)
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "settings.json"), []byte(content), 0600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "oauth_creds.json"), credential(name), 0600))
 	}
 	createProfile("active")
 	createProfile("backup")

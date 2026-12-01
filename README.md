@@ -730,6 +730,21 @@ the captured credential bytes. Correcting or omitting unsupported account
 labels does not replace those credentials or assert that an expired grant is
 currently usable.
 
+Automatic rotation, quota probes, background renewal, `refresh --all`, and
+`verify --fix` select ordinary account profiles only. They exclude names that
+start with `.` or `_`, including stale entries loaded from the authentication
+pool's saved state. Explicit refresh also refuses system recovery snapshots so
+their captured refresh tokens remain unchanged. Restore a snapshot to a named
+account before renewing it.
+
+Ordinary hidden names such as `.personal` remain available when explicitly
+selected, including for activation, refresh, and individual transfer. Partial
+name matching does not select them. Transaction directories beginning with
+`_caam-vault-backup~`, `.caam_import_`, or `.import_tmp_` are private vault data,
+regardless of letter case, and cannot be selected as profiles even explicitly.
+Administrative listing and recovery still retain ordinary hidden profiles and
+system snapshots such as `_original`.
+
 Participating CAAM commands use a private per-vault process lock to serialize
 managed mutations. Captured source generations are rechecked after lock waits
 and during publication, using the existing recoverable file publication path.
@@ -1488,7 +1503,9 @@ caam import ./claude-profiles.tar.gz --force
 `--as` requires a single-profile archive and changes its name within the same
 provider. Existing destinations require `--force`, which retains each complete
 previous profile in a private recovery directory and reports its path. System
-profiles and private recovery directories are excluded from bulk exports.
+profiles, private recovery directories, and ordinary hidden profiles are
+excluded from bulk exports and automatic sync. An ordinary hidden profile can
+be transferred by its exact name; broad bundle filters do not include it.
 
 Import validates the entire archive, including paths, file sizes, checksums,
 missing or duplicate payloads and gzip completion. It privately prepares every

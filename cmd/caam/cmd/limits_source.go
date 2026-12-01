@@ -45,6 +45,7 @@ import (
 	claudeprovider "github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/claude"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/shallow"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/usage"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/vaulttransfer"
 )
 
 // Credential namespace names, as accepted by --source and reported in output.
@@ -452,9 +453,22 @@ func (l credentialLookup) credentialExpiryState(expiresAt time.Time, renewable b
 // strictly healthier credential, is refused rather than handed a verdict drawn
 // from the stale copy.
 func resolveProfileCredential(l credentialLookup, provider, name, source string) (*resolvedCredential, error) {
+	if authfile.IsPrivateVaultEntry(provider) || authfile.IsPrivateVaultEntry(name) {
+		return nil, fmt.Errorf("private vault transactions cannot be used as account credentials")
+	}
 	source = strings.ToLower(strings.TrimSpace(source))
 	if source != "" && !ValidCredNamespace(source) {
 		return nil, fmt.Errorf("unknown --source %q (want one of: %s)", source, credentialSourceNames)
+	}
+	if err := vaulttransfer.ValidatePathSegment(provider); err != nil {
+		return nil, fmt.Errorf("invalid credential provider reference: %w", err)
+	}
+	// Keep live's existing missing-profile guidance, but reject path aliases
+	// before any namespace can turn them into a private transaction path.
+	if name != "" || source != credNamespaceLive {
+		if err := vaulttransfer.ValidatePathSegment(name); err != nil {
+			return nil, fmt.Errorf("invalid credential profile reference: %w", err)
+		}
 	}
 	if source == credNamespaceLive {
 		return resolveLiveCredential(l, provider, name)
@@ -622,20 +636,11 @@ func namespaceProfileNames(l credentialLookup, namespace, provider string) ([]st
 	case credNamespaceLive:
 		return nil, fmt.Errorf("--source live requires --profile to verify the live account against its saved identity")
 	case credNamespaceVault:
-		entries, err := os.ReadDir(filepath.Join(l.VaultDir, provider))
+		profiles, err := authfile.NewVault(l.VaultDir).ListCandidates(provider)
 		if err != nil {
-			if os.IsNotExist(err) {
-				return nil, nil
-			}
 			return nil, err
 		}
-		for _, e := range entries {
-			// caam's own bookkeeping directories (_original, auto-backups) are
-			// not accounts anyone routes to, so they are not listed as ones.
-			if e.IsDir() && !authfile.IsSystemProfile(e.Name()) {
-				names = append(names, e.Name())
-			}
-		}
+		names = profiles
 	case credNamespaceIsolated:
 		if l.Profiles == nil {
 			return nil, nil
@@ -661,6 +666,12 @@ func namespaceProfileNames(l credentialLookup, namespace, provider string) ([]st
 			}
 		}
 	}
-	sort.Strings(names)
-	return names, nil
+	candidates := make([]string, 0, len(names))
+	for _, name := range names {
+		if authfile.IsAutoSelectableProfile(name) {
+			candidates = append(candidates, name)
+		}
+	}
+	sort.Strings(candidates)
+	return candidates, nil
 }

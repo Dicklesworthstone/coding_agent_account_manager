@@ -1,12 +1,50 @@
 package authpool
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestPersistedPoolCannotRestoreInternalCandidates(t *testing.T) {
+	internal := []string{"_original", "_backup_saved", "_caam-vault-backup~saved", ".caam_import_partial", ".import_tmp_work_123", ".staged-profile", ".personal"}
+	state := PersistedPoolState{Version: StateVersion, Profiles: map[string]*PersistedProfile{
+		"codex:work": {Provider: "codex", ProfileName: "work", Status: PoolStatusReady, TokenExpiry: time.Now().Add(time.Hour)},
+	}}
+	for _, name := range internal {
+		state.Profiles[profileKey("codex", name)] = &PersistedProfile{
+			Provider: "codex", ProfileName: name, Status: PoolStatusReady,
+			TokenExpiry: time.Now().Add(-time.Hour), Priority: 100,
+		}
+	}
+	// A stale alias key cannot smuggle an internal slot under a user label.
+	state.Profiles["codex:.caam_import_alias"] = &PersistedProfile{Provider: "codex", ProfileName: "work", Status: PoolStatusExpired}
+	data, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := NewAuthPool()
+	if err := pool.LoadFromReader(strings.NewReader(string(data))); err != nil {
+		t.Fatal(err)
+	}
+	if pool.Count() != 1 || len(pool.GetReadyProfiles("codex")) != 1 || len(pool.GetProfilesNeedingRefresh("codex")) != 0 {
+		t.Fatalf("persisted internal entries entered the pool: %+v", pool.GetAllProfiles(""))
+	}
+	if best := pool.SelectBest("codex"); best == nil || best.ProfileName != "work" {
+		t.Fatalf("real account lost selection after state load: %+v", best)
+	}
+	for _, name := range internal {
+		if pool.AddProfile("codex", name) != nil {
+			t.Fatalf("manual pool admission accepted %q", name)
+		}
+		if _, reserved := pool.TryMarkRefreshing("codex", name); reserved {
+			t.Fatalf("internal entry reserved a refresh: %q", name)
+		}
+	}
+}
 
 func TestSaveAndLoad(t *testing.T) {
 	// Create temp directory for state file

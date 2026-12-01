@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
@@ -160,6 +161,14 @@ func SyncVault(ctx context.Context, grant Grant, observed CredentialSnapshot, va
 		result := SyncResult{Profile: profile, Status: "skipped"}
 		if authfile.IsSystemProfile(profile) {
 			result.Code, result.Reason = "system_profile", "system snapshots are immutable"
+			results = append(results, result)
+			continue
+		}
+		if !authfile.IsAutoSelectableProfile(profile) {
+			result.Code, result.Reason = "invalid_profile", "saved profile name is not an automatic account candidate"
+			if strings.HasPrefix(profile, ".") {
+				result.Code, result.Reason = "hidden_profile", "hidden snapshots are not updated automatically"
+			}
 			results = append(results, result)
 			continue
 		}
@@ -339,7 +348,7 @@ func ambiguousSavedAccount(vault *authfile.Vault, provider string, profiles []st
 	}
 	var knownID string
 	for _, profile := range profiles {
-		if authfile.IsSystemProfile(profile) {
+		if !authfile.IsAutoSelectableProfile(profile) {
 			continue
 		}
 		if user, err := userSnapshotMetadata(vault.ProfilePath(provider, profile)); err != nil || !user {

@@ -257,7 +257,7 @@ func runVerifyFix(cmd *cobra.Command, toolFilter string) []VerifyFixResult {
 			continue
 		}
 
-		profiles, err := vault.List(provider)
+		profiles, err := vault.ListCandidates(provider)
 		if err != nil {
 			continue
 		}

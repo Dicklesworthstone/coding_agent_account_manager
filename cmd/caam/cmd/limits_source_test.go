@@ -714,6 +714,11 @@ func TestNamespaceProfileNames(t *testing.T) {
 	f.vaultClaude(t, "a", future, true)
 	f.isolatedClaude(t, "iso", future, true)
 	f.shallowClaude(t, "sh", future, true)
+	for _, name := range []string{".personal", "_original"} {
+		f.vaultClaude(t, name, future, true)
+		f.isolatedClaude(t, name, future, true)
+		f.shallowClaude(t, name, future, true)
+	}
 
 	got, err := namespaceProfileNames(f.lookup, credNamespaceVault, "claude")
 	if err != nil {
@@ -732,6 +737,49 @@ func TestNamespaceProfileNames(t *testing.T) {
 	// A codex-shaped question must not sweep up claude shallow profiles.
 	if got, err = namespaceProfileNames(f.lookup, credNamespaceShallow, "codex"); err != nil || len(got) != 0 {
 		t.Errorf("shallow codex names = %v (err %v), want none", got, err)
+	}
+}
+
+func TestResolveProfileCredentialRejectsPrivateNamesInEveryNamespace(t *testing.T) {
+	f := newNamespaceFixture(t)
+	for _, name := range []string{".caam_import_staged", ".IMPORT_TMP_old", "_CAAM-VAULT-BACKUP~saved"} {
+		f.vaultClaude(t, name, time.Now().Add(time.Hour), true)
+		for _, source := range append([]string{"", credNamespaceLive}, credNamespaces...) {
+			t.Run(name+"/"+source, func(t *testing.T) {
+				got, err := resolveProfileCredential(f.lookup, "claude", name, source)
+				if err == nil || got != nil || !strings.Contains(err.Error(), "private vault transactions") {
+					t.Fatalf("private credential resolved: result=%+v, err=%v", got, err)
+				}
+			})
+		}
+	}
+}
+
+func TestResolveProfileCredentialRejectsPathAliasesBeforeLookup(t *testing.T) {
+	f := newNamespaceFixture(t)
+	for _, name := range []string{".personal", "_original", ".caam_import_staged", ".import_tmp_old"} {
+		writeNativeTestCredential(t, filepath.Join(f.vaultDir, "codex", name, "auth.json"), `{"access_token":"synthetic-access"}`)
+	}
+	for _, name := range []string{"./.caam_import_staged", "work/../.import_tmp_old", "../codex/.caam_import_staged", " .caam_import_staged", "./.personal"} {
+		for _, source := range append([]string{"", credNamespaceLive}, credNamespaces...) {
+			t.Run(name+"/"+source, func(t *testing.T) {
+				result, err := resolveProfileCredential(f.lookup, "codex", name, source)
+				if err == nil || result != nil || !strings.Contains(err.Error(), "invalid credential profile reference") {
+					t.Fatalf("path alias reached credential lookup: result=%+v, err=%v", result, err)
+				}
+			})
+		}
+	}
+	if result, err := resolveProfileCredential(f.lookup, "./codex", ".personal", credNamespaceVault); err == nil || result != nil {
+		t.Fatalf("provider alias reached credential lookup: result=%+v, err=%v", result, err)
+	}
+	// Preserve exact-name diagnostics for ordinary hidden and system recovery
+	// entries; neither is admitted to an automatic namespace inventory.
+	for _, name := range []string{".personal", "_original"} {
+		result, err := resolveProfileCredential(f.lookup, "codex", name, credNamespaceVault)
+		if err != nil || result.Selected.Namespace != credNamespaceVault || result.Selected.Token != "synthetic-access" {
+			t.Fatalf("exact saved credential cannot be inspected: name=%q, err=%v", name, err)
+		}
 	}
 }
 

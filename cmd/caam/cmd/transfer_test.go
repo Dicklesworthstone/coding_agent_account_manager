@@ -165,3 +165,43 @@ func tarExportTestBytes(t *testing.T, v *authfile.Vault, request exportRequest) 
 	}
 	return data
 }
+
+func TestTarExportPreservesHiddenProfilesForExactSelectionOnly(t *testing.T) {
+	vault := authfile.NewVault(filepath.Join(t.TempDir(), "source"))
+	for _, name := range []string{"work", ".personal", "_original", ".caam_import_staged", ".IMPORT_TMP_old", "_CAAM-VAULT-BACKUP~saved"} {
+		dir := filepath.Join(vault.BasePath(), "codex", name)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "auth.json"), []byte(`{"access_token":"synthetic-`+name+`"}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name    string
+		request exportRequest
+		want    string
+	}{
+		{"all providers", exportRequest{All: true}, "work"},
+		{"all for provider", exportRequest{ToolAll: true, Tool: "codex"}, "work"},
+		{"exact hidden", exportRequest{Tool: "codex", Profile: ".personal"}, ".personal"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			archive := tarExportTestBytes(t, vault, tc.request)
+			destination := authfile.NewVault(filepath.Join(t.TempDir(), "destination"))
+			result, err := importArchive(bytes.NewReader(archive), destination, importOptions{})
+			if err != nil || len(result.Profiles) != 1 || result.Profiles[0].Profile != tc.want {
+				t.Fatalf("export imported unexpected profiles: result=%+v, err=%v", result, err)
+			}
+			data, err := os.ReadFile(filepath.Join(destination.ProfilePath("codex", tc.want), "auth.json"))
+			if err != nil || string(data) != `{"access_token":"synthetic-`+tc.want+`"}` {
+				t.Fatalf("export changed selected credential: %v", err)
+			}
+		})
+	}
+	for _, name := range []string{"_original", ".caam_import_staged", ".IMPORT_TMP_old", "_CAAM-VAULT-BACKUP~saved"} {
+		if _, err := prepareExportArchive(vault, exportRequest{Tool: "codex", Profile: name}, exportOptions{}); err == nil {
+			t.Fatalf("explicit export accepted internal entry %q", name)
+		}
+	}
+}

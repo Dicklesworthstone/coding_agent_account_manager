@@ -214,6 +214,71 @@ func TestWrapper_Run_WithProfile(t *testing.T) {
 	}
 }
 
+func TestWrapperExplicitHiddenInitialProfile(t *testing.T) {
+	for _, retry := range []bool{false, true} {
+		t.Run(fmt.Sprintf("retry=%v", retry), func(t *testing.T) {
+			names := []string{".personal"}
+			wantUsed, wantCode := ".personal", 0
+			if retry {
+				names = append(names, "work", ".other", "_original", ".CAAM_IMPORT_partial", ".import_tmp_work_123")
+				wantUsed, wantCode = ".personal,work", 42
+			}
+			vault, cfg, livePath := newRetryFixture(t, names...)
+			cfg.MaxRetries = 10
+			cfg.BeforeSelection = func(_ context.Context, profiles []string) error {
+				for _, name := range profiles {
+					if name != "work" {
+						t.Fatalf("automatic retry considered %q", name)
+					}
+				}
+				return nil
+			}
+			calls := 0
+			setRetryProcess(t, func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+				want := strings.Split(wantUsed, ",")
+				if calls >= len(want) {
+					t.Fatal("hidden, private, or exhausted account reached another child")
+				}
+				assertWrapSwitchFile(t, livePath, retryCredentials(want[calls]))
+				calls++
+				if retry {
+					return retryProcess(ctx, 42, "", "rate limit exceeded\n", "")
+				}
+				return retryProcess(ctx, 0, "completed\n", "", "")
+			})
+			result := NewWrapper(vault, nil, nil, cfg).Run(context.Background())
+			if result.Err != nil || result.ExitCode != wantCode || strings.Join(result.ProfilesUsed, ",") != wantUsed || result.RetryCount != calls-1 {
+				t.Fatalf("explicit hidden account execution failed: %+v, calls=%d", result, calls)
+			}
+			for _, name := range names {
+				assertWrapSwitchFile(t, vault.BackupPath("codex", name, "auth.json"), retryCredentials(name))
+			}
+		})
+	}
+}
+
+func TestWrapperRejectsExplicitNonAccountBeforeActivation(t *testing.T) {
+	for _, name := range []string{"_original", "_backup_saved", "_CAAM-VAULT-BACKUP~partial", ".CAAM_IMPORT_partial", ".IMPORT_TMP_work_123"} {
+		t.Run(name, func(t *testing.T) {
+			vault, cfg, livePath := newRetryFixture(t, "work", name)
+			cfg.InitialProfile = name
+			called := false
+			setRetryProcess(t, func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+				called = true
+				return retryProcess(ctx, 0, "", "", "")
+			})
+			result := NewWrapper(vault, nil, nil, cfg).Run(context.Background())
+			if result.Err == nil || !strings.Contains(result.Err.Error(), "not a user account") || called || len(result.ProfilesUsed) != 0 {
+				t.Fatalf("non-account reached execution: %+v, called=%v", result, called)
+			}
+			assertWrapSwitchFile(t, livePath, retryCredentials("work"))
+			for _, saved := range []string{"work", name} {
+				assertWrapSwitchFile(t, vault.BackupPath("codex", saved, "auth.json"), retryCredentials(saved))
+			}
+		})
+	}
+}
+
 func newRetryFixture(t *testing.T, names ...string) (*authfile.Vault, Config, string) {
 	t.Helper()
 	root := t.TempDir()

@@ -10,6 +10,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -52,6 +53,7 @@ type ExportOptions struct {
 	ProviderFilter []string
 
 	// ProfileFilter limits export to specific profile patterns (empty = all).
+	// Hidden user profiles require an exact, case-sensitive name in this list.
 	ProfileFilter []string
 
 	// DryRun shows what would be exported without creating a file.
@@ -366,7 +368,7 @@ func (e *VaultExporter) collectVaultFiles(opts *ExportOptions, manifest *Manifes
 		}
 
 		provider := providerEntry.Name()
-		if authfile.IsPrivateVaultEntry(provider) {
+		if authfile.IsPrivateVaultEntry(provider) || (!authfile.IsAutoSelectableProfile(provider) && !contains(opts.ProviderFilter, provider)) {
 			continue
 		}
 
@@ -387,14 +389,15 @@ func (e *VaultExporter) collectVaultFiles(opts *ExportOptions, manifest *Manifes
 			}
 
 			profile := profileEntry.Name()
-
-			// Check profile filter
-			if len(opts.ProfileFilter) > 0 && !matchesAny(profile, opts.ProfileFilter) {
+			// Broad exports enumerate accounts. A hidden user profile requires
+			// its exact name; substring filters must not collect staging data.
+			if authfile.IsPrivateVaultEntry(profile) || authfile.IsSystemProfile(profile) ||
+				(!authfile.IsAutoSelectableProfile(profile) && !slices.Contains(opts.ProfileFilter, profile)) {
 				continue
 			}
 
-			// Skip system profiles
-			if authfile.IsSystemProfile(profile) || strings.HasPrefix(profile, ".caam_import_") {
+			// Check profile filter
+			if len(opts.ProfileFilter) > 0 && !matchesAny(profile, opts.ProfileFilter) {
 				continue
 			}
 

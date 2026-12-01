@@ -146,7 +146,16 @@ func TestDoctorTokenValidationCoversVaultOnlyProvidersWithoutNetwork(t *testing.
 	for tool, fixture := range fixtures {
 		writeNativeTestCredential(t, vault.BackupPath(tool, "work", fixture.file), fixture.body)
 	}
-	writeNativeTestCredential(t, vault.BackupPath("codex", "_original", "auth.json"), `{}`)
+	for _, name := range []string{"_original", "_backup_saved", "_caam-vault-backup~saved", ".caam_import_partial", ".import_tmp_work_123", ".staged-profile", ".personal"} {
+		writeNativeTestCredential(t, vault.BackupPath("codex", name, "auth.json"), `{"OPENAI_API_KEY":"SYNTHETIC-INTERNAL"}`)
+	}
+	for _, name := range []string{".personal", ".caam_import_partial", ".import_tmp_work_123"} {
+		prof, err := profileStore.Create("codex", name, "api-key")
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeNativeTestCredential(t, filepath.Join(prof.CodexHomePath(), "auth.json"), `{"OPENAI_API_KEY":"SYNTHETIC-INTERNAL"}`)
+	}
 	before, err := captureBackupTree(root)
 	if err != nil {
 		t.Fatal(err)
@@ -522,6 +531,38 @@ func TestProbeVaultTokenForbiddenPreservesCredentialsAndHealth(t *testing.T) {
 			assertBackupTreeUnchanged(t, vaultDir, vaultBefore)
 		})
 	}
+}
+
+func TestDoctorNeverProbesInternalVaultEntries(t *testing.T) {
+	vaultDir, _ := setupCodexVerificationVault(t)
+	internal := []string{"_original", "_backup_saved", "_caam-vault-backup~saved", ".caam_import_partial", ".import_tmp_work_123", ".staged-profile", ".personal"}
+	for _, name := range append(append([]string{}, internal...), "work") {
+		writeCodexVaultAuth(t, vaultDir, name, "synthetic-refresh", time.Now().Add(24*time.Hour))
+	}
+	before, err := captureBackupTree(vaultDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldTransport := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = oldTransport })
+	requests := 0
+	http.DefaultTransport = quotaTestTransport(func(req *http.Request) (*http.Response, error) {
+		requests++
+		if req.Method != http.MethodGet || req.Header.Get("Authorization") != "Bearer at-work" {
+			t.Error("doctor probed an internal credential")
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	})
+	checkAuthFiles()
+	for _, name := range internal {
+		if result := probeVaultToken("codex", name); result != nil {
+			t.Fatalf("internal entry acquired a probe result: %q", name)
+		}
+	}
+	if requests != 1 {
+		t.Fatalf("doctor made %d requests, want only the named account", requests)
+	}
+	assertBackupTreeUnchanged(t, vaultDir, before)
 }
 
 // Issue #127, after the probe moved to an endpoint that answers 401 for an

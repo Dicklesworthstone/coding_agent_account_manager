@@ -152,7 +152,7 @@ func resolveExportTargets(v *authfile.Vault, req exportRequest) ([]exportTarget,
 
 		var targets []exportTarget
 		for _, tool := range toolsInVault {
-			profiles, err := v.List(tool)
+			profiles, err := v.ListCandidates(tool)
 			if err != nil {
 				return nil, fmt.Errorf("list %s profiles: %w", tool, err)
 			}
@@ -183,7 +183,7 @@ func resolveExportTargets(v *authfile.Vault, req exportRequest) ([]exportTarget,
 			return nil, fmt.Errorf("unknown tool: %s (supported: %s)", tool, supportedToolsList())
 		}
 
-		profiles, err := v.List(tool)
+		profiles, err := v.ListCandidates(tool)
 		if err != nil {
 			return nil, fmt.Errorf("list %s profiles: %w", tool, err)
 		}

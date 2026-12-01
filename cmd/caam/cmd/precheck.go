@@ -171,7 +171,7 @@ func runPrecheckCmd(cmd *cobra.Command, args []string) error {
 	healthStoreInst.SetVaultPath(vaultInst.BasePath())
 
 	// List profiles
-	profiles, err := vaultInst.List(provider)
+	profiles, err := vaultInst.ListCandidates(provider)
 	if err != nil {
 		return fmt.Errorf("list profiles: %w", err)
 	}
@@ -179,7 +179,7 @@ func runPrecheckCmd(cmd *cobra.Command, args []string) error {
 	// Filter out system profiles
 	var userProfiles []string
 	for _, p := range profiles {
-		if !strings.HasPrefix(p, "_") {
+		if authfile.IsAutoSelectableProfile(p) {
 			userProfiles = append(userProfiles, p)
 		}
 	}

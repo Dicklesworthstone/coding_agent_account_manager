@@ -72,38 +72,24 @@ func TestValidateCursorRejectsAuthlessCanonicalFiles(t *testing.T) {
 func runValidateJSON(t *testing.T, tool string) ([]ValidationOutput, error) {
 	t.Helper()
 
-	// Capture stdout (outputJSON writes via fmt.Println to os.Stdout).
-	oldStdout := os.Stdout
-	r, w, _ := os.Pipe()
-	os.Stdout = w
-
+	beforeJSON := validateJSON
 	validateJSON = true
-	t.Cleanup(func() { validateJSON = false })
+	defer func() { validateJSON = beforeJSON }()
+	// runValidate writes through Cobra. A fresh command keeps this helper
+	// independent of a writer left on the shared root by another test.
+	var output bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetOut(&output)
 
 	var args []string
 	if tool != "" {
 		args = []string{tool}
 	}
-	err := runValidate(validateCmd, args)
-
-	_ = w.Close()
-	os.Stdout = oldStdout
-
-	buf := make([]byte, 0, 4096)
-	tmp := make([]byte, 1024)
-	for {
-		n, rerr := r.Read(tmp)
-		if n > 0 {
-			buf = append(buf, tmp[:n]...)
-		}
-		if rerr != nil {
-			break
-		}
-	}
+	err := runValidate(cmd, args)
 
 	var results []ValidationOutput
-	if jerr := json.Unmarshal(buf, &results); jerr != nil {
-		t.Fatalf("validate output not valid JSON: %v; raw=%q", jerr, string(buf))
+	if jerr := json.Unmarshal(output.Bytes(), &results); jerr != nil {
+		t.Fatalf("validate output not valid JSON: %v; raw=%q", jerr, output.String())
 	}
 	return results, err
 }
@@ -124,8 +110,10 @@ func TestValidate_UsesVaultBackedProfiles(t *testing.T) {
 	writeClaudeVaultProfile(t, "refreshable", -1*time.Hour, true)
 	// dead: expired and no refresh token
 	writeClaudeVaultProfile(t, "dead", -1*time.Hour, false)
-	// system profile must be skipped
-	writeClaudeVaultProfile(t, "_original", 48*time.Hour, true)
+	internal := []string{"_original", "_backup_saved", "_caam-vault-backup~saved", ".caam_import_partial", ".import_tmp_work_123", ".staged-profile", ".personal"}
+	for _, name := range internal {
+		writeClaudeVaultProfile(t, name, 48*time.Hour, true)
+	}
 
 	results, _ := runValidateJSON(t, "claude")
 
@@ -134,8 +122,10 @@ func TestValidate_UsesVaultBackedProfiles(t *testing.T) {
 		got[r.Profile] = r
 	}
 
-	if _, ok := got["_original"]; ok {
-		t.Errorf("validate should skip system profiles, but included _original")
+	for _, name := range internal {
+		if _, ok := got[name]; ok {
+			t.Errorf("bulk validation included internal entry %q", name)
+		}
 	}
 
 	for _, name := range []string{"healthy", "refreshable", "dead"} {
@@ -163,33 +153,12 @@ func TestValidate_EmptyEncodesAsArray(t *testing.T) {
 	vault = authfile.NewVault(filepath.Join(tmp, "empty-vault"))
 	t.Cleanup(func() { vault = oldVault })
 
-	oldStdout := os.Stdout
-	r, w, _ := os.Pipe()
-	os.Stdout = w
-	validateJSON = true
-	t.Cleanup(func() { validateJSON = false })
-
-	if err := runValidate(validateCmd, []string{"codex"}); err != nil {
+	results, err := runValidateJSON(t, "codex")
+	if err != nil {
 		t.Fatalf("runValidate error: %v", err)
 	}
-	_ = w.Close()
-	os.Stdout = oldStdout
-
-	buf := make([]byte, 0, 256)
-	tmpBuf := make([]byte, 256)
-	for {
-		n, rerr := r.Read(tmpBuf)
-		if n > 0 {
-			buf = append(buf, tmpBuf[:n]...)
-		}
-		if rerr != nil {
-			break
-		}
-	}
-
-	out := string(buf)
-	if got := fmt.Sprintf("%s", out); got == "null\n" || got == "null" {
-		t.Errorf("empty validate result should encode as [], got %q", out)
+	if results == nil || len(results) != 0 {
+		t.Errorf("empty validate result should encode as [], got %#v", results)
 	}
 }
 
@@ -248,6 +217,82 @@ func runActiveValidationJSON(t *testing.T, ctx context.Context, timeout time.Dur
 		t.Fatalf("active validation output is not structured JSON: %v; output=%q; command error=%v", decodeErr, output.String(), err)
 	}
 	return results, output.String(), err
+}
+
+func TestActiveValidationHiddenProfilesRequireExplicitSelection(t *testing.T) {
+	root := setupDoctorValidationStores(t)
+	for _, name := range []string{"work", ".personal", "_caam-vault-backup~saved", ".caam_import_partial", ".import_tmp_work_123"} {
+		writeNativeTestCredential(t, vault.BackupPath("codex", name, "auth.json"), fmt.Sprintf(`{"OPENAI_API_KEY":%q}`, "SYNTHETIC-"+name))
+	}
+	before, err := captureBackupTree(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldTransport := http.DefaultTransport
+	oldActive, oldJSON, oldTimeout := validateActive, validateJSON, validateTimeout
+	t.Cleanup(func() {
+		http.DefaultTransport = oldTransport
+		validateActive, validateJSON, validateTimeout = oldActive, oldJSON, oldTimeout
+	})
+	validateActive, validateJSON, validateTimeout = true, true, time.Second
+	requests, expectedAuth := 0, ""
+	http.DefaultTransport = quotaTestTransport(func(req *http.Request) (*http.Response, error) {
+		requests++
+		if req.Method != http.MethodGet || req.URL.Path != "/v1/models" || req.Header.Get("Authorization") != expectedAuth {
+			t.Error("active validation probed an unselected credential")
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	})
+	for _, robot := range []bool{false, true} {
+		for _, tc := range []struct{ selection, want string }{
+			{"", "work"}, {".personal", ".personal"},
+			{"_caam-vault-backup~saved", ""}, {".caam_import_partial", ""}, {".import_tmp_work_123", ""},
+		} {
+			t.Run(fmt.Sprintf("robot=%t/selection=%s", robot, tc.selection), func(t *testing.T) {
+				args := []string{"codex"}
+				if tc.selection != "" {
+					args = append(args, tc.selection)
+				}
+				expectedAuth = "Bearer SYNTHETIC-" + tc.want
+				beforeRequests := requests
+				var results []ValidationOutput
+				var err error
+				if robot {
+					out, runErr := runRobotCredentialCommand(t, robotValidateCmd, append(args, "--active")...)
+					err = runErr
+					if err == nil {
+						var data RobotValidateData
+						if err := json.Unmarshal(out.Data, &data); err != nil {
+							t.Fatal(err)
+						}
+						for _, result := range data.Profiles {
+							results = append(results, result.ValidationOutput)
+						}
+					}
+				} else {
+					var output bytes.Buffer
+					cmd := &cobra.Command{}
+					cmd.SetOut(&output)
+					err = runValidate(cmd, args)
+					if err == nil {
+						if err := json.Unmarshal(output.Bytes(), &results); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				if tc.want == "" {
+					if err == nil || requests != beforeRequests {
+						t.Fatalf("private entry was inspected: requests=%d, error=%v", requests-beforeRequests, err)
+					}
+					return
+				}
+				if err != nil || len(results) != 1 || results[0].Profile != tc.want || !results[0].Valid || requests-beforeRequests != 1 {
+					t.Fatalf("selected validation = %+v, error=%v, requests=%d; want only %q", results, err, requests-beforeRequests, tc.want)
+				}
+			})
+		}
+	}
+	assertBackupTreeUnchanged(t, root, before)
 }
 
 func TestValidateActiveProbesSelectedSavedCredentialsWithoutMutation(t *testing.T) {

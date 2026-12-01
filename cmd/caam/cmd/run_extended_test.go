@@ -241,6 +241,47 @@ func TestInteractiveRunChecksActiveCursorCredential(t *testing.T) {
 	}
 }
 
+func TestInteractiveRunKeepsHiddenCurrentOwner(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, expired := range []bool{false, true} {
+		t.Run(fmt.Sprintf("expired=%v", expired), func(t *testing.T) {
+			paths := setupCursorHealthVault(t)
+			cmd, prov, marker := setupInteractiveRun(t, cursor.New())
+			expiry := now.Add(time.Hour)
+			if expired {
+				expiry = now.Add(-time.Hour)
+			}
+			data := cursorHealthCredential(t, expiry, false)
+			require.NoError(t, os.MkdirAll(filepath.Dir(paths.AuthFile), 0700))
+			require.NoError(t, os.WriteFile(paths.AuthFile, data, 0600))
+			require.NoError(t, vault.Backup(authfile.CursorAuthFiles(), ".personal"))
+			current, err := vault.CurrentProfile(authfile.CursorAuthFiles())
+			require.NoError(t, err)
+			require.Equal(t, ".personal", current)
+			candidates, err := vault.ListCandidates("cursor")
+			require.NoError(t, err)
+			require.Empty(t, candidates, "hidden owner must not enter automatic selection")
+			before := snapshotKeepaliveCLIFiles(t, vault.BasePath())
+			cmd.SetArgs([]string{"cursor", "--quiet", "--", "-test.run=^TestHelperProcess_InteractiveRun$"})
+			err = cmd.Execute()
+			if expired {
+				require.ErrorContains(t, err, "log in again")
+				require.Zero(t, prov.commandCalls)
+				require.NoFileExists(t, marker)
+				require.NoDirExists(t, profileStore.ProfilePath("cursor", ".personal"))
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, 1, prov.commandCalls)
+				require.FileExists(t, marker, "current hidden owner did not reach the native child")
+			}
+			after, err := os.ReadFile(paths.AuthFile)
+			require.NoError(t, err)
+			require.Equal(t, data, after)
+			require.Equal(t, before, snapshotKeepaliveCLIFiles(t, vault.BasePath()))
+		})
+	}
+}
+
 func TestInteractiveRunUsesLiveClaudeGrant(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	for _, tc := range []struct {

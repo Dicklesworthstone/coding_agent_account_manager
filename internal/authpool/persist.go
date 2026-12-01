@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 )
 
 // StateVersion is the current state file format version.
@@ -191,6 +193,9 @@ func (p *AuthPool) toPersistedState() *PersistedPoolState {
 	}
 
 	for key, profile := range p.profiles {
+		if !authfile.IsAutoSelectableProfile(profile.ProfileName) {
+			continue
+		}
 		state.Profiles[key] = &PersistedProfile{
 			Provider:      profile.Provider,
 			ProfileName:   profile.ProfileName,
@@ -219,6 +224,9 @@ func (p *AuthPool) fromPersistedState(state *PersistedPoolState) {
 	p.profiles = make(map[string]*PooledProfile)
 
 	for key, persisted := range state.Profiles {
+		if persisted == nil || !authfile.IsAutoSelectableProfile(persisted.ProfileName) || key != profileKey(persisted.Provider, persisted.ProfileName) {
+			continue
+		}
 		profile := &PooledProfile{
 			Provider:      persisted.Provider,
 			ProfileName:   persisted.ProfileName,

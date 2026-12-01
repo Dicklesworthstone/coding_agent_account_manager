@@ -408,38 +408,97 @@ func TestSelectSmart(t *testing.T) {
 }
 
 func TestSelectFiltersSystemProfiles(t *testing.T) {
-	s := NewSelector(AlgorithmSmart, nil, nil)
-
-	t.Run("excludes system profiles", func(t *testing.T) {
-		profiles := []string{"_original", "_backup_20241217", "work", "personal"}
-		result, err := s.Select("claude", profiles, "")
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
+	internal := []string{"_original", "_backup_20241217", "_caam-vault-backup~saved", ".caam_import_partial", ".import_tmp_work_123", ".staged-profile", ".personal"}
+	for _, algorithm := range []Algorithm{AlgorithmSmart, AlgorithmRoundRobin, AlgorithmRandom} {
+		for _, policy := range []Policy{PolicyAvailability, PolicyDrain} {
+			t.Run(string(algorithm)+"/"+string(policy), func(t *testing.T) {
+				s := NewSelector(algorithm, nil, nil)
+				s.SetPolicy(policy)
+				// Internal copies appear more attractive than the real account.
+				// Neither quota scoring nor a cooldown override may admit them.
+				usage := map[string]*UsageInfo{"work": {PrimaryPercent: 70, AvailScore: 30}}
+				for _, name := range internal {
+					usage[name] = &UsageInfo{AvailScore: 100}
+				}
+				s.SetUsageData(usage)
+				s.SetIgnoreCooldown(true)
+				profiles := append(append([]string{}, internal...), "work")
+				result, err := s.Select("claude", profiles, "")
+				if err != nil || result.Selected != "work" {
+					t.Fatalf("internal entry was selected: result=%+v error=%v", result, err)
+				}
+				for _, alt := range result.Alternatives {
+					if alt.Name != "work" {
+						t.Errorf("internal entry became an alternative: %q", alt.Name)
+					}
+				}
+				if _, err := s.Select("claude", internal, ""); err == nil || !strings.Contains(err.Error(), "no user profiles") {
+					t.Fatalf("internal-only inventory did not fail closed: %v", err)
+				}
+			})
 		}
+	}
+}
 
-		// Should not select a system profile
-		if strings.HasPrefix(result.Selected, "_") {
-			t.Errorf("selected system profile %q", result.Selected)
-		}
-
-		// Alternatives should only have user profiles
-		for _, alt := range result.Alternatives {
-			if strings.HasPrefix(alt.Name, "_") {
-				t.Errorf("alternative contains system profile %q", alt.Name)
+func TestCheckExplicitPreservesLaunchEligibility(t *testing.T) {
+	now := time.Now()
+	db, err := caamdb.OpenAt(filepath.Join(t.TempDir(), "caam.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if _, err := db.SetCooldown("cursor", ".cooling", now, time.Hour, "synthetic limit"); err != nil {
+		t.Fatal(err)
+	}
+	for _, algorithm := range []Algorithm{AlgorithmSmart, AlgorithmRoundRobin, AlgorithmRandom} {
+		for _, policy := range []Policy{PolicyAvailability, PolicyDrain} {
+			for _, tc := range []struct {
+				label     string
+				name      string
+				health    *health.ProfileHealth
+				usage     map[string]*UsageInfo
+				force     bool
+				wantError string
+			}{
+				{label: "ordinary hidden account", name: ".personal"},
+				{label: "similar but not private", name: ".caam-vault-backup-old"},
+				{label: "renewable expiry", name: ".personal", health: &health.ProfileHealth{TokenExpiresAt: now.Add(-time.Hour), TokenRenewable: true}},
+				{label: "hard expiry", name: ".personal", health: &health.ProfileHealth{TokenExpiresAt: now.Add(-time.Hour)}, force: true, wantError: "login required"},
+				{label: "provider rejected", name: ".personal", health: &health.ProfileHealth{TokenExpiresAt: now.Add(time.Hour), ProviderRejectedAt: now, RejectedFingerprint: "rejected", CredentialFingerprint: "rejected"}, force: true, wantError: "login required"},
+				{label: "missing requested quota", name: ".personal", usage: map[string]*UsageInfo{}, wantError: "measured available quota"},
+				{label: "spent scoped quota", name: ".personal", usage: map[string]*UsageInfo{".personal": {ScopedPercent: 100, AvailScore: 100}}, force: true, wantError: "measured available quota"},
+				{label: "measured quota", name: ".personal", usage: map[string]*UsageInfo{".personal": {PrimaryPercent: 96, AvailScore: 4}}},
+				{label: "cooldown", name: ".cooling", wantError: "cooldown"},
+				{label: "explicit cooldown override", name: ".cooling", force: true},
+			} {
+				t.Run(string(algorithm)+"/"+string(policy)+"/"+tc.label, func(t *testing.T) {
+					s := NewSelector(algorithm, nil, db)
+					s.SetPolicy(policy)
+					s.SetIgnoreCooldown(tc.force)
+					s.SetProfileHealth(map[string]*health.ProfileHealth{tc.name: tc.health})
+					s.SetUsageData(tc.usage)
+					err := s.CheckExplicit("cursor", tc.name)
+					if tc.wantError == "" {
+						if err != nil {
+							t.Fatalf("explicit account was not launchable: %v", err)
+						}
+					} else if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+						t.Fatalf("explicit eligibility = %v, want %q", err, tc.wantError)
+					}
+					if result, err := s.Select("cursor", []string{tc.name}, ""); err == nil || result != nil {
+						t.Fatalf("explicit access widened automatic selection: %+v, %v", result, err)
+					}
+				})
 			}
 		}
-	})
-
-	t.Run("errors when only system profiles exist", func(t *testing.T) {
-		profiles := []string{"_original", "_backup_20241217"}
-		_, err := s.Select("claude", profiles, "")
-		if err == nil {
-			t.Fatal("expected error when only system profiles exist")
+	}
+	for _, name := range []string{"", ".", "..", " .personal", ".personal ", "two words", "../work", "_original", "_backup_saved", "_CAAM-VAULT-BACKUP~partial", ".CAAM_IMPORT_partial", ".IMPORT_TMP_work_123"} {
+		s := NewSelector(AlgorithmSmart, nil, nil)
+		s.SetIgnoreCooldown(true)
+		if err := s.CheckExplicit("cursor", name); err == nil || !strings.Contains(err.Error(), "not a user account") {
+			t.Errorf("explicit selection admitted non-account %q: %v", name, err)
 		}
-		if !strings.Contains(err.Error(), "no user profiles") {
-			t.Errorf("unexpected error message: %v", err)
-		}
-	})
+	}
 }
 
 func TestSelectSingleProfile(t *testing.T) {

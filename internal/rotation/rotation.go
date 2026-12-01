@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	caamdb "github.com/Dicklesworthstone/coding_agent_account_manager/internal/db"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 )
@@ -243,17 +244,38 @@ func (s *Selector) Select(tool string, profiles []string, currentProfile string)
 		return nil, fmt.Errorf("no profiles available for %s", tool)
 	}
 
-	// Filter out system profiles (those starting with _)
+	// Account selection never promotes a recovery snapshot or hidden staging
+	// directory, even when a caller supplies its own inventory.
 	var available []string
 	for _, p := range profiles {
-		if !strings.HasPrefix(p, "_") {
+		if authfile.IsAutoSelectableProfile(p) {
 			available = append(available, p)
 		}
 	}
 
 	if len(available) == 0 {
-		return nil, fmt.Errorf("no user profiles available for %s (only system profiles found)", tool)
+		return nil, fmt.Errorf("no user profiles available for %s (only system or hidden entries found)", tool)
 	}
+	return s.selectEligible(tool, available, currentProfile)
+}
+
+// CheckExplicit checks one caller-selected account without selecting a
+// replacement. Ordinary hidden user profiles are allowed, but recovery and
+// private transaction entries are not. Credential, requested quota, and
+// cooldown eligibility are identical to automatic selection.
+func (s *Selector) CheckExplicit(tool, name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !authfile.IsUserProfile(name) {
+		return fmt.Errorf("profile %q is not a user account for %s", name, tool)
+	}
+	_, err := s.selectEligible(tool, []string{name}, "")
+	return err
+}
+
+// selectEligible applies shared launch eligibility and ranking after the
+// caller has classified profile names. The caller must hold s.mu.
+func (s *Selector) selectEligible(tool string, available []string, currentProfile string) (*Result, error) {
 
 	// Credential eligibility is independent of ranking, quota policy and a
 	// cooldown override. A rejected or hard-expired non-renewable credential
@@ -283,14 +305,16 @@ func (s *Selector) Select(tool string, profiles []string, currentProfile string)
 	// scoring hint. Apply it centrally so random/round-robin choices, drain
 	// reserves, singleton rechecks, and cooldown overrides cannot bypass it.
 	if s.usageData != nil {
-		measured, err := QuotaCandidates(tool, eligible, s.usageData)
-		if err != nil {
-			return nil, err
-		}
+		measured := make([]string, 0, len(eligible))
 		for _, name := range eligible {
 			if reason := quotaIneligibilityReason(s.usageData[name]); reason != "" {
 				blocked = append(blocked, ProfileScore{Name: name, Score: -10000, Reasons: []Reason{{Text: reason}}})
+			} else {
+				measured = append(measured, name)
 			}
+		}
+		if len(measured) == 0 {
+			return nil, fmt.Errorf("no %s profiles with measured available quota; refusing usage-aware activation", tool)
 		}
 		eligible = measured
 	}

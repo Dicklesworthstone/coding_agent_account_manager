@@ -564,6 +564,16 @@ func selectProfileWithRotation(tool string, profiles []string, currentProfile st
 	if len(profiles) == 0 {
 		return nil, fmt.Errorf("no profiles found for %s; create one with 'caam backup %s <name>'", tool, tool)
 	}
+	candidates := make([]string, 0, len(profiles))
+	for _, name := range profiles {
+		if authfile.IsAutoSelectableProfile(name) {
+			candidates = append(candidates, name)
+		}
+	}
+	if len(candidates) == 0 {
+		return nil, fmt.Errorf("no user profiles available for %s (only system or hidden entries found)", tool)
+	}
+	profiles = candidates
 
 	primePlanTypes(tool, profiles)
 
@@ -599,6 +609,9 @@ func bindRotationVault(selector *rotation.Selector) {
 // It tries: exact match -> alias resolution -> fuzzy match.
 // The quiet parameter suppresses all output (for JSON mode).
 func resolveProfileName(tool, input string, profiles []string, quiet bool) string {
+	if authfile.IsPrivateVaultEntry(input) {
+		return input // The mutation boundary rejects private transaction names.
+	}
 	// Check for exact match first
 	for _, p := range profiles {
 		if p == input {
@@ -617,7 +630,13 @@ func resolveProfileName(tool, input string, profiles []string, quiet bool) strin
 		}
 
 		// Try fuzzy matching
-		matches := globalCfg.FuzzyMatch(tool, input, profiles)
+		var candidates []string
+		for _, name := range profiles {
+			if authfile.IsAutoSelectableProfile(name) {
+				candidates = append(candidates, name)
+			}
+		}
+		matches := globalCfg.FuzzyMatch(tool, input, candidates)
 		if len(matches) > 0 {
 			if !quiet && matches[0] != input {
 				fmt.Printf("Matched: %s -> %s\n", input, matches[0])

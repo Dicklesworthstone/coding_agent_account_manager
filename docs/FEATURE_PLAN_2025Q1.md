@@ -485,6 +485,17 @@ shows organization names and UUIDs, with unverified legacy labels marked.
 The first-use `_original` and automatic recovery snapshots retain captured
 credential bytes while correcting or omitting unsupported account metadata.
 
+Automatic account inventories share one eligibility rule: hidden names,
+system snapshots, invalid names, and names that normalize to a different path
+cannot enter selection, quota probing, renewal, or bulk transfer. Pool loading
+and refresh dispatch recheck this rule so saved state cannot reintroduce an
+internal entry. Explicit renewal refuses system recovery snapshots before
+reading credentials or recording health. Ordinary hidden user profiles remain
+usable through exact selection and transfer; known current and historical
+transaction prefixes are rejected by the vault and transfer boundaries even
+when named explicitly. Administrative recovery inventories remain separate
+from automatic account candidates.
+
 Coordinator reports carry stable account and organization IDs only when the
 identity is proven for the grant held by that specific running pane. Current
 host files, pane titles, working directories and unqualified process IDs cannot

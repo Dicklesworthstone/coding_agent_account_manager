@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -144,6 +145,80 @@ type monitorQuotaTransport func(*http.Request) (*http.Response, error)
 
 func (f monitorQuotaTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
+}
+
+func TestMonitorRefreshNeverProbesHiddenOrPrivateAccounts(t *testing.T) {
+	for _, provider := range []string{"claude", "codex"} {
+		t.Run(provider, func(t *testing.T) {
+			root := t.TempDir()
+			home := filepath.Join(root, "home")
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+			t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+			t.Setenv("CAAM_KEYCHAIN", "0")
+			vault := authfile.NewVault(filepath.Join(root, "vault"))
+			filename, body := "auth.json", `{"tokens":{"access_token":"synthetic-visible"}}`
+			response := `{"rate_limit":{"primary_window":{"used_percent":10}}}`
+			if provider == "claude" {
+				filename, body = ".credentials.json", `{"claudeAiOauth":{"accessToken":"synthetic-visible"}}`
+				response = `{"seven_day":{"utilization":10}}`
+			}
+			before := make(map[string]string)
+			for _, name := range []string{"work", ".personal", ".staged-profile", ".CAAM_IMPORT_partial", ".IMPORT_TMP_work_123", "_caam-vault-backup~private", "_original", "invalid name"} {
+				credential := body
+				if name != "work" {
+					credential = strings.ReplaceAll(body, "synthetic-visible", "synthetic-ineligible")
+				}
+				writeProfileFile(t, vault, provider, name, filename, credential)
+				before[vault.BackupPath(provider, name, filename)] = credential
+			}
+			native := filepath.Join(home, "."+provider, filename)
+			if err := os.MkdirAll(filepath.Dir(native), 0700); err != nil {
+				t.Fatal(err)
+			}
+			before[native] = strings.ReplaceAll(body, "synthetic-visible", "synthetic-native")
+			if err := os.WriteFile(native, []byte(before[native]), 0600); err != nil {
+				t.Fatal(err)
+			}
+			infos := make(map[string]os.FileInfo)
+			for path := range before {
+				info, err := os.Stat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				infos[path] = info
+			}
+			previous := http.DefaultTransport
+			t.Cleanup(func() { http.DefaultTransport = previous })
+			var requests, unexpected atomic.Int32
+			http.DefaultTransport = monitorQuotaTransport(func(req *http.Request) (*http.Response, error) {
+				requests.Add(1)
+				if req.Method != http.MethodGet || req.Header.Get("Authorization") != "Bearer synthetic-visible" {
+					unexpected.Add(1)
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(response)), Request: req}, nil
+			})
+			mon := NewMonitor(WithVault(vault), WithProviders([]string{provider}), WithHealthStore(nil))
+			if err := mon.Refresh(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if requests.Load() != 1 || unexpected.Load() != 0 {
+				t.Fatalf("monitor issued credential probes outside the visible account: requests=%d unexpected=%d", requests.Load(), unexpected.Load())
+			}
+			state := mon.GetState()
+			row := state.Profiles[provider+"/work"]
+			if len(state.Profiles) != 1 || row == nil || row.Usage == nil || !row.Usage.NumericQuotaKnown() {
+				t.Fatalf("monitor inventory diverged from the fetched account: %+v", state)
+			}
+			for path, want := range before {
+				data, err := os.ReadFile(path)
+				info, statErr := os.Stat(path)
+				if err != nil || statErr != nil || string(data) != want || !os.SameFile(infos[path], info) || infos[path].Mode() != info.Mode() || !infos[path].ModTime().Equal(info.ModTime()) {
+					t.Fatalf("monitor changed a saved or native credential at %s", filepath.Base(path))
+				}
+			}
+		})
+	}
 }
 
 // Exercise real fetcher errors and decoding through Refresh and every renderer.

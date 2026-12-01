@@ -139,7 +139,9 @@ func TestPoolReconcilesRealVaultCredentialsAndMembership(t *testing.T) {
 	expired := time.Now().Add(-time.Hour).Truncate(time.Second)
 	future := time.Now().Add(time.Hour).Truncate(time.Second)
 	path := writePoolCredential(t, vault.BasePath(), "codex", "renewable", "auth.json", poolCodexCredential(expired, "synthetic-old"))
-	writePoolCredential(t, vault.BasePath(), "codex", "_original", "auth.json", poolCodexCredential(expired, "synthetic-system"))
+	for _, name := range []string{"_original", "_backup_saved", "_caam-vault-backup~saved", ".caam_import_partial", ".import_tmp_work_123", ".staged-profile", ".personal"} {
+		writePoolCredential(t, vault.BasePath(), "codex", name, "auth.json", poolCodexCredential(expired, "synthetic-internal"))
+	}
 	writePoolCredential(t, vault.BasePath(), "unrecognized", "ignored", "auth.json", poolCodexCredential(expired, "synthetic-other"))
 	writePoolCredential(t, vault.BasePath(), "codex", "api", "auth.json", map[string]any{"OPENAI_API_KEY": "synthetic-api"})
 	writePoolCredential(t, vault.BasePath(), "codex", "broken", "auth.json", map[string]any{"policy": true})

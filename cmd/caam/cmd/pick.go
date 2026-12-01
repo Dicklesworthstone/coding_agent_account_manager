@@ -70,14 +70,14 @@ func runPick(cmd *cobra.Command, args []string) error {
 		vault = authfile.NewVault(authfile.DefaultVaultPath())
 	}
 
-	profiles, err := vault.List(tool)
+	profiles, err := vault.ListCandidates(tool)
 	if err != nil {
 		return fmt.Errorf("list profiles: %w", err)
 	}
 
 	var filtered []string
 	for _, p := range profiles {
-		if authfile.IsSystemProfile(p) {
+		if !authfile.IsAutoSelectableProfile(p) {
 			continue
 		}
 		filtered = append(filtered, p)
@@ -113,12 +113,12 @@ func inferPickProvider() (string, []string, error) {
 
 	var available []string
 	for provider := range tools {
-		profiles, err := vault.List(provider)
+		profiles, err := vault.ListCandidates(provider)
 		if err != nil {
 			continue
 		}
 		for _, p := range profiles {
-			if !authfile.IsSystemProfile(p) {
+			if authfile.IsAutoSelectableProfile(p) {
 				available = append(available, provider)
 				break
 			}

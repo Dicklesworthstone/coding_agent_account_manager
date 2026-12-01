@@ -28,6 +28,8 @@ func TestActivateForcedRotationHonorsCooldownOverride(t *testing.T) {
 		{name: "auto sole cooling refused", profiles: map[string]string{"a": "a"}, auto: true, wantErr: "cooldown"},
 		{name: "auto sole cooling forced", profiles: map[string]string{"a": "a"}, auto: true, force: true, want: "a"},
 		{name: "auto cooling and system forced", profiles: map[string]string{"a": "a", "_backup_saved": "system"}, auto: true, force: true, want: "a"},
+		{name: "auto hidden account excluded", profiles: map[string]string{"a": "a", ".personal": "hidden"}, auto: true, force: true, want: "a"},
+		{name: "auto hidden only refused", profiles: map[string]string{".personal": "hidden"}, auto: true, force: true, wantErr: "no user profiles"},
 		{name: "auto system only forced refused", profiles: map[string]string{"_backup_saved": "system"}, auto: true, force: true, wantErr: "no user profiles"},
 		{name: "cooling default rotates without force", profiles: map[string]string{"a": "a", "b": "b"}, useDefault: true, want: "b"},
 		{name: "forced cooling default is retained", profiles: map[string]string{"a": "a", "b": "b"}, useDefault: true, force: true, want: "a"},
@@ -101,6 +103,38 @@ func TestActivateForcedRotationHonorsCooldownOverride(t *testing.T) {
 			}
 			if tc.useDefault && tc.force && result.Rotation != nil {
 				t.Fatalf("explicitly forced default unexpectedly entered rotation: %+v", result)
+			}
+		})
+	}
+}
+
+func TestResolveProfileNameKeepsHiddenAndRecoverySelectionExplicit(t *testing.T) {
+	t.Setenv("CAAM_HOME", t.TempDir())
+	settings := config.DefaultConfig()
+	settings.Aliases = map[string][]string{
+		"codex/.personal": {"hidden"},
+		"codex/_original": {"recovery"},
+	}
+	if err := settings.Save(); err != nil {
+		t.Fatal(err)
+	}
+	profiles := []string{"work", ".personal", "_original", ".caam_import_staged", "_caam-vault-backup~saved"}
+	for _, tc := range []struct{ input, want string }{
+		{"wor", "work"},
+		{"personal", "personal"},
+		{"original", "original"},
+		{"staged", "staged"},
+		{"saved", "saved"},
+		{"hid", "hid"},
+		{".personal", ".personal"},
+		{"_original", "_original"},
+		{"hidden", ".personal"},
+		{"recovery", "_original"},
+		{".caam_import_staged", ".caam_import_staged"},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			if got := resolveProfileName("codex", tc.input, profiles, true); got != tc.want {
+				t.Fatalf("resolved %q to %q, want %q", tc.input, got, tc.want)
 			}
 		})
 	}

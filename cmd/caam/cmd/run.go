@@ -298,7 +298,7 @@ func runWrap(cmd *cobra.Command, args []string) error {
 	}
 	if activeProfileName == "" {
 		// If no active profile, try to select one
-		profiles, err := vault.List(tool)
+		profiles, err := vault.ListCandidates(tool)
 		if err != nil || len(profiles) == 0 {
 			return fmt.Errorf("no profiles found for %s; create one with 'caam backup %s <name>'", tool, tool)
 		}
@@ -387,7 +387,7 @@ func newRunQuotaRefresher(vaultDir, tool, model string, selector *rotation.Selec
 		}
 		selected := make(map[string]string, len(candidates))
 		for _, name := range candidates {
-			if token := credentials[name]; token != "" && !authfile.IsSystemProfile(name) {
+			if token := credentials[name]; token != "" && authfile.IsAutoSelectableProfile(name) {
 				selected[name] = token
 			}
 		}
@@ -448,12 +448,8 @@ func checkInteractiveRunCredential(ctx context.Context, fileSet authfile.AuthFil
 	selector.SetProfileHealth(map[string]*health.ProfileHealth{name: ph})
 	// Later handoffs must hydrate their own saved credentials normally.
 	defer selector.SetProfileHealth(nil)
-	result, err := selector.Select(fileSet.Tool, []string{name}, "")
-	if err != nil {
+	if err := selector.CheckExplicit(fileSet.Tool, name); err != nil {
 		return fmt.Errorf("active %s profile %q cannot launch: %w", fileSet.Tool, name, err)
-	}
-	if result == nil || result.Selected != name {
-		return fmt.Errorf("active %s profile %q is not available for launch", fileSet.Tool, name)
 	}
 	return ctx.Err()
 }
@@ -617,7 +613,7 @@ func runPrecheck(ctx context.Context, tool string, threshold float64, quiet bool
 	}
 
 	// Need to switch - find all profiles
-	allProfiles, err := vault.List(tool)
+	allProfiles, err := vault.ListCandidates(tool)
 	if err != nil || len(allProfiles) <= 1 {
 		return false // Can't switch
 	}
@@ -630,7 +626,7 @@ func runPrecheck(ctx context.Context, tool string, threshold float64, quiet bool
 	}
 	selectedCredentials := make(map[string]string, len(allProfiles))
 	for _, name := range allProfiles {
-		if token := allCredentials[name]; token != "" && !authfile.IsSystemProfile(name) {
+		if token := allCredentials[name]; token != "" && authfile.IsAutoSelectableProfile(name) {
 			selectedCredentials[name] = token
 		}
 	}

@@ -622,6 +622,35 @@ func TestProfilePathRejectsAliasesAndReservedNames(t *testing.T) {
 			t.Fatalf("reserved or escaping profile name accepted: %q", name)
 		}
 	}
+	for _, name := range []string{
+		"_caam-vault-backup~private", "_CAAM-VAULT-BACKUP~private",
+		".caam_import_partial", ".CAAM_IMPORT_backup_partial", ".import_tmp_work_123", ".IMPORT_TMP_work_123",
+	} {
+		for _, component := range []string{"provider", "profile"} {
+			t.Run(component+"/"+name, func(t *testing.T) {
+				provider, profile := "claude", name
+				if component == "provider" {
+					provider, profile = name, "work"
+				}
+				root := t.TempDir()
+				directory := filepath.Join(root, provider, profile)
+				const credential = `{"access_token":"synthetic-private-transfer"}`
+				writeProfileFile(t, directory, "auth.json", credential)
+				if err := ValidateProfileRef(provider, profile); err == nil {
+					t.Fatal("private transaction reference accepted")
+				}
+				if _, err := ProfilePath(root, provider, profile); err == nil {
+					t.Fatal("private transaction resolved as a transferable profile")
+				}
+				requireProfileFile(t, directory, "auth.json", credential)
+			})
+		}
+	}
+	for _, name := range []string{".personal", ".caam-vault-backup-old", ".caam_import", ".import_tmp", "user+tag@example.com"} {
+		if err := ValidateProfileRef("claude", name); err != nil {
+			t.Fatalf("explicit ordinary profile reference was refused: %q: %v", name, err)
+		}
+	}
 }
 
 func TestClaudeTransferRejectsNativeFilenameCaseAliases(t *testing.T) {

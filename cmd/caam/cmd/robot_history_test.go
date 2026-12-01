@@ -336,10 +336,13 @@ func TestRobotPrecheckRequiresMeasuredAvailableQuota(t *testing.T) {
 		t.Run(provider, func(t *testing.T) {
 			setupRobotCredentialEnv(t)
 			_, live := setupSubscriptionQuotaProfiles(t, provider, map[string]string{
-				"a-exhausted":  subscriptionQuotaResponse(provider, 100),
-				"b-ready":      subscriptionQuotaResponse(provider, 0),
-				"c-unreadable": "",
-				"_original":    subscriptionQuotaResponse(provider, 0),
+				"a-exhausted":          subscriptionQuotaResponse(provider, 100),
+				"b-ready":              subscriptionQuotaResponse(provider, 0),
+				"c-unreadable":         "",
+				"_original":            subscriptionQuotaResponse(provider, 0),
+				".staged-profile":      subscriptionQuotaResponse(provider, 0),
+				".caam_import_partial": subscriptionQuotaResponse(provider, 0),
+				".import_tmp_work_123": subscriptionQuotaResponse(provider, 0),
 			})
 			liveCredential := `{"access_token":"SYNTHETIC-LIVE-CREDENTIAL"}`
 			if provider == "claude" {
@@ -513,6 +516,7 @@ func TestRobotLimitsUsesMeasuredQuota(t *testing.T) {
 			setupRobotCredentialEnv(t)
 			_, live := setupSubscriptionQuotaProfiles(t, tc.provider, map[string]string{
 				"candidate": tc.body, "_original": subscriptionQuotaResponse(tc.provider, 0),
+				".staged-profile": subscriptionQuotaResponse(tc.provider, 0),
 			})
 			liveCredential := `{"access_token":"SYNTHETIC-LIVE-CREDENTIAL"}`
 			if tc.provider == "claude" {
@@ -1029,7 +1033,7 @@ func TestRobotValidateActiveUsesSavedCredentialsWithoutMutation(t *testing.T) {
 
 func TestRobotValidateActivePreservesMixedOutcomesAndSourceChanges(t *testing.T) {
 	setupDoctorValidationStores(t)
-	for _, name := range []string{"a-rejected", "b-unavailable", "c-changed", "e-accepted", "_original"} {
+	for _, name := range []string{"a-rejected", "b-unavailable", "c-changed", "e-accepted", "_original", ".personal", ".caam_import_partial", ".import_tmp_work_123"} {
 		writeNativeTestCredential(t, vault.BackupPath("codex", name, "auth.json"), fmt.Sprintf(`{"OPENAI_API_KEY":"SYNTHETIC-%s"}`, name))
 	}
 	writeNativeTestCredential(t, vault.BackupPath("codex", "d-invalid", "auth.json"), `{`)
@@ -1196,8 +1200,9 @@ func TestRobotCredentialSelectionExcludesUnusableProfiles(t *testing.T) {
 			valid[tc.name] = true
 		}
 	}
-	writeClaudeVaultProfile(t, "_original", 30*24*time.Hour, true)
-	writeClaudeVaultProfile(t, "_backup_safety", 30*24*time.Hour, true)
+	for _, name := range []string{"_original", "_backup_safety", "_caam-vault-backup~saved", ".caam_import_partial", ".import_tmp_work_123", ".staged-profile", ".personal"} {
+		writeClaudeVaultProfile(t, name, 30*24*time.Hour, true)
+	}
 
 	for _, args := range [][]string{{"claude"}, {"claude", "--include-cooldown"}} {
 		out, err := runRobotCredentialCommand(t, robotNextCmd, args...)

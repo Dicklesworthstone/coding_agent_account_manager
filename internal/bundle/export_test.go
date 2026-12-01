@@ -501,25 +501,17 @@ func TestVaultExporter_Export_SkipsSystemProfiles(t *testing.T) {
 func TestVaultExporterOmitsPrivateRecoveryPayloads(t *testing.T) {
 	root := t.TempDir()
 	vault := filepath.Join(root, "vault")
-	private := "_caam-vault-backup~synthetic"
-	for _, entry := range []struct {
-		path string
-		data string
-	}{
-		{path: "codex/work/auth.json", data: `{"accessToken":"synthetic-selected"}`},
-		{path: "codex/" + private + "/previous/auth.json", data: `{"accessToken":"synthetic-previous"}`},
-		{path: "codex/" + private + "/prepared/auth.json", data: `{"accessToken":"synthetic-staged"}`},
-	} {
-		path := filepath.Join(vault, filepath.FromSlash(entry.path))
-		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, []byte(entry.data), 0600); err != nil {
-			t.Fatal(err)
-		}
+	private := []string{"_caam-vault-backup~synthetic", ".caam_import_partial", ".CAAM_IMPORT_backup_old", ".import_tmp_work_123"}
+	writeRecoveryFile(t, filepath.Join(vault, "codex", "work", "auth.json"), `{"accessToken":"synthetic-selected"}`)
+	filters := [][]string{nil}
+	for _, name := range private {
+		writeRecoveryFile(t, filepath.Join(vault, "codex", name, "auth.json"), `{"accessToken":"synthetic-staged"}`)
+		writeRecoveryFile(t, filepath.Join(vault, "codex", name, "previous", "auth.json"), `{"accessToken":"synthetic-previous"}`)
+		writeRecoveryFile(t, filepath.Join(vault, "codex", name, "prepared", "auth.json"), `{"accessToken":"synthetic-prepared"}`)
+		filters = append(filters, []string{name})
 	}
 	exporter := &VaultExporter{VaultPath: vault, DataPath: root}
-	for _, filter := range [][]string{nil, {private}} {
+	for _, filter := range filters {
 		result, err := exporter.Export(&ExportOptions{OutputDir: root, ProfileFilter: filter})
 		if len(filter) > 0 {
 			if err == nil {
@@ -539,14 +531,61 @@ func TestVaultExporterOmitsPrivateRecoveryPayloads(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, entry := range archive.File {
-			if strings.Contains(entry.Name, private) {
-				archive.Close()
-				t.Fatalf("bundle contains private recovery payload: %s", entry.Name)
+			for _, name := range private {
+				if strings.Contains(entry.Name, name) {
+					archive.Close()
+					t.Fatalf("bundle contains private recovery payload: %s", entry.Name)
+				}
 			}
 		}
 		if err := archive.Close(); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestVaultExporterHiddenProfilesRequireExactSelection(t *testing.T) {
+	vault := filepath.Join(t.TempDir(), "vault")
+	for _, name := range []string{"personal-work", ".personal", ".staged-profile"} {
+		writeRecoveryFile(t, filepath.Join(vault, "codex", name, "auth.json"), `{"accessToken":"synthetic-saved"}`)
+	}
+	for _, test := range []struct {
+		name   string
+		filter []string
+		want   string
+	}{
+		{name: "bulk", want: "personal-work"},
+		{name: "partial", filter: []string{"personal"}, want: "personal-work"},
+		{name: "explicit hidden", filter: []string{".personal"}, want: ".personal"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			exporter := &VaultExporter{VaultPath: vault}
+			result, err := exporter.Export(&ExportOptions{OutputDir: t.TempDir(), ProfileFilter: test.filter})
+			if err != nil {
+				t.Fatal(err)
+			}
+			profiles := result.Manifest.Contents.Vault.Profiles["codex"]
+			if len(profiles) != 1 || profiles[0] != test.want {
+				t.Fatalf("export chose %v, want only %q", profiles, test.want)
+			}
+			archive, err := zip.OpenReader(result.OutputPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer archive.Close()
+			found := false
+			for _, entry := range archive.File {
+				if !entry.FileInfo().IsDir() && strings.HasPrefix(entry.Name, "vault/") {
+					if entry.Name != "vault/codex/"+test.want+"/auth.json" {
+						t.Fatalf("unselected credential entered archive: %s", entry.Name)
+					}
+					found = true
+				}
+			}
+			if !found {
+				t.Fatal("selected profile payload is missing from archive")
+			}
+		})
 	}
 }
 

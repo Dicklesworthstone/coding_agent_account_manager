@@ -135,7 +135,7 @@ func refreshAllForTool(ctx context.Context, tool string, threshold time.Duration
 }
 
 func refreshTool(ctx context.Context, tool string, threshold time.Duration, dryRun, force, quiet bool) (refreshed, skipped, failed int, err error) {
-	profiles, err := vault.List(tool)
+	profiles, err := vault.ListCandidates(tool)
 	if err != nil {
 		return 0, 0, 0, err
 	}

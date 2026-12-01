@@ -763,8 +763,8 @@ func runRobotNext(cmd *cobra.Command, args []string) error {
 	strategy, _ := cmd.Flags().GetString("strategy")
 	includeCooldown, _ := cmd.Flags().GetBool("include-cooldown")
 
-	// Get all profiles for this provider
-	profiles, err := vault.List(provider)
+	// Get automatic account candidates for this provider.
+	profiles, err := vault.ListCandidates(provider)
 	if err != nil {
 		return robotError(cmd, "next", "VAULT_ERROR",
 			"failed to list profiles",
@@ -801,9 +801,6 @@ func runRobotNext(cmd *cobra.Command, args []string) error {
 	now := time.Now()
 
 	for _, profileName := range profiles {
-		if authfile.IsSystemProfile(profileName) {
-			continue
-		}
 		pInfo := buildProfileInfo(provider, profileName, "", db, false)
 		// Including cooldowns must never admit an absent, expired, or rejected
 		// credential. Unknown expiry alone is not evidence of unusability.
@@ -1207,7 +1204,7 @@ func runRobotHealth(cmd *cobra.Command, args []string) error {
 		if fileSetFn == nil {
 			continue
 		}
-		profiles, err := vault.List(tool)
+		profiles, err := vault.ListCandidates(tool)
 		if err != nil {
 			continue
 		}
@@ -1217,9 +1214,6 @@ func runRobotHealth(cmd *cobra.Command, args []string) error {
 		activeProfile, _ := vault.ActiveProfile(fileSetFn())
 
 		for _, profileName := range profiles {
-			if authfile.IsSystemProfile(profileName) {
-				continue
-			}
 			totalCount++
 			pInfo := buildProfileInfo(tool, profileName, activeProfile, nil, false)
 			if pInfo.Health.Status == "healthy" {
@@ -1617,7 +1611,7 @@ type RobotProfileLimits struct {
 func fetchRobotUsage(ctx context.Context, vaultDir, provider string, profiles []string, timeout time.Duration) map[string]*usage.UsageInfo {
 	results := make(map[string]*usage.UsageInfo, len(profiles))
 	for _, name := range profiles {
-		if authfile.IsSystemProfile(name) {
+		if !authfile.IsAutoSelectableProfile(name) {
 			continue
 		}
 		results[name] = &usage.UsageInfo{
@@ -1747,7 +1741,7 @@ func runRobotLimits(cmd *cobra.Command, args []string) error {
 		return robotError(cmd, "limits", "INVALID_TIMEOUT", "quota timeout must be positive", "", nil)
 	}
 
-	profiles, err := vault.List(provider)
+	profiles, err := vault.ListCandidates(provider)
 	if err != nil {
 		return robotError(cmd, "limits", "VAULT_ERROR",
 			"failed to list profiles",
@@ -1755,13 +1749,6 @@ func runRobotLimits(cmd *cobra.Command, args []string) error {
 			nil)
 	}
 
-	userProfiles := profiles[:0]
-	for _, name := range profiles {
-		if !authfile.IsSystemProfile(name) {
-			userProfiles = append(userProfiles, name)
-		}
-	}
-	profiles = userProfiles
 	if len(profiles) == 0 {
 		return robotError(cmd, "limits", "NO_PROFILES",
 			fmt.Sprintf("no profiles found for %s", provider),
@@ -1887,7 +1874,7 @@ func runRobotPrecheck(cmd *cobra.Command, args []string) error {
 		return robotError(cmd, "precheck", "INVALID_TIMEOUT", "quota timeout must be positive", "", nil)
 	}
 
-	profiles, err := vault.List(provider)
+	profiles, err := vault.ListCandidates(provider)
 	if err != nil {
 		return robotError(cmd, "precheck", "VAULT_ERROR",
 			"failed to list profiles", err.Error(), nil)
@@ -1930,10 +1917,6 @@ func runRobotPrecheck(cmd *cobra.Command, args []string) error {
 	candidateNames := make([]string, 0, len(profiles))
 
 	for _, profileName := range profiles {
-		if authfile.IsSystemProfile(profileName) {
-			continue
-		}
-
 		data.Summary.Total++
 
 		// Check cooldown
@@ -2182,12 +2165,16 @@ func runRobotValidate(cmd *cobra.Command, args []string) error {
 		data.Method = "active"
 		data.Summary.Outcomes = make(map[string]int)
 	}
+	listProfiles := vault.ListCandidates
+	if profileFilter != "" {
+		listProfiles = vault.List
+	}
 
 	for _, tool := range providersToCheck {
 		if ctx.Err() != nil {
 			break
 		}
-		profiles, err := vault.List(tool)
+		profiles, err := listProfiles(tool)
 		if err != nil {
 			return robotError(cmd, "validate", "VAULT_ERROR", "failed to list profiles", err.Error(), nil)
 		}

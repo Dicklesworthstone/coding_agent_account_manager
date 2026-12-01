@@ -175,6 +175,9 @@ func TestSyncVaultCopiesOnlyNewerCredentialsOfTheSameAccount(t *testing.T) {
 				{name: "malformed saved credentials", malformed: true, wantCode: "snapshot_invalid"},
 				{name: "original system snapshot", profile: "_original", owner: AccountIdentity{AccountID: "account-a", Email: "alice@example.test"}, expiryOffset: -time.Hour, wantCode: "system_profile"},
 				{name: "automatic system snapshot", profile: "_backup_20261006", owner: AccountIdentity{AccountID: "account-a", Email: "alice@example.test"}, expiryOffset: -time.Hour, wantCode: "system_profile"},
+				{name: "ordinary hidden snapshot", profile: ".personal", owner: AccountIdentity{AccountID: "account-a", Email: "alice@example.test"}, expiryOffset: -time.Hour, wantCode: "hidden_profile"},
+				{name: "hidden historical-looking user snapshot", profile: ".caam-vault-backup-old", owner: AccountIdentity{AccountID: "account-a", Email: "alice@example.test"}, expiryOffset: -time.Hour, wantCode: "hidden_profile"},
+				{name: "invalid account name", profile: "two words", owner: AccountIdentity{AccountID: "account-a", Email: "alice@example.test"}, expiryOffset: -time.Hour, wantCode: "invalid_profile"},
 				{name: "metadata marks system profile", owner: AccountIdentity{AccountID: "account-a", Email: "alice@example.test"}, metadata: `{"type":"system","created_by":"auto"}`, expiryOffset: -time.Hour, wantCode: "system_profile"},
 			}
 			for _, tc := range cases {
@@ -419,6 +422,49 @@ func TestSyncVaultRefusesAmbiguousEmailOnlyLiveOwner(t *testing.T) {
 	}
 }
 
+func TestSyncVaultHiddenSnapshotDoesNotCreateAccountAmbiguity(t *testing.T) {
+	grant, observed, vault := syncFixture(t, "grok")
+	owner := AccountIdentity{Email: "alice@example.test"}
+	writeSyncFile(t, grant.AuthPath, syncCredentialJSON(t, "grok", "email-only", owner, observed.ExpiresAt))
+	grant = inspectGrant(Grant{Provider: grant.Provider, Kind: grant.Kind, Home: grant.Home,
+		AuthPath: grant.AuthPath, Env: grant.Env}, []string{vault.BasePath()})
+	observed, err := ReadCredential(grant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := make(map[string][]byte)
+	for name, id := range map[string]string{"work": "account-a", ".conflicting": "account-b", ".CAAM_IMPORT_partial": "account-c"} {
+		path := filepath.Join(vault.ProfilePath("grok", name), "auth.json")
+		before[path] = syncCredentialJSON(t, "grok", "saved-"+id, AccountIdentity{AccountID: id, Email: owner.Email}, observed.ExpiresAt.Add(-time.Hour))
+		writeSyncFile(t, path, before[path])
+		meta := filepath.Join(vault.ProfilePath("grok", name), "meta.json")
+		before[meta] = []byte(`{"type":"user","description":"preserve snapshot"}`)
+		writeSyncFile(t, meta, before[meta])
+	}
+	results, err := SyncVault(context.Background(), grant, observed, vault)
+	if err != nil || len(results) != 2 {
+		t.Fatalf("hidden snapshots changed the sync candidate set: %+v, %v", results, err)
+	}
+	codes := make(map[string]string)
+	for _, result := range results {
+		codes[result.Profile] = result.Code
+	}
+	if codes["work"] != "newer_live_credential" || codes[".conflicting"] != "hidden_profile" {
+		t.Fatalf("hidden ownership blocked or received a live renewal: %+v", results)
+	}
+	for path, data := range before {
+		if path == filepath.Join(vault.ProfilePath("grok", "work"), "auth.json") {
+			data = observed.data
+		}
+		if !bytes.Equal(readSyncFile(t, path), data) {
+			t.Fatal("sync changed a hidden/private credential or unrelated profile metadata")
+		}
+	}
+	if !bytes.Equal(readSyncFile(t, grant.AuthPath), observed.data) {
+		t.Fatal("snapshot sync changed the live credential")
+	}
+}
+
 func TestSyncVaultDoesNotLoseIdentityWhenClaudeTokensBecomeOpaque(t *testing.T) {
 	grant, observed, vault := syncFixture(t, "claude")
 	path := filepath.Join(vault.ProfilePath("claude", "alice"), ".credentials.json")
@@ -533,6 +579,37 @@ func TestSnapshotIdentityIsReadOnlyAndRejectsUnsafePaths(t *testing.T) {
 	}
 	if _, err := SnapshotIdentity(vault, "claude", "linked"); err == nil {
 		t.Fatal("diagnostic lookup followed a credential symlink")
+	}
+}
+
+func TestSnapshotIdentityKeepsOrdinaryHiddenProfilesExplicit(t *testing.T) {
+	for _, providerID := range []string{"claude", "grok"} {
+		t.Run(providerID, func(t *testing.T) {
+			grant, observed, vault := syncFixture(t, providerID)
+			hidden := vault.ProfilePath(providerID, ".personal")
+			authPath, _ := snapshotCredentialPaths(hidden, providerID)
+			writeSyncFile(t, authPath, observed.data)
+			if providerID == "claude" {
+				writeSyncBinding(t, authPath, observed.data, observed.Identity, false)
+			}
+			got, err := SnapshotIdentity(vault, providerID, ".personal")
+			if err != nil || got != observed.Identity {
+				t.Fatalf("explicit hidden account identity was unavailable: %+v, %v", got, err)
+			}
+			for _, name := range []string{"_caam-vault-backup~private", ".CAAM_IMPORT_partial", ".IMPORT_TMP_work_123"} {
+				path, _ := snapshotCredentialPaths(vault.ProfilePath(providerID, name), providerID)
+				writeSyncFile(t, path, observed.data)
+				if _, err := SnapshotIdentity(vault, providerID, name); err == nil {
+					t.Fatalf("private transaction was addressable as an account: %q", name)
+				}
+				if !bytes.Equal(readSyncFile(t, path), observed.data) {
+					t.Fatal("private account lookup changed credential bytes")
+				}
+			}
+			if !bytes.Equal(readSyncFile(t, authPath), observed.data) || !bytes.Equal(readSyncFile(t, grant.AuthPath), observed.data) {
+				t.Fatal("explicit hidden identity lookup changed saved or native credentials")
+			}
+		})
 	}
 }
 

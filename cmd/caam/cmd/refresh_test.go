@@ -23,6 +23,80 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/refresh"
 )
 
+func TestBulkRefreshAndVerifyFixPreserveInternalCredentials(t *testing.T) {
+	for _, action := range []string{"refresh all", "forced refresh all", "verify fix"} {
+		t.Run(action, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("CAAM_HOME", root)
+			t.Setenv("CODEX_HOME", filepath.Join(root, "live"))
+			oldVault, oldHealth := vault, healthStore
+			vault = authfile.NewVault(filepath.Join(root, "vault"))
+			healthStore = health.NewStorage(filepath.Join(root, "health.json"))
+			t.Cleanup(func() { vault, healthStore = oldVault, oldHealth })
+			type savedFile struct {
+				body []byte
+				info os.FileInfo
+			}
+			protected := make(map[string]savedFile)
+			for _, name := range []string{"work", "_original", "_backup_saved", ".personal", ".caam_import_staged", ".IMPORT_TMP_old", "_CAAM-VAULT-BACKUP~saved"} {
+				path := filepath.Join(vault.BasePath(), "codex", name, "auth.json")
+				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				claims := fmt.Sprintf(`{"sub":%q,"exp":%d}`, "synthetic-"+name, time.Now().Add(-time.Hour).Unix())
+				jwt := "e30." + base64.RawURLEncoding.EncodeToString([]byte(claims)) + ".synthetic"
+				body := []byte(fmt.Sprintf(`{"tokens":{"access_token":%q,"refresh_token":%q}}`, jwt, "synthetic-"+name))
+				if err := os.WriteFile(path, body, 0600); err != nil {
+					t.Fatal(err)
+				}
+				info, err := os.Stat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if name != "work" {
+					protected[path] = savedFile{body, info}
+				}
+			}
+			var requests atomic.Int32
+			originalRefresh := refresh.RefreshCodexToken
+			refresh.RefreshCodexToken = func(_ context.Context, token string) (*refresh.TokenResponse, error) {
+				requests.Add(1)
+				if token != "synthetic-work" {
+					t.Errorf("automatic renewal exchanged an internal credential")
+				}
+				return &refresh.TokenResponse{AccessToken: "synthetic-new-access", RefreshToken: "synthetic-new-refresh", ExpiresIn: 3600}, nil
+			}
+			t.Cleanup(func() { refresh.RefreshCodexToken = originalRefresh })
+			if action == "verify fix" {
+				command := &cobra.Command{}
+				command.SetContext(context.Background())
+				results := runVerifyFix(command, "codex")
+				if len(results) != 1 || results[0].Profile != "work" || results[0].Action != "refreshed" {
+					t.Fatalf("verification repair reached internal profiles: %+v", results)
+				}
+			} else {
+				refreshed, skipped, failed, err := refreshTool(context.Background(), "codex", 10*time.Minute, false, action == "forced refresh all", true)
+				if err != nil || refreshed != 1 || skipped != 0 || failed != 0 {
+					t.Fatalf("bulk refresh = %d,%d,%d,%v; want only work refreshed", refreshed, skipped, failed, err)
+				}
+			}
+			if requests.Load() != 1 {
+				t.Fatalf("automatic renewal made %d token exchanges, want one", requests.Load())
+			}
+			for path, before := range protected {
+				data, err := os.ReadFile(path)
+				if err != nil || !bytes.Equal(data, before.body) {
+					t.Fatalf("internal credential bytes changed at %s: %v", path, err)
+				}
+				after, err := os.Stat(path)
+				if err != nil || !os.SameFile(before.info, after) || before.info.Mode() != after.Mode() || !before.info.ModTime().Equal(after.ModTime()) {
+					t.Fatalf("internal credential file changed at %s: %v", path, err)
+				}
+			}
+		})
+	}
+}
+
 func TestPoolRefreshAllWaitsForEveryOutcome(t *testing.T) {
 	for _, partialFailure := range []bool{false, true} {
 		t.Run(fmt.Sprintf("partial_failure=%t", partialFailure), func(t *testing.T) {

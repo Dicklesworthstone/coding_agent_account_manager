@@ -496,6 +496,49 @@ func TestDiscoverMissingHostAndRegisteredHomes(t *testing.T) {
 	}
 }
 
+func TestDiscoverExcludesHiddenHomesBeforeOwnershipAndRenewal(t *testing.T) {
+	for _, providerID := range []string{"claude", "grok"} {
+		t.Run(providerID, func(t *testing.T) {
+			opts := discoveryFixture(t)
+			opts.Provider = providerID
+			t.Setenv("CAAM_KEYCHAIN", "0")
+			const account, email, refresh = "live-account", "live@example.test", "synthetic-shared-family"
+			if providerID == "claude" {
+				writeDiscoveryClaude(t, opts.Home, account, email, refresh)
+			} else {
+				writeDiscoveryGrok(t, filepath.Join(opts.Home, ".grok"), account, email, refresh)
+			}
+			for _, name := range []string{".personal", ".CAAM_IMPORT_partial", ".IMPORT_TMP_work_123", "_original", "_caam-vault-backup~private"} {
+				if providerID == "claude" {
+					writeDiscoveryShallow(t, opts, name, account, email, refresh)
+				}
+				prof := &profile.Profile{Provider: providerID, Name: name, AuthMode: "oauth", BasePath: filepath.Join(opts.ProfilesPath, providerID, name)}
+				metadata, err := json.Marshal(prof)
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeDiscoveryFile(t, filepath.Join(prof.BasePath, "profile.json"), string(metadata))
+				if providerID == "claude" {
+					writeDiscoveryClaude(t, prof.HomePath(), account, email, refresh)
+				} else {
+					writeDiscoveryGrok(t, filepath.Join(prof.HomePath(), ".grok"), account, email, refresh)
+				}
+			}
+			before := discoveryTree(t, filepath.Dir(opts.Home))
+			grants, err := Discover(context.Background(), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(grants) != 1 || grants[0].Ref() != "host:"+providerID || grants[0].BlockedReason != "" {
+				t.Fatalf("hidden home became a renewal candidate or blocked the live owner: %+v", grants)
+			}
+			if after := discoveryTree(t, filepath.Dir(opts.Home)); !reflect.DeepEqual(before, after) {
+				t.Fatal("candidate discovery changed native or hidden profile files")
+			}
+		})
+	}
+}
+
 func TestDiscoverIsolatedClaudeRefusesMultipleCredentialLocations(t *testing.T) {
 	opts := discoveryFixture(t)
 	opts.Provider = "claude"

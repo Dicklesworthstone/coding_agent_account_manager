@@ -592,7 +592,7 @@ func LoadProfileCredentials(vaultDir, provider string) (map[string]string, error
 
 	for _, entry := range entries {
 		profileName := entry.Name()
-		if !entry.IsDir() || strings.HasPrefix(profileName, ".") || authfile.IsSystemProfile(profileName) {
+		if !entry.IsDir() || !authfile.IsAutoSelectableProfile(profileName) {
 			continue
 		}
 

@@ -92,11 +92,11 @@ func runNext(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("no profiles found for %s; create one with 'caam backup %s <name>'", tool, tool)
 	}
 
-	// System snapshots are recovery material, never rotation candidates. Filter
+	// Hidden entries and system snapshots are never rotation candidates. Filter
 	// before counting or fetching quota so a backup cannot create a shortcut.
 	var userProfiles []string
 	for _, name := range profiles {
-		if !authfile.IsSystemProfile(name) {
+		if authfile.IsAutoSelectableProfile(name) {
 			userProfiles = append(userProfiles, name)
 		}
 	}
@@ -274,7 +274,7 @@ func fetchUsageDataForProfiles(tool string, profiles []string) map[string]*rotat
 	// Other profiles (including recovery snapshots) cannot supply their quota.
 	selectedCredentials := make(map[string]string, len(profiles))
 	for _, name := range profiles {
-		if token := credentials[name]; token != "" && !authfile.IsSystemProfile(name) {
+		if token := credentials[name]; token != "" && authfile.IsAutoSelectableProfile(name) {
 			selectedCredentials[name] = token
 		}
 	}
@@ -308,7 +308,7 @@ func nativeRotationCredentials(tool string, profiles []string) map[string]string
 	}
 	credentials := make(map[string]string)
 	for _, name := range profiles {
-		if authfile.IsSystemProfile(name) {
+		if !authfile.IsAutoSelectableProfile(name) {
 			continue
 		}
 		path := filepath.Join(v.ProfilePath(tool, name), "auth.json")

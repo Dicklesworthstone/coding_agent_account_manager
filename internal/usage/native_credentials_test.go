@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 )
 
 func TestNativeCredentialLocatorsStayInSelectedFile(t *testing.T) {
@@ -62,6 +64,49 @@ func TestLoadNativeCredentialsUsesCanonicalVaultLayout(t *testing.T) {
 		if err != nil || len(got) != 1 || got["selected"] == "" {
 			t.Errorf("%s credential lookup = %v, %v", provider, got, err)
 		}
+	}
+}
+
+func TestUsageCredentialInventoryMatchesAutomaticCandidates(t *testing.T) {
+	for _, provider := range []string{"claude", "codex", "cursor", "grok"} {
+		t.Run(provider, func(t *testing.T) {
+			root := t.TempDir()
+			vault := authfile.NewVault(root)
+			filename, body := "auth.json", `{"accessToken":"SYNTHETIC-USAGE","key":"SYNTHETIC-USAGE"}`
+			if provider == "claude" {
+				filename, body = ".credentials.json", `{"claudeAiOauth":{"accessToken":"SYNTHETIC-USAGE"}}`
+			} else if provider == "codex" {
+				body = `{"tokens":{"access_token":"SYNTHETIC-USAGE"}}`
+			}
+			before := make(map[string]string)
+			for _, name := range []string{"work", "personal.account", "user+tag@example.com", ".personal", ".CAAM_IMPORT_partial", ".IMPORT_TMP_work_123", "_caam-vault-backup~private", "_original", "invalid name"} {
+				path := vault.BackupPath(provider, name, filename)
+				writeNativeLiveFixture(t, path, []byte(body))
+				before[path] = body
+			}
+			credentials, err := LoadProfileCredentials(root, provider)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(credentials) != 3 || credentials["work"] == "" || credentials["personal.account"] == "" || credentials["user+tag@example.com"] == "" {
+				t.Fatalf("usage inventory included hidden/recovery data or lost an account: count=%d", len(credentials))
+			}
+			candidates, err := vault.ListCandidates(provider)
+			if err != nil || len(candidates) != len(credentials) {
+				t.Fatalf("vault and usage candidate inventories disagree: %v, %v", candidates, err)
+			}
+			for _, name := range candidates {
+				if credentials[name] == "" {
+					t.Fatalf("automatic candidate %q was absent from usage inventory", name)
+				}
+			}
+			for path, want := range before {
+				data, err := os.ReadFile(path)
+				if err != nil || string(data) != want {
+					t.Fatal("usage inventory changed saved credential bytes")
+				}
+			}
+		})
 	}
 }
 

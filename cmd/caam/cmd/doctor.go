@@ -980,15 +980,12 @@ func checkAuthFiles() []CheckResult {
 			}
 		}
 
-		// Check vault profile token expiry for all non-system profiles.
+		// Check vault profile token expiry for automatic account candidates.
 		// This catches profiles that have drifted into expired/unusable state
 		// (e.g., refresh_token_reused) which the basic auth file check misses.
-		vaultProfiles, err := vault.List(tool)
+		vaultProfiles, err := vault.ListCandidates(tool)
 		if err == nil {
 			for _, profileName := range vaultProfiles {
-				if authfile.IsSystemProfile(profileName) {
-					continue
-				}
 				ph := buildProfileHealth(tool, profileName)
 				if profileName == activeProfile {
 					applyLiveExpiry(tool, ph)
@@ -1254,8 +1251,8 @@ func checkDuplicateIdentities(tool string) []CheckResult {
 // Currently only supports Codex ChatGPT logins (GET refresh.CodexVerifyURL).
 // Returns nil if the probe succeeds or the tool is not supported for probing.
 func probeVaultToken(tool, profileName string) *CheckResult {
-	if tool != "codex" {
-		return nil // Only Codex has a lightweight verification endpoint
+	if tool != "codex" || !authfile.IsAutoSelectableProfile(profileName) {
+		return nil // Doctor probes only automatic Codex account candidates.
 	}
 
 	vaultPath := vault.ProfilePath(tool, profileName)
@@ -1435,7 +1432,7 @@ func checkTokenValidation() []CheckResult {
 		})
 	} else {
 		for _, tool := range supportedTools() {
-			profiles, err := vault.List(tool)
+			profiles, err := vault.ListCandidates(tool)
 			if err != nil {
 				results = append(results, CheckResult{
 					Name: tool + " profiles (vault)", Status: "warn",
@@ -1444,9 +1441,6 @@ func checkTokenValidation() []CheckResult {
 				continue
 			}
 			for _, name := range profiles {
-				if authfile.IsSystemProfile(name) {
-					continue
-				}
 				validation, ph := validateVaultProfile(tool, name)
 				check := CheckResult{
 					Name: fmt.Sprintf("%s/%s (vault)", tool, name), Status: "pass",
@@ -1508,6 +1502,9 @@ func checkTokenValidation() []CheckResult {
 		}
 
 		for _, prof := range profiles {
+			if !authfile.IsAutoSelectableProfile(prof.Name) {
+				continue
+			}
 			name := fmt.Sprintf("%s/%s (isolated)", providerID, prof.Name)
 
 			// Perform passive validation (no API calls)

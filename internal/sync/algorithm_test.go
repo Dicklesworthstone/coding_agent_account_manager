@@ -258,8 +258,10 @@ func TestListLocalProfiles(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(codexPath, "work@company.com"), 0700); err != nil {
 		t.Fatalf("Failed to create test dir: %v", err)
 	}
-	if err := os.MkdirAll(filepath.Join(codexPath, "_caam-vault-backup~synthetic", "previous"), 0700); err != nil {
-		t.Fatal(err)
+	for _, name := range []string{"_caam-vault-backup~synthetic", ".caam_import_partial", ".CAAM_IMPORT_backup_old", ".import_tmp_work_123"} {
+		if err := os.MkdirAll(filepath.Join(codexPath, name, "previous"), 0700); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	// Create a file (should be ignored)
@@ -311,10 +313,15 @@ func TestListLocalProfiles(t *testing.T) {
 func TestSyncRejectsPrivateRecoveryBeforeReadingCredentials(t *testing.T) {
 	syncer := &Syncer{vaultPath: t.TempDir()}
 	for _, name := range []string{
+		"_original",
+		"_backup_saved",
 		"_caam-vault-backup~synthetic",
 		"_CAAM-VAULT-BACKUP~synthetic",
 		"_caam-vault-backup~synthetic/previous",
 		"other/../_caam-vault-backup~synthetic/previous",
+		".caam_import_partial",
+		".CAAM_IMPORT_backup_old",
+		".import_tmp_work_123",
 	} {
 		t.Run(name, func(t *testing.T) {
 			ref := ProfileRef{Provider: "codex", Profile: name}
@@ -323,6 +330,9 @@ func TestSyncRejectsPrivateRecoveryBeforeReadingCredentials(t *testing.T) {
 			}
 			if _, err := syncer.SyncProfileWithMachine(context.Background(), ref.Provider, ref.Profile, &Machine{}); err == nil {
 				t.Fatal("machine sync accepted private recovery")
+			}
+			if _, err := syncer.SyncWithMachineFiltered(context.Background(), &Machine{}, ref.Provider, ref.Profile); err == nil {
+				t.Fatal("filtered sync accepted private recovery")
 			}
 			if _, err := syncer.determineSyncOperation(nil, nil, ref); err == nil {
 				t.Fatal("sync planner accepted private recovery")
@@ -623,6 +633,11 @@ func TestFilterProfiles(t *testing.T) {
 		{Provider: "claude", Profile: "personal"},
 		{Provider: "codex", Profile: "work"},
 	}
+	internal := []string{"_original", "_backup_saved", "_caam-vault-backup~saved", ".caam_import_partial", ".import_tmp_work_123"}
+	for _, name := range internal {
+		profiles = append(profiles, ProfileRef{Provider: "codex", Profile: name})
+	}
+	profiles = append(profiles, ProfileRef{Provider: "codex", Profile: ".personal"}, ProfileRef{Provider: "codex", Profile: ".staged-profile"})
 
 	if got := filterProfiles(profiles, "", ""); len(got) != 3 {
 		t.Errorf("no filter: got %d profiles, want 3", len(got))
@@ -639,6 +654,48 @@ func TestFilterProfiles(t *testing.T) {
 	}
 	if got := filterProfiles(profiles, "", "work"); len(got) != 2 {
 		t.Errorf("profile-only filter: got %d profiles, want 2", len(got))
+	}
+	if got := filterProfiles(profiles, "codex", ".personal"); len(got) != 1 || got[0].Profile != ".personal" {
+		t.Errorf("explicit hidden account was lost: %v", got)
+	}
+	for _, name := range internal {
+		if got := filterProfiles(profiles, "codex", name); len(got) != 0 {
+			t.Errorf("explicit recovery selection was allowed: %v", got)
+		}
+	}
+}
+
+func TestSyncHiddenAccountInventoryRequiresExactSelection(t *testing.T) {
+	syncer := &Syncer{vaultPath: t.TempDir()}
+	for _, name := range []string{"work", ".personal", ".staged-profile", ".import_tmp_work_123"} {
+		dir := filepath.Join(syncer.vaultPath, "codex", name)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "auth.json"), []byte(`{"access_token":"synthetic-saved"}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	local, err := syncer.listLocalProfiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The union is where local and remote administrative inventories become
+	// transfer candidates; a remote-only hidden copy must not bypass it.
+	all := mergeProfileLists(local, []ProfileRef{{Provider: "codex", Profile: ".remote-stage"}})
+	if got := filterProfiles(all, "", ""); len(got) != 1 || got[0].Profile != "work" {
+		t.Fatalf("bulk sync included an internal copy: %v", got)
+	}
+	if got := filterProfiles(all, "codex", ".personal"); len(got) != 1 || got[0].Profile != ".personal" {
+		t.Fatalf("exact hidden account disappeared from inventory: %v", got)
+	}
+	if err := validateSyncProfileRef(ProfileRef{Provider: "codex", Profile: ".personal"}); err != nil {
+		t.Fatalf("explicit hidden account cannot be synchronized: %v", err)
+	}
+	for _, ref := range local {
+		if ref.Profile == ".import_tmp_work_123" {
+			t.Fatal("private transaction directory was exposed as a profile")
+		}
 	}
 }
 

@@ -1,22 +1,27 @@
 package rotation
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
+)
 
 // QuotaCandidates limits an explicitly usage-aware selection to measured,
 // unspent accounts, independently of provider or ranking algorithm. A nil
 // usage map means no quota read was requested; an empty non-nil map means
-// none of the requested accounts could be measured.
+// none of the requested accounts could be measured. System and hidden entries
+// are excluded even when no quota read was requested.
 func QuotaCandidates(provider string, profiles []string, data map[string]*UsageInfo) ([]string, error) {
-	if data == nil {
-		return profiles, nil
-	}
 	available := make([]string, 0, len(profiles))
 	for _, name := range profiles {
-		if quotaIneligibilityReason(data[name]) == "" {
+		if !authfile.IsAutoSelectableProfile(name) {
+			continue
+		}
+		if data == nil || quotaIneligibilityReason(data[name]) == "" {
 			available = append(available, name)
 		}
 	}
-	if len(available) == 0 {
+	if data != nil && len(available) == 0 {
 		return nil, fmt.Errorf("no %s profiles with measured available quota; refusing usage-aware activation", provider)
 	}
 	return available, nil

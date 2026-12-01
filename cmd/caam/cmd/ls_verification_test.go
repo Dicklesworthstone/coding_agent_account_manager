@@ -743,7 +743,7 @@ func TestLimitsBestExcludesRecoverySnapshots(t *testing.T) {
 	for _, source := range []string{"", credNamespaceVault} {
 		t.Run("source="+source, func(t *testing.T) {
 			responses := map[string]string{}
-			for _, name := range []string{"_original", "_backup_saved", "_caam-vault-backup~recovery", ".staged-profile"} {
+			for _, name := range []string{"_original", "_backup_saved", "_caam-vault-backup~recovery", ".staged-profile", ".caam_import_staged", ".IMPORT_TMP_old", "_CAAM-VAULT-BACKUP~saved"} {
 				responses[name] = subscriptionQuotaResponse("codex", 0)
 			}
 			responses["work"] = subscriptionQuotaResponse("codex", 70)

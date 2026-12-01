@@ -19,6 +19,102 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 )
 
+func TestRefreshNeverMutatesRecoveryOrPrivateEntries(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		_, _ = w.Write([]byte(`{"access_token":"synthetic-new-access","refresh_token":"synthetic-new-refresh","expires_in":3600}`))
+	}))
+	t.Cleanup(server.Close)
+	oldCodexURL, oldGeminiURL := CodexTokenURL, GeminiTokenURL
+	CodexTokenURL, GeminiTokenURL = server.URL, server.URL
+	t.Cleanup(func() { CodexTokenURL, GeminiTokenURL = oldCodexURL, oldGeminiURL })
+
+	for _, provider := range []string{"codex", "gemini", "cursor"} {
+		for _, name := range []string{
+			"_original", "_backup_saved", "_CAAM-VAULT-BACKUP~saved",
+			".caam_import_staged", ".CAAM_IMPORT_staged", ".import_tmp_old",
+			"./_original", "./.caam_import_staged", "work/../.import_tmp_old",
+		} {
+			t.Run(provider+"/"+name, func(t *testing.T) {
+				root := t.TempDir()
+				vault := authfile.NewVault(filepath.Join(root, "vault"))
+				filename, body := "auth.json", `{"tokens":{"access_token":"synthetic-access","refresh_token":"synthetic-refresh"}}`
+				if provider == "gemini" {
+					filename, body = "oauth_creds.json", `{"access_token":"synthetic-access","refresh_token":"synthetic-refresh","client_id":"synthetic-id","client_secret":"synthetic-secret"}`
+				} else if provider == "cursor" {
+					body = `{"accessToken":"synthetic-access","refreshToken":"synthetic-refresh"}`
+				}
+				// Seed the on-disk transaction directly: public vault methods must
+				// reject these names, even when complete credentials are present.
+				path := filepath.Join(vault.BasePath(), provider, name, filename)
+				writePreflightAuth(t, path, []byte(body))
+				before, err := os.Stat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				healthPath := filepath.Join(root, "health.json")
+				for range 2 {
+					for _, err := range []error{
+						Preflight(provider, name, vault),
+						RefreshProfile(context.Background(), provider, name, vault, health.NewStorage(healthPath)),
+					} {
+						if !errors.Is(err, ErrUnsupported) || !IsSkipped(err) || !strings.Contains(err.Error(), "cannot be refreshed") {
+							t.Fatalf("protected refresh = %v, want explicit unsupported skip", err)
+						}
+					}
+				}
+				data, err := os.ReadFile(path)
+				if err != nil || string(data) != body {
+					t.Fatalf("protected credential bytes changed: %v", err)
+				}
+				after, err := os.Stat(path)
+				if err != nil || !os.SameFile(before, after) || before.Mode() != after.Mode() || !before.ModTime().Equal(after.ModTime()) {
+					t.Fatalf("protected credential file changed: %v", err)
+				}
+				if _, err := os.Stat(healthPath); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("protected refresh wrote health metadata: %v", err)
+				}
+			})
+		}
+	}
+	if requests.Load() != 0 {
+		t.Fatalf("protected credentials reached token endpoints %d times", requests.Load())
+	}
+}
+
+func TestRefreshExplicitOrdinaryHiddenAccount(t *testing.T) {
+	for _, provider := range []string{"codex", "gemini"} {
+		t.Run(provider, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("CODEX_HOME", filepath.Join(root, "live"))
+			vault := authfile.NewVault(filepath.Join(root, "vault"))
+			filename, body := "auth.json", `{"tokens":{"access_token":"synthetic-access","refresh_token":"synthetic-refresh"}}`
+			if provider == "gemini" {
+				filename, body = "oauth_creds.json", `{"access_token":"synthetic-access","refresh_token":"synthetic-refresh","client_id":"synthetic-id","client_secret":"synthetic-secret"}`
+			}
+			path := filepath.Join(vault.ProfilePath(provider, ".personal"), filename)
+			writePreflightAuth(t, path, []byte(body))
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				requests.Add(1)
+				_, _ = w.Write([]byte(`{"access_token":"synthetic-new-access","refresh_token":"synthetic-new-refresh","expires_in":3600}`))
+			}))
+			t.Cleanup(server.Close)
+			oldCodexURL, oldGeminiURL := CodexTokenURL, GeminiTokenURL
+			CodexTokenURL, GeminiTokenURL = server.URL, server.URL
+			t.Cleanup(func() { CodexTokenURL, GeminiTokenURL = oldCodexURL, oldGeminiURL })
+			if err := RefreshProfile(context.Background(), provider, ".personal", vault, nil); err != nil {
+				t.Fatalf("explicit hidden account refresh failed: %v", err)
+			}
+			data, err := os.ReadFile(path)
+			if err != nil || !bytes.Contains(data, []byte("synthetic-new-access")) || requests.Load() != 1 {
+				t.Fatalf("explicit hidden refresh was not published: requests=%d, read error=%v", requests.Load(), err)
+			}
+		})
+	}
+}
+
 func TestRefreshNativeCredentialsAreSkippedWithoutMutation(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

@@ -776,7 +776,7 @@ func getCooldownString(provider, profile string, opts health.FormatOptions) stri
 // shortestRemaining (duration until first profile is available),
 // bestProfile (name of the profile that will be available soonest).
 func checkAllProfilesCooldown(tool string) (bool, time.Duration, string) {
-	profiles, err := vault.List(tool)
+	profiles, err := vault.ListCandidates(tool)
 	if err != nil || len(profiles) == 0 {
 		return false, 0, ""
 	}

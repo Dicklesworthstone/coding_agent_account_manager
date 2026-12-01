@@ -170,7 +170,7 @@ func (m *Monitor) Refresh(ctx context.Context) error {
 
 		tokens := make(map[string]string)
 		for _, name := range profiles {
-			if authfile.IsSystemProfile(name) {
+			if !authfile.IsAutoSelectableProfile(name) {
 				continue
 			}
 			token, err := m.readAccessToken(provider, name)

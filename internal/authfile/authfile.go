@@ -433,11 +433,28 @@ func IsSystemProfile(name string) bool {
 
 const vaultBackupPrefix = "_caam-vault-backup~"
 
-// IsPrivateVaultEntry identifies backup transaction directories. The tilde is
-// forbidden in profile names, so these entries cannot collide with any valid
-// account. The underscore also keeps them out of system-excluding consumers.
+// IsPrivateVaultEntry identifies current and historical vault transaction
+// directories. These entries are never profiles, including for explicit
+// activation or recovery. Ordinary dot-prefixed profile names remain valid.
 func IsPrivateVaultEntry(name string) bool {
-	return strings.HasPrefix(strings.ToLower(name), vaultBackupPrefix)
+	name = strings.ToLower(name)
+	return strings.HasPrefix(name, vaultBackupPrefix) ||
+		strings.HasPrefix(name, ".caam_import_") || strings.HasPrefix(name, ".import_tmp_")
+}
+
+// IsUserProfile reports whether a name identifies a user account rather than a
+// system recovery snapshot or private transaction. Ordinary dot-prefixed names
+// are valid for explicit use. Names must match their canonical spelling exactly.
+func IsUserProfile(name string) bool {
+	validated, err := validateVaultSegment("profile", name)
+	return err == nil && validated == name && !IsSystemProfile(name)
+}
+
+// IsAutoSelectableProfile reports whether a name may enter automatic account
+// selection. Hidden user profiles require explicit selection; system recovery
+// snapshots and private transaction names cannot become automatic candidates.
+func IsAutoSelectableProfile(name string) bool {
+	return IsUserProfile(name) && !strings.HasPrefix(name, ".")
 }
 
 var errProtectedSystemProfile = fmt.Errorf("protected system profile")
@@ -1611,7 +1628,8 @@ func (v *Vault) restoreWithClaudeIdentity(fileSet AuthFileSet, profile string, s
 	return nil
 }
 
-// List returns all profiles stored for a tool.
+// List returns all administrative profiles stored for a tool, including hidden
+// names and system recovery snapshots, but never private transaction entries.
 func (v *Vault) List(tool string) ([]string, error) {
 	toolDir, err := v.safeToolDir(tool)
 	if err != nil {
@@ -1632,6 +1650,23 @@ func (v *Vault) List(tool string) ([]string, error) {
 		}
 	}
 	return profiles, nil
+}
+
+// ListCandidates returns the profiles available for automatic account selection.
+// Use List when an operator needs to inspect or explicitly restore a hidden
+// profile or system recovery snapshot.
+func (v *Vault) ListCandidates(tool string) ([]string, error) {
+	profiles, err := v.List(tool)
+	if err != nil {
+		return nil, err
+	}
+	var candidates []string
+	for _, profile := range profiles {
+		if IsAutoSelectableProfile(profile) {
+			candidates = append(candidates, profile)
+		}
+	}
+	return candidates, nil
 }
 
 // ListAll returns all profiles for all tools.
@@ -2636,6 +2671,9 @@ func validateVaultSegment(kind, val string) (string, error) {
 	}
 	if val == "." || val == ".." {
 		return "", fmt.Errorf("invalid %s: %q", kind, val)
+	}
+	if IsPrivateVaultEntry(val) {
+		return "", fmt.Errorf("invalid %s: %q is reserved for private vault transactions", kind, val)
 	}
 	// Only allow safe characters: alphanumeric, underscore, hyphen, period, and @.
 	// This prevents shell injection when profile names are used in shell scripts

@@ -230,6 +230,16 @@ func (s *Syncer) SyncWithMachine(ctx context.Context, m *Machine) ([]*SyncResult
 // (issue #65: they were declared but never applied).
 func (s *Syncer) SyncWithMachineFiltered(ctx context.Context, m *Machine, providerFilter, profileFilter string) ([]*SyncResult, error) {
 	results := []*SyncResult{}
+	if authfile.IsSystemProfile(profileFilter) {
+		return nil, fmt.Errorf("system profiles cannot be synchronized")
+	}
+	for _, name := range []string{providerFilter, profileFilter} {
+		if name != "" {
+			if err := validateSyncSegment(name); err != nil {
+				return nil, err
+			}
+		}
+	}
 
 	// 1. Connect to remote
 	client, err := s.pool.Get(m)
@@ -371,14 +381,18 @@ func (s *Syncer) emit(ev ProgressEvent) {
 }
 
 // filterProfiles restricts a profile list to a provider and/or profile name.
-// Empty filters pass everything through. Matching is exact (case-sensitive),
-// consistent with vault directory names.
+// Empty filters select only automatic account candidates. An exact hidden user
+// profile may be requested explicitly; private recovery data never qualifies.
+// Matching is exact (case-sensitive), consistent with vault directory names.
 func filterProfiles(profiles []ProfileRef, provider, profile string) []ProfileRef {
-	if provider == "" && profile == "" {
-		return profiles
-	}
 	var out []ProfileRef
 	for _, p := range profiles {
+		if authfile.IsPrivateVaultEntry(p.Provider) || authfile.IsPrivateVaultEntry(p.Profile) || authfile.IsSystemProfile(p.Profile) {
+			continue
+		}
+		if profile == "" && !authfile.IsAutoSelectableProfile(p.Profile) {
+			continue
+		}
 		if provider != "" && p.Provider != provider {
 			continue
 		}
@@ -391,13 +405,23 @@ func filterProfiles(profiles []ProfileRef, provider, profile string) []ProfileRe
 }
 
 func validateSyncProfileRef(p ProfileRef) error {
+	if authfile.IsSystemProfile(p.Profile) {
+		return fmt.Errorf("system profiles cannot be synchronized")
+	}
 	for _, name := range []string{p.Provider, p.Profile} {
-		if authfile.IsPrivateVaultEntry(name) {
-			return fmt.Errorf("private vault recovery directories cannot be synchronized")
+		if err := validateSyncSegment(name); err != nil {
+			return err
 		}
-		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) || filepath.IsAbs(name) || filepath.VolumeName(name) != "" {
-			return fmt.Errorf("sync provider and profile must be directory names")
-		}
+	}
+	return nil
+}
+
+func validateSyncSegment(name string) error {
+	if authfile.IsPrivateVaultEntry(name) {
+		return fmt.Errorf("private vault recovery directories cannot be synchronized")
+	}
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) || filepath.IsAbs(name) || filepath.VolumeName(name) != "" {
+		return fmt.Errorf("sync provider and profile must be directory names")
 	}
 	return nil
 }
