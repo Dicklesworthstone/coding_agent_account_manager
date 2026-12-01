@@ -645,7 +645,7 @@ func TestRestoreLoggedOutAuthRefusesChangedGenerationAndSelection(t *testing.T) 
 	}
 }
 
-func TestRestoreLoggedOutAuthSupportsEmptyNonClaudeHomes(t *testing.T) {
+func TestRestoreLoggedOutGeminiChecksNativeGeneration(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("CAAM_KEYCHAIN", "0")
 	credential, settings := filepath.Join(home, "oauth_creds.json"), filepath.Join(home, "settings.json")
@@ -679,7 +679,48 @@ func TestRestoreLoggedOutAuthSupportsEmptyNonClaudeHomes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := policyOnly.ValidateLoggedOutRecovery(); err == nil {
-		t.Fatal("unsupported non-Claude policy was accepted for destructive cleanup")
+	if err := policyOnly.ValidateLoggedOutRecovery(); err != nil {
+		t.Fatal(err)
+	}
+	writeClaudeSettingsTestFile(t, credential, `{"access_token":"synthetic-enrolled"}`)
+	writeClaudeSettingsTestFile(t, settings, `{"model":"changed-by-login"}`)
+	expected, err = CaptureLiveAuth(fs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const later = `{"model":"independent-edit"}`
+	writeClaudeSettingsTestFile(t, settings, later)
+	if err := vault.WithMutationLock(func() error { return RestoreLoggedOutAuth(fs, policyOnly, expected) }); err == nil {
+		t.Fatal("Gemini recovery overwrote an intervening settings edit")
+	}
+	for path, want := range map[string]string{settings: later, credential: `{"access_token":"synthetic-enrolled"}`} {
+		if got, err := os.ReadFile(path); err != nil || string(got) != want {
+			t.Fatalf("refused Gemini recovery changed %s: %v", filepath.Base(path), err)
+		}
+	}
+}
+
+func TestLoggedOutGeminiRejectsLinkedSettings(t *testing.T) {
+	for name, link := range map[string]func(string, string) error{"symlink": os.Symlink, "hardlink": os.Link} {
+		t.Run(name, func(t *testing.T) {
+			home := t.TempDir()
+			settings, shared := filepath.Join(home, "settings.json"), filepath.Join(home, "shared.json")
+			const original = `{"model":{"name":"preserved"}}`
+			writeClaudeSettingsTestFile(t, shared, original)
+			if err := link(shared, settings); err != nil {
+				t.Skipf("link unavailable: %v", err)
+			}
+			fs := AuthFileSet{Tool: "gemini", Files: []AuthFileSpec{{Tool: "gemini", Path: settings}}}
+			before, err := CaptureLiveAuth(fs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := before.ValidateLoggedOutRecovery(); err == nil {
+				t.Fatal("enrollment accepted linked Gemini settings")
+			}
+			if data, err := os.ReadFile(shared); err != nil || string(data) != original {
+				t.Fatalf("preflight changed the shared settings: %v", err)
+			}
+		})
 	}
 }

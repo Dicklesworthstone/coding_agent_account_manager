@@ -40,8 +40,8 @@ This command streamlines adding a new account:
 
 A failed, cancelled, or timed-out enrollment attempts to restore the preserved
 login after the launched process has stopped. A first login into an empty home
-or a Claude home containing only settings also attempts to restore the preceding
-logged-out state. Existing incomplete Claude credential files are refused before
+or a Claude or Gemini home containing only settings also attempts to restore
+the preceding logged-out state. Incomplete Claude credential files are refused before
 enrollment so cleanup cannot discard them. Complete the native login command
 normally; for Gemini, use /quit after authentication. For Antigravity, exit the
 interactive session normally after authentication. Ctrl+C cancels enrollment
@@ -49,10 +49,8 @@ and does not save a new profile. Recovery copies remain available if native stat
 changes or automatic restoration fails. This does not contain detached
 descendants or other native clients writing the same credential store.
 
-For a logged-out non-Claude installation that already has native configuration,
---no-activate refuses before changes because that policy-only state cannot be
-restored by the credential restore API. Use isolated enrollment or omit the flag.
-Empty native homes and Claude policy-only homes support --no-activate.
+For other logged-out installations with existing native files, --no-activate
+refuses before changes. Use isolated enrollment or omit the flag.
 
 Examples:
   caam add claude              # Interactive - prompts for profile name
@@ -152,7 +150,7 @@ func runAdd(cmd *cobra.Command, args []string) (resultErr error) {
 	if authErr != nil && !errors.Is(authErr, authfile.ErrNoCredentials) {
 		return fmt.Errorf("current %s authentication cannot be safely preserved: %w", tool, authErr)
 	}
-	restoreLoggedOut := !hasExistingAuth && (tool == "claude" || !before.HasFiles())
+	restoreLoggedOut := !hasExistingAuth && before.SupportsLoggedOutRecovery()
 	if restoreLoggedOut {
 		if err := before.ValidateLoggedOutRecovery(); err != nil {
 			return fmt.Errorf("current %s logged-out state cannot be safely preserved: %w", tool, err)

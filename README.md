@@ -933,9 +933,9 @@ Recovery snapshots remain available, and errors print their paths. Before guarde
 saves and restores, CAAM checks that the captured native credentials still match
 and refuses to proceed if it detects a changed login.
 
-First enrollment into an empty native home or a Claude home containing only
-settings also attempts to recover the preceding logged-out state after failure,
-removing credentials left by the failed login.
+First enrollment attempts to restore the preceding logged-out state on failure
+when the native home was empty or contained only supported Claude or Gemini
+settings. Recovery removes credentials left by the failed login.
 Claude recovery and `--no-activate` retain the original noncredential private
 settings, including account-scoped environment values and settings named in
 `profile_keys`, while keeping current shared workflow preferences. Shared-field
@@ -943,6 +943,11 @@ deletions within an existing document remain effective; a missing document can
 be recovered from the preceding settings snapshot.
 Incomplete preexisting Claude credential files or alternate authentication
 helpers are refused before first enrollment so recovery cannot discard them.
+Gemini recovery restores the exact captured settings. A successful
+`--no-activate` saves the new login's settings in its profile before restoring
+the previous files. For first enrollment in a settings-only Gemini installation
+using linked files or Vertex AI application default credentials, use an isolated
+profile.
 
 Finish the native login normally. Claude and OpenCode use `auth login`; Gemini
 uses its interactive flow, followed by `/quit` after authentication. Ctrl+C
@@ -953,9 +958,10 @@ insufficient. Cursor keychain metadata can identify a login without exporting
 its token, so saving it is not online verification.
 
 `--no-activate` saves the new account and then restores the preceding native
-selection. With no preceding login, an existing non-Claude configuration cannot
-yet be restored by this flow; that combination is refused before mutation.
-Use an isolated profile for that case, or omit `--no-activate`. Cancellation
+selection. For a logged-out installation with existing native files, this
+flow supports Claude policy-only homes and Gemini settings-only homes.
+For other logged-out installations with existing configuration, use an
+isolated profile or omit `--no-activate`. Cancellation
 recovery joins the directly launched process; detached native processes and
 other concurrent native clients are outside that process boundary.
 

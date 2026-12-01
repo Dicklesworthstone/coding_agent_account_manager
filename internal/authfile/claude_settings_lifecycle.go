@@ -374,9 +374,19 @@ func clearClaudeUserSettings(fileSet AuthFileSet) error {
 	return claudesettings.ApplyUpdates(updates)
 }
 
+// SupportsLoggedOutRecovery identifies native stores that enrollment can
+// restore after a first login. The caller must still validate the snapshot.
+func (s *LiveAuthSnapshot) SupportsLoggedOutRecovery() bool {
+	if s == nil {
+		return false
+	}
+	return !s.HasFiles() || s.fileSet.Tool == "claude" || (s.fileSet.Tool == "gemini" &&
+		len(s.state.nativeFiles) == 1 && s.state.nativeFiles["settings.json"] != nil)
+}
+
 // ValidateLoggedOutRecovery is the read-only enrollment preflight for a
-// captured installation without a login. Only empty non-Claude homes and
-// Claude policy-only homes can be recovered this way. Incomplete raw artifacts
+// captured installation without a login. Empty homes and eligible Claude and
+// Gemini policy-only homes can be recovered this way. Incomplete raw artifacts
 // and hidden alternate grants are not permission to delete the preceding state.
 func (s *LiveAuthSnapshot) ValidateLoggedOutRecovery() error {
 	if s == nil {
@@ -392,6 +402,17 @@ func (s *LiveAuthSnapshot) ValidateLoggedOutRecovery() error {
 	}
 	if len(s.state.keychainCredentials) != 0 {
 		return fmt.Errorf("logged-out recovery cannot discard a preceding keychain item")
+	}
+	if s.fileSet.Tool == "gemini" {
+		// Vertex can be logged in using ADC outside our managed files. Its
+		// ErrNoCredentials means we cannot capture it, not that it is logged out.
+		if s.state.authMethod == "vertex-ai" {
+			return fmt.Errorf("the selected Vertex AI login uses credentials outside the Gemini file set")
+		}
+		if !s.SupportsLoggedOutRecovery() {
+			return fmt.Errorf("Gemini logged-out recovery requires an empty or settings-only installation")
+		}
+		return checkGeminiEnrollmentFiles(s.fileSet)
 	}
 	if s.fileSet.Tool != "claude" {
 		if s.HasFiles() {
@@ -470,6 +491,14 @@ func RestoreLoggedOutAuth(fileSet AuthFileSet, previous, expected *LiveAuthSnaps
 	if expected == nil {
 		return fmt.Errorf("native authentication snapshot is unavailable")
 	}
+	if fileSet.Tool == "gemini" {
+		// Restore the actual bytes of the preceding policy and the absence of
+		// a token, even when the login child rewrote settings or produced a
+		// partial grant. The guard also rejects later native replacements.
+		return publishGuardedSwitch(fileSet, expected, previous, func() error {
+			return checkGeminiEnrollmentFiles(fileSet)
+		})
+	}
 	if err := expected.CheckUnchanged(fileSet); err != nil {
 		return err
 	}
@@ -499,6 +528,41 @@ func RestoreLoggedOutAuth(fileSet AuthFileSet, previous, expected *LiveAuthSnaps
 		}
 	}
 	return clearAuthFilesAfterSettings(fileSet)
+}
+
+// Recovery publishes regular files by rename. A native login can write
+// through a shared link, whose target is not recovered by replacing the link.
+func checkGeminiEnrollmentFiles(fileSet AuthFileSet) error {
+	for _, spec := range fileSet.Files {
+		info, err := os.Lstat(spec.Path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("Gemini enrollment recovery requires a regular file at %s", spec.Path)
+		}
+		file, err := os.OpenFile(spec.Path, os.O_RDONLY|mutationLockOpenFlags, 0)
+		if err != nil {
+			return err
+		}
+		opened, statErr := file.Stat()
+		if statErr != nil || !os.SameFile(info, opened) {
+			file.Close()
+			return fmt.Errorf("Gemini enrollment file changed during inspection: %s", spec.Path)
+		}
+		links, err := mutationLockLinkCount(file, opened)
+		file.Close()
+		if err != nil {
+			return err
+		}
+		if links != 1 {
+			return fmt.Errorf("Gemini enrollment recovery requires an unshared file at %s", spec.Path)
+		}
+	}
+	return nil
 }
 
 func hasClaudeUserSettingsAuth(path string) bool {

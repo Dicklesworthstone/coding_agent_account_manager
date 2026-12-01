@@ -606,6 +606,7 @@ func TestAddClaudeOAuthEnrollmentPreservesSettings(t *testing.T) {
 }
 
 func TestAddEnrollmentFirstLoginPolicy(t *testing.T) {
+	const newGeminiSettings = `{"security":{"auth":{"selectedType":"oauth-personal"}},"model":{"name":"changed"}}`
 	for _, tc := range []struct {
 		name       string
 		tool       string
@@ -616,8 +617,9 @@ func TestAddEnrollmentFirstLoginPolicy(t *testing.T) {
 	}{
 		{name: "Claude policy with no activation", tool: "claude", policy: addClaudeWorkflowSettings, noActivate: true, mode: "success"},
 		{name: "empty Gemini home with no activation", tool: "gemini", noActivate: true, mode: "success"},
-		{name: "Gemini policy with no activation", tool: "gemini", policy: "{\"model\":{\"name\":\"gemini-test\"}}", noActivate: true, refused: true},
+		{name: "Gemini policy with no activation", tool: "gemini", policy: "{\"model\":{\"name\":\"gemini-test\"}}", noActivate: true, mode: "success"},
 		{name: "Gemini policy failed first login", tool: "gemini", policy: "{\"model\":{\"name\":\"gemini-test\"}}", mode: "fail"},
+		{name: "Gemini externally managed Vertex login", tool: "gemini", policy: `{"security":{"auth":{"selectedType":"vertex-ai"}}}`, noActivate: true, refused: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -646,19 +648,23 @@ func TestAddEnrollmentFirstLoginPolicy(t *testing.T) {
 					"CAAM_ADD_TEST_MODE="+tc.mode)
 				if tc.policy != "" {
 					child.Env = append(child.Env, "CAAM_ADD_TEST_POLICY_PATH="+policyPath, "CAAM_ADD_TEST_POLICY="+tc.policy)
+					if tc.tool == "gemini" {
+						child.Env = append(child.Env, "CAAM_ADD_TEST_POLICY_AFTER="+newGeminiSettings)
+					}
 				}
 				return child
 			}
 			cmd, out := addEnrollmentCommand(t, context.Background(), tc.noActivate, 5*time.Second)
 			err := runAdd(cmd, []string{tc.tool, "new-account"})
 			if tc.refused {
-				require.ErrorContains(t, err, "--no-activate cannot restore a logged-out")
+				require.ErrorContains(t, err, "Vertex AI")
 				require.Nil(t, child.Process, "policy-only preflight refusal must not start native login")
 				_, statErr := os.Stat(vault.BasePath())
 				require.True(t, os.IsNotExist(statErr), "refusal must precede vault mutations")
 			} else if tc.mode == "fail" {
 				require.ErrorContains(t, err, "login process failed")
 				require.NotNil(t, child.ProcessState)
+				require.NoFileExists(t, authPath, "failed login must restore the logged-out selection")
 			} else {
 				require.NoError(t, err)
 				require.NotNil(t, child.ProcessState)
@@ -668,6 +674,11 @@ func TestAddEnrollmentFirstLoginPolicy(t *testing.T) {
 				saved, readErr := os.ReadFile(vault.BackupPath(tc.tool, "new-account", authName))
 				require.NoError(t, readErr)
 				require.JSONEq(t, authData, string(saved))
+				if tc.tool == "gemini" && tc.policy != "" {
+					settings, err := os.ReadFile(vault.BackupPath("gemini", "new-account", "settings.json"))
+					require.NoError(t, err)
+					require.JSONEq(t, newGeminiSettings, string(settings))
+				}
 			}
 			if tc.policy != "" {
 				got, readErr := os.ReadFile(policyPath)
