@@ -361,6 +361,8 @@ func buildProfileHealth(tool, profileName string) *health.ProfileHealth {
 		// which the Codex parser cannot read; without its own case every Grok
 		// profile scored as unknown-expiry and stuck at warning (issue #101).
 		expInfo, err = health.ParseGrokExpiry(filepath.Join(vaultPath, "auth.json"))
+	case "agy":
+		expInfo, err = health.ParseAgyExpiry(filepath.Join(vaultPath, "antigravity-oauth-token"))
 	case "cursor":
 		expInfo, err = health.ParseCursorExpiry(filepath.Join(vaultPath, "auth.json"))
 	}
@@ -436,6 +438,11 @@ func liveAuthExpiry(tool string) *health.ExpiryInfo {
 			return nil
 		}
 		info, err = health.ParseGrokExpiry(filepath.Join(home, ".grok", "auth.json"))
+	case "agy":
+		info, err = health.ParseAgyExpiry("")
+		if err != nil {
+			return nil
+		}
 	default:
 		return nil
 	}
@@ -613,6 +620,13 @@ func getVaultIdentity(tool, profileName string) *identity.Identity {
 			normalizeIdentityPlan(id)
 			return id
 		}
+	case "agy":
+		id, err := identity.ExtractFromAgyToken(filepath.Join(vaultPath, "antigravity-oauth-token"))
+		if err != nil {
+			return nil
+		}
+		normalizeIdentityPlan(id)
+		return id
 	}
 
 	return nil

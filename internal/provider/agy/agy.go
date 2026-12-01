@@ -3,15 +3,16 @@
 //
 // Authentication mechanics (verified against a live, authenticated agy install):
 //   - agy is authenticated entirely by an on-disk OAuth token file:
-//     ~/.gemini/antigravity-cli/antigravity-oauth-token (mode 0600, ~500 bytes,
-//     JSON of the form {"auth_method": ..., "token": ...}).
+//     ~/.gemini/antigravity-cli/antigravity-oauth-token (mode 0600).
+//     Its JSON token field is either a string or an object with access_token,
+//     refresh_token, and expiry. id_token_email names the Google account.
 //     Copying ONLY this file to another machine authenticates agy there; the
 //     token is NOT device-bound. This file is therefore the authoritative,
 //     required auth artifact.
-//   - The active Google account identity is recorded in
-//     ~/.gemini/google_accounts.json: {"active": "<email>", "old": [<emails>...]}.
-//     This file is shared with the legacy Gemini CLI (gmi) and identifies which
-//     Google account agy is operating as.
+//   - When id_token_email is absent, the active Google account identity is
+//     recorded in ~/.gemini/google_accounts.json:
+//     {"active": "<email>", "old": [<emails>...]}.
+//     This file is shared with the legacy Gemini CLI (gmi).
 //   - ~/.gemini/oauth_creds.json is the shared Google OAuth credentials cache
 //     (also used by gmi).
 //   - ~/.gemini/antigravity-cli/settings.json holds machine configuration:

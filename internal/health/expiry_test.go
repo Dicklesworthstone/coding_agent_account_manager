@@ -1523,3 +1523,61 @@ func TestParseGrokExpiry(t *testing.T) {
 		}
 	})
 }
+
+func TestParseAgyExpiry(t *testing.T) {
+	write := func(t *testing.T, body string) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "antigravity-oauth-token")
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	nested := func(expiry string) string {
+		return `{"auth_method":"oauth","id_token_email":"agy@example.com","token":{"access_token":"synthetic-access","refresh_token":"synthetic-refresh","expiry":"` + expiry + `","token_type":"Bearer","expires_in":3600}}`
+	}
+
+	t.Run("nested grant", func(t *testing.T) {
+		path := write(t, nested("2099-01-01T00:00:00.123456789Z"))
+		info, err := ParseAgyExpiry(path)
+		if err != nil {
+			t.Fatalf("ParseAgyExpiry() error = %v", err)
+		}
+		want := time.Date(2099, 1, 1, 0, 0, 0, 123456789, time.UTC)
+		if !info.ExpiresAt.Equal(want) {
+			t.Errorf("ExpiresAt = %v, want %v", info.ExpiresAt, want)
+		}
+		if !info.HasRefreshToken || !info.Renewable || !info.SelfRefreshing || info.Fingerprint == "" {
+			t.Errorf("grant flags = refresh:%v renewable:%v self:%v fingerprint:%q", info.HasRefreshToken, info.Renewable, info.SelfRefreshing, info.Fingerprint)
+		}
+	})
+
+	t.Run("short access ttl stays healthy", func(t *testing.T) {
+		expiry := time.Now().Add(20 * time.Minute).UTC().Format(time.RFC3339Nano)
+		info, err := ParseAgyToken([]byte(nested(expiry)))
+		if err != nil {
+			t.Fatalf("ParseAgyToken() error = %v", err)
+		}
+		health := &ProfileHealth{TokenExpiresAt: info.ExpiresAt, TokenRenewable: info.Renewable, SelfRefreshing: info.SelfRefreshing}
+		if got := CalculateStatus(health); got != StatusHealthy {
+			t.Errorf("CalculateStatus() = %v, want StatusHealthy for an agy-renewed grant", got)
+		}
+		if got := CalculateStatus(&ProfileHealth{}); got != StatusWarning {
+			t.Errorf("unparsed baseline = %v, want StatusWarning", got)
+		}
+	})
+
+	t.Run("legacy string has no expiry", func(t *testing.T) {
+		path := write(t, `{"auth_method":"oauth","token":"SYNTHETIC-AGY-TOKEN-NOT-REAL"}`)
+		if _, err := ParseAgyExpiry(path); !errors.Is(err, ErrNoExpiry) {
+			t.Errorf("ParseAgyExpiry() error = %v, want ErrNoExpiry", err)
+		}
+	})
+
+	t.Run("missing file reports ErrNoAuthFile", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "antigravity-oauth-token")
+		if _, err := ParseAgyExpiry(path); !errors.Is(err, ErrNoAuthFile) {
+			t.Errorf("ParseAgyExpiry() error = %v, want ErrNoAuthFile", err)
+		}
+	})
+}

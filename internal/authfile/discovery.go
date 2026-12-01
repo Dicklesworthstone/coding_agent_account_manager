@@ -386,10 +386,134 @@ func discoveryRefreshToken(state switchState) string {
 				entry = nested
 			}
 		}
+	} else if state.provider == "agy" {
+		grant, _, conflict := agyGrant(root)
+		if conflict || grant == nil {
+			return ""
+		}
+		entry = grant
 	}
 	for _, key := range []string{"refresh_token", "refreshToken", "refresh"} {
 		if token := jsonString(entry, key); strings.TrimSpace(token) != "" {
 			return token
+		}
+	}
+	return ""
+}
+
+// agyAuthoritativeToken accepts the Antigravity token file. Older builds store
+// token as a nonempty string. Current builds store token as an object whose
+// access_token, accessToken, or token string is the access credential.
+// Comparison material stays the original object; this only accepts or rejects.
+func agyAuthoritativeToken(obj map[string]json.RawMessage) error {
+	raw, exists := obj["token"]
+	if !exists || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return agyRequireRawAccess(obj, "access_token", "accessToken")
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) > 0 && trimmed[0] == '"' {
+		var value string
+		if json.Unmarshal(trimmed, &value) != nil || strings.TrimSpace(value) == "" {
+			return agyRequireRawAccess(obj, "access_token", "accessToken")
+		}
+		// A legacy string token stays valid beside a different top-level
+		// access_token. Those two strings were never required to match.
+		return nil
+	}
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return fmt.Errorf("authoritative token object has no usable token")
+	}
+	nested, err := discoveryObject(trimmed)
+	if err != nil {
+		return fmt.Errorf("authoritative token object has no usable token")
+	}
+	access, err := agyRawAccess(nested, "access_token", "accessToken", "token")
+	if err != nil || access == "" {
+		return fmt.Errorf("authoritative token object has no usable token")
+	}
+	top, err := agyRawAccess(obj, "access_token", "accessToken")
+	if err != nil {
+		return err
+	}
+	if top != "" && top != access {
+		return fmt.Errorf("authoritative token conflicts with access_token")
+	}
+	return nil
+}
+
+func agyRequireRawAccess(obj map[string]json.RawMessage, keys ...string) error {
+	access, err := agyRawAccess(obj, keys...)
+	if err != nil || access == "" {
+		return fmt.Errorf("authoritative token object has no usable token")
+	}
+	return nil
+}
+
+// agyRawAccess returns the first nonempty trimmed string among keys.
+// A present non-string value is an error. Absent, null, and blank values are skipped.
+func agyRawAccess(obj map[string]json.RawMessage, keys ...string) (string, error) {
+	for _, key := range keys {
+		raw, exists := obj[key]
+		if !exists || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			continue
+		}
+		var value string
+		if json.Unmarshal(raw, &value) != nil {
+			return "", fmt.Errorf("%s must be a string", key)
+		}
+		if strings.TrimSpace(value) != "" {
+			return strings.TrimSpace(value), nil
+		}
+	}
+	return "", nil
+}
+
+// agyGrant returns the object that holds the Antigravity access credential.
+// A nested token object is that grant. A legacy string token keeps the root.
+// conflict is set when id_token_email or token has a type that cannot name an
+// account, or when a nested access token disagrees with a top-level one.
+func agyGrant(root map[string]interface{}) (grant map[string]interface{}, email string, conflict bool) {
+	if root == nil {
+		return nil, "", false
+	}
+	if raw, exists := root["id_token_email"]; exists && raw != nil {
+		value, ok := raw.(string)
+		if !ok {
+			return nil, "", true
+		}
+		email = strings.TrimSpace(value)
+	}
+	raw, exists := root["token"]
+	if !exists || raw == nil {
+		if agyAccessString(root) == "" {
+			return nil, email, false
+		}
+		return root, email, false
+	}
+	switch token := raw.(type) {
+	case string:
+		if strings.TrimSpace(token) == "" && agyAccessString(root) == "" {
+			return nil, email, false
+		}
+		return root, email, false
+	case map[string]interface{}:
+		nested := agyAccessString(token)
+		if nested == "" {
+			return nil, email, false
+		}
+		if top := agyAccessString(root); top != "" && top != nested {
+			return nil, email, true
+		}
+		return token, email, false
+	default:
+		return nil, email, true
+	}
+}
+
+func agyAccessString(values map[string]interface{}) string {
+	for _, key := range []string{"access_token", "accessToken", "token"} {
+		if value := strings.TrimSpace(jsonString(values, key)); value != "" {
+			return value
 		}
 	}
 	return ""
@@ -498,9 +622,8 @@ func discoveryMaterial(tool, name string, data []byte) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		ok, err := nonemptyCredentialString(obj, "token", "access_token", "accessToken")
-		if err != nil || !ok {
-			return nil, fmt.Errorf("authoritative token object has no usable token")
+		if err := agyAuthoritativeToken(obj); err != nil {
+			return nil, err
 		}
 		return json.Marshal(obj)
 	}
@@ -892,6 +1015,28 @@ func discoveryIdentity(snapshot *discoverySnapshot) error {
 		s.complete = (jsonString(entry, "key") != "" || jsonString(entry, "access_token") != "" || jsonString(entry, "accessToken") != "") &&
 			(jsonString(entry, "refresh_token") != "" || jsonString(entry, "refreshToken") != "")
 		s.freshness = switchExpiry(entry["expires_at"], false)
+	}
+	if s.provider == "agy" {
+		grant, email, conflict := agyGrant(root)
+		if conflict {
+			return fmt.Errorf("conflicting account fields")
+		}
+		if email != "" {
+			var valid bool
+			s.account, valid = mergeSwitchAccount(s.account, switchAccount{email: email})
+			if !valid {
+				return fmt.Errorf("conflicting account fields")
+			}
+		}
+		if grant != nil {
+			entry = grant
+			if s.freshness.IsZero() {
+				s.freshness = switchExpiry(grant["expiry"], false)
+			}
+			if s.freshness.IsZero() {
+				s.freshness = switchExpiry(grant["expires_at"], false)
+			}
+		}
 	}
 	if s.identityConflict {
 		return fmt.Errorf("conflicting account fields")

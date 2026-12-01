@@ -1375,6 +1375,35 @@ func (s *switchState) identify(fileSet AuthFileSet) {
 		s.complete = jsonString(entry, "access_token") != "" && jsonString(entry, "refresh_token") != ""
 		s.freshness = switchExpiry(entry["expires_at"], false)
 		return
+	case "agy":
+		grant, email, conflict := agyGrant(root)
+		if conflict {
+			s.identityConflict = true
+			return
+		}
+		if grant == nil {
+			return
+		}
+		s.account = switchAccount{email: email}
+		access := agyAccessString(grant)
+		if account, ok := switchJWTAccount(access); ok {
+			var consistent bool
+			s.account, consistent = mergeSwitchAccount(s.account, account)
+			if !consistent {
+				s.identityConflict = true
+				return
+			}
+		}
+		refresh := strings.TrimSpace(jsonString(grant, "refresh_token"))
+		if refresh == "" {
+			refresh = strings.TrimSpace(jsonString(grant, "refreshToken"))
+		}
+		s.complete = access != "" && refresh != ""
+		s.freshness = switchExpiry(grant["expiry"], false)
+		if s.freshness.IsZero() {
+			s.freshness = switchExpiry(grant["expires_at"], false)
+		}
+		return
 	case "gemini":
 		if s.credentialName != "oauth_creds.json" {
 			return

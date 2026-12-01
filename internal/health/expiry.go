@@ -5,6 +5,7 @@
 package health
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -168,6 +169,8 @@ func ParseLiveExpiry(fileSet authfile.AuthFileSet) (*ExpiryInfo, error) {
 		}
 	case "grok":
 		info, err = parseLiveGrokJSON(data)
+	case "agy":
+		info, err = ParseAgyToken(data)
 	default:
 		return nil, ErrNoExpiry
 	}
@@ -826,6 +829,95 @@ func ParseGrokExpiry(authPath string) (*ExpiryInfo, error) {
 	}
 	info.Renewable = info.HasRefreshToken
 	info.Source = authPath
+	return info, nil
+}
+
+// ParseAgyExpiry extracts token expiry from an Antigravity OAuth token.
+// An empty path reads the live credential: the macOS login keychain when
+// GEMINI_HOME is unset, otherwise the token file under GEMINI_HOME or
+// ~/.gemini/antigravity-cli. The current agy CLI nests the grant under
+// token; older files store token as an opaque string with no expiry.
+// A nested refresh token is renewed by agy itself, so a short access TTL is
+// not a fault. caam does not refresh agy.
+func ParseAgyExpiry(path string) (*ExpiryInfo, error) {
+	if path == "" && os.Getenv("GEMINI_HOME") == "" && keychain.Enabled() {
+		data, err := keychain.ReadAgy()
+		if err == nil {
+			info, parseErr := ParseAgyToken(data)
+			if parseErr != nil {
+				return nil, parseErr
+			}
+			info.Source = "keychain:" + keychain.AgyService + "/" + keychain.AgyAccount
+			return info, nil
+		}
+		if !errors.Is(err, keychain.ErrNotFound) && !errors.Is(err, keychain.ErrNoKeychain) {
+			return nil, err
+		}
+	}
+	if path == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return nil, err
+		}
+		geminiHome := os.Getenv("GEMINI_HOME")
+		if geminiHome == "" {
+			geminiHome = filepath.Join(home, ".gemini")
+		}
+		path = filepath.Join(geminiHome, "antigravity-cli", "antigravity-oauth-token")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, ErrNoAuthFile
+		}
+		return nil, err
+	}
+	info, err := ParseAgyToken(data)
+	if err != nil {
+		return nil, err
+	}
+	info.Source = path
+	return info, nil
+}
+
+// ParseAgyToken extracts expiry from Antigravity token bytes. A nested token
+// object is parsed as the OAuth grant. An opaque or legacy string token has
+// no expiry.
+func ParseAgyToken(data []byte) (*ExpiryInfo, error) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || trimmed[0] != '{' {
+		return nil, ErrNoExpiry
+	}
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &root); err != nil || root == nil {
+		return nil, fmt.Errorf("parse JSON: %w", err)
+	}
+	grant := trimmed
+	if raw, ok := root["token"]; ok {
+		token := bytes.TrimSpace(raw)
+		if len(token) == 0 || token[0] != '{' {
+			// Legacy string, null, or a non-object token. Top-level OAuth
+			// fields still count; otherwise there is no deadline to report.
+			info, err := parseOAuthJSON(trimmed)
+			if err != nil {
+				return nil, ErrNoExpiry
+			}
+			if info.HasRefreshToken {
+				info.Renewable = true
+				info.SelfRefreshing = true
+			}
+			return info, nil
+		}
+		grant = token
+	}
+	info, err := parseOAuthJSON(grant)
+	if err != nil {
+		return nil, err
+	}
+	if info.HasRefreshToken {
+		info.Renewable = true
+		info.SelfRefreshing = true
+	}
 	return info, nil
 }
 

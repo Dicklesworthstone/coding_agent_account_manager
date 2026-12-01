@@ -237,6 +237,8 @@ func TestCaptureDiscoveryRecognizesCompleteNativeSources(t *testing.T) {
 		{"Cursor access null API key", "cursor", "auth.json", `{"accessToken":"synthetic-access","apiKey":null}`, "auto-"},
 		{"agy opaque", "agy", "antigravity-oauth-token", "synthetic-native-agy-token", "auto-"},
 		{"agy JSON", "agy", "antigravity-oauth-token", agyFakeToken, "auto-"},
+		{"agy legacy string beside another access alias", "agy", "antigravity-oauth-token", `{"auth_method":"oauth","token":"SYNTHETIC-AGY-TOKEN-NOT-REAL","access_token":"different-synthetic-access"}`, "auto-"},
+		{"agy nested oauth", "agy", "antigravity-oauth-token", agyNestedToken("agy@example.com", "synthetic-access", "synthetic-refresh", "2030-01-01T00:00:00Z"), "agy@example.com"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			v, set, live := discoveryFixture(t, test.tool, map[string]string{test.primary: test.credential})
@@ -321,6 +323,9 @@ func TestCaptureDiscoveryRejectsIncompleteAndMalformedSources(t *testing.T) {
 		{"Cursor malformed API key with access", "cursor", map[string]string{"auth.json": `{"accessToken":"synthetic-access","apiKey":false}`, "cli-config.json": `{"authInfo":{"email":"label@example.com"}}`}, ErrInvalidCredentials},
 		{"agy empty token", "agy", map[string]string{"antigravity-oauth-token": "  "}, ErrInvalidCredentials},
 		{"agy incomplete JSON", "agy", map[string]string{"antigravity-oauth-token": `{"token":`}, ErrInvalidCredentials},
+		{"agy nested refresh only", "agy", map[string]string{"antigravity-oauth-token": `{"token":{"refresh_token":"synthetic-refresh"}}`}, ErrInvalidCredentials},
+		{"agy numeric token", "agy", map[string]string{"antigravity-oauth-token": `{"token":1}`}, ErrInvalidCredentials},
+		{"agy blank nested access", "agy", map[string]string{"antigravity-oauth-token": `{"token":{"access_token":"   "}}`}, ErrInvalidCredentials},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			v, set, _ := discoveryFixture(t, test.tool, test.files)
@@ -413,6 +418,107 @@ func TestCaptureDiscoveryTracksNativeNestedGrokRotation(t *testing.T) {
 	stale, err := v.CaptureDiscovery(set)
 	if err != nil || !stale.KeptNewer || stale.Profile != "renamed-grok" {
 		t.Fatalf("native Grok stale grant = %+v, %v", stale, err)
+	}
+}
+
+func agyNestedToken(email, access, refresh, expiry string) string {
+	return fmt.Sprintf(`{"auth_method":"oauth","id_token_email":%q,"token":{"access_token":%q,"refresh_token":%q,"expiry":%q,"token_type":"Bearer","expires_in":3600}}`, email, access, refresh, expiry)
+}
+
+func TestCaptureDiscoveryNamesNestedAgyFromTokenEmail(t *testing.T) {
+	body := agyNestedToken("agy@example.com", "synthetic-access", "synthetic-refresh", "2030-01-01T00:00:00Z")
+	v, set, live := discoveryFixture(t, "agy", map[string]string{
+		"antigravity-oauth-token": body,
+		"google_accounts.json":    `{"active":"other@example.com"}`,
+	})
+	if err := ValidateCredentialData("agy", "antigravity-oauth-token", []byte(body)); err != nil {
+		t.Fatalf("nested agy token rejected: %v", err)
+	}
+	result, err := v.CaptureDiscovery(set)
+	if err != nil || !result.Created || result.Profile != "agy@example.com" || result.Identity == nil || result.Identity.Email != "agy@example.com" {
+		t.Fatalf("nested agy capture = %+v, %v", result, err)
+	}
+	if got := readFixtureFile(t, v.BackupPath("agy", result.Profile, "antigravity-oauth-token")); got != body {
+		t.Fatal("nested agy capture did not preserve the credential bytes")
+	}
+	if got := readFixtureFile(t, filepath.Join(live, "antigravity-oauth-token")); got != body {
+		t.Fatal("nested agy capture changed the native token")
+	}
+	var meta map[string]interface{}
+	if err := json.Unmarshal(readBytes(t, v.BackupPath("agy", result.Profile, "meta.json")), &meta); err != nil || meta["identity"] != "agy@example.com" {
+		t.Fatalf("discovery metadata identity = %v, %v", meta["identity"], err)
+	}
+	again, err := v.CaptureDiscovery(set)
+	if err != nil || !again.Unchanged || again.Profile != result.Profile {
+		t.Fatalf("repeat nested agy capture = %+v, %v", again, err)
+	}
+}
+
+func TestCaptureDiscoveryTracksNestedAgyRotation(t *testing.T) {
+	before := agyNestedToken("agy@example.com", "synthetic-old-access", "synthetic-same-refresh", "2030-01-01T00:00:00Z")
+	after := agyNestedToken("agy@example.com", "synthetic-new-access", "synthetic-same-refresh", "2030-06-01T00:00:00Z")
+	v, set, live := discoveryFixture(t, "agy", map[string]string{"antigravity-oauth-token": after})
+	metadata := `{"description":"important account","tags":["work"],"unknown":{"preserve":true}}`
+	writeSwitchProfile(t, v, "agy", "renamed-agy", map[string]string{
+		"antigravity-oauth-token": before,
+		"google_accounts.json":    `{"active":"agy@example.com"}`,
+		"meta.json":               metadata,
+	})
+	result, err := v.CaptureDiscovery(set)
+	if err != nil || !result.Updated || result.Profile != "renamed-agy" {
+		t.Fatalf("nested agy rotation = %+v, %v", result, err)
+	}
+	if got := readFixtureFile(t, v.BackupPath("agy", "renamed-agy", "antigravity-oauth-token")); got != after {
+		t.Fatal("nested agy rotation was not saved")
+	}
+	if got := readFixtureFile(t, v.BackupPath("agy", "renamed-agy", "meta.json")); got != metadata {
+		t.Fatal("nested agy rotation changed profile metadata")
+	}
+	if got := readFixtureFile(t, v.BackupPath("agy", "renamed-agy", "google_accounts.json")); got != `{"active":"agy@example.com"}` {
+		t.Fatal("nested agy rotation rewrote google_accounts.json")
+	}
+	writeFixtureFile(t, filepath.Join(live, "antigravity-oauth-token"), before)
+	stale, err := v.CaptureDiscovery(set)
+	if err != nil || !stale.KeptNewer || stale.Profile != "renamed-agy" {
+		t.Fatalf("stale nested agy grant = %+v, %v", stale, err)
+	}
+	if got := readFixtureFile(t, v.BackupPath("agy", "renamed-agy", "antigravity-oauth-token")); got != after {
+		t.Fatal("stale nested agy grant downgraded the saved token")
+	}
+}
+
+func TestCaptureDiscoveryKeepsAnotherAgyAccount(t *testing.T) {
+	saved := agyNestedToken("first@example.com", "synthetic-old-access", "synthetic-same-refresh", "2030-01-01T00:00:00Z")
+	live := agyNestedToken("second@example.com", "synthetic-new-access", "synthetic-same-refresh", "2030-06-01T00:00:00Z")
+	v, set, _ := discoveryFixture(t, "agy", map[string]string{"antigravity-oauth-token": live})
+	writeSwitchProfile(t, v, "agy", "first@example.com", map[string]string{"antigravity-oauth-token": saved})
+	result, err := v.CaptureDiscovery(set)
+	if err != nil || !result.Created || result.Profile != "second@example.com" {
+		t.Fatalf("different agy account = %+v, %v", result, err)
+	}
+	if got := readFixtureFile(t, v.BackupPath("agy", "first@example.com", "antigravity-oauth-token")); got != saved {
+		t.Fatal("different agy account overwrote the saved profile")
+	}
+}
+
+func TestCaptureDiscoveryRejectsConflictingAgyIdentity(t *testing.T) {
+	jwt := discoveryJWT(t, map[string]interface{}{"email": "other@example.com", "sub": "user"})
+	for _, body := range []string{
+		`{"id_token_email":1,"token":{"access_token":"synthetic-access","refresh_token":"synthetic-refresh","expiry":"2030-01-01T00:00:00Z"}}`,
+		fmt.Sprintf(`{"id_token_email":"agy@example.com","token":{"access_token":%q,"refresh_token":"synthetic-refresh","expiry":"2030-01-01T00:00:00Z"}}`, jwt),
+		`{"id_token_email":"agy@example.com","access_token":"top-level-access","token":{"access_token":"nested-access","refresh_token":"synthetic-refresh","expiry":"2030-01-01T00:00:00Z"}}`,
+	} {
+		v, set, _ := discoveryFixture(t, "agy", map[string]string{"antigravity-oauth-token": body})
+		writeSwitchProfile(t, v, "agy", "agy@example.com", map[string]string{
+			"antigravity-oauth-token": agyNestedToken("agy@example.com", "synthetic-old-access", "synthetic-refresh", "2030-01-01T00:00:00Z"),
+		})
+		result, err := v.CaptureDiscovery(set)
+		if !errors.Is(err, ErrInvalidCredentials) || result != nil {
+			t.Fatalf("conflicting agy identity = %+v, %v\nbody: %s", result, err, body)
+		}
+		if got := readFixtureFile(t, v.BackupPath("agy", "agy@example.com", "antigravity-oauth-token")); !strings.Contains(got, "synthetic-old-access") {
+			t.Fatal("conflicting agy identity overwrote the saved token")
+		}
 	}
 }
 

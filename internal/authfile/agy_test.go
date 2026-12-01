@@ -389,6 +389,18 @@ func TestAgy_ProfileIdentity(t *testing.T) {
 	}
 }
 
+func TestAgy_ProfileIdentityPrefersTokenEmail(t *testing.T) {
+	v := NewVault(t.TempDir())
+	token := `{"auth_method":"oauth","id_token_email":"token@example.com","token":{"access_token":"synthetic-access","refresh_token":"synthetic-refresh","expiry":"2030-01-01T00:00:00Z"}}`
+	writeSwitchProfile(t, v, "agy", "renamed", map[string]string{
+		"antigravity-oauth-token": token,
+		"google_accounts.json":    `{"active":"accounts@example.com"}`,
+	})
+	if got := v.ProfileIdentity("agy", "renamed"); got != "token@example.com" {
+		t.Fatalf("ProfileIdentity() = %q, want token email", got)
+	}
+}
+
 func TestAgy_KeychainBackupSwitchRestoreClear(t *testing.T) {
 	items := testutil.FakeKeychain(t)
 	home := filepath.Join(t.TempDir(), "home")

@@ -2716,10 +2716,17 @@ func (v *Vault) ProfileIdentity(tool, profile string) string {
 	}
 }
 
-// agyProfileIdentity extracts the human-readable identity (active Google account
-// email) from an Antigravity (agy) vault profile by reading google_accounts.json.
-// It never reads the antigravity-oauth-token bytes.
+// agyProfileIdentity extracts the Antigravity account email. The token file's
+// id_token_email is authoritative. google_accounts.json remains the fallback
+// for snapshots whose token is the older opaque string and carries no email.
 func (v *Vault) agyProfileIdentity(profileDir string) string {
+	if data, err := os.ReadFile(filepath.Join(profileDir, agyTokenFile)); err == nil {
+		if id, err := identity.ParseAgyIdentity(data); err == nil && id != nil {
+			if email := strings.TrimSpace(id.Email); email != "" {
+				return email
+			}
+		}
+	}
 	accountsPath := filepath.Join(profileDir, "google_accounts.json")
 	data, err := os.ReadFile(accountsPath)
 	if err != nil {
