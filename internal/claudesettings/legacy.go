@@ -16,6 +16,9 @@ var legacySharedKeys = []string{
 	"theme", "editorMode", "preferredNotifChannel", "autoUpdates", "verbose",
 	"autoCompactEnabled", "diffTool", "parallelTasksCount", "todoFeatureEnabled",
 	"messageIdleNotifThresholdMs", "autoConnectIde", "shiftEnterKeyBindingInstalled",
+	// Recommendation suppression belongs to the machine, including an explicit
+	// false, zero or empty list that re-enables prompts (issue #143).
+	"lspRecommendationDisabled", "lspRecommendationNeverPlugins", "lspRecommendationIgnoredCount",
 }
 
 var legacySharedProjectKeys = []string{

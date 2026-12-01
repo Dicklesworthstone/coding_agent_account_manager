@@ -42,6 +42,15 @@ robot/API callers, the TUI, wrap and workspace switches. Shared workflow fields
 in `.claude.json`, including user/project MCP configuration and trust decisions,
 are also preserved without copying the outgoing account's identity/session state.
 
+Machine-level LSP recommendation preferences in `.claude.json` also follow the
+live file: `lspRecommendationDisabled`, `lspRecommendationNeverPlugins` and
+`lspRecommendationIgnoredCount`. Switching to a snapshot saved before those
+preferences existed does not reset them and bring back dismissed plugin prompts.
+Explicit `false`, `0`, an empty list, and removal of a key are preserved as well,
+so re-enabling recommendations is not undone by a stale snapshot. The ordinary
+`profile_keys` exceptions and `per-profile` mode still apply. In `settings.json`,
+`skipDangerousModePermissionPrompt` follows the same shared-policy rules.
+
 ### Switching authentication sources
 
 An account that authenticates through a helper or settings environment must not

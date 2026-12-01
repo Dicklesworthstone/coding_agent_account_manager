@@ -463,6 +463,107 @@ func TestClaudeLegacyMCPRoundTripAndLogout(t *testing.T) {
 	}
 }
 
+// Issue #143: old account snapshots must not reset the machine's LSP prompt
+// suppression. Exercise both the recovery primitive and the activation path,
+// with snapshots from before the preferences existed and with stale values.
+func TestClaudeLSPPreferencesSurviveVaultSwitches(t *testing.T) {
+	const suppressedPreferences = `"lspRecommendationDisabled":true,"lspRecommendationNeverPlugins":["typescript-lsp@claude-plugins-official"],"lspRecommendationIgnoredCount":5`
+	const stalePreferences = `,"lspRecommendationDisabled":false,"lspRecommendationNeverPlugins":["stale@local"],"lspRecommendationIgnoredCount":1`
+	for _, operation := range []string{"Restore", "Switch"} {
+		for _, snapshot := range []struct {
+			name   string
+			fields string
+			live   string
+		}{
+			{"missing preferences", "", suppressedPreferences},
+			{"stale preferences", stalePreferences, suppressedPreferences},
+			{"ignored count only", stalePreferences, `"lspRecommendationIgnoredCount":5`},
+		} {
+			t.Run(operation+"/"+snapshot.name, func(t *testing.T) {
+				vault, fileSet, settings := claudeSettingsFixture(t, `{}`, `{"skipDangerousModePermissionPrompt":true}`)
+				legacy := filepath.Join(filepath.Dir(filepath.Dir(settings)), ".claude.json")
+				fileSet.Files = append(fileSet.Files, AuthFileSpec{Tool: "claude", Path: legacy})
+				credentials := map[string]string{
+					"alice": `{"claudeAiOauth":{"accessToken":"alice-at","refreshToken":"alice-rt"}}`,
+					"bob":   `{"claudeAiOauth":{"accessToken":"bob-at","refreshToken":"bob-rt"}}`,
+				}
+				setClaudeFixtureIdentities(t, vault, map[string]identity.Identity{
+					credentials["alice"]: {AccountID: "verified-alice", OrganizationID: "verified-alice-org"},
+					credentials["bob"]:   {AccountID: "verified-bob", OrganizationID: "verified-bob-org"},
+				})
+				for _, name := range []string{"alice", "bob"} {
+					writeClaudeSettingsTestFile(t, vault.BackupPath("claude", name, ".credentials.json"), credentials[name])
+					writeClaudeSettingsTestFile(t, vault.BackupPath("claude", name, "settings.json"), fmt.Sprintf(`{"skipDangerousModePermissionPrompt":false,"apiKeyHelper":%q}`, name+"-helper"))
+					writeClaudeSettingsTestFile(t, vault.BackupPath("claude", name, ".claude.json"), fmt.Sprintf(
+						`{"oauthAccount":{"accountUuid":%q,"organizationUuid":%q},"internalAccountCache":%q,"projects":{"/repo":{"lastSessionId":%q,"history":[%q]}}%s}`,
+						"verified-"+name, "verified-"+name+"-org", name+"-cache", name+"-session", name+"-history", snapshot.fields))
+				}
+				writeClaudeSettingsTestFile(t, fileSet.Files[0].Path, credentials["alice"])
+				writeClaudeSettingsTestFile(t, legacy, `{"oauthAccount":{"accountUuid":"verified-alice","organizationUuid":"verified-alice-org"},"internalAccountCache":"live-cache","projects":{"/repo":{"lastSessionId":"live-session","history":["live-history"]}},`+snapshot.live+`}`)
+				var wantPreferences map[string]interface{}
+				if err := json.Unmarshal([]byte(`{`+snapshot.live+`}`), &wantPreferences); err != nil {
+					t.Fatal(err)
+				}
+				for _, name := range []string{"bob", "alice", "bob"} {
+					savedState := readJSONMap(t, vault.BackupPath("claude", name, ".claude.json"))
+					savedSettings := readFixtureFile(t, vault.BackupPath("claude", name, "settings.json"))
+					if operation == "Restore" {
+						if err := vault.Restore(fileSet, name); err != nil {
+							t.Fatalf("restore %s: %v", name, err)
+						}
+					} else {
+						result, err := vault.Switch(fileSet, name, SwitchOptions{BackupMode: "never"})
+						if err != nil {
+							t.Fatalf("switch to %s: %v", name, err)
+						}
+						if !result.RestoreStarted || result.KeptLive || result.Identity == nil || result.Identity.AccountID != "verified-"+name {
+							t.Fatalf("switch did not activate the verified target %s: %+v", name, result)
+						}
+					}
+					got := readJSONMap(t, legacy)
+					for _, key := range []string{"lspRecommendationDisabled", "lspRecommendationNeverPlugins", "lspRecommendationIgnoredCount"} {
+						value, present := got[key]
+						want, wanted := wantPreferences[key]
+						if present != wanted || !reflect.DeepEqual(value, want) {
+							t.Fatalf("%s %s: %s = %#v (present %v), want %#v (present %v)", operation, name, key, value, present, want, wanted)
+						}
+					}
+					for key, want := range map[string]interface{}{
+						"oauthAccount": map[string]interface{}{
+							"accountUuid": "verified-" + name, "organizationUuid": "verified-" + name + "-org",
+						},
+						"internalAccountCache": name + "-cache",
+						"projects": map[string]interface{}{
+							"/repo": map[string]interface{}{"lastSessionId": name + "-session", "history": []interface{}{name + "-history"}},
+						},
+					} {
+						if !reflect.DeepEqual(got[key], want) {
+							t.Fatalf("%s %s: %s = %#v, want %#v", operation, name, key, got[key], want)
+						}
+					}
+					liveSettings := readJSONMap(t, settings)
+					if liveSettings["skipDangerousModePermissionPrompt"] != true || liveSettings["apiKeyHelper"] != name+"-helper" {
+						t.Fatalf("%s %s lost permission-prompt preference or selected helper: %#v", operation, name, liveSettings)
+					}
+					if readFixtureFile(t, fileSet.Files[0].Path) != credentials[name] {
+						t.Fatalf("%s did not install %s's credential", operation, name)
+					}
+					if active, err := vault.ActiveProfile(fileSet); err != nil || active != name {
+						t.Fatalf("active profile = %q, %v; want %s", active, err, name)
+					}
+					// Restore may normalize verified identity metadata and JSON
+					// formatting, but it must not copy live preferences into a backup.
+					if !reflect.DeepEqual(readJSONMap(t, vault.BackupPath("claude", name, ".claude.json")), savedState) ||
+						readFixtureFile(t, vault.BackupPath("claude", name, "settings.json")) != savedSettings ||
+						readFixtureFile(t, vault.BackupPath("claude", name, ".credentials.json")) != credentials[name] {
+						t.Fatalf("%s changed %s's saved preferences, session state or credential", operation, name)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestRestoreLoggedOutClaudePreservesPolicy(t *testing.T) {
 	for _, source := range []string{"file", "keychain"} {
 		for _, mode := range []string{"shared", "per-profile"} {
