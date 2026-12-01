@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -23,6 +24,7 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authpool"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/config"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/notify"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/refresh"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/update"
@@ -2543,5 +2545,223 @@ func TestUpdateCheckDisabledByDefault(t *testing.T) {
 	d.checkForUpdate()
 	if len(rec.snapshot()) != 0 || !d.lastUpdateCheck.IsZero() {
 		t.Fatal("update check ran without an UpdateChecker")
+	}
+}
+
+func newDiscoveryDaemonForTest(t *testing.T, providers ...string) (*Daemon, string) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
+	t.Setenv("CAAM_HOME", filepath.Join(dir, "config"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, ".config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(dir, ".local", "share"))
+	t.Setenv("CODEX_HOME", filepath.Join(dir, ".codex"))
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(dir, ".claude"))
+	previousPID := PIDFilePath()
+	SetPIDFilePath(filepath.Join(dir, "daemon.pid"))
+	t.Cleanup(func() { SetPIDFilePath(previousPID) })
+	cfg := DefaultConfig()
+	cfg.CheckInterval = time.Hour
+	cfg.Discovery = config.DiscoveryConfig{
+		Enabled: true, Providers: providers,
+		PollInterval: config.Duration(20 * time.Millisecond), DebounceInterval: config.Duration(10 * time.Millisecond),
+	}
+	d := New(authfile.NewVault(filepath.Join(dir, "vault")), health.NewStorage(filepath.Join(dir, "health.json")), cfg)
+	d.logger = log.New(io.Discard, "", 0)
+	return d, dir
+}
+
+func daemonDiscoveryGrant(t *testing.T, account string) []byte {
+	t.Helper()
+	claims, err := json.Marshal(map[string]any{
+		"sub": account, "email": account + "@example.com", "exp": time.Now().Add(24 * time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwt := "e30." + base64.RawURLEncoding.EncodeToString(claims) + ".synthetic"
+	data, err := json.Marshal(map[string]any{
+		"tokens": map[string]string{"id_token": jwt, "access_token": jwt, "refresh_token": "synthetic-refresh-" + account},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func TestDaemonDiscoveryCapturesNativeLogins(t *testing.T) {
+	d, dir := newDiscoveryDaemonForTest(t, "codex")
+	path := filepath.Join(dir, ".codex", "auth.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	first := daemonDiscoveryGrant(t, "first")
+	if err := os.WriteFile(path, first, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// A complete unselected provider must not be captured.
+	writeDaemonAuthJSON(t, filepath.Join(dir, ".gemini", "oauth_creds.json"), map[string]any{
+		"access_token": "synthetic-gemini-access", "refresh_token": "synthetic-gemini-refresh", "expiry_date": time.Now().Add(24 * time.Hour).UnixMilli(),
+	})
+	stop := startDaemonForTest(t, d)
+	waitForDaemonTestCondition(t, "initial native capture", func() bool { return d.GetStats().DiscoveryCount == 1 })
+	second := daemonDiscoveryGrant(t, "second")
+	if err := os.WriteFile(path+".replacement", second, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path+".replacement", path); err != nil {
+		t.Fatal(err)
+	}
+	waitForDaemonTestCondition(t, "replacement native login", func() bool { return d.GetStats().DiscoveryCount == 2 })
+	for name, want := range map[string][]byte{"first@example.com": first, "second@example.com": second} {
+		got, err := os.ReadFile(filepath.Join(d.vault.BasePath(), "codex", name, "auth.json"))
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("saved %s differs from native grant: %v", name, err)
+		}
+	}
+	if profiles, err := d.vault.List("gemini"); err != nil || len(profiles) != 0 {
+		t.Fatalf("unselected provider captured: %v, %v", profiles, err)
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, second) {
+		t.Fatalf("discovery changed native credentials: %v", err)
+	}
+	stats := d.GetStats()
+	if !stats.DiscoveryEnabled || !stats.DiscoveryActive || stats.LastDiscovery.IsZero() || stats.LastDiscoveredProfile != "codex/second@example.com" || stats.DiscoveryErrors != 0 {
+		t.Fatalf("incorrect discovery statistics: %+v", stats)
+	}
+	stop()
+	if d.GetStats().DiscoveryActive {
+		t.Fatal("discovery still active after Stop returned")
+	}
+	// A fresh daemon reconciles existing native auth without duplicating it.
+	next := New(d.vault, d.healthStore, d.config)
+	next.logger = log.New(io.Discard, "", 0)
+	stopNext := startDaemonForTest(t, next)
+	third := daemonDiscoveryGrant(t, "third")
+	if err := os.WriteFile(path, third, 0600); err != nil {
+		t.Fatal(err)
+	}
+	waitForDaemonTestCondition(t, "login after daemon restart", func() bool { return next.GetStats().DiscoveryCount == 1 })
+	stopNext()
+	if profiles, err := d.vault.List("codex"); err != nil || len(profiles) != 3 {
+		t.Fatalf("restart lost or duplicated profiles: %v, %v", profiles, err)
+	}
+}
+
+func TestDaemonDiscoveryIsOptIn(t *testing.T) {
+	d, dir := newDiscoveryDaemonForTest(t, "codex")
+	d.config.Discovery = config.DefaultDiscoveryConfig()
+	d.config.CheckInterval = 10 * time.Millisecond
+	writeDaemonCodexAuth(t, filepath.Join(dir, ".codex", "auth.json"), "synthetic-refresh", time.Now(), time.Now().Add(24*time.Hour))
+	stop := startDaemonForTest(t, d)
+	waitForDaemonTestCondition(t, "ordinary daemon checks", func() bool { return d.GetStats().CheckCount >= 2 })
+	stop()
+	if stats := d.GetStats(); stats.DiscoveryEnabled || stats.DiscoveryActive || stats.DiscoveryCount != 0 {
+		t.Fatalf("discovery enabled without opt-in: %+v", stats)
+	}
+	if profiles, err := d.vault.List("codex"); err != nil || len(profiles) != 0 {
+		t.Fatalf("disabled discovery saved a login: %v, %v", profiles, err)
+	}
+}
+
+func TestDaemonDiscoveryRetriesFailedCapture(t *testing.T) {
+	d, dir := newDiscoveryDaemonForTest(t, "codex")
+	writeDaemonCodexAuth(t, filepath.Join(dir, ".codex", "auth.json"), "synthetic-refresh", time.Now(), time.Now().Add(24*time.Hour))
+	if err := os.WriteFile(d.vault.BasePath(), []byte("temporary obstruction"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	stop := startDaemonForTest(t, d)
+	waitForDaemonTestCondition(t, "capture error", func() bool { return d.GetStats().DiscoveryErrors > 0 })
+	if err := os.Rename(d.vault.BasePath(), filepath.Join(dir, "retained-obstruction")); err != nil {
+		t.Fatal(err)
+	}
+	// Do not change the native grant: failed captures must be retried on their own.
+	waitForDaemonTestCondition(t, "capture retry", func() bool { return d.GetStats().DiscoveryCount == 1 })
+	stop()
+	if stats := d.GetStats(); stats.LastDiscoveryError != "" || stats.DiscoveryErrors == 0 {
+		t.Fatalf("capture recovery lost its outcome: %+v", stats)
+	}
+	if profiles, err := d.vault.List("codex"); err != nil || len(profiles) != 1 {
+		t.Fatalf("retry did not preserve native login: %v, %v", profiles, err)
+	}
+}
+
+func TestDaemonDiscoveryInvalidConfigDoesNotStart(t *testing.T) {
+	for _, mode := range []string{"provider", "poll", "debounce"} {
+		t.Run(mode, func(t *testing.T) {
+			d, _ := newDiscoveryDaemonForTest(t, "codex")
+			switch mode {
+			case "provider":
+				d.config.Discovery.Providers = []string{"not-a-provider"}
+			case "poll":
+				d.config.Discovery.PollInterval = 0
+			case "debounce":
+				d.config.Discovery.DebounceInterval = 0
+			}
+			if err := d.Start(); err == nil {
+				t.Fatal("invalid discovery settings started the daemon")
+			}
+			if d.IsRunning() {
+				t.Fatal("invalid daemon is marked running")
+			}
+			for _, path := range []string{PIDFilePath(), d.vault.BasePath()} {
+				if _, err := os.Stat(path); !os.IsNotExist(err) {
+					t.Errorf("invalid start created %s: %v", path, err)
+				}
+			}
+		})
+	}
+}
+
+func TestDaemonDiscoveryStopJoinsCapture(t *testing.T) {
+	d, dir := newDiscoveryDaemonForTest(t, "claude")
+	entered, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	finish := func() { releaseOnce.Do(func() { close(release) }) }
+	defer finish()
+	d.vault.ClaudeIdentityVerifier = func(ctx context.Context, _ []byte) (*identity.ClaudeIdentityBinding, error) {
+		close(entered)
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return nil, identity.ErrClaudeIdentityUnavailable
+	}
+	writeDaemonAuthJSON(t, filepath.Join(dir, ".claude", ".credentials.json"), map[string]any{
+		"claudeAiOauth": map[string]any{"accessToken": "synthetic-daemon-access", "refreshToken": "synthetic-daemon-refresh", "expiresAt": time.Now().Add(24 * time.Hour).UnixMilli()},
+	})
+	stop := startDaemonForTest(t, d)
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("discovery did not reach the in-flight capture")
+	}
+	stopped := make(chan error, 2)
+	for range 2 {
+		go func() { stopped <- d.Stop() }()
+	}
+	select {
+	case err := <-stopped:
+		t.Fatalf("Stop returned before capture was joined: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	if _, err := os.Stat(PIDFilePath()); err != nil {
+		t.Fatalf("PID lock was released while capture remained active: %v", err)
+	}
+	finish()
+	for range 2 {
+		select {
+		case err := <-stopped:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Stop did not finish after the capture completed")
+		}
+	}
+	stop()
+	if d.GetStats().DiscoveryActive {
+		t.Fatal("watcher survived concurrent Stop calls")
 	}
 }

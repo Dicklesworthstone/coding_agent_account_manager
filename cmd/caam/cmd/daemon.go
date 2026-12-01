@@ -7,10 +7,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
+	"gopkg.in/yaml.v3"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/config"
@@ -21,7 +23,7 @@ import (
 
 var daemonCmd = &cobra.Command{
 	Use:   "daemon <command>",
-	Short: "Manage the background token refresh daemon",
+	Short: "Manage background token refresh, account discovery, and backups",
 	Long: `Start, stop, and monitor the background daemon for proactive token management.
 
 The daemon runs in the background and automatically refreshes tokens before they expire,
@@ -32,6 +34,7 @@ Examples:
   caam daemon start --fg     # Start the daemon in the foreground
   caam daemon stop           # Stop the running daemon
   caam daemon status         # Check if daemon is running
+  caam daemon auto-discover --enable  # Save native logins automatically
   caam daemon logs           # View daemon logs`,
 }
 
@@ -41,8 +44,10 @@ var daemonStartCmd = &cobra.Command{
 	Long: `Start the background token refresh daemon.
 
 The daemon will periodically check all profiles and refresh tokens before they expire.
-By default, it runs in the background. Use --fg to run in the foreground (useful for debugging).`,
-	RunE: runDaemonStart,
+By default, it runs in the background. Use --fg to run in the foreground (useful for debugging).
+Enable automatic account capture with 'caam daemon auto-discover --enable'.`,
+	PersistentPreRunE: prepareDaemonStart,
+	RunE:              runDaemonStart,
 }
 
 var daemonStopCmd = &cobra.Command{
@@ -70,6 +75,7 @@ func init() {
 	daemonCmd.AddCommand(daemonStatusCmd)
 	daemonCmd.AddCommand(daemonLogsCmd)
 	daemonCmd.AddCommand(daemonAutoBackupCmd)
+	daemonCmd.AddCommand(newDaemonAutoDiscoverCommand())
 
 	daemonStatusCmd.Flags().Bool("json", false, "output status as JSON")
 
@@ -91,6 +97,34 @@ func init() {
 	daemonLogsCmd.Flags().BoolP("follow", "f", false, "follow log output")
 }
 
+// Discovery settings must be valid before the root pre-run migrates a store,
+// checks credentials, or starts any other work on behalf of the daemon.
+func prepareDaemonStart(cmd *cobra.Command, args []string) error {
+	if _, err := loadDaemonSPMConfig(); err != nil {
+		return err
+	}
+	return rootCmd.PersistentPreRunE(cmd, args)
+}
+
+func loadDaemonSPMConfig() (*config.SPMConfig, error) {
+	cfg, err := config.LoadSPMConfig()
+	if err != nil {
+		return nil, fmt.Errorf("load daemon configuration: %w", err)
+	}
+	if len(cfg.Daemon.Discovery.Providers) != 0 {
+		providers, err := watchProviderNames(cfg.Daemon.Discovery.Providers)
+		if err != nil {
+			return nil, fmt.Errorf("daemon discovery: %w", err)
+		}
+		slices.Sort(providers)
+		cfg.Daemon.Discovery.Providers = providers
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid daemon configuration: %w", err)
+	}
+	return cfg, nil
+}
+
 func runDaemonStart(cmd *cobra.Command, args []string) error {
 	foreground, _ := cmd.Flags().GetBool("fg")
 	interval, _ := cmd.Flags().GetDuration("interval")
@@ -98,11 +132,13 @@ func runDaemonStart(cmd *cobra.Command, args []string) error {
 	verbose, _ := cmd.Flags().GetBool("verbose")
 	usePool, _ := cmd.Flags().GetBool("pool")
 
-	// Load global config to check for PID file setting
-	if spmCfg, err := config.LoadSPMConfig(); err == nil {
-		if spmCfg.Runtime.PIDFilePath != "" {
-			daemon.SetPIDFilePath(spmCfg.Runtime.PIDFilePath)
-		}
+	// Validate before GetDaemonStatus, which may remove a stale PID file.
+	spmCfg, err := loadDaemonSPMConfig()
+	if err != nil {
+		return err
+	}
+	if spmCfg.Runtime.PIDFilePath != "" {
+		daemon.SetPIDFilePath(spmCfg.Runtime.PIDFilePath)
 	}
 
 	// Check if daemon is already running
@@ -122,6 +158,12 @@ func runDaemonStart(cmd *cobra.Command, args []string) error {
 }
 
 func runDaemonForeground(interval, threshold time.Duration, verbose, usePool bool) error {
+	// The background child re-reads configuration, so a file changed between
+	// parent preflight and launch also fails before daemon initialization.
+	spmCfg, err := loadDaemonSPMConfig()
+	if err != nil {
+		return err
+	}
 	fmt.Println("Starting daemon in foreground mode...")
 	if usePool {
 		fmt.Println("Auth pool enabled")
@@ -137,15 +179,12 @@ func runDaemonForeground(interval, threshold time.Duration, verbose, usePool boo
 		RefreshThreshold: threshold,
 		Verbose:          verbose,
 		UseAuthPool:      usePool,
+		Discovery:        spmCfg.Daemon.Discovery,
 	}
 	// The daemon's own output is its log; alerts go to the configured
 	// desktop and webhook channels.
-	if spmCfg, err := config.LoadSPMConfig(); err == nil {
-		cfg.Notifier = configuredNotifier(spmCfg, notifierChannels{External: true})
-		cfg.UpdateChecker, cfg.UpdateCheckInterval = daemonUpdateChecker(spmCfg.Daemon.UpdateCheck)
-	} else {
-		fmt.Fprintf(os.Stderr, "Warning: alerts disabled (load config: %v)\n", err)
-	}
+	cfg.Notifier = configuredNotifier(spmCfg, notifierChannels{External: true})
+	cfg.UpdateChecker, cfg.UpdateCheckInterval = daemonUpdateChecker(spmCfg.Daemon.UpdateCheck)
 
 	d := daemon.New(v, hs, cfg)
 
@@ -253,10 +292,20 @@ func runDaemonStop(cmd *cobra.Command, args []string) error {
 
 func runDaemonStatus(cmd *cobra.Command, args []string) error {
 	// Load global config to check for PID file setting
-	if spmCfg, err := config.LoadSPMConfig(); err == nil {
+	spmCfg, discoveryErr := loadDaemonSPMConfig()
+	if discoveryErr == nil {
 		if spmCfg.Runtime.PIDFilePath != "" {
 			daemon.SetPIDFilePath(spmCfg.Runtime.PIDFilePath)
 		}
+	} else {
+		// A later invalid discovery edit must not hide a daemon that already
+		// owns a custom PID path. The runtime path does not depend on whether
+		// the remaining settings could be used to start a new daemon.
+		pidPath, err := readDaemonStatusPIDPath()
+		if err != nil {
+			return fmt.Errorf("locate daemon PID file: %w", err)
+		}
+		daemon.SetPIDFilePath(pidPath)
 	}
 
 	running, pid, err := daemon.GetDaemonStatus()
@@ -270,11 +319,13 @@ func runDaemonStatus(cmd *cobra.Command, args []string) error {
 
 	if jsonOutput {
 		status := struct {
-			Running    bool                 `json:"running"`
-			PID        int                  `json:"pid,omitempty"`
-			LogFile    string               `json:"log_file"`
-			AutoBackup *daemon.BackupStatus `json:"auto_backup,omitempty"`
-			Error      string               `json:"auto_backup_error,omitempty"`
+			Running                 bool                     `json:"running"`
+			PID                     int                      `json:"pid,omitempty"`
+			LogFile                 string                   `json:"log_file"`
+			AutoBackup              *daemon.BackupStatus     `json:"auto_backup,omitempty"`
+			Error                   string                   `json:"auto_backup_error,omitempty"`
+			AutoDiscoveryConfigured *daemonDiscoverySettings `json:"auto_discovery_configured,omitempty"`
+			AutoDiscoveryError      string                   `json:"auto_discovery_error,omitempty"`
 		}{Running: running, LogFile: daemon.LogFilePath()}
 		if running {
 			status.PID = pid
@@ -283,6 +334,12 @@ func runDaemonStatus(cmd *cobra.Command, args []string) error {
 			status.Error = backupErr.Error()
 		} else {
 			status.AutoBackup = &backup
+		}
+		if discoveryErr != nil {
+			status.AutoDiscoveryError = discoveryErr.Error()
+		} else {
+			configured := daemonDiscoveryConfiguration(spmCfg.Daemon.Discovery)
+			status.AutoDiscoveryConfigured = &configured
 		}
 		enc := json.NewEncoder(out)
 		enc.SetIndent("", "  ")
@@ -298,10 +355,38 @@ func runDaemonStatus(cmd *cobra.Command, args []string) error {
 	fmt.Fprintln(out)
 	if backupErr != nil {
 		fmt.Fprintf(out, "Auto-backup: unknown (%v)\n", backupErr)
-		return nil
+	} else {
+		printAutoBackupStatus(out, backup, running)
 	}
-	printAutoBackupStatus(out, backup, running)
+	fmt.Fprintln(out)
+	if discoveryErr != nil {
+		fmt.Fprintf(out, "Auto-discovery configuration: unknown (%v)\n", discoveryErr)
+	} else {
+		printDaemonDiscoveryConfiguration(out, daemonDiscoveryConfiguration(spmCfg.Daemon.Discovery))
+	}
 	return nil
+}
+
+// readDaemonStatusPIDPath recovers only the configured PID location when full
+// SPM validation fails. Malformed or unreadable YAML leaves the location unknown
+// and must be reported instead of silently probing the default PID path.
+func readDaemonStatusPIDPath() (string, error) {
+	data, err := os.ReadFile(config.SPMConfigPath())
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	var stored struct {
+		Runtime struct {
+			PIDFilePath string `yaml:"pid_file_path"`
+		} `yaml:"runtime"`
+	}
+	if err := yaml.Unmarshal(data, &stored); err != nil {
+		return "", fmt.Errorf("parse runtime configuration: %w", err)
+	}
+	return stored.Runtime.PIDFilePath, nil
 }
 
 // loadAutoBackupStatus reads the backup schedule and the daemon's persisted
@@ -432,6 +517,160 @@ func runDaemonAutoBackup(cmd *cobra.Command, args []string) error {
 	printAutoBackupStatus(out, st, running)
 	if changed && running {
 		fmt.Fprintln(out, "\nRestart the daemon to apply: caam daemon stop && caam daemon start")
+	}
+	return nil
+}
+
+// daemonDiscoverySettings describes the saved configuration, not the state of
+// an already-running process. Discovery configuration is read at daemon start.
+type daemonDiscoverySettings struct {
+	Enabled          bool     `json:"enabled"`
+	Providers        []string `json:"providers"`
+	AllProviders     bool     `json:"all_providers"`
+	PollInterval     string   `json:"poll_interval"`
+	DebounceInterval string   `json:"debounce_interval"`
+	AppliesOn        string   `json:"applies_on"`
+}
+
+func daemonDiscoveryConfiguration(cfg config.DiscoveryConfig) daemonDiscoverySettings {
+	return daemonDiscoverySettings{
+		Enabled:          cfg.Enabled,
+		Providers:        append([]string{}, cfg.Providers...),
+		AllProviders:     len(cfg.Providers) == 0,
+		PollInterval:     cfg.PollInterval.Duration().String(),
+		DebounceInterval: cfg.DebounceInterval.Duration().String(),
+		AppliesOn:        "daemon_start",
+	}
+}
+
+func printDaemonDiscoveryConfiguration(out io.Writer, configured daemonDiscoverySettings) {
+	if !configured.Enabled {
+		fmt.Fprintln(out, "Auto-discovery configuration: disabled")
+		fmt.Fprintln(out, "  Enable with: caam daemon auto-discover --enable [--provider claude,codex]")
+	} else {
+		providers := strings.Join(configured.Providers, ", ")
+		if configured.AllProviders {
+			providers = "all supported providers"
+		}
+		fmt.Fprintf(out, "Auto-discovery configuration: enabled for %s\n", providers)
+	}
+	fmt.Fprintf(out, "  Credential checks: every %s; settle writes for %s\n", configured.PollInterval, configured.DebounceInterval)
+	fmt.Fprintln(out, "  Applies at daemon start; restart an already-running daemon to use these settings.")
+}
+
+func newDaemonAutoDiscoverCommand() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "auto-discover",
+		Short: "Show or configure automatic capture of native logins",
+		Long: `Automatically save accounts when you log into coding CLIs normally.
+
+Discovery is disabled by default. When enabled, the daemon checks existing native
+credentials at startup and captures later changes into the vault, using the same
+account discovery as 'caam watch'. With no flags, this command only reads settings.
+
+Examples:
+  caam daemon auto-discover --enable
+  caam daemon auto-discover --enable --provider claude,codex
+  caam daemon auto-discover --poll-interval 5s --debounce 750ms
+  caam daemon auto-discover --provider all
+  caam daemon auto-discover --json
+  caam daemon auto-discover --disable
+
+Settings apply when the daemon starts. Restart an already-running daemon after
+changes: caam daemon stop && caam daemon start. Saved configuration does not report
+whether a running daemon has loaded it.`,
+		Args:         cobra.NoArgs,
+		SilenceUsage: true,
+		// Neither inspection nor a settings edit needs legacy-store migration,
+		// credential reads, token warnings, or daemon/PID mutations.
+		PersistentPreRunE: func(*cobra.Command, []string) error { return nil },
+		RunE:              runDaemonAutoDiscover,
+	}
+	cmd.Flags().Bool("enable", false, "enable automatic account capture on the next daemon start")
+	cmd.Flags().Bool("disable", false, "disable automatic account capture on the next daemon start")
+	cmd.Flags().StringSlice("provider", nil, "providers to capture (repeatable or comma-separated); all resets the selection")
+	cmd.Flags().Duration("poll-interval", 2*time.Second, "time between credential checks (must be positive)")
+	cmd.Flags().Duration("debounce", 500*time.Millisecond, "wait for credential changes to settle (must be positive)")
+	cmd.Flags().Bool("json", false, "print saved configuration and whether it changed as JSON")
+	cmd.MarkFlagsMutuallyExclusive("enable", "disable")
+	return cmd
+}
+
+func runDaemonAutoDiscover(cmd *cobra.Command, _ []string) error {
+	if cmd.Flags().Changed("enable") && cmd.Flags().Changed("disable") {
+		return fmt.Errorf("--enable and --disable are mutually exclusive")
+	}
+	if err := cmd.Context().Err(); err != nil {
+		return err
+	}
+	cfg, err := loadDaemonSPMConfig()
+	if err != nil {
+		return err
+	}
+	previous := cfg.Daemon.Discovery
+	next := previous
+	if cmd.Flags().Changed("enable") {
+		next.Enabled, _ = cmd.Flags().GetBool("enable")
+	}
+	if cmd.Flags().Changed("disable") {
+		disabled, _ := cmd.Flags().GetBool("disable")
+		next.Enabled = !disabled
+	}
+	if cmd.Flags().Changed("provider") {
+		requested, _ := cmd.Flags().GetStringSlice("provider")
+		if len(requested) == 0 {
+			return fmt.Errorf("--provider requires a provider name or all")
+		}
+		if len(requested) == 1 && strings.EqualFold(strings.TrimSpace(requested[0]), "all") {
+			next.Providers = nil
+		} else {
+			next.Providers, err = watchProviderNames(requested)
+			if err != nil {
+				return err
+			}
+			slices.Sort(next.Providers)
+		}
+	}
+	if cmd.Flags().Changed("poll-interval") {
+		interval, _ := cmd.Flags().GetDuration("poll-interval")
+		if interval <= 0 {
+			return fmt.Errorf("--poll-interval must be greater than zero")
+		}
+		next.PollInterval = config.Duration(interval)
+	}
+	if cmd.Flags().Changed("debounce") {
+		interval, _ := cmd.Flags().GetDuration("debounce")
+		if interval <= 0 {
+			return fmt.Errorf("--debounce must be greater than zero")
+		}
+		next.DebounceInterval = config.Duration(interval)
+	}
+	cfg.Daemon.Discovery = next
+	if err := cfg.Validate(); err != nil {
+		return fmt.Errorf("invalid daemon configuration: %w", err)
+	}
+	changed := previous.Enabled != next.Enabled ||
+		previous.PollInterval != next.PollInterval ||
+		previous.DebounceInterval != next.DebounceInterval ||
+		!slices.Equal(previous.Providers, next.Providers)
+	if changed {
+		if err := cmd.Context().Err(); err != nil {
+			return err
+		}
+		if err := cfg.Save(); err != nil {
+			return fmt.Errorf("save daemon configuration: %w", err)
+		}
+	}
+	configured := daemonDiscoveryConfiguration(next)
+	if asJSON, _ := cmd.Flags().GetBool("json"); asJSON {
+		return json.NewEncoder(cmd.OutOrStdout()).Encode(struct {
+			Configured daemonDiscoverySettings `json:"configured"`
+			Changed    bool                    `json:"changed"`
+		}{Configured: configured, Changed: changed})
+	}
+	printDaemonDiscoveryConfiguration(cmd.OutOrStdout(), configured)
+	if changed {
+		fmt.Fprintln(cmd.OutOrStdout(), "Saved. Start the daemon with 'caam daemon start', or restart it with 'caam daemon stop && caam daemon start'.")
 	}
 	return nil
 }

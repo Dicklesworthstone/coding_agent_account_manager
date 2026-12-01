@@ -209,10 +209,50 @@ type SubscriptionConfig struct {
 // DaemonConfig holds daemon-specific settings.
 type DaemonConfig struct {
 	AuthPool         AuthPoolConfig    `yaml:"auth_pool"`
+	Discovery        DiscoveryConfig   `yaml:"discovery"`
 	CheckInterval    Duration          `yaml:"check_interval"`
 	RefreshThreshold Duration          `yaml:"refresh_threshold"`
 	Verbose          bool              `yaml:"verbose"`
 	UpdateCheck      UpdateCheckConfig `yaml:"update_check"`
+}
+
+// DiscoveryConfig controls automatic capture of native logins while the daemon
+// runs. It uses the same credential validation and ownership rules as caam watch.
+// Changing these settings takes effect when the daemon is restarted.
+type DiscoveryConfig struct {
+	Enabled          bool     `yaml:"enabled" json:"enabled"`
+	Providers        []string `yaml:"providers,omitempty" json:"providers,omitempty"`
+	PollInterval     Duration `yaml:"poll_interval" json:"poll_interval"`
+	DebounceInterval Duration `yaml:"debounce_interval" json:"debounce_interval"`
+}
+
+// DefaultDiscoveryConfig keeps unattended credential capture opt-in. An empty
+// provider list watches every supported native provider.
+func DefaultDiscoveryConfig() DiscoveryConfig {
+	return DiscoveryConfig{
+		PollInterval:     Duration(2 * time.Second),
+		DebounceInterval: Duration(500 * time.Millisecond),
+	}
+}
+
+// Validate rejects invalid discovery settings before the daemon starts or the
+// configuration is saved. A disabled zero value remains valid for callers that
+// construct an SPMConfig directly; enabled discovery requires explicit timings.
+func (c DiscoveryConfig) Validate() error {
+	if c.PollInterval < 0 || (c.Enabled && c.PollInterval == 0) {
+		return fmt.Errorf("daemon.discovery.poll_interval must be greater than zero when enabled")
+	}
+	if c.DebounceInterval < 0 || (c.Enabled && c.DebounceInterval == 0) {
+		return fmt.Errorf("daemon.discovery.debounce_interval must be greater than zero when enabled")
+	}
+	for _, name := range c.Providers {
+		switch strings.ToLower(strings.TrimSpace(name)) {
+		case "claude", "codex", "gemini", "agy", "antigravity", "grok", "grok-build", "opencode", "oc", "cursor", "cur":
+		default:
+			return fmt.Errorf("daemon.discovery.providers contains unknown provider %q", name)
+		}
+	}
+	return nil
 }
 
 // UpdateCheckConfig schedules release checks in the daemon. A check only
@@ -449,6 +489,7 @@ func DefaultSPMConfig() *SPMConfig {
 			"gemini": {Plan: "ultra", MonthlyCost: 275},
 		},
 		Daemon: DaemonConfig{
+			Discovery: DefaultDiscoveryConfig(),
 			AuthPool: AuthPoolConfig{
 				Enabled:              false, // Opt-in
 				MaxConcurrentRefresh: 3,
@@ -671,6 +712,9 @@ func (c *SPMConfig) Validate() error {
 	}
 
 	// Daemon validation
+	if err := c.Daemon.Discovery.Validate(); err != nil {
+		return err
+	}
 	if c.Daemon.CheckInterval.Duration() < 0 {
 		return fmt.Errorf("daemon.check_interval cannot be negative")
 	}

@@ -1441,3 +1441,72 @@ func TestLoadSPMConfigEnvOverridesWithoutFile(t *testing.T) {
 		t.Errorf("RefreshThreshold = %v, want 15m", cfg.Health.RefreshThreshold)
 	}
 }
+
+func TestDaemonDiscoveryConfig(t *testing.T) {
+	t.Setenv("CAAM_HOME", t.TempDir())
+	cfg, err := LoadSPMConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Daemon.Discovery.Enabled || len(cfg.Daemon.Discovery.Providers) != 0 {
+		t.Fatalf("discovery must be opt-in with all providers available: %+v", cfg.Daemon.Discovery)
+	}
+	if cfg.Daemon.Discovery.PollInterval.Duration() != 2*time.Second || cfg.Daemon.Discovery.DebounceInterval.Duration() != 500*time.Millisecond {
+		t.Fatalf("unexpected discovery timing defaults: %+v", cfg.Daemon.Discovery)
+	}
+	if _, err := os.Stat(SPMConfigPath()); !os.IsNotExist(err) {
+		t.Fatalf("reading defaults created configuration: %v", err)
+	}
+	cfg.Daemon.Discovery.Enabled = true
+	cfg.Daemon.Discovery.Providers = []string{"codex", "gemini"}
+	cfg.Daemon.Discovery.PollInterval = Duration(3 * time.Second)
+	cfg.Daemon.Discovery.DebounceInterval = Duration(250 * time.Millisecond)
+	if err := cfg.Save(); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadSPMConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := loaded.Daemon.Discovery
+	if !got.Enabled || len(got.Providers) != 2 || got.Providers[0] != "codex" || got.Providers[1] != "gemini" || got.PollInterval != cfg.Daemon.Discovery.PollInterval || got.DebounceInterval != cfg.Daemon.Discovery.DebounceInterval {
+		t.Fatalf("discovery configuration did not survive save/load: %+v", got)
+	}
+}
+
+func TestDaemonDiscoveryConfigValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*DiscoveryConfig)
+	}{
+		{"unknown provider", func(c *DiscoveryConfig) { c.Providers = []string{"not-a-provider"} }},
+		{"blank provider", func(c *DiscoveryConfig) { c.Providers = []string{" "} }},
+		{"zero polling", func(c *DiscoveryConfig) { c.PollInterval = 0 }},
+		{"negative polling", func(c *DiscoveryConfig) { c.PollInterval = -1 }},
+		{"zero debounce", func(c *DiscoveryConfig) { c.DebounceInterval = 0 }},
+		{"negative debounce", func(c *DiscoveryConfig) { c.DebounceInterval = -1 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("CAAM_HOME", t.TempDir())
+			cfg := DefaultSPMConfig()
+			cfg.Daemon.Discovery.Enabled = true
+			tc.change(&cfg.Daemon.Discovery)
+			if err := cfg.Save(); err == nil {
+				t.Fatal("invalid discovery configuration was accepted")
+			}
+			if _, err := os.Stat(SPMConfigPath()); !os.IsNotExist(err) {
+				t.Fatalf("invalid configuration was published: %v", err)
+			}
+		})
+	}
+	for _, name := range []string{"claude", "codex", "gemini", "agy", "antigravity", "grok", "grok-build", "opencode", "oc", "cursor", "cur", " CODEX "} {
+		cfg := DefaultDiscoveryConfig()
+		cfg.Enabled, cfg.Providers = true, []string{name}
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("supported provider %q rejected: %v", name, err)
+		}
+	}
+	if err := (DiscoveryConfig{}).Validate(); err != nil {
+		t.Fatalf("disabled zero value rejected: %v", err)
+	}
+}

@@ -1741,6 +1741,51 @@ Use `--json` from native Windows shells.
 
 When you have multiple accounts across multiple providers, manually tracking which account has headroom, which one just hit a limit, and which one you used recently becomes tedious. Smart Profile Management automates this decision-making so you can focus on coding instead of account juggling.
 
+### Automatically save native logins
+
+The background daemon can capture accounts as you log into the native coding
+CLIs. Enable discovery once, then use Claude, Codex, Gemini, and the other
+supported CLIs normally; the daemon saves detected credentials into the vault
+without a separate `caam backup` command after each login.
+
+```bash
+# Opt in for selected providers, then start the daemon.
+caam daemon auto-discover --enable --provider claude,codex,gemini
+caam daemon start
+
+# Inspect saved settings; this does not start discovery or read credentials.
+caam daemon auto-discover --json
+
+# Adjust checks, or restore the default selection of all supported providers.
+caam daemon auto-discover --poll-interval 5s --debounce 750ms
+caam daemon auto-discover --provider all
+
+# Disable capture for the next daemon start.
+caam daemon auto-discover --disable
+```
+
+Discovery is **off by default**. Its default credential check interval is two
+seconds, with a 500 ms delay for writes to settle. Filesystem notifications
+provide prompt capture; periodic reconciliation also handles missed events,
+replaced credential directories, and logins that already exist when the daemon
+starts. Capture uses the same account ownership and validation rules as
+`caam watch`, so incomplete or conflicting credentials are reported instead of
+replacing a saved account. It saves credentials; it does not log into a provider,
+switch a running coding session, or replace `caam keepalive`.
+
+Settings live under `daemon.discovery` in the SPM configuration. A named
+provider selection replaces the previous selection; aliases are normalized and
+duplicates removed. `--provider all` restores all supported providers. Positive
+poll and debounce intervals are required when setting them through this command.
+Malformed existing configuration is reported without being replaced.
+
+Changes take effect on the **next daemon start**. Restart a running daemon with
+`caam daemon stop && caam daemon start`; SIGHUP does not reconfigure discovery.
+Both `auto-discover --json` and `daemon status --json` label these values as
+saved configuration, rather than evidence of what an existing process loaded.
+Use `caam daemon logs` for discovery results and failures, or `caam watch` for
+foreground discovery without running the background daemon.
+
 ### Keep idle native logins alive
 
 Claude and Grok renew their OAuth grants through their own CLIs. An idle

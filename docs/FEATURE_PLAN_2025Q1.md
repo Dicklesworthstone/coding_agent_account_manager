@@ -206,6 +206,24 @@ keychain reads instead of importing a stale account.
 
 **Dependency:** Auth Import Command (uses same underlying logic)
 
+#### 2.4 Continuous account capture in the background daemon
+
+`caam daemon auto-discover` configures opt-in native credential discovery in the
+existing daemon. Enabling it captures existing logins at startup and later
+credential changes through the same watcher used by `caam watch`. Provider
+selection, polling, and write settling are persisted under `daemon.discovery`;
+the defaults are disabled, all supported providers, two-second polling, and a
+500 ms debounce. Filesystem notifications have periodic reconciliation as a
+fallback, including replaced directories and native keychain changes.
+
+The command reads settings without initializing a vault, supports structured
+JSON results, normalizes provider aliases, and validates the proposed
+configuration before saving. Invalid configuration stops daemon startup before
+PID or native-store work. Settings apply on restart; status output describes
+saved configuration and does not claim that a running daemon has loaded it.
+This completes background capture alongside token monitoring and scheduled
+backups without requiring a separate long-lived foreground watcher.
+
 ---
 
 ## EPIC 3: Resilience Configuration

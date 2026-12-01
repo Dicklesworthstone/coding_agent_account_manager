@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -16,7 +17,9 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authpool"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/config"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/discovery"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/notify"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/refresh"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/update"
@@ -66,6 +69,10 @@ type Config struct {
 
 	// UpdateCheckInterval is the time between update checks. Default: 24h
 	UpdateCheckInterval time.Duration
+
+	// Discovery captures native logins into the vault while the daemon runs.
+	// It is opt-in and is fixed for the lifetime of each daemon run.
+	Discovery config.DiscoveryConfig
 }
 
 // UpdateChecker reports whether a newer caam release exists.
@@ -83,6 +90,7 @@ func DefaultConfig() *Config {
 		CheckInterval:    DefaultCheckInterval,
 		RefreshThreshold: DefaultRefreshThreshold,
 		Verbose:          false,
+		Discovery:        config.DefaultDiscoveryConfig(),
 	}
 }
 
@@ -110,14 +118,19 @@ type Daemon struct {
 	// poolMonitor runs the background token monitoring (may be nil if not enabled)
 	poolMonitor *authpool.Monitor
 
+	// discoveryWatcher owns native credential capture and is joined before the
+	// PID lock or log file is released, including during concurrent Stop calls.
+	discoveryWatcher *discovery.Watcher
+
 	ctx           context.Context
 	cancel        context.CancelFunc
 	configChanged chan struct{} // Signal to reload config in runLoop
 	wg            sync.WaitGroup
 
-	mu      sync.Mutex
-	running bool
-	stats   Stats
+	mu       sync.Mutex
+	running  bool
+	stopDone chan struct{}
+	stats    Stats
 
 	// reloginWarnings remembers logins already warned about across vault and
 	// live aliases. It is protected by mu; replacement logins have new fingerprints.
@@ -138,6 +151,15 @@ type Stats struct {
 	RefreshCount    int64
 	RefreshErrors   int64
 	ProfilesChecked int64
+
+	// Discovery stats count only completed captures and reported failures.
+	DiscoveryEnabled      bool
+	DiscoveryActive       bool
+	DiscoveryCount        int64
+	DiscoveryErrors       int64
+	LastDiscovery         time.Time
+	LastDiscoveredProfile string
+	LastDiscoveryError    string
 
 	// Backup stats
 	LastBackup    time.Time
@@ -318,6 +340,24 @@ func (d *Daemon) Start() error {
 		signal.Stop(sigCh)
 		return fmt.Errorf("daemon already running")
 	}
+	if d.stopDone != nil {
+		select {
+		case <-d.stopDone:
+		default:
+			d.mu.Unlock()
+			signal.Stop(sigCh)
+			return fmt.Errorf("daemon is still stopping")
+		}
+	}
+
+	// Construct and validate the watcher before taking the PID lock. Invalid
+	// provider names or timings must not start any background mutation.
+	watcher, err := d.newDiscoveryWatcher()
+	if err != nil {
+		d.mu.Unlock()
+		signal.Stop(sigCh)
+		return err
+	}
 
 	// Acquire PID lock first
 	if err := d.acquirePIDLock(); err != nil {
@@ -327,9 +367,23 @@ func (d *Daemon) Start() error {
 	}
 
 	d.running = true
+	d.stopDone = make(chan struct{})
 	d.stats.StartTime = time.Now()
 	d.ctx, d.cancel = context.WithCancel(context.Background())
 	d.configChanged = make(chan struct{}, 1)
+	d.discoveryWatcher = watcher
+	d.stats.DiscoveryEnabled = watcher != nil
+	if watcher != nil {
+		// The context is fresh and cannot be cancelled while mu is held.
+		if err := watcher.Start(d.ctx); err != nil {
+			d.mu.Unlock()
+			signal.Stop(sigCh)
+			_ = d.Stop()
+			return fmt.Errorf("start automatic discovery: %w", err)
+		}
+	}
+	// Register startup and the run loop before exposing running=true to Stop.
+	d.wg.Add(1)
 	d.mu.Unlock()
 
 	d.logger.Printf("Starting daemon (check interval: %v, refresh threshold: %v)",
@@ -348,7 +402,6 @@ func (d *Daemon) Start() error {
 		}
 	}
 
-	d.wg.Add(1)
 	go func() {
 		defer d.wg.Done()
 		d.runLoop()
@@ -371,6 +424,50 @@ func (d *Daemon) Start() error {
 			return d.Stop()
 		}
 	}
+}
+
+// newDiscoveryWatcher freezes the configured native paths for one daemon run.
+// Its callbacks run serially in the watcher and never activate an account.
+func (d *Daemon) newDiscoveryWatcher() (*discovery.Watcher, error) {
+	d.configMu.RLock()
+	cfg := d.config.Discovery
+	verbose := d.config.Verbose
+	d.configMu.RUnlock()
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	if !cfg.Enabled {
+		return nil, nil
+	}
+	level := slog.LevelInfo
+	if verbose {
+		level = slog.LevelDebug
+	}
+	logger := slog.New(slog.NewTextHandler(d.logger.Writer(), &slog.HandlerOptions{Level: level})).With("component", "discovery")
+	watcher, err := discovery.NewWatcher(d.vault, discovery.WatcherConfig{
+		Providers:        append([]string(nil), cfg.Providers...),
+		PollInterval:     cfg.PollInterval.Duration(),
+		DebounceInterval: cfg.DebounceInterval.Duration(),
+		Logger:           logger,
+		OnDiscovery: func(provider, profile string, _ *identity.Identity) {
+			d.mu.Lock()
+			d.stats.DiscoveryCount++
+			d.stats.LastDiscovery = time.Now()
+			d.stats.LastDiscoveredProfile = provider + "/" + profile
+			d.stats.LastDiscoveryError = ""
+			d.mu.Unlock()
+		},
+		OnError: func(err error) {
+			d.mu.Lock()
+			d.stats.DiscoveryErrors++
+			d.stats.LastDiscoveryError = err.Error()
+			d.mu.Unlock()
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("configure automatic discovery: %w", err)
+	}
+	return watcher, nil
 }
 
 // ReloadConfig reloads the configuration from disk.
@@ -415,27 +512,26 @@ func (d *Daemon) ReloadConfig() {
 func (d *Daemon) Stop() error {
 	d.mu.Lock()
 	if !d.running {
+		done := d.stopDone
 		d.mu.Unlock()
+		if done != nil {
+			<-done
+		}
 		return nil
 	}
 	d.running = false
+	shutdownDone := d.stopDone
+	watcher := d.discoveryWatcher
 	d.mu.Unlock()
+	defer close(shutdownDone)
 	if d.cancel != nil {
 		d.cancel()
 	}
-
-	// Stop pool monitor if running
-	if d.poolMonitor != nil {
-		d.poolMonitor.Stop()
-		d.logger.Println("Pool monitor stopped")
-
-		// Save pool state
-		if d.authPool != nil {
-			stateOpts := authpool.PersistOptions{}
-			if err := d.authPool.Save(stateOpts); err != nil {
-				d.logger.Printf("Warning: failed to save pool state: %v", err)
-			}
+	if watcher != nil {
+		if err := watcher.Stop(); err != nil {
+			d.logger.Printf("Automatic discovery stopped with a notifier error: %v", err)
 		}
+		d.logger.Println("Automatic discovery stopped")
 	}
 
 	// Wait for goroutines to finish with timeout
@@ -450,6 +546,19 @@ func (d *Daemon) Stop() error {
 		d.logger.Println("Daemon stopped gracefully")
 	case <-time.After(10 * time.Second):
 		d.logger.Println("Daemon stop timed out")
+	}
+
+	// Startup is registered in wg before running becomes visible. Joining it
+	// first prevents an immediate Stop from racing a later pool monitor Start.
+	if d.poolMonitor != nil {
+		d.poolMonitor.Stop()
+		d.logger.Println("Pool monitor stopped")
+		if d.authPool != nil {
+			stateOpts := authpool.PersistOptions{}
+			if err := d.authPool.Save(stateOpts); err != nil {
+				d.logger.Printf("Warning: failed to save pool state: %v", err)
+			}
+		}
 	}
 
 	// Close log file if we opened one
@@ -484,6 +593,13 @@ func (d *Daemon) GetStats() Stats {
 	defer d.mu.Unlock()
 
 	stats := d.stats
+	if d.discoveryWatcher != nil {
+		select {
+		case <-d.discoveryWatcher.Done():
+		default:
+			stats.DiscoveryActive = true
+		}
+	}
 
 	// Add backup stats if scheduler is enabled
 	if d.backupScheduler != nil {
