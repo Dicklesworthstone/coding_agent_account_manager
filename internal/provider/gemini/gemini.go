@@ -23,12 +23,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -517,6 +519,7 @@ func (p *Provider) DetectExistingAuth() (*provider.AuthDetection, error) {
 				detection.Found = true
 				primary := authLoc
 				detection.Primary = &primary
+				detection.GuardImport = bundle.detectedImportGuard(dir)
 			}
 		} else {
 			authLoc.ValidationError = bundleErr.Error()
@@ -548,10 +551,7 @@ func (p *Provider) ImportAuth(ctx context.Context, sourcePath string, prof *prof
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		target := filepath.Join(prof.HomePath(), ".gemini", file.name)
-		if file.name == "application_default_credentials.json" {
-			target = filepath.Join(prof.BasePath, "gcloud", file.name)
-		}
+		target := geminiImportTarget(prof, file.name)
 		if err := atomicWriteFile(target, file.data, 0600); err != nil {
 			return nil, fmt.Errorf("write imported %s: %w", file.name, err)
 		}
@@ -571,6 +571,61 @@ type geminiImportBundle struct {
 	mode    provider.AuthMode
 	primary string
 	files   []geminiImportFile
+}
+
+func geminiImportTarget(prof *profile.Profile, name string) string {
+	if name == "application_default_credentials.json" {
+		return filepath.Join(prof.BasePath, "gcloud", name)
+	}
+	return filepath.Join(prof.HomePath(), ".gemini", name)
+}
+
+type geminiImportStamp struct {
+	source string
+	digest [sha256.Size]byte
+}
+
+func (b *geminiImportBundle) stamps() map[string]geminiImportStamp {
+	result := make(map[string]geminiImportStamp, len(b.files))
+	for _, file := range b.files {
+		result[file.name] = geminiImportStamp{file.source, sha256.Sum256(file.data)}
+	}
+	return result
+}
+
+// A detected Gemini login may depend on several files, including settings
+// selecting the auth mode and a project-specific .env alongside external ADC.
+// Compare the staged files and re-resolve the native selection at publication.
+func (b *geminiImportBundle) detectedImportGuard(dir string) func(*profile.Profile) error {
+	want, mode, primary := b.stamps(), b.mode, b.primary
+	changed := errors.New("Gemini login changed since detection; retry import")
+	return func(prof *profile.Profile) error {
+		if prof.AuthMode != string(mode) {
+			return changed
+		}
+		for _, name := range []string{"oauth_creds.json", ".env", "settings.json", "application_default_credentials.json"} {
+			stamp, selected := want[name]
+			data, err := readGeminiImportFile(geminiImportTarget(prof, name))
+			if !selected && os.IsNotExist(err) {
+				continue
+			}
+			if !selected || err != nil || sha256.Sum256(data) != stamp.digest {
+				return changed
+			}
+		}
+		prof.GuardImportSource(func() error {
+			currentDir, err := filepath.Abs(geminiHome())
+			if err != nil || currentDir != dir {
+				return changed
+			}
+			current, err := loadGeminiDirectory(dir, "")
+			if err != nil || current.mode != mode || current.primary != primary || !maps.Equal(current.stamps(), want) {
+				return changed
+			}
+			return nil
+		})
+		return nil
+	}
 }
 
 // Credential reads are bounded, including a source that grows after Stat.

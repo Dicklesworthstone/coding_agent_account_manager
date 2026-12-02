@@ -195,6 +195,75 @@ func TestInitImportPersistsActualGeminiMode(t *testing.T) {
 	}
 }
 
+func TestInitRejectsChangedGeminiLogin(t *testing.T) {
+	setupInitImport(t)
+	detections := seedInitCredentials(t)
+	writeInitCredential(t, filepath.Join(os.Getenv("GEMINI_HOME"), "oauth_creds.json"), `{"access_token":"another-valid-account"}`)
+	count, err := importDetectedAuth(context.Background(), detections, nil)
+	if err == nil || count != 1 || profileStore.Exists("gemini", "default") || !profileStore.Exists("codex", "default") {
+		t.Fatalf("import after Gemini account switch = %d, %v", count, err)
+	}
+}
+
+type validatingGeminiImport struct {
+	provider.Provider
+	afterValidation func()
+}
+
+func (p validatingGeminiImport) ValidateToken(ctx context.Context, prof *profile.Profile, passive bool) (*provider.ValidationResult, error) {
+	result, err := p.Provider.ValidateToken(ctx, prof, passive)
+	if err == nil && result.Valid {
+		p.afterValidation()
+	}
+	return result, err
+}
+
+func TestGeminiForcedImportChecksSelectionAtPublication(t *testing.T) {
+	for _, change := range []string{"native auth method", "companion project", "ADC credential"} {
+		t.Run(change, func(t *testing.T) {
+			setupInitImport(t)
+			dir := os.Getenv("GEMINI_HOME")
+			writeInitCredential(t, filepath.Join(dir, "oauth_creds.json"), initGeminiCredential)
+			cmd := &cobra.Command{}
+			cmd.SetContext(context.Background())
+			cmd.SetOut(io.Discard)
+			cmd.Flags().String("name", "work", "")
+			cmd.Flags().Bool("force", true, "")
+			if err := runAuthImport(cmd, []string{"gemini"}); err != nil {
+				t.Fatal(err)
+			}
+			// Try to replace the saved OAuth account with a native Vertex login.
+			settings := filepath.Join(dir, "settings.json")
+			project := filepath.Join(dir, ".env")
+			adc := filepath.Join(os.Getenv("CLOUDSDK_CONFIG"), "application_default_credentials.json")
+			writeInitCredential(t, settings, `{"selectedAuthType":"vertex-ai"}`)
+			writeInitCredential(t, project, "GOOGLE_CLOUD_PROJECT=original-project\n")
+			writeInitCredential(t, adc, `{"type":"authorized_user","client_id":"client","client_secret":"secret","refresh_token":"first"}`)
+			registry.Register(validatingGeminiImport{gemini.New(), func() {
+				switch change {
+				case "native auth method":
+					writeInitCredential(t, settings, `{"selectedAuthType":"oauth-personal"}`)
+				case "companion project":
+					writeInitCredential(t, project, "GOOGLE_CLOUD_PROJECT=other-project\n")
+				case "ADC credential":
+					writeInitCredential(t, adc, `{"type":"authorized_user","client_id":"client","client_secret":"secret","refresh_token":"other"}`)
+				}
+			}})
+			if err := runAuthImport(cmd, []string{"gemini"}); err == nil || !strings.Contains(err.Error(), "changed since detection") {
+				t.Fatalf("changed native selection was not rejected: %v", err)
+			}
+			saved, err := profileStore.Load("gemini", "work")
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(filepath.Join(saved.HomePath(), ".gemini", "oauth_creds.json"))
+			if err != nil || saved.AuthMode != string(provider.AuthModeOAuth) || string(data) != initGeminiCredential {
+				t.Fatal("failed forced import disturbed the existing account")
+			}
+		})
+	}
+}
+
 func TestInitImportPreservesExistingProfilesOnRepeat(t *testing.T) {
 	setupInitImport(t)
 	detections := seedInitCredentials(t)
