@@ -115,7 +115,7 @@ func (p *Provider) Login(ctx context.Context, prof *profile.Profile) error {
 
 // Logout clears authentication credentials.
 func (p *Provider) Logout(ctx context.Context, prof *profile.Profile) error {
-	authPath := filepath.Join(prof.HomePath(), ".local", "share", "opencode", "auth.json")
+	authPath := filepath.Join(profileDataHome(prof), "auth.json")
 	if err := os.Remove(authPath); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove auth.json: %w", err)
 	}
@@ -128,7 +128,7 @@ func (p *Provider) Status(ctx context.Context, prof *profile.Profile) (*provider
 		HasLockFile: prof.IsLocked(),
 	}
 
-	authPath := filepath.Join(prof.HomePath(), ".local", "share", "opencode", "auth.json")
+	authPath := filepath.Join(profileDataHome(prof), "auth.json")
 	if _, err := authfile.ReadAuthJSON(p.ID(), authPath); err == nil {
 		status.LoggedIn = true
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -147,10 +147,13 @@ func (p *Provider) ValidateProfile(ctx context.Context, prof *profile.Profile) e
 	return nil
 }
 
+func profileDataHome(prof *profile.Profile) string {
+	return filepath.Join(prof.HomePath(), ".local", "share", "opencode")
+}
+
 // DetectExistingAuth detects existing OpenCode authentication files.
 func (p *Provider) DetectExistingAuth() (*provider.AuthDetection, error) {
-	spec := p.AuthFiles()[0]
-	return provider.DetectAuthJSON(p.ID(), spec.Path, spec.Description), nil
+	return provider.DetectAuthJSON(p, profileDataHome), nil
 }
 
 // ImportAuth imports detected auth files into a profile directory.
@@ -158,13 +161,12 @@ func (p *Provider) ImportAuth(ctx context.Context, sourcePath string, prof *prof
 	if prof == nil || prof.Provider != p.ID() || strings.TrimSpace(prof.BasePath) == "" {
 		return nil, fmt.Errorf("invalid OpenCode import profile")
 	}
-	dataDir := filepath.Join(prof.HomePath(), ".local", "share", "opencode")
-	return authfile.ImportAuthJSON(ctx, p.ID(), sourcePath, dataDir)
+	return authfile.ImportAuthJSON(ctx, p.ID(), sourcePath, profileDataHome(prof))
 }
 
 // ValidateToken checks the saved credential locally.
 func (p *Provider) ValidateToken(ctx context.Context, prof *profile.Profile, passive bool) (*provider.ValidationResult, error) {
-	authPath := filepath.Join(prof.HomePath(), ".local", "share", "opencode", "auth.json")
+	authPath := filepath.Join(profileDataHome(prof), "auth.json")
 	return provider.ValidateAuthJSON(ctx, p.ID(), prof.Name, authPath, passive)
 }
 

@@ -93,6 +93,42 @@ func TestSingleFileLoginAcrossProviderEntrypoints(t *testing.T) {
 			if err != nil || !detected.Found || detected.Primary == nil || !detected.Primary.IsValid {
 				t.Fatalf("real credential shape not detected: %+v err=%v", detected, err)
 			}
+			for _, change := range []string{"unchanged", "staged substitute", "changed at publication", "redirected native home"} {
+				t.Run(change, func(t *testing.T) {
+					store := profile.NewStore(t.TempDir())
+					write(original, tc.good)
+					alternate := strings.Replace(tc.good, "synthetic-key", "other-key", 1)
+					_, err := store.Import(ctx, p.ID(), "candidate", "oauth", false, func(staged *profile.Profile) error {
+						if change == "staged substitute" {
+							write(original, alternate)
+						}
+						if _, err := p.ImportAuth(ctx, original, staged); err != nil {
+							return err
+						}
+						if change == "staged substitute" {
+							write(original, tc.good)
+						}
+						if err := detected.GuardImport(staged); err != nil {
+							return err
+						}
+						switch change {
+						case "changed at publication":
+							write(original, alternate)
+						case "redirected native home":
+							t.Setenv(tc.env, t.TempDir())
+							write(p.AuthFiles()[0].Path, alternate)
+						}
+						return nil
+					})
+					if change == "unchanged" {
+						if err != nil || !store.Exists(p.ID(), "candidate") {
+							t.Fatalf("unchanged login import failed: %v", err)
+						}
+					} else if err == nil || !strings.Contains(err.Error(), "changed since detection") || store.Exists(p.ID(), "candidate") {
+						t.Fatalf("published or failed to report a switched login: %v", err)
+					}
+				})
+			}
 			status, err := p.Status(ctx, target)
 			if err != nil || !status.LoggedIn {
 				t.Fatalf("imported login status = %+v, err=%v", status, err)

@@ -3,9 +3,11 @@ package provider
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
@@ -210,9 +212,12 @@ type AuthDetection struct {
 }
 
 // DetectAuthJSON describes a native, single-file login, including an invalid
-// file so the caller can distinguish it from a missing login.
-func DetectAuthJSON(tool, path, description string) *AuthDetection {
-	detection := &AuthDetection{Provider: tool, Locations: []AuthLocation{{Path: path, Description: description}}}
+// file so the caller can distinguish it from a missing login. These adapters
+// put the native auth.json first in AuthFiles and import it into profileDir.
+func DetectAuthJSON(p Provider, profileDir func(*profile.Profile) string) *AuthDetection {
+	spec := p.AuthFiles()[0]
+	path := spec.Path
+	detection := &AuthDetection{Provider: p.ID(), Locations: []AuthLocation{{Path: path, Description: spec.Description}}}
 	location := &detection.Locations[0]
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -222,11 +227,32 @@ func DetectAuthJSON(tool, path, description string) *AuthDetection {
 		return detection
 	}
 	location.Exists, location.LastModified, location.FileSize = true, info.ModTime(), info.Size()
-	if _, err := authfile.ReadAuthJSON(tool, path); err != nil {
+	data, err := authfile.ReadAuthJSON(p.ID(), path)
+	if err != nil {
 		location.ValidationError = err.Error()
 		return detection
 	}
 	location.IsValid, detection.Found, detection.Primary = true, true, location
+	want := sha256.Sum256(data)
+	check := func(file string) error {
+		current, err := authfile.ReadAuthJSON(p.ID(), file)
+		if err != nil || sha256.Sum256(current) != want {
+			return fmt.Errorf("%s login changed since detection; retry import", p.DisplayName())
+		}
+		return nil
+	}
+	detection.GuardImport = func(prof *profile.Profile) error {
+		if err := check(filepath.Join(profileDir(prof), "auth.json")); err != nil {
+			return err
+		}
+		prof.GuardImportSource(func() error {
+			if p.AuthFiles()[0].Path != path {
+				return fmt.Errorf("%s credential directory changed since detection; retry import", p.DisplayName())
+			}
+			return check(path)
+		})
+		return nil
+	}
 	return detection
 }
 
