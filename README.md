@@ -793,6 +793,26 @@ are canonical, even when absent; CAAM does not borrow ignored legacy settings.
 Without the override, the sources are `~/.claude/settings.json` and
 `~/.claude.json`.
 
+Refresh the saved settings of an inactive vault profile without switching
+accounts:
+
+```bash
+caam claude refresh-settings work                  # read-only preview
+caam claude refresh-settings work --apply           # save shared preferences
+caam claude refresh-settings work --dry-run --json  # changed field names only
+```
+
+This uses the same policy for `settings.json` and `.claude.json`, including LSP
+recommendation preferences and project approvals. It preserves the saved
+account's credentials, identity, private environment and profile metadata.
+The native login and settings are read-only sources. A missing shared document
+keeps the corresponding saved policy; `per-profile` mode keeps both saved
+documents. Repeating an unchanged refresh does not rewrite those files.
+Changed sources or replaced destinations stop publication through the existing
+guarded settings batch. Recovery snapshots and internal transaction profiles
+are refused. This command targets vault profiles; isolated and shallow profiles
+refresh their shared policy during normal launch.
+
 Isolated Claude profiles use one native configuration directory consistently
 for environment exports, imports, health checks and launch. Existing XDG
 authentication in the profile's `xdg_config/claude-code` directory takes

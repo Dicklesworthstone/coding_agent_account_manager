@@ -1,9 +1,12 @@
 package cmd
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/claudeassets"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/config"
 	"github.com/spf13/cobra"
@@ -13,7 +16,71 @@ func init() {
 	claudeCmd := &cobra.Command{Use: "claude", Short: "Manage Claude-specific profile policy"}
 	claudeCmd.AddCommand(newClaudeShareCommand())
 	claudeCmd.AddCommand(newClaudeImportConfigDirsCommand())
+	claudeCmd.AddCommand(newClaudeRefreshSettingsCommand())
 	rootCmd.AddCommand(claudeCmd)
+}
+
+func newClaudeRefreshSettingsCommand() *cobra.Command {
+	command := &cobra.Command{
+		Use:   "refresh-settings <profile>",
+		Short: "Refresh shared settings in a saved Claude vault profile",
+		Long: `Preview shared settings changes for an existing Claude vault profile.
+Use --apply to save them without activating the profile or replacing its login.
+
+The source is your native Claude settings.json and .claude.json, respecting
+CLAUDE_CONFIG_DIR when set. Your claude_settings policy controls which workflow
+preferences are shared. Authentication, account identity, private environment
+variables, and profile-scoped settings remain with the saved profile. Existing
+source documents are authoritative, including deleted shared preferences.
+
+The default is a read-only preview. Output lists changed field names, never
+their values. Recovery snapshots and internal transaction profiles cannot be
+updated. An isolated profile is a different store; use its normal launch flow
+to refresh shared settings.
+
+  caam claude refresh-settings work
+  caam claude refresh-settings work --apply
+  caam claude refresh-settings work --dry-run --json`,
+		Args:         cobra.ExactArgs(1),
+		SilenceUsage: true,
+		// Neither preview nor policy refresh needs startup migration, native
+		// credential inspection, or the root command's token-health checks.
+		PersistentPreRunE: func(*cobra.Command, []string) error { return nil },
+		RunE: func(cmd *cobra.Command, args []string) error {
+			apply, _ := cmd.Flags().GetBool("apply")
+			selectedVault := authfile.NewVault(authfile.DefaultVaultPath())
+			result, err := selectedVault.RefreshClaudeSettings(cmd.Context(), args[0], apply)
+			if err != nil {
+				return err
+			}
+			asJSON, _ := cmd.Flags().GetBool("json")
+			if asJSON {
+				return json.NewEncoder(cmd.OutOrStdout()).Encode(result)
+			}
+			out := cmd.OutOrStdout()
+			if !result.Changed {
+				fmt.Fprintf(out, "Shared settings are already current for claude/%s.\n", result.Profile)
+				return nil
+			}
+			if result.Applied {
+				fmt.Fprintf(out, "Refreshed shared settings for claude/%s.\n", result.Profile)
+			} else {
+				fmt.Fprintf(out, "Would refresh shared settings for claude/%s:\n", result.Profile)
+			}
+			for _, change := range result.Changes {
+				fmt.Fprintf(out, "  %s: %s\n", change.File, strings.Join(change.Keys, ", "))
+			}
+			if !result.Applied {
+				fmt.Fprintln(out, "Preview only. Use --apply to save these shared settings.")
+			}
+			return nil
+		},
+	}
+	command.Flags().Bool("apply", false, "save shared settings in the selected vault profile")
+	command.Flags().Bool("dry-run", false, "preview changed field names without writing (default)")
+	command.Flags().Bool("json", false, "print the settings refresh result as JSON")
+	command.MarkFlagsMutuallyExclusive("apply", "dry-run")
+	return command
 }
 
 func newClaudeShareCommand() *cobra.Command {

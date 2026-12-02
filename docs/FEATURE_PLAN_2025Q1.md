@@ -473,6 +473,18 @@ and state without repairing or refreshing them, and skips startup migration
 and token-health checks. Invalid exports fail before emitting environment
 changes; shell-mode failures propagate through eval with a failing command.
 
+`caam claude refresh-settings <profile>` previews shared policy changes in an
+existing vault snapshot, and `--apply` publishes them without activating the
+account. Both mixed settings documents use the existing policy: account fields,
+private environment and configured profile keys stay with the snapshot, while
+shared preferences and their deletions follow the native configuration. Output
+contains changed field names only. The operation does not read raw credentials,
+rewrite identity metadata, contact a provider or touch the native keychain.
+Captured source, policy and directory generations guard publication under the
+managed vault lock, using the existing batch's returned-error recovery.
+Previews and semantic no-ops preserve the saved documents. System recovery
+snapshots, internal transactions and source/destination aliases are refused.
+
 Profile onboarding also uses the same artifact limits as credential discovery:
 Claude settings and legacy state may be up to 256 MiB, while token files,
 executable helpers, and other providers retain their 16 MiB limit. Source and

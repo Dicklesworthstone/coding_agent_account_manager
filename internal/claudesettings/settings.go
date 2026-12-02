@@ -320,6 +320,26 @@ func (u *Update) Changed() bool {
 	return u.detach || (u.before == nil) != (u.after == nil) || !bytes.Equal(u.before, u.after)
 }
 
+// AddGuard binds a prepared update to additional read-only source or directory
+// checks. Guards compose with existing checks and run before staging and before
+// publication. A guard must not require another destination in the same batch
+// to retain its old bytes: that destination may already have been published.
+func (u *Update) AddGuard(verify func() error) error {
+	if verify == nil {
+		return fmt.Errorf("Claude settings update requires a non-nil guard")
+	}
+	previous := u.verify
+	u.verify = func() error {
+		if previous != nil {
+			if err := previous(); err != nil {
+				return err
+			}
+		}
+		return verify()
+	}
+	return u.checkUnchanged()
+}
+
 // RequirePrivateFile also breaks a recognized shared hard link, whose contents
 // may already match the desired policy but whose future writes are not private.
 func (u *Update) RequirePrivateFile() {
@@ -409,7 +429,21 @@ func prepare(accountPath, sharedPath, destination string, p Policy, merge func([
 // PrepareRefresh applies real-home policy to an isolated profile while taking
 // auth only from that profile. It never copies the real home's credentials.
 func PrepareRefresh(sharedPath, profilePath string, p Policy) (*Update, error) {
-	return PrepareImport(sharedPath, profilePath, profilePath, p)
+	update, err := PrepareImport(sharedPath, profilePath, profilePath, p)
+	if err != nil {
+		return nil, err
+	}
+	changed, err := update.ChangedKeys()
+	if err != nil {
+		return nil, err
+	}
+	if len(changed) == 0 && !update.detach {
+		// Refreshing already-current policy must not reformat private settings
+		// or create an empty document. Guards and shared-link detachment still
+		// apply when the update is published.
+		update.after = update.before
+	}
+	return update, nil
 }
 
 // PrepareClear scrubs account fields on logout without deleting policy. The

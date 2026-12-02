@@ -2,11 +2,13 @@ package authfile
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/claudesettings"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
@@ -16,6 +18,273 @@ import (
 // resolve the same policy here, rather than opting into it at each call site.
 func claudeSettingsPolicy() (claudesettings.Policy, error) {
 	return claudesettings.LoadPolicy()
+}
+
+// ClaudeSettingsRefreshChange describes policy changes without exposing values
+// from mixed settings documents, which may also contain credentials.
+type ClaudeSettingsRefreshChange struct {
+	File string   `json:"file"`
+	Keys []string `json:"keys"`
+}
+
+type ClaudeSettingsRefreshResult struct {
+	Tool    string                        `json:"tool"`
+	Profile string                        `json:"profile"`
+	DryRun  bool                          `json:"dry_run"`
+	Applied bool                          `json:"applied"`
+	Changed bool                          `json:"changed"`
+	Changes []ClaudeSettingsRefreshChange `json:"changes"`
+}
+
+// RefreshClaudeSettings refreshes shared policy in an existing vault snapshot
+// without activating it. Raw credentials, identity metadata and the native
+// keychain are never consulted. Account fields in the mixed settings documents
+// remain owned by the selected snapshot.
+//
+// Preparation and previews are read-only. Apply serializes with managed vault
+// writers, rechecks captured inputs after waiting, and uses the existing
+// recoverable settings batch. This is returned-error recovery, not crash-atomic
+// publication across both documents or exclusion of unmanaged native writers.
+func (v *Vault) RefreshClaudeSettings(ctx context.Context, profile string, apply bool) (*ClaudeSettingsRefreshResult, error) {
+	plan, err := v.prepareClaudeSettingsRefresh(ctx, profile)
+	if err != nil {
+		return nil, err
+	}
+	plan.result.DryRun = !apply
+	if !apply {
+		return plan.result, nil
+	}
+	if err := v.WithMutationLock(plan.apply); err != nil {
+		return nil, err
+	}
+	plan.result.Applied = true
+	return plan.result, nil
+}
+
+type claudeSettingsRefreshPlan struct {
+	result  *ClaudeSettingsRefreshResult
+	updates []*claudesettings.Update
+	guard   func() error
+}
+
+func (plan *claudeSettingsRefreshPlan) apply() error {
+	if err := plan.guard(); err != nil {
+		return err
+	}
+	return claudesettings.ApplyUpdatesWithFinalizer(plan.updates, nil, plan.guard)
+}
+
+// Native settings may use dotfiles symlinks. Pin their resolved destinations
+// and parent identities as well as the logical selection, including absence.
+type claudeSettingsRefreshSource struct {
+	logical  string
+	resolved string
+	file     *isolatedSourceFile
+	dirs     []isolatedSourceDir
+}
+
+func resolveClaudeSettingsRefreshPath(path string) (string, error) {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	current := path
+	var tail []string
+	for {
+		resolved, err := filepath.EvalSymlinks(current)
+		if err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return resolved, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) || filepath.Dir(current) == current {
+			return "", fmt.Errorf("resolve Claude settings path: %w", err)
+		}
+		tail = append(tail, filepath.Base(current))
+		current = filepath.Dir(current)
+	}
+}
+
+func captureClaudeSettingsRefreshSource(path string, limit int64) (*claudeSettingsRefreshSource, error) {
+	logical, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	resolved, err := resolveClaudeSettingsRefreshPath(logical)
+	if err != nil {
+		return nil, err
+	}
+	source := &claudeSettingsRefreshSource{logical: logical, resolved: resolved}
+	for dir := filepath.Dir(resolved); ; dir = filepath.Dir(dir) {
+		captured, err := inspectOptionalIsolatedSourceDir(dir)
+		if err != nil {
+			return nil, err
+		}
+		source.dirs = append(source.dirs, captured)
+		if filepath.Dir(dir) == dir {
+			break
+		}
+	}
+	source.file, err = readIsolatedSourceFile(resolved, false, limit)
+	if err != nil {
+		return nil, err
+	}
+	return source, source.unchanged()
+}
+
+func (source *claudeSettingsRefreshSource) unchanged() error {
+	resolved, err := resolveClaudeSettingsRefreshPath(source.logical)
+	if err != nil || resolved != source.resolved {
+		return fmt.Errorf("Claude settings source selection changed; retry")
+	}
+	for _, dir := range source.dirs {
+		if err := dir.unchanged(); err != nil {
+			return err
+		}
+	}
+	return source.file.unchanged()
+}
+
+func (v *Vault) prepareClaudeSettingsRefresh(ctx context.Context, profile string) (*claudeSettingsRefreshPlan, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("Claude settings refresh requires a context")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !IsUserProfile(profile) {
+		return nil, fmt.Errorf("Claude settings refresh requires an exact user profile name")
+	}
+	destination, err := v.safeProfileDir("claude", profile)
+	if err != nil {
+		return nil, err
+	}
+	// Never create a profile or traverse a profile/provider-directory alias.
+	var destinations []isolatedSourceDir
+	for _, path := range []string{filepath.Dir(filepath.Dir(destination)), filepath.Dir(destination), destination} {
+		dir, err := inspectIsolatedSourceDir(path)
+		if err != nil {
+			return nil, err
+		}
+		destinations = append(destinations, dir)
+	}
+	canonicalDestination, err := filepath.EvalSymlinks(destination)
+	if err != nil {
+		return nil, err
+	}
+	vaultRoot := filepath.Dir(filepath.Dir(canonicalDestination))
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, err
+	}
+	sharedSettings, sharedLegacy := claudesettings.SharedPaths(home)
+	policyPath := claudesettings.CAAMConfigPath()
+	var sources []*claudeSettingsRefreshSource
+	for i, path := range []string{sharedSettings, sharedLegacy, policyPath} {
+		limit := MaxSettingsDocumentBytes
+		if i == 2 {
+			limit = MaxDiscoveryFileBytes
+		}
+		source, err := captureClaudeSettingsRefreshSource(path, limit)
+		if err != nil {
+			return nil, err
+		}
+		rel, err := filepath.Rel(vaultRoot, source.resolved)
+		if err != nil || rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))) {
+			return nil, fmt.Errorf("shared Claude settings must be outside the vault")
+		}
+		sources = append(sources, source)
+	}
+	var capturedPolicy struct {
+		ClaudeSettings claudesettings.Policy `json:"claude_settings"`
+	}
+	if data := sources[2].file.data; data != nil {
+		if err := json.Unmarshal(data, &capturedPolicy); err != nil {
+			return nil, fmt.Errorf("parse Claude settings policy: %w", err)
+		}
+	}
+	policy := capturedPolicy.ClaudeSettings
+	if err := policy.Validate(); err != nil {
+		return nil, err
+	}
+	guard := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		currentHome, err := os.UserHomeDir()
+		if err != nil || currentHome != home || claudesettings.CAAMConfigPath() != policyPath {
+			return fmt.Errorf("Claude settings configuration selection changed; retry")
+		}
+		settings, legacy := claudesettings.SharedPaths(currentHome)
+		if settings != sharedSettings || legacy != sharedLegacy {
+			return fmt.Errorf("Claude shared settings selection changed; retry")
+		}
+		resolved, err := filepath.EvalSymlinks(destination)
+		if err != nil || resolved != canonicalDestination {
+			return fmt.Errorf("Claude vault profile selection changed; retry")
+		}
+		for _, dir := range destinations {
+			if err := dir.unchanged(); err != nil {
+				return err
+			}
+		}
+		for _, source := range sources {
+			if err := source.unchanged(); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	plan := &claudeSettingsRefreshPlan{
+		result: &ClaudeSettingsRefreshResult{Tool: "claude", Profile: profile, DryRun: true, Changes: []ClaudeSettingsRefreshChange{}},
+		guard:  guard,
+	}
+	for i, filename := range []string{"settings.json", ".claude.json"} {
+		path := filepath.Join(canonicalDestination, filename)
+		for _, source := range sources {
+			if err := claudesettings.CheckPrivate(path, source.resolved); err != nil {
+				return nil, err
+			}
+		}
+		other := "settings.json"
+		if i == 0 {
+			other = ".claude.json"
+		}
+		if err := claudesettings.CheckPrivate(path, filepath.Join(canonicalDestination, other)); err != nil {
+			return nil, err
+		}
+		captured, err := readIsolatedSourceFile(path, false, MaxSettingsDocumentBytes)
+		if err != nil {
+			return nil, err
+		}
+		prepare := claudesettings.PrepareRefresh
+		if filename == ".claude.json" {
+			prepare = claudesettings.PrepareLegacyRefresh
+		}
+		update, err := prepare(sources[i].resolved, path, policy)
+		if err != nil {
+			return nil, err
+		}
+		if err := update.AddGuard(func() error {
+			if err := guard(); err != nil {
+				return err
+			}
+			return captured.unchanged()
+		}); err != nil {
+			return nil, err
+		}
+		keys, err := update.ChangedKeys()
+		if err != nil {
+			return nil, err
+		}
+		if len(keys) > 0 {
+			plan.result.Changes = append(plan.result.Changes, ClaudeSettingsRefreshChange{File: filename, Keys: keys})
+		}
+		plan.result.Changed = plan.result.Changed || update.Changed()
+		plan.updates = append(plan.updates, update)
+	}
+	return plan, guard()
 }
 
 func isClaudeSettingsDocument(tool, path string) bool {

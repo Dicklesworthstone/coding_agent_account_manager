@@ -292,7 +292,7 @@ func PrepareLegacyRefresh(sharedPath, profilePath string, p Policy) (*Update, er
 	if err != nil {
 		return nil, err
 	}
-	if len(changed) == 0 && (update.before == nil) == (update.after == nil) {
+	if len(changed) == 0 && !update.detach {
 		// A refresh with no semantic changes must not reformat a private
 		// document on every launch, including per-profile mode. Apply still
 		// checks for intervening edits and detaches shared links when needed.

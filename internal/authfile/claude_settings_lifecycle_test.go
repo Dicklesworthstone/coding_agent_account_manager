@@ -36,6 +36,361 @@ func saveClaudeSettingsTestPolicy(t *testing.T, p claudesettings.Policy) {
 	writeClaudeSettingsTestFile(t, claudesettings.CAAMConfigPath(), string(data))
 }
 
+func claudeSettingsRefreshFixture(t *testing.T) (*Vault, map[string]string) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("CAAM_KEYCHAIN", "0")
+	vault := NewVault(filepath.Join(home, "vault"))
+	paths := map[string]string{
+		"live-settings": filepath.Join(home, ".claude", "settings.json"),
+		"live-state":    filepath.Join(home, ".claude.json"),
+		"settings":      vault.BackupPath("claude", "saved", "settings.json"),
+		"state":         vault.BackupPath("claude", "saved", ".claude.json"),
+		"credentials":   vault.BackupPath("claude", "saved", ".credentials.json"),
+		"metadata":      vault.BackupPath("claude", "saved", "meta.json"),
+		"proof":         vault.BackupPath("claude", "saved", identity.ClaudeIdentityCacheFile),
+	}
+	for name, body := range map[string]string{
+		"live-settings": `{"model":"current","apiKeyHelper":"native-secret-helper","env":{"TOKEN":"native-secret"},"permissions":{"allow":["Read"]}}`,
+		"live-state":    `{"oauthAccount":{"accountUuid":"native-account"},"lspRecommendationIgnoredCount":5,"projects":{"/project":{"allowedTools":["Read"]}}}`,
+		"settings":      `{"model":"old","apiKeyHelper":"saved-secret-helper","env":{"TOKEN":"saved-secret"},"permissions":{"allow":["Write"]}}`,
+		"state":         `{"oauthAccount":{"accountUuid":"saved-account"},"lspRecommendationIgnoredCount":0,"cachedUsageUtilization":77,"projects":{"/project":{"allowedTools":["Write"],"history":["saved-session"]}}}`,
+		// Deliberately not valid credential/metadata JSON: policy refresh must
+		// neither parse these artifacts nor attempt to repair their contents.
+		"credentials": "opaque saved credential bytes",
+		"metadata":    "opaque saved metadata bytes",
+		"proof":       "opaque saved ownership bytes",
+	} {
+		writeClaudeSettingsTestFile(t, paths[name], body)
+	}
+	return vault, paths
+}
+
+func TestRefreshClaudeSettingsPreviewApplyAndIdempotence(t *testing.T) {
+	vault, paths := claudeSettingsRefreshFixture(t)
+	var frozen []*isolatedSourceFile
+	for _, name := range []string{"live-settings", "live-state", "credentials", "metadata", "proof"} {
+		file, err := readIsolatedSourceFile(paths[name], true, MaxSettingsDocumentBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frozen = append(frozen, file)
+	}
+	before := make(map[string]*isolatedSourceFile)
+	for _, name := range []string{"settings", "state"} {
+		file, err := readIsolatedSourceFile(paths[name], true, MaxSettingsDocumentBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		before[name] = file
+	}
+	preview, err := vault.RefreshClaudeSettings(context.Background(), "saved", false)
+	if err != nil || !preview.Changed || !preview.DryRun || preview.Applied || len(preview.Changes) != 2 {
+		t.Fatalf("preview = %+v, %v", preview, err)
+	}
+	for _, file := range before {
+		if err := file.unchanged(); err != nil {
+			t.Fatalf("preview changed settings: %v", err)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(vault.BasePath(), vaultMutationLockName)); !os.IsNotExist(err) {
+		t.Fatalf("preview created a mutation lock: %v", err)
+	}
+	result, err := vault.RefreshClaudeSettings(context.Background(), "saved", true)
+	if err != nil || !result.Changed || result.DryRun || !result.Applied {
+		t.Fatalf("apply = %+v, %v", result, err)
+	}
+	encoded, err := json.Marshal(result)
+	if err != nil || bytes.Contains(encoded, []byte("secret")) || bytes.Contains(encoded, []byte("saved-account")) {
+		t.Fatal("refresh output exposes settings values")
+	}
+	for _, file := range frozen {
+		if err := file.unchanged(); err != nil {
+			t.Fatalf("refresh touched credentials, metadata, or native state: %v", err)
+		}
+	}
+	settings, err := os.ReadFile(paths["settings"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var policy map[string]json.RawMessage
+	if err := json.Unmarshal(settings, &policy); err != nil || string(policy["model"]) != `"current"` || string(policy["apiKeyHelper"]) != `"saved-secret-helper"` {
+		t.Fatalf("wrong refreshed settings: %v", err)
+	}
+	beforeIdentity, err := claudesettings.Identity(before["settings"].data, claudesettings.Policy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterIdentity, err := claudesettings.Identity(settings, claudesettings.Policy{})
+	if err != nil || !bytes.Equal(beforeIdentity, afterIdentity) {
+		t.Fatal("policy refresh changed saved settings authentication")
+	}
+	state, err := os.ReadFile(paths["state"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var legacy map[string]json.RawMessage
+	if err := json.Unmarshal(state, &legacy); err != nil || string(legacy["lspRecommendationIgnoredCount"]) != "5" || string(legacy["cachedUsageUtilization"]) != "77" || !bytes.Contains(legacy["projects"], []byte("saved-session")) {
+		t.Fatal("legacy refresh lost account/session state or machine preferences")
+	}
+	oldOwner, _ := claudesettings.LegacyIdentity(before["state"].data)
+	newOwner, err := claudesettings.LegacyIdentity(state)
+	if err != nil || !bytes.Equal(oldOwner, newOwner) {
+		t.Fatal("legacy refresh changed the saved account")
+	}
+	var current []*isolatedSourceFile
+	for _, name := range []string{"settings", "state"} {
+		file, err := readIsolatedSourceFile(paths[name], true, MaxSettingsDocumentBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		current = append(current, file)
+	}
+	result, err = vault.RefreshClaudeSettings(context.Background(), "saved", true)
+	if err != nil || result.Changed || len(result.Changes) != 0 {
+		t.Fatalf("repeated refresh = %+v, %v", result, err)
+	}
+	for _, file := range current {
+		if err := file.unchanged(); err != nil {
+			t.Fatalf("idempotent refresh rewrote a document: %v", err)
+		}
+	}
+}
+
+func TestRefreshClaudeSettingsPolicyAndAbsentSources(t *testing.T) {
+	for _, scenario := range []string{"per-profile", "private keys and shared env", "missing native files", "explicit absent config", "authoritative empty source", "missing target files", "hidden exact user"} {
+		t.Run(scenario, func(t *testing.T) {
+			vault, paths := claudeSettingsRefreshFixture(t)
+			profile := "saved"
+			unchanged := false
+			switch scenario {
+			case "per-profile":
+				saveClaudeSettingsTestPolicy(t, claudesettings.Policy{Mode: "per-profile"})
+				unchanged = true
+			case "private keys and shared env":
+				saveClaudeSettingsTestPolicy(t, claudesettings.Policy{ProfileKeys: []string{"model"}, SharedEnvKeys: []string{"EDITOR"}})
+				writeClaudeSettingsTestFile(t, paths["live-settings"], `{"model":"live","env":{"EDITOR":"new-editor","TOKEN":"native-secret"}}`)
+				writeClaudeSettingsTestFile(t, paths["settings"], `{"model":"private","env":{"EDITOR":"old-editor","TOKEN":"saved-secret"}}`)
+			case "missing native files":
+				for _, name := range []string{"live-settings", "live-state"} {
+					if err := os.Rename(paths[name], paths[name]+".preserved"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				unchanged = true
+			case "explicit absent config":
+				t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(t.TempDir(), "absent"))
+				unchanged = true
+			case "authoritative empty source":
+				writeClaudeSettingsTestFile(t, paths["live-settings"], `{}`)
+				writeClaudeSettingsTestFile(t, paths["live-state"], `{}`)
+			case "missing target files":
+				for _, name := range []string{"settings", "state"} {
+					if err := os.Rename(paths[name], paths[name]+".preserved"); err != nil {
+						t.Fatal(err)
+					}
+				}
+			case "hidden exact user":
+				profile = ".private-account"
+				if err := os.Rename(vault.ProfilePath("claude", "saved"), vault.ProfilePath("claude", profile)); err != nil {
+					t.Fatal(err)
+				}
+				paths["settings"] = vault.BackupPath("claude", profile, "settings.json")
+				paths["state"] = vault.BackupPath("claude", profile, ".claude.json")
+			}
+			var before []*isolatedSourceFile
+			for _, name := range []string{"settings", "state"} {
+				file, err := readIsolatedSourceFile(paths[name], false, MaxSettingsDocumentBytes)
+				if err != nil {
+					t.Fatal(err)
+				}
+				before = append(before, file)
+			}
+			result, err := vault.RefreshClaudeSettings(context.Background(), profile, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if unchanged {
+				if result.Changed || len(result.Changes) != 0 {
+					t.Fatalf("unexpected policy changes: %+v", result)
+				}
+				for _, file := range before {
+					if err := file.unchanged(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return
+			}
+			settings, _ := os.ReadFile(paths["settings"])
+			state, _ := os.ReadFile(paths["state"])
+			if scenario == "private keys and shared env" {
+				var obj struct {
+					Model string            `json:"model"`
+					Env   map[string]string `json:"env"`
+				}
+				if json.Unmarshal(settings, &obj) != nil || obj.Model != "private" || obj.Env["EDITOR"] != "new-editor" || obj.Env["TOKEN"] != "saved-secret" {
+					t.Fatal("configured private/shared policy was not preserved")
+				}
+			}
+			if scenario == "authoritative empty source" && (bytes.Contains(settings, []byte("permissions")) || bytes.Contains(state, []byte("allowedTools")) || bytes.Contains(state, []byte("lspRecommendationIgnoredCount"))) {
+				t.Fatal("deleted native policy was resurrected from the snapshot")
+			}
+			if scenario == "missing target files" && (bytes.Contains(settings, []byte("native-secret")) || bytes.Contains(state, []byte("native-account"))) {
+				t.Fatal("new settings copied the native account")
+			}
+		})
+	}
+}
+
+func TestRefreshClaudeSettingsRejectsInvalidInputsWithoutWriting(t *testing.T) {
+	for _, scenario := range []string{"live-settings", "live-state", "settings", "state", "policy", "system", "transaction", "noncanonical", "missing profile", "native inside vault", "linked destination", "hardlinked destination"} {
+		t.Run(scenario, func(t *testing.T) {
+			vault, paths := claudeSettingsRefreshFixture(t)
+			profile := "saved"
+			switch scenario {
+			case "live-settings", "live-state", "settings", "state":
+				writeClaudeSettingsTestFile(t, paths[scenario], `{"invalid":`)
+			case "policy":
+				writeClaudeSettingsTestFile(t, claudesettings.CAAMConfigPath(), `{"claude_settings":{"mode":"unknown"}}`)
+			case "system":
+				profile = "_original"
+			case "transaction":
+				profile = ".caam_import_private"
+			case "noncanonical":
+				profile = " saved "
+			case "missing profile":
+				profile = "missing"
+			case "native inside vault":
+				t.Setenv("CLAUDE_CONFIG_DIR", vault.ProfilePath("claude", "saved"))
+			case "linked destination", "hardlinked destination":
+				if err := os.Rename(paths["settings"], paths["settings"]+".preserved"); err != nil {
+					t.Fatal(err)
+				}
+				link := os.Symlink
+				if scenario == "hardlinked destination" {
+					link = os.Link
+				}
+				if err := link(paths["live-settings"], paths["settings"]); err != nil {
+					t.Skipf("fixture links unavailable: %v", err)
+				}
+			}
+			before := make(map[string][]byte)
+			for name, path := range paths {
+				before[name], _ = os.ReadFile(path)
+			}
+			if _, err := vault.RefreshClaudeSettings(context.Background(), profile, true); err == nil {
+				t.Fatal("invalid refresh accepted")
+			}
+			for name, path := range paths {
+				data, err := os.ReadFile(path)
+				if err != nil || !bytes.Equal(data, before[name]) {
+					t.Fatalf("rejected refresh changed %s: %v", name, err)
+				}
+			}
+			if _, err := os.Lstat(filepath.Join(vault.BasePath(), vaultMutationLockName)); !os.IsNotExist(err) {
+				t.Fatalf("invalid preparation created a mutation lock: %v", err)
+			}
+		})
+	}
+}
+
+func TestRefreshClaudeSettingsRejectsReplacedSourcesAndDestinations(t *testing.T) {
+	for _, scenario := range []string{"source bytes", "same-byte source replacement", "destination replacement", "profile directory replacement", "policy replacement", "source selection", "cancelled"} {
+		t.Run(scenario, func(t *testing.T) {
+			vault, paths := claudeSettingsRefreshFixture(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			plan, err := vault.prepareClaudeSettingsRefresh(ctx, "saved")
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch scenario {
+			case "source bytes":
+				writeClaudeSettingsTestFile(t, paths["live-settings"], `{"model":"newer"}`)
+			case "same-byte source replacement", "destination replacement":
+				name := "live-settings"
+				if scenario == "destination replacement" {
+					name = "settings"
+				}
+				data, _ := os.ReadFile(paths[name])
+				writeClaudeSettingsTestFile(t, paths[name]+".replacement", string(data))
+				if err := os.Rename(paths[name]+".replacement", paths[name]); err != nil {
+					t.Fatal(err)
+				}
+			case "profile directory replacement":
+				dir := vault.ProfilePath("claude", "saved")
+				if err := os.Rename(dir, dir+".previous"); err != nil {
+					t.Fatal(err)
+				}
+				writeClaudeSettingsTestFile(t, paths["settings"], `{"model":"independent"}`)
+				writeClaudeSettingsTestFile(t, paths["state"], `{"oauthAccount":{"accountUuid":"independent"}}`)
+			case "policy replacement":
+				saveClaudeSettingsTestPolicy(t, claudesettings.Policy{Mode: "per-profile"})
+			case "source selection":
+				t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+			case "cancelled":
+				cancel()
+			}
+			var before []*isolatedSourceFile
+			for _, name := range []string{"settings", "state"} {
+				file, err := readIsolatedSourceFile(paths[name], true, MaxSettingsDocumentBytes)
+				if err != nil {
+					t.Fatal(err)
+				}
+				before = append(before, file)
+			}
+			if err := plan.apply(); err == nil {
+				t.Fatal("stale prepared refresh was published")
+			}
+			for _, file := range before {
+				if err := file.unchanged(); err != nil {
+					t.Fatalf("rejected refresh touched the replacement: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestRefreshClaudeSettingsRollsBackAfterSourceChangeDuringPublication(t *testing.T) {
+	vault, paths := claudeSettingsRefreshFixture(t)
+	settingsBefore, _ := os.ReadFile(paths["settings"])
+	stateBefore, _ := os.ReadFile(paths["state"])
+	plan, err := vault.prepareClaudeSettingsRefresh(context.Background(), "saved")
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := false
+	if err := plan.updates[1].AddGuard(func() error {
+		current, err := os.ReadFile(paths["settings"])
+		if err != nil {
+			return err
+		}
+		if !changed && !bytes.Equal(current, settingsBefore) {
+			changed = true
+			return os.WriteFile(paths["live-settings"], []byte(`{"model":"new-native-edit"}`), 0600)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.apply(); err == nil || !changed {
+		t.Fatalf("source replacement during publication was accepted: changed=%v err=%v", changed, err)
+	}
+	for name, want := range map[string][]byte{"settings": settingsBefore, "state": stateBefore} {
+		got, err := os.ReadFile(paths[name])
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("rollback did not restore %s: %v", name, err)
+		}
+	}
+	live, err := os.ReadFile(paths["live-settings"])
+	if err != nil || string(live) != `{"model":"new-native-edit"}` {
+		t.Fatal("rollback changed independently edited native settings")
+	}
+}
+
 // A selected account must contain a credential before restore changes live
 // settings or auth. Identity metadata is especially misleading after a macOS
 // backup failed to capture the login keychain (issue #113).
