@@ -419,6 +419,13 @@ entrypoint migrates storage, activates a profile, refreshes credentials, or
 rewrites health evidence. Synthetic tests cover selected vault credentials,
 source replacement, mixed outcomes, timeout, cancellation, and unchanged stores.
 
+For the isolated account used by `caam exec`, use
+`caam profile verify <tool> <profile> [--timeout 15s] [--json]`.
+It verifies the credential in the named registration even when a vault
+snapshot has the same name. Claude, Codex, and Gemini support read-only
+verification. A zero exit status means the provider accepted the credential.
+The JSON result includes the source, outcome, and provider request status.
+
 #### 5.2 Native keepalive for idle live grants
 
 **Implemented for issue #119:** `caam keepalive` invokes Claude and Grok in

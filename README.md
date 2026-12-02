@@ -2172,6 +2172,11 @@ caam validate gemini --active --json
 caam robot validate codex work --active --timeout 10s
 ```
 
+For a login you run with `caam exec`, use `caam profile verify codex work --json`.
+It checks the named isolated account and reports `source: "isolated"`, even
+when a vault snapshot has the same name. Claude and Gemini also support this
+command. A zero exit status means the provider accepted the credential.
+
 Active validation never activates a profile, exchanges a refresh token,
 executes an API-key helper, or changes credential and health files. It does not
 borrow a live login, an ambient API key, or a same-named isolated profile. The

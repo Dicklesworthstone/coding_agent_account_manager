@@ -17,6 +17,7 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/claude"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/codex"
@@ -44,6 +45,7 @@ is invalid. Each probe is bounded by --timeout and can be canceled.
 Validation reads the selected vault snapshot; it never activates a profile,
 refreshes tokens, executes credential helpers, or changes saved credentials
 or health metadata. A credential changed during verification gets no verdict.
+To verify an isolated login used by 'caam exec', use 'caam profile verify'.
 To persist verified Claude account and organization metadata, use
 'caam verify identity claude <profile> --repair'.
 
@@ -71,6 +73,86 @@ func init() {
 	validateCmd.Flags().BoolVar(&validateJSON, "json", false, "Output in JSON format")
 	validateCmd.Flags().BoolVar(&validateAll, "all", false, "Validate all profiles (default behavior)")
 	rootCmd.AddCommand(validateCmd)
+	profileCmd.AddCommand(newProfileVerifyCommand())
+}
+
+func newProfileVerifyCommand() *cobra.Command {
+	var asJSON bool
+	var timeout time.Duration
+	cmd := &cobra.Command{
+		Use:     "verify <tool> <profile-name>",
+		Short:   "Ask the provider to verify an isolated login",
+		Long:    "Verify the named isolated Claude, Codex, or Gemini credential used by caam exec. This makes a read-only provider request. The exit status is zero only when the provider accepts the selected credential. OAuth verification checks the access token.",
+		Example: "  caam profile verify codex work --timeout 10s --json",
+		Args:    cobra.ExactArgs(2),
+		// Inspection must not migrate the store or trigger live-account warnings.
+		PersistentPreRunE: func(*cobra.Command, []string) error { return nil },
+		SilenceUsage:      true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if _, ok := tools[args[0]]; !ok {
+				return fmt.Errorf("unknown tool: %s (supported: %s)", args[0], supportedToolsList())
+			}
+			if timeout <= 0 {
+				return fmt.Errorf("--timeout must be greater than zero")
+			}
+			out := verifyIsolatedProfile(cmd.Context(), args[0], args[1], timeout)
+			results := []ValidationOutput{out}
+			var err error
+			if asJSON {
+				err = outputJSON(cmd.OutOrStdout(), results)
+			} else {
+				err = outputHuman(cmd.OutOrStdout(), results)
+			}
+			if err != nil {
+				return err
+			}
+			if err := cmd.Context().Err(); err != nil {
+				return err
+			}
+			if !out.Valid {
+				return fmt.Errorf("isolated %s/%s verification: %s", out.Provider, out.Profile, out.Code)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output a JSON array with the selected profile's result")
+	cmd.Flags().DurationVar(&timeout, "timeout", 15*time.Second, "Maximum duration of the provider request")
+	return cmd
+}
+
+func verifyIsolatedProfile(ctx context.Context, tool, name string, timeout time.Duration) ValidationOutput {
+	out := ValidationOutput{Provider: tool, Profile: name, Method: "active", Source: "isolated", CheckedAt: time.Now()}
+	if err := ctx.Err(); err != nil {
+		return finishActiveValidation(out, nil, err, ctx, nil)
+	}
+	if !authfile.IsUserProfile(name) {
+		out.Outcome, out.Code, out.Error = provider.VerificationInvalid, "invalid_source", "select a registered user profile"
+		return out
+	}
+	prof, check, err := profile.NewStore(profile.DefaultStorePath()).LoadRegistration(tool, name)
+	if err != nil {
+		out.Outcome, out.Code, out.Error = provider.VerificationInvalid, "invalid_source", "cannot read the selected isolated profile registration"
+		if errors.Is(err, profile.ErrNotFound) {
+			out.Code, out.Error = "profile_not_found", "isolated profile was not found"
+		}
+		return out
+	}
+	var verifier provider.CredentialVerifier
+	switch tool {
+	case "claude":
+		verifier = claude.New()
+	case "codex":
+		verifier = codex.New()
+	case "gemini":
+		verifier = gemini.New()
+	default:
+		out.Outcome, out.Code, out.Error = provider.VerificationUnsupported, "provider_unsupported", "read-only active verification is not supported for this provider"
+		return out
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	verification, err := verifier.VerifyCredential(probeCtx, prof)
+	return finishActiveValidation(out, verification, err, probeCtx, check)
 }
 
 // initializeValidationStores overrides root initialization so inspection does
@@ -263,6 +345,10 @@ func validateVaultProfileActive(ctx context.Context, tool, name string, timeout 
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	verification, probeErr := probe(probeCtx, dir)
+	return finishActiveValidation(out, verification, probeErr, probeCtx, source.Check)
+}
+
+func finishActiveValidation(out ValidationOutput, verification *provider.CredentialVerification, probeErr error, probeCtx context.Context, check func() error) ValidationOutput {
 	if verification != nil {
 		out.Outcome, out.Code, out.Error = verification.Outcome, verification.Code, verification.Error
 		out.CheckedAt, out.HTTPStatus, out.Attempts = verification.CheckedAt, verification.StatusCode, verification.Attempts
@@ -278,9 +364,9 @@ func validateVaultProfileActive(ctx context.Context, tool, name string, timeout 
 			out.Code, out.Error = "verification_canceled", "provider verification was canceled"
 		}
 	}
-	if err := source.Check(); err != nil {
+	if check != nil && check() != nil {
 		out.Outcome, out.Code = provider.VerificationChanged, "credential_changed"
-		out.Error = "saved profile changed during verification; no verdict applies to the current snapshot"
+		out.Error = "selected profile changed during verification; repeat the check on the current credential"
 	}
 	if out.Outcome == provider.VerificationChanged || out.Outcome == provider.VerificationInvalid || out.Outcome == provider.VerificationUnsupported {
 		out.Recommendation = "Inspect the saved profile and retry; no provider acceptance was established."
