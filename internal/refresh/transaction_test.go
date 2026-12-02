@@ -109,7 +109,12 @@ func awaitTransaction(t *testing.T, ready <-chan struct{}) {
 	}
 }
 
-func selectTransactionAPIKey(t *testing.T, provider, path string) map[string][]byte {
+var nonOAuthRefreshSelections = []struct{ provider, mode string }{
+	{"codex", "api-key"}, {"gemini", "api-key"},
+	{"gemini", "dotenv-key"}, {"gemini", "dotenv-vertex"},
+}
+
+func selectTransactionMethod(t *testing.T, provider, path, mode string) map[string][]byte {
 	t.Helper()
 	writes := make(map[string][]byte)
 	if provider == "codex" {
@@ -128,8 +133,14 @@ func selectTransactionAPIKey(t *testing.T, provider, path string) map[string][]b
 		}
 		writes[path] = data
 	} else {
-		writes[filepath.Join(filepath.Dir(path), "settings.json")] = []byte(`{"security":{"auth":{"selectedType":"gemini-api-key"}}}`)
-		writes[filepath.Join(filepath.Dir(path), ".env")] = []byte("GEMINI_API_KEY=SYNTHETIC-SELECTED-KEY\n")
+		if mode == "api-key" {
+			writes[filepath.Join(filepath.Dir(path), "settings.json")] = []byte(`{"security":{"auth":{"selectedType":"gemini-api-key"}}}`)
+		}
+		env := "GEMINI_API_KEY=SYNTHETIC-SELECTED-KEY\n"
+		if mode == "dotenv-vertex" {
+			env = "GOOGLE_CLOUD_PROJECT=synthetic-project\nGOOGLE_CLOUD_LOCATION=synthetic-location\n"
+		}
+		writes[filepath.Join(filepath.Dir(path), ".env")] = []byte(env)
 	}
 	for path, data := range writes {
 		writeTransactionFile(t, path, data)
@@ -138,10 +149,11 @@ func selectTransactionAPIKey(t *testing.T, provider, path string) map[string][]b
 }
 
 func TestRefreshSelectedAPIKeyNeverExchangesUnusedOAuth(t *testing.T) {
-	for _, provider := range []string{"codex", "gemini"} {
-		t.Run(provider, func(t *testing.T) {
+	for _, tc := range nonOAuthRefreshSelections {
+		provider := tc.provider
+		t.Run(provider+"/"+tc.mode, func(t *testing.T) {
 			f := newTransactionFixture(t, provider)
-			before := selectTransactionAPIKey(t, provider, f.source)
+			before := selectTransactionMethod(t, provider, f.source, tc.mode)
 			for _, path := range []string{f.source, f.live, f.home} {
 				data, err := os.ReadFile(path)
 				if err != nil {
@@ -178,9 +190,10 @@ func TestRefreshSelectedAPIKeyNeverExchangesUnusedOAuth(t *testing.T) {
 }
 
 func TestRefreshDiscardsOutcomeWhenSelectedMethodChanges(t *testing.T) {
-	for _, provider := range []string{"codex", "gemini"} {
+	for _, tc := range nonOAuthRefreshSelections {
+		provider := tc.provider
 		for _, outcome := range []string{"success", "rejection"} {
-			t.Run(provider+"/"+outcome, func(t *testing.T) {
+			t.Run(provider+"/"+tc.mode+"/"+outcome, func(t *testing.T) {
 				f := newTransactionFixture(t, provider)
 				entered, release := make(chan struct{}), make(chan struct{})
 				transactionServer(t, provider, func(w http.ResponseWriter, r *http.Request) {
@@ -204,7 +217,7 @@ func TestRefreshDiscardsOutcomeWhenSelectedMethodChanges(t *testing.T) {
 					result <- RefreshProfile(ctx, provider, "work", f.vault, f.health, WithProfileStore(f.profiles))
 				}()
 				awaitTransaction(t, entered)
-				before := selectTransactionAPIKey(t, provider, f.source)
+				before := selectTransactionMethod(t, provider, f.source, tc.mode)
 				for _, path := range []string{f.source, f.live, f.home} {
 					data, err := os.ReadFile(path)
 					if err != nil {
@@ -237,6 +250,8 @@ func TestRefreshDeliveryRespectsSelectedMethod(t *testing.T) {
 	}{
 		{"codex", "api-key"},
 		{"gemini", "api-key"},
+		{"gemini", "dotenv-key"},
+		{"gemini", "dotenv-vertex"},
 		{"codex", "keyring"},
 		{"codex", "unreadable-store"},
 	} {
@@ -250,8 +265,8 @@ func TestRefreshDeliveryRespectsSelectedMethod(t *testing.T) {
 						target = f.home
 					}
 					changeSelection := func() map[string][]byte {
-						if tc.mode == "api-key" {
-							return selectTransactionAPIKey(t, provider, target)
+						if provider == "gemini" || tc.mode == "api-key" {
+							return selectTransactionMethod(t, provider, target, tc.mode)
 						}
 						path := filepath.Join(filepath.Dir(target), "config.toml")
 						data := []byte("cli_auth_credentials_store='keyring'")

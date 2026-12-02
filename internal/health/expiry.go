@@ -100,6 +100,9 @@ type ExpiryInfo struct {
 func ParseLiveExpiry(fileSet authfile.AuthFileSet) (*ExpiryInfo, error) {
 	name, data, err := authfile.ReadLiveCredential(fileSet)
 	if err != nil {
+		if errors.Is(err, authfile.ErrGeminiExternalADC) {
+			return nil, ErrNoExpiry
+		}
 		if errors.Is(err, authfile.ErrNoCredentials) {
 			return nil, ErrNoAuthFile
 		}
@@ -143,22 +146,6 @@ func ParseLiveExpiry(fileSet authfile.AuthFileSet) (*ExpiryInfo, error) {
 		}
 		info, err = parseCursorAuthJSON(data)
 	case "gemini":
-		if name == "settings.json" {
-			var selected struct {
-				Legacy   string `json:"selectedAuthType"`
-				Security struct {
-					Auth struct {
-						Type string `json:"selectedType"`
-					} `json:"auth"`
-				} `json:"security"`
-			}
-			if err := json.Unmarshal(data, &selected); err != nil {
-				return nil, err
-			}
-			if selected.Legacy == "vertex-ai" || selected.Security.Auth.Type == "vertex-ai" {
-				return nil, ErrNoExpiry
-			}
-		}
 		if name == ".env" {
 			info, err = parseLiveGeminiAPIKey(data)
 		} else {
@@ -996,9 +983,9 @@ func ParseGeminiExpiry(authDir string) (*ExpiryInfo, error) {
 	if settingsErr != nil && !os.IsNotExist(settingsErr) {
 		return nil, settingsErr
 	}
-	selected, err := authfile.GeminiSelectedAuthType(settings)
+	selected, err := GeminiAuthMethod(authDir, settings)
 	if err != nil {
-		return nil, fmt.Errorf("%w: Gemini settings: %v", authfile.ErrInvalidCredentials, err)
+		return nil, fmt.Errorf("%w: Gemini auth selection: %v", authfile.ErrInvalidCredentials, err)
 	}
 	switch selected {
 	case "gemini-api-key":
@@ -1014,12 +1001,7 @@ func ParseGeminiExpiry(authDir string) (*ExpiryInfo, error) {
 		return info, err
 	case "vertex-ai":
 		if checkSystem {
-			path := getADCPath()
-			if info, err := parseADCFile(path); err == nil {
-				info.Renewable = info.HasRefreshToken
-				info.Source = path
-				return info, nil
-			}
+			return systemGeminiADC(authDir, settings)
 		}
 		// The vault does not capture Vertex ADC. Do not borrow a different
 		// account's OAuth credential or the invoking user's ambient ADC.
@@ -1092,6 +1074,69 @@ func ParseGeminiExpiry(authDir string) (*ExpiryInfo, error) {
 	return nil, ErrNoExpiry
 }
 
+// GeminiAuthMethod resolves the account's captured settings and native dotenv.
+// Explicit settings take precedence, so an unrelated or unreadable dotenv
+// cannot prevent a selected OAuth grant from being inspected or renewed.
+func GeminiAuthMethod(authDir string, settings []byte) (string, error) {
+	selected, err := authfile.GeminiEffectiveAuthType(settings, nil)
+	if err != nil || selected != "" {
+		return selected, err
+	}
+	dotenv, err := readGeminiDotenv(authDir)
+	if err != nil {
+		return "", err
+	}
+	return authfile.GeminiEffectiveAuthType(settings, dotenv)
+}
+
+func readGeminiDotenv(authDir string) ([]byte, error) {
+	path := filepath.Join(authDir, ".env")
+	dotenv, err := readGeminiModeFile(path)
+	if os.IsNotExist(err) {
+		// A dangling link is a configured source, not proof of an empty home.
+		if _, linkErr := os.Lstat(path); os.IsNotExist(linkErr) {
+			return nil, nil
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read Gemini dotenv selection: %w", err)
+	}
+	return dotenv, nil
+}
+
+// Only a native system query may follow an external ADC reference. Dotenv
+// paths are subject to Gemini's process-environment precedence, including
+// explicitly empty environment variables. Never guess the native CLI's cwd.
+func systemGeminiADC(authDir string, settings []byte) (*ExpiryInfo, error) {
+	dotenv, err := readGeminiDotenv(authDir)
+	if err != nil {
+		return nil, err
+	}
+	if mode, err := authfile.GeminiEffectiveAuthType(settings, dotenv); err != nil || mode != "vertex-ai" {
+		return nil, ErrNoExpiry
+	}
+	values, err := authfile.ParseGeminiEnv(dotenv)
+	if err != nil {
+		return nil, fmt.Errorf("%w: Gemini ADC configuration: %v", authfile.ErrInvalidCredentials, err)
+	}
+	path := resolveADCPath(func(key string) string {
+		if value, ok := os.LookupEnv(key); ok {
+			return value
+		}
+		return values[key]
+	})
+	if !filepath.IsAbs(path) {
+		return nil, ErrNoExpiry
+	}
+	info, err := parseADCFile(path)
+	if err != nil {
+		return nil, ErrNoExpiry
+	}
+	info.Renewable = info.HasRefreshToken
+	info.Source = path
+	return info, nil
+}
+
 // parseGeminiOAuthFile parses a Gemini OAuth cache, or the grant in a legacy
 // settings-only profile, and records who renews it.
 func parseGeminiOAuthFile(path string) (*ExpiryInfo, error) {
@@ -1155,11 +1200,15 @@ func readGeminiModeFile(path string) ([]byte, error) {
 }
 
 func getADCPath() string {
-	if path := os.Getenv("GOOGLE_APPLICATION_CREDENTIALS"); path != "" {
+	return resolveADCPath(os.Getenv)
+}
+
+func resolveADCPath(getenv func(string) string) string {
+	if path := getenv("GOOGLE_APPLICATION_CREDENTIALS"); path != "" {
 		return path
 	}
 
-	if configDir := os.Getenv("CLOUDSDK_CONFIG"); configDir != "" {
+	if configDir := getenv("CLOUDSDK_CONFIG"); configDir != "" {
 		return filepath.Join(configDir, "application_default_credentials.json")
 	}
 
@@ -1290,7 +1339,7 @@ type adcJSON struct {
 // parseADCFile reads Google ADC credentials.
 // ADC files don't contain expiry - they contain refresh tokens.
 func parseADCFile(path string) (*ExpiryInfo, error) {
-	data, err := os.ReadFile(path)
+	data, err := readGeminiModeFile(path)
 	if err != nil {
 		return nil, err
 	}

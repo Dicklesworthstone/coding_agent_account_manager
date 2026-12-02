@@ -749,9 +749,12 @@ func (p *AuthPool) vaultCredentialGeneration(fileSet authfile.AuthFileSet, name 
 		if err != nil && !os.IsNotExist(err) {
 			return "", fmt.Errorf("invalid saved Gemini settings")
 		}
-		selected, err := authfile.GeminiSelectedAuthType(settings)
+		selected, err := health.GeminiAuthMethod(dir, settings)
 		if err != nil {
 			return "", fmt.Errorf("invalid saved Gemini auth selection")
+		}
+		if selected == "vertex-ai" {
+			return "", fmt.Errorf("selected Vertex ADC is outside the saved Gemini profile")
 		}
 		selectedAPIKey = selected == "gemini-api-key"
 		if selectedAPIKey {

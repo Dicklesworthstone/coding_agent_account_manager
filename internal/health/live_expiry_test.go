@@ -435,6 +435,96 @@ func TestParseLiveExpiryGeminiVertexDoesNotBorrowOAuth(t *testing.T) {
 	}
 }
 
+func TestSavedGeminiExpiryFollowsDotenvSelection(t *testing.T) {
+	const oauth = `{"access_token":"synthetic-unused","refresh_token":"synthetic-unused-refresh","expires_at":1600000000}`
+	for _, tc := range []struct{ name, settings, env, want string }{
+		{"key without settings", "", "export GEMINI_API_KEY='synthetic-selected'\n", "key"},
+		{"key with policy", `{"theme":"dark"}`, "GEMINI_API_KEY=synthetic-selected\n", "key"},
+		{"routed Vertex", "", "GOOGLE_CLOUD_PROJECT=example\nGOOGLE_CLOUD_LOCATION=us-east1\n", "external"},
+		{"ADC path", `{"theme":"dark"}`, "GOOGLE_APPLICATION_CREDENTIALS=/some/other/login.json\n", "external"},
+		{"explicit OAuth ignores unused dotenv", `{"selectedAuthType":"oauth-personal"}`, "GEMINI_API_KEY='broken\n", "oauth"},
+		{"malformed implicit selection", "", "GEMINI_API_KEY='broken\n", "invalid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeLiveExpiryFile(t, filepath.Join(dir, "oauth_creds.json"), oauth)
+			writeLiveExpiryFile(t, filepath.Join(dir, ".env"), tc.env)
+			if tc.settings != "" {
+				writeLiveExpiryFile(t, filepath.Join(dir, "settings.json"), tc.settings)
+			}
+			info, err := ParseGeminiExpiry(dir)
+			switch tc.want {
+			case "key":
+				if err != nil || info == nil || info.Fingerprint != credentialFingerprint("synthetic-selected") ||
+					!info.ExpiresAt.IsZero() || !info.SelfRefreshing || info.Source != filepath.Join(dir, ".env") {
+					t.Fatalf("selected key reported OAuth health: %+v, %v", info, err)
+				}
+			case "oauth":
+				if err != nil || info == nil || info.ExpiresAt.Unix() != 1600000000 {
+					t.Fatalf("selected OAuth health: %+v, %v", info, err)
+				}
+			case "external":
+				if info != nil || !errors.Is(err, ErrNoExpiry) {
+					t.Fatalf("uncaptured Vertex account reported OAuth health: %+v, %v", info, err)
+				}
+				t.Setenv("GEMINI_HOME", dir)
+				if live, err := ParseLiveExpiry(authfile.GeminiAuthFiles()); live != nil || !errors.Is(err, ErrNoExpiry) {
+					t.Fatalf("uncaptured native Vertex account reported OAuth health: %+v, %v", live, err)
+				}
+			case "invalid":
+				if info != nil || !errors.Is(err, authfile.ErrInvalidCredentials) {
+					t.Fatalf("malformed selection reported OAuth health: %+v, %v", info, err)
+				}
+			}
+		})
+	}
+}
+
+func TestSystemGeminiADCUsesSelectedPath(t *testing.T) {
+	for _, route := range []string{"credential path", "gcloud config", "process path wins", "missing", "relative"} {
+		t.Run(route, func(t *testing.T) {
+			root := t.TempDir()
+			native := filepath.Join(root, "gemini")
+			t.Setenv("GEMINI_HOME", native)
+			t.Setenv("HOME", root)
+			t.Setenv("USERPROFILE", root)
+			t.Setenv("APPDATA", root)
+			for _, name := range []string{"GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CONFIG"} {
+				t.Setenv(name, "")
+				if err := os.Unsetenv(name); err != nil {
+					t.Fatal(err)
+				}
+			}
+			defaultPath := getADCPath()
+			writeLiveExpiryFile(t, defaultPath, `{"refresh_token":"synthetic-unrelated-default"}`)
+			path := filepath.Join(root, "selected", "application_default_credentials.json")
+			writeLiveExpiryFile(t, path, `{"refresh_token":"synthetic-selected"}`)
+			dotenv := fmt.Sprintf("GOOGLE_APPLICATION_CREDENTIALS='%s'\n", path)
+			switch route {
+			case "gcloud config":
+				dotenv = fmt.Sprintf("CLOUDSDK_CONFIG='%s'\n", filepath.Dir(path))
+			case "process path wins":
+				t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", defaultPath)
+				path = defaultPath
+			case "missing":
+				dotenv = fmt.Sprintf("GOOGLE_APPLICATION_CREDENTIALS='%s'\n", filepath.Join(root, "missing.json"))
+			case "relative":
+				dotenv = "GOOGLE_APPLICATION_CREDENTIALS=relative.json\n"
+			}
+			writeLiveExpiryFile(t, filepath.Join(native, ".env"), dotenv)
+			writeLiveExpiryFile(t, filepath.Join(native, "oauth_creds.json"), `{"access_token":"synthetic-unrelated-cache","expires_at":1600000000}`)
+			info, err := ParseGeminiExpiry("")
+			if route == "missing" || route == "relative" {
+				if info != nil || !errors.Is(err, ErrNoExpiry) {
+					t.Fatalf("unavailable ADC borrowed a different login: %+v, %v", info, err)
+				}
+			} else if err != nil || info == nil || info.Source != path || !info.Renewable || !info.ExpiresAt.IsZero() {
+				t.Fatalf("wrong system ADC source: %+v, %v", info, err)
+			}
+		})
+	}
+}
+
 func TestParseLiveExpiryGeminiSelectedModeErrors(t *testing.T) {
 	for _, tc := range []struct {
 		name, settings, env string

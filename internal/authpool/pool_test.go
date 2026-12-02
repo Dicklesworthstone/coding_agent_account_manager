@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -307,6 +308,42 @@ func TestPoolSelectedGeminiKeyCannotBorrowOAuth(t *testing.T) {
 				t.Fatalf("missing selected key borrowed unused OAuth: %+v", current)
 			}
 		})
+	}
+}
+
+func TestPoolGeminiDotenvDeterminesReadinessAndGeneration(t *testing.T) {
+	vault := authfile.NewVault(t.TempDir())
+	pool := NewAuthPool(WithVault(vault))
+	writePoolCredential(t, vault.BasePath(), "gemini", "work", "oauth_creds.json", map[string]any{
+		"access_token": "synthetic-unused", "refresh_token": "synthetic-unused-refresh",
+		"client_id": "synthetic-client", "client_secret": "synthetic-secret", "expires_at": time.Now().Add(-time.Hour).Unix(),
+	})
+	reload := func(env string) *PooledProfile {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(vault.ProfilePath("gemini", "work"), ".env"), []byte(env), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := pool.LoadFromVault(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		return pool.GetProfile("gemini", "work")
+	}
+	first := reload("GEMINI_API_KEY=first-key\n")
+	if first == nil || first.Status != PoolStatusReady || first.generation == "" || first.refreshable || !first.TokenExpiry.IsZero() {
+		t.Fatalf("implicit key inherited stale OAuth state: %+v", first)
+	}
+	for range pool.maxRetries {
+		pool.SetError("gemini", "work", errors.New("test failure"))
+	}
+	if same := reload("EDITOR=vim\nGEMINI_API_KEY=first-key\n"); same.ErrorCount != pool.maxRetries || same.generation != first.generation {
+		t.Fatal("editing an unrelated variable reset the key's failure history")
+	}
+	if next := reload("GEMINI_API_KEY=second-key\n"); next.Status != PoolStatusReady || next.generation == first.generation || next.ErrorCount != 0 {
+		t.Fatal("new key inherited previous key's failures")
+	}
+	vertex := reload("GOOGLE_GENAI_USE_VERTEXAI=true\n")
+	if vertex.Status != PoolStatusError || vertex.refreshable || len(pool.GetReadyProfiles("gemini")) != 0 || len(pool.GetProfilesNeedingRefresh("gemini")) != 0 {
+		t.Fatal("uncaptured Vertex login selected the leftover OAuth grant")
 	}
 }
 

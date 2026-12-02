@@ -318,14 +318,16 @@ func readGeminiADC(vaultPath string) (*ADC, string, error) {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, "", fmt.Errorf("read Gemini auth selection: %w", err)
 	}
+	var settingsData []byte
 	if settings != nil {
-		selected, err := authfile.GeminiSelectedAuthType(settings.data)
-		if err != nil {
-			return nil, "", fmt.Errorf("read Gemini auth selection: %w", err)
-		}
-		if selected == "gemini-api-key" || selected == "vertex-ai" {
-			return nil, "", &UnsupportedError{Provider: "gemini", Reason: "the selected authentication method does not use the saved OAuth cache"}
-		}
+		settingsData = settings.data
+	}
+	selected, err := health.GeminiAuthMethod(vaultPath, settingsData)
+	if err != nil {
+		return nil, "", fmt.Errorf("read Gemini auth selection: %w", err)
+	}
+	if selected == "gemini-api-key" || selected == "vertex-ai" {
+		return nil, "", &UnsupportedError{Provider: "gemini", Reason: "the selected authentication method does not use the saved OAuth cache"}
 	}
 	for _, name := range []string{"oauth_creds.json", "oauth_credentials.json", "settings.json"} {
 		candidate := filepath.Join(vaultPath, name)
