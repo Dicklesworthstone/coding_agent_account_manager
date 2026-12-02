@@ -331,40 +331,7 @@ func (p *Provider) setupAPIKeyHelper(prof *profile.Profile) error {
 		return fmt.Errorf("prepare API key settings: %w", err)
 	}
 
-	// Write the helper script
-	helperScript := `#!/bin/bash
-# caam apiKeyHelper for Claude Code
-# This script retrieves the API key from the keychain or environment
-
-# Try environment variable first
-if [ -n "$ANTHROPIC_API_KEY" ]; then
-    echo "$ANTHROPIC_API_KEY"
-    exit 0
-fi
-
-# Try keychain (macOS)
-if command -v security &> /dev/null; then
-    KEY=$(security find-generic-password -a "caam-claude-` + prof.Name + `" -s "anthropic-api-key" -w 2>/dev/null)
-    if [ -n "$KEY" ]; then
-        echo "$KEY"
-        exit 0
-    fi
-fi
-
-# Try secret-tool (Linux)
-if command -v secret-tool &> /dev/null; then
-    KEY=$(secret-tool lookup service caam-claude account ` + prof.Name + ` 2>/dev/null)
-    if [ -n "$KEY" ]; then
-        echo "$KEY"
-        exit 0
-    fi
-fi
-
-echo "Error: No API key found" >&2
-exit 1
-`
-
-	if err := atomicWriteFile(helperPath, []byte(helperScript), 0700); err != nil {
+	if err := atomicWriteFile(helperPath, claudesettings.APIKeyHelperScript(prof.Name), 0700); err != nil {
 		return fmt.Errorf("write helper script: %w", err)
 	}
 

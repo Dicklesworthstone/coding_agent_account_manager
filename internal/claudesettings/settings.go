@@ -537,6 +537,47 @@ func (u *Update) Apply() error {
 	return os.Rename(tmp, u.path)
 }
 
+// APIKeyHelperScript produces CAAM's helper without reading a credential or
+// executing a keychain command. A new account uses its own name. A same-account
+// clone instead copies its existing helper verbatim, retaining that helper's
+// explicit keychain lookup rather than guessing or copying a secret.
+func APIKeyHelperScript(accountName string) []byte {
+	quote := func(value string) string {
+		return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'"
+	}
+	return []byte(`#!/bin/bash
+# caam apiKeyHelper for Claude Code
+# This script retrieves the API key from the keychain or environment
+
+# Try environment variable first
+if [ -n "$ANTHROPIC_API_KEY" ]; then
+    echo "$ANTHROPIC_API_KEY"
+    exit 0
+fi
+
+# Try keychain (macOS)
+if command -v security &> /dev/null; then
+    KEY=$(security find-generic-password -a ` + quote("caam-claude-"+accountName) + ` -s "anthropic-api-key" -w 2>/dev/null)
+    if [ -n "$KEY" ]; then
+        echo "$KEY"
+        exit 0
+    fi
+fi
+
+# Try secret-tool (Linux)
+if command -v secret-tool &> /dev/null; then
+    KEY=$(secret-tool lookup service caam-claude account ` + quote(accountName) + ` 2>/dev/null)
+    if [ -n "$KEY" ]; then
+        echo "$KEY"
+        exit 0
+    fi
+fi
+
+echo "Error: No API key found" >&2
+exit 1
+`)
+}
+
 // PrepareAPIKeyHelper changes only this profile's helper during enrollment;
 // setup must not erase already initialized permissions, MCP or hook policy.
 func PrepareAPIKeyHelper(path, helper string) (*Update, error) {

@@ -190,6 +190,35 @@ configured private. It does not adopt the host's workflow policy as the new
 account's private policy. An explicitly selected `.claude.json` snapshot remains
 an account-owned source, not an implicit host seed.
 
+### Cloning an isolated profile
+
+`caam profile clone claude source new-account` copies safe workflow preferences
+from the source profile's selected native store into the new profile's default
+XDG store. Legacy-only sources are supported. This explicit template operation
+copies preferences in both shared and `per-profile` modes; later launches still
+apply the configured sharing policy. Known authentication fields, private
+environment variables, configured `profile_keys`, legacy account caches and
+session history are excluded. Only approved `shared_env_keys` are copied from
+`settings.json`; `.claude.json` uses the existing workflow and project-policy
+allowlists. Explicit false, zero and empty-list preferences are retained.
+
+A new API-key profile receives a helper for its own account name. With
+`--with-auth`, a direct reference to the source profile's managed
+`api_key_helper.sh` is rebased to a private copy in the new profile. The script
+bytes remain unchanged: this same-account clone intentionally uses the original
+external keychain entry (macOS service `anthropic-api-key`, account
+`caam-claude-<source>`; Linux service `caam-claude`, account `<source>`). Removing
+the source profile directory does not remove that keychain entry. No keychain
+secret is read or copied while cloning. Custom external helper commands remain
+unchanged and retain their external dependencies.
+
+Cloning prepares the new directory before replacing a registered target.
+Malformed policy or a missing managed helper leaves an existing `--force`
+target intact. Captured settings, helper files and source registration are
+rechecked before publication; this is not a filesystem-wide transaction or a
+lock on native clients. Successful forced replacement retains the previous
+profile through the existing import recovery mechanism.
+
 ## Isolated and shallow launches
 
 Isolated and shallow Claude sessions prepare shared settings before native

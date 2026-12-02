@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/claudesettings"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/passthrough"
 )
@@ -1183,7 +1184,7 @@ func (s *Store) Clone(provider, sourceName, targetName string, opts CloneOptions
 	defer unlock()
 
 	// Load source profile
-	source, err := s.Load(provider, sourceName)
+	source, checkRegistration, err := s.LoadRegistration(provider, sourceName)
 	if err != nil {
 		return nil, fmt.Errorf("load source profile: %w", err)
 	}
@@ -1213,6 +1214,7 @@ func (s *Store) Clone(provider, sourceName, targetName string, opts CloneOptions
 	}
 
 	result, err := s.Import(context.Background(), provider, targetName, source.AuthMode, opts.Force, func(target *Profile) error {
+		target.GuardImportSource(checkRegistration)
 		target.BrowserCommand = source.BrowserCommand
 		target.BrowserProfileDir = source.BrowserProfileDir
 		target.BrowserProfileName = source.BrowserProfileName
@@ -1228,6 +1230,15 @@ func (s *Store) Clone(provider, sourceName, targetName string, opts CloneOptions
 				return fmt.Errorf("copy auth files: %w", err)
 			}
 		}
+		if provider == "claude" {
+			destination, err := filepath.Abs(s.ProfilePath(provider, targetName))
+			if err != nil {
+				return err
+			}
+			if err := cloneClaudeConfiguration(source, target, destination, opts.WithAuth); err != nil {
+				return fmt.Errorf("copy Claude configuration: %w", err)
+			}
+		}
 		current, err := os.Lstat(sourcePath)
 		if err != nil || !os.SameFile(sourceInfo, current) {
 			return fmt.Errorf("source profile changed during clone; retry")
@@ -1238,6 +1249,176 @@ func (s *Store) Clone(provider, sourceName, targetName string, opts CloneOptions
 		return nil, err
 	}
 	return result.Profile, nil
+}
+
+// Clone policy is an explicit template choice, independent of automatic shared
+// policy refresh. The existing merge classification still excludes credentials,
+// private env and profile_keys. A credential-free target uses the default XDG
+// store, even when the source's selected store was the legacy directory.
+func cloneClaudeConfiguration(source, target *Profile, destination string, withAuth bool) error {
+	if withAuth {
+		return cloneClaudeHelpers(source, target, destination)
+	}
+	policy, err := claudesettings.LoadPolicy()
+	if err != nil {
+		return err
+	}
+	policyPath := claudesettings.CAAMConfigPath()
+	capturedPolicy, err := json.Marshal(policy)
+	if err != nil {
+		return err
+	}
+	target.GuardImportSource(func() error {
+		current, err := claudesettings.LoadPolicy()
+		if err != nil {
+			return err
+		}
+		data, err := json.Marshal(current)
+		if err != nil || claudesettings.CAAMConfigPath() != policyPath || !bytes.Equal(data, capturedPolicy) {
+			return fmt.Errorf("Claude clone settings policy changed; retry")
+		}
+		return nil
+	})
+	configDir, statePath, err := claudeCloneSourcePaths(source)
+	if err != nil {
+		return err
+	}
+	target.GuardImportSource(func() error {
+		currentDir, currentState, err := claudeCloneSourcePaths(source)
+		if err != nil {
+			return err
+		}
+		if currentDir != configDir || currentState != statePath {
+			return fmt.Errorf("Claude clone source selection changed; retry")
+		}
+		return nil
+	})
+	policy.Mode = "shared"
+	targetDir := filepath.Join(target.XDGConfigPath(), "claude-code")
+	for _, document := range []struct {
+		source string
+		name   string
+		merge  func([]byte, []byte, claudesettings.Policy) ([]byte, error)
+	}{
+		{filepath.Join(configDir, "settings.json"), "settings.json", claudesettings.Merge},
+		{statePath, ".claude.json", claudesettings.MergeLegacy},
+	} {
+		data, check, err := authfile.CaptureIsolatedFile(document.source, authfile.MaxSettingsDocumentBytes)
+		if err != nil {
+			return err
+		}
+		target.GuardImportSource(check)
+		after, err := document.merge(data, nil, policy)
+		if err != nil {
+			return fmt.Errorf("prepare %s: %w", document.name, err)
+		}
+		if after == nil {
+			continue
+		}
+		if err := os.MkdirAll(targetDir, 0700); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(targetDir, document.name), after, 0600); err != nil {
+			return err
+		}
+	}
+	if target.AuthMode == "api-key" {
+		// This is a new account, so its generated helper must select its own
+		// keychain name. No secret or source-account helper is copied.
+		helper := claudesettings.APIKeyHelperScript(target.Name)
+		if err := os.WriteFile(filepath.Join(target.BasePath, "api_key_helper.sh"), helper, 0700); err != nil {
+			return err
+		}
+		update, err := claudesettings.PrepareAPIKeyHelper(filepath.Join(targetDir, "settings.json"), filepath.Join(destination, "api_key_helper.sh"))
+		if err != nil {
+			return err
+		}
+		if err := update.Apply(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func claudeCloneSourcePaths(source *Profile) (string, string, error) {
+	dir, err := source.ClaudeConfigDir()
+	if err != nil {
+		return "", "", err
+	}
+	state := filepath.Join(dir, ".claude.json")
+	if dir == filepath.Join(source.HomePath(), ".claude") {
+		if _, err := os.Lstat(state); os.IsNotExist(err) {
+			state = filepath.Join(source.HomePath(), ".claude.json")
+		} else if err != nil {
+			return "", "", err
+		}
+	}
+	return dir, state, nil
+}
+
+// --with-auth intentionally duplicates the same account. Rebase only a direct
+// reference to the source profile's managed helper. Copying that helper's bytes
+// retains its explicit external keychain account; deleting a profile directory
+// does not delete the keychain item. Custom external commands remain external.
+func cloneClaudeHelpers(source, target *Profile, destination string) error {
+	sourceHelper := filepath.Join(source.BasePath, "api_key_helper.sh")
+	helperCopied := false
+	for _, relative := range []string{
+		filepath.Join("home", ".claude", "settings.json"),
+		filepath.Join("xdg_config", "claude-code", "settings.json"),
+		filepath.Join("home", ".claude.json"),
+		filepath.Join("home", ".claude", ".claude.json"),
+		filepath.Join("xdg_config", "claude-code", ".claude.json"),
+	} {
+		data, check, err := authfile.CaptureIsolatedFile(filepath.Join(source.BasePath, relative), authfile.MaxSettingsDocumentBytes)
+		if err != nil {
+			return err
+		}
+		target.GuardImportSource(check)
+		if data == nil {
+			continue
+		}
+		var document map[string]json.RawMessage
+		if json.Unmarshal(data, &document) != nil || document == nil {
+			return fmt.Errorf("Claude clone settings must contain a JSON object: %s", relative)
+		}
+		var helper string
+		if raw, exists := document["apiKeyHelper"]; exists {
+			if err := json.Unmarshal(raw, &helper); err != nil {
+				return fmt.Errorf("Claude clone apiKeyHelper must be a string: %s", relative)
+			}
+		}
+		if helper != sourceHelper {
+			continue
+		}
+		path := filepath.Join(target.BasePath, relative)
+		copied, err := claudesettings.Read(path)
+		if err != nil || !bytes.Equal(copied, data) {
+			return fmt.Errorf("Claude clone settings changed while copying: %s", relative)
+		}
+		if !helperCopied {
+			helperData, checkHelper, err := authfile.CaptureIsolatedFile(sourceHelper, authfile.MaxDiscoveryFileBytes)
+			if err != nil {
+				return err
+			}
+			if len(helperData) == 0 {
+				return fmt.Errorf("Claude clone references a missing or empty managed API key helper")
+			}
+			target.GuardImportSource(checkHelper)
+			if err := os.WriteFile(filepath.Join(target.BasePath, "api_key_helper.sh"), helperData, 0700); err != nil {
+				return err
+			}
+			helperCopied = true
+		}
+		update, err := claudesettings.PrepareAPIKeyHelper(path, filepath.Join(destination, "api_key_helper.sh"))
+		if err != nil {
+			return err
+		}
+		if err := update.Apply(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // copyAuthFiles copies auth files from source to target profile.

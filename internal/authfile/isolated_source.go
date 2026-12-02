@@ -89,6 +89,18 @@ func (s *isolatedSourceFile) unchanged() error {
 	return nil
 }
 
+// CaptureIsolatedFile captures an optional regular source file and returns a
+// read-only generation check for later publication. It never follows a file
+// symlink. Callers own directory selection and must guard that selection too.
+// The returned bytes are independent of the snapshot retained by the check.
+func CaptureIsolatedFile(path string, limit int64) ([]byte, func() error, error) {
+	source, err := readIsolatedSourceFile(path, false, limit)
+	if err != nil {
+		return nil, nil, err
+	}
+	return bytes.Clone(source.data), source.unchanged, nil
+}
+
 // CaptureIsolatedRegistration reads profile.json from a registered account.
 // The configured store root may be a link. Its provider and account directories
 // and the metadata file must remain the same direct entries during inspection.

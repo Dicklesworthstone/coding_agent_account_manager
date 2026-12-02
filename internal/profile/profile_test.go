@@ -2,17 +2,22 @@
 package profile
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/claudesettings"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 )
 
@@ -1103,6 +1108,291 @@ func TestStoreCloneWithoutAuth(t *testing.T) {
 	clonedAuthPath := filepath.Join(cloned.HomePath(), "auth.json")
 	if _, err := os.Stat(clonedAuthPath); !os.IsNotExist(err) {
 		t.Error("expected auth file to NOT be copied when WithAuth=false")
+	}
+}
+
+func TestStoreCloneClaudePolicyWithoutAuthentication(t *testing.T) {
+	for _, mode := range []string{"shared", "per-profile"} {
+		for _, layout := range []string{"legacy", "xdg"} {
+			t.Run(mode+"/"+layout, func(t *testing.T) {
+				t.Setenv("HOME", t.TempDir())
+				t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+				writeClaudeCloneFile(t, claudesettings.CAAMConfigPath(), fmt.Sprintf(`{"claude_settings":{"mode":%q,"profile_keys":["hooks","privateOption"],"shared_env_keys":["LANG"]}}`, mode))
+				writeClaudeCloneFile(t, filepath.Join(os.Getenv("HOME"), ".claude", "settings.json"), `{"model":"native-account-policy","env":{"ANTHROPIC_API_KEY":"synthetic-native-key"}}`)
+				store := NewStore(t.TempDir())
+				source, err := store.Create("claude", "source", "oauth")
+				if err != nil {
+					t.Fatal(err)
+				}
+				selected := filepath.Join(source.XDGConfigPath(), "claude-code")
+				ignored := filepath.Join(source.HomePath(), ".claude")
+				state := filepath.Join(selected, ".claude.json")
+				if layout == "legacy" {
+					selected, ignored = ignored, selected
+					state = filepath.Join(source.HomePath(), ".claude.json")
+				}
+				writeClaudeCloneFile(t, filepath.Join(ignored, "settings.json"), `{"model":"ignored-store-policy"}`)
+				writeClaudeCloneFile(t, filepath.Join(selected, ".credentials.json"), `{"claudeAiOauth":{"accessToken":"synthetic-source-token","refreshToken":"synthetic-source-refresh"}}`)
+				writeClaudeCloneFile(t, filepath.Join(selected, "settings.json"), `{"model":"source-model","permissions":{"deny":["Bash(rm *)"]},"apiKeyHelper":"private-helper","forceLoginOrgUUID":"private-org","hooks":{"Stop":["private-command"]},"privateOption":"private-value","env":{"ANTHROPIC_API_KEY":"synthetic-private-key","PRIVATE_VALUE":"private","LANG":"C.UTF-8"},"futureWorkflow":9007199254740993}`)
+				writeClaudeCloneFile(t, state, `{"oauthAccount":{"accountUuid":"private-account"},"oauthToken":"synthetic-private-token","cachedUsageUtilization":{"used":99},"unknownAccountCache":"private","userID":"source-installation","theme":"dark","lspRecommendationDisabled":false,"lspRecommendationIgnoredCount":0,"lspRecommendationNeverPlugins":[],"hooks":{"Stop":["private-command"]},"projects":{"/repo":{"allowedTools":["Read"],"hasTrustDialogAccepted":true,"lastSessionId":"private-session","lastCost":123}}}`)
+				beforeSource := snapshotImportProfile(t, source.BasePath)
+				beforeNative := snapshotImportProfile(t, os.Getenv("HOME"))
+				cloned, err := store.Clone("claude", "source", "new-account", CloneOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				targetDir := filepath.Join(cloned.XDGConfigPath(), "claude-code")
+				if dir, err := cloned.ClaudeConfigDir(); err != nil || dir != targetDir {
+					t.Fatalf("clone policy is not in its selected native store: %q, %v", dir, err)
+				}
+				assertClaudeCloneJSON(t, filepath.Join(targetDir, "settings.json"), `{"model":"source-model","permissions":{"deny":["Bash(rm *)"]},"env":{"LANG":"C.UTF-8"},"futureWorkflow":9007199254740993}`)
+				assertClaudeCloneJSON(t, filepath.Join(targetDir, ".claude.json"), `{"theme":"dark","lspRecommendationDisabled":false,"lspRecommendationIgnoredCount":0,"lspRecommendationNeverPlugins":[],"projects":{"/repo":{"allowedTools":["Read"],"hasTrustDialogAccepted":true}}}`)
+				for _, path := range []string{filepath.Join(targetDir, ".credentials.json"), filepath.Join(targetDir, "auth.json"), filepath.Join(cloned.BasePath, "api_key_helper.sh")} {
+					if _, err := os.Lstat(path); !os.IsNotExist(err) {
+						t.Fatalf("credential-free clone copied an account artifact %s: %v", path, err)
+					}
+				}
+				if got := snapshotImportProfile(t, source.BasePath); !reflect.DeepEqual(got, beforeSource) {
+					t.Fatal("cloning workflow policy changed the source account")
+				}
+				if got := snapshotImportProfile(t, os.Getenv("HOME")); !reflect.DeepEqual(got, beforeNative) {
+					t.Fatal("cloning workflow policy changed the native account")
+				}
+			})
+		}
+	}
+}
+
+func TestStoreCloneClaudeManagedAPIKeyHelper(t *testing.T) {
+	for _, withAuth := range []bool{false, true} {
+		t.Run(fmt.Sprintf("with_auth=%t", withAuth), func(t *testing.T) {
+			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+			store := NewStore(t.TempDir())
+			source, err := store.Create("claude", "source", "api-key")
+			if err != nil {
+				t.Fatal(err)
+			}
+			helperPath := filepath.Join(source.BasePath, "api_key_helper.sh")
+			helperBytes := claudesettings.APIKeyHelperScript(source.Name)
+			if err := os.WriteFile(helperPath, helperBytes, 0700); err != nil {
+				t.Fatal(err)
+			}
+			sourceDir := filepath.Join(source.XDGConfigPath(), "claude-code")
+			settings, err := json.Marshal(map[string]interface{}{"apiKeyHelper": helperPath, "model": "source-model", "env": map[string]string{"ANTHROPIC_API_KEY": "synthetic-account-key"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeClaudeCloneFile(t, filepath.Join(sourceDir, "settings.json"), string(settings))
+			writeClaudeCloneFile(t, filepath.Join(sourceDir, ".credentials.json"), `{"claudeAiOauth":{"accessToken":"synthetic-preserved-fallback"}}`)
+			before := snapshotImportProfile(t, source.BasePath)
+			cloned, err := store.Clone("claude", "source", "new-account", CloneOptions{WithAuth: withAuth})
+			if err != nil {
+				t.Fatal(err)
+			}
+			clonedHelper := filepath.Join(cloned.BasePath, "api_key_helper.sh")
+			gotHelper, err := os.ReadFile(clonedHelper)
+			if err != nil {
+				t.Fatalf("clone lacks its own helper: %v", err)
+			}
+			account := cloned.Name
+			if withAuth {
+				account = source.Name
+				if !bytes.Equal(gotHelper, helperBytes) {
+					t.Fatal("same-account clone changed the selected helper's account lookup")
+				}
+			} else if bytes.Equal(gotHelper, helperBytes) {
+				t.Fatal("new-account clone retained the source keychain lookup")
+			}
+			want := map[string]interface{}{"apiKeyHelper": clonedHelper, "model": "source-model"}
+			if withAuth {
+				want["env"] = map[string]string{"ANTHROPIC_API_KEY": "synthetic-account-key"}
+			}
+			wantJSON, err := json.Marshal(want)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertClaudeCloneJSON(t, filepath.Join(cloned.XDGConfigPath(), "claude-code", "settings.json"), string(wantJSON))
+			credentialPath := filepath.Join(cloned.XDGConfigPath(), "claude-code", ".credentials.json")
+			if credential, err := os.ReadFile(credentialPath); withAuth {
+				if err != nil || string(credential) != `{"claudeAiOauth":{"accessToken":"synthetic-preserved-fallback"}}` {
+					t.Fatalf("same-account clone changed its raw credential: %q, %v", credential, err)
+				}
+			} else if !os.IsNotExist(err) {
+				t.Fatalf("new-account clone copied raw authentication: %v", err)
+			}
+			if got := snapshotImportProfile(t, source.BasePath); !reflect.DeepEqual(got, before) {
+				t.Fatal("cloning changed source files")
+			}
+			// The copied helper must remain usable after its source directory
+			// becomes unavailable. A fixture keychain returns only its selected
+			// account name; the real keychain and credentials are never queried.
+			if err := os.Rename(source.BasePath, source.BasePath+".moved"); err != nil {
+				t.Fatal(err)
+			}
+			if runtime.GOOS != "windows" {
+				bin := t.TempDir()
+				mock := "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = -a ]; then printf '%s' \"$2\"; exit 0; fi\n  shift\ndone\nexit 1\n"
+				if err := os.WriteFile(filepath.Join(bin, "security"), []byte(mock), 0700); err != nil {
+					t.Fatal(err)
+				}
+				command := exec.Command("/bin/bash", clonedHelper)
+				command.Env = []string{"HOME=" + t.TempDir(), "PATH=" + bin}
+				output, err := command.CombinedOutput()
+				if err != nil || strings.TrimSpace(string(output)) != "caam-claude-"+account {
+					t.Fatalf("independent helper selected a different account: %q, %v", output, err)
+				}
+			}
+		})
+	}
+}
+
+func TestStoreCloneClaudeFailurePreservesExistingTarget(t *testing.T) {
+	for _, failure := range []string{"malformed legacy state", "malformed settings", "missing managed helper", "empty managed helper"} {
+		t.Run(failure, func(t *testing.T) {
+			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+			store := NewStore(t.TempDir())
+			source, err := store.Create("claude", "source", "api-key")
+			if err != nil {
+				t.Fatal(err)
+			}
+			target, err := store.Create("claude", "target", "oauth")
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeClaudeCloneFile(t, filepath.Join(target.HomePath(), ".claude", ".credentials.json"), `{"claudeAiOauth":{"accessToken":"synthetic-original-target"}}`)
+			helper := filepath.Join(source.BasePath, "api_key_helper.sh")
+			settings, _ := json.Marshal(map[string]string{"model": "source-model", "apiKeyHelper": helper})
+			dir := filepath.Join(source.XDGConfigPath(), "claude-code")
+			writeClaudeCloneFile(t, filepath.Join(dir, "settings.json"), string(settings))
+			writeClaudeCloneFile(t, filepath.Join(dir, ".claude.json"), `{"theme":"dark"}`)
+			withAuth := strings.Contains(failure, "helper")
+			switch failure {
+			case "malformed legacy state":
+				writeClaudeCloneFile(t, filepath.Join(dir, ".claude.json"), `{"projects":{"/repo":true}}`)
+			case "malformed settings":
+				writeClaudeCloneFile(t, filepath.Join(dir, "settings.json"), `{"env":[]}`)
+			case "empty managed helper":
+				writeClaudeCloneFile(t, helper, "")
+			}
+			beforeTarget := snapshotImportProfile(t, target.BasePath)
+			beforeSource := snapshotImportProfile(t, source.BasePath)
+			if _, err := store.Clone("claude", "source", "target", CloneOptions{Force: true, WithAuth: withAuth}); err == nil {
+				t.Fatal("clone published an invalid policy or broken managed helper")
+			}
+			if got := snapshotImportProfile(t, target.BasePath); !reflect.DeepEqual(got, beforeTarget) {
+				t.Fatal("failed clone changed the existing target")
+			}
+			if got := snapshotImportProfile(t, source.BasePath); !reflect.DeepEqual(got, beforeSource) {
+				t.Fatal("failed clone changed the source account")
+			}
+		})
+	}
+}
+
+func TestStoreCloneClaudeExternalHelperRemainsExternal(t *testing.T) {
+	store := NewStore(t.TempDir())
+	source, err := store.Create("claude", "source", "api-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := "{\n  \"apiKeyHelper\": \"external-helper --account explicitly-selected\",\n  \"model\": \"source-model\"\n}\n"
+	relative := filepath.Join("xdg_config", "claude-code", "settings.json")
+	writeClaudeCloneFile(t, filepath.Join(source.BasePath, relative), body)
+	cloned, err := store.Clone("claude", "source", "target", CloneOptions{WithAuth: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(cloned.BasePath, relative))
+	if err != nil || string(got) != body {
+		t.Fatalf("clone rewrote a custom external helper command: %q, %v", got, err)
+	}
+	if _, err := os.Lstat(filepath.Join(cloned.BasePath, "api_key_helper.sh")); !os.IsNotExist(err) {
+		t.Fatalf("clone guessed a replacement for an external helper: %v", err)
+	}
+}
+
+func TestClaudeCloneRejectsChangedSourcesBeforePublication(t *testing.T) {
+	for _, change := range []string{"settings", "state", "policy", "selected store", "helper"} {
+		t.Run(change, func(t *testing.T) {
+			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+			store := NewStore(t.TempDir())
+			source, err := store.Create("claude", "source", "api-key")
+			if err != nil {
+				t.Fatal(err)
+			}
+			target, err := store.Create("claude", "target", "oauth")
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeClaudeCloneFile(t, filepath.Join(target.HomePath(), "keep.json"), `{"account":"existing"}`)
+			before := snapshotImportProfile(t, target.BasePath)
+			dir := filepath.Join(source.HomePath(), ".claude")
+			helper := filepath.Join(source.BasePath, "api_key_helper.sh")
+			settings, _ := json.Marshal(map[string]string{"model": "source-model", "apiKeyHelper": helper})
+			writeClaudeCloneFile(t, filepath.Join(dir, "settings.json"), string(settings))
+			writeClaudeCloneFile(t, filepath.Join(source.HomePath(), ".claude.json"), `{"theme":"dark"}`)
+			writeClaudeCloneFile(t, helper, string(claudesettings.APIKeyHelperScript("source")))
+			_, err = store.Import(context.Background(), "claude", "target", "api-key", true, func(prepared *Profile) error {
+				withAuth := change == "helper"
+				if withAuth {
+					if err := copyAuthFiles(source, prepared); err != nil {
+						return err
+					}
+				}
+				if err := cloneClaudeConfiguration(source, prepared, target.BasePath, withAuth); err != nil {
+					return err
+				}
+				switch change {
+				case "settings":
+					writeClaudeCloneFile(t, filepath.Join(dir, "settings.json"), `{"model":"changed-policy"}`)
+				case "state":
+					writeClaudeCloneFile(t, filepath.Join(source.HomePath(), ".claude.json"), `{"theme":"light"}`)
+				case "policy":
+					writeClaudeCloneFile(t, claudesettings.CAAMConfigPath(), `{"claude_settings":{"profile_keys":["model"]}}`)
+				case "selected store":
+					writeClaudeCloneFile(t, filepath.Join(source.XDGConfigPath(), "claude-code", ".credentials.json"), `{"claudeAiOauth":{"accessToken":"synthetic-new-store"}}`)
+				case "helper":
+					writeClaudeCloneFile(t, helper, string(claudesettings.APIKeyHelperScript("different-account")))
+				}
+				return nil
+			})
+			if err == nil || !strings.Contains(err.Error(), "source changed") {
+				t.Fatalf("changed source did not stop final clone publication: %v", err)
+			}
+			if got := snapshotImportProfile(t, target.BasePath); !reflect.DeepEqual(got, before) {
+				t.Fatal("source-change rejection altered the existing target")
+			}
+		})
+	}
+}
+
+func writeClaudeCloneFile(t *testing.T, path, data string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertClaudeCloneJSON(t *testing.T, path, want string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decode := func(data []byte) interface{} {
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.UseNumber()
+		var result interface{}
+		if err := decoder.Decode(&result); err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	if !reflect.DeepEqual(decode(data), decode([]byte(want))) {
+		t.Fatalf("unexpected cloned policy in %s: %s", path, data)
 	}
 }
 
