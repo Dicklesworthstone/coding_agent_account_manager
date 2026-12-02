@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/codexconfig"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 )
 
@@ -19,7 +20,15 @@ import (
 // Legacy-only logins are supported, but never mixed into a newer XDG login.
 // Existing destinations (including empty directories) are never replaced.
 func (v *Vault) BackupIsolatedClaude(profileRoot, target string) error {
-	return v.backupIsolatedClaude(profileRoot, target, func(prepared *Vault, files AuthFileSet, name string) error {
+	return v.backupIsolated("claude", profileRoot, target, func(prepared *Vault, files AuthFileSet, name string) error {
+		return prepared.BackupWithOptions(files, name, BackupOptions{})
+	})
+}
+
+// BackupIsolatedCodex snapshots the selected file-backed login of a stopped
+// Codex profile. The native login and the profile's config remain untouched.
+func (v *Vault) BackupIsolatedCodex(profileRoot, target string) error {
+	return v.backupIsolated("codex", profileRoot, target, func(prepared *Vault, files AuthFileSet, name string) error {
 		return prepared.BackupWithOptions(files, name, BackupOptions{})
 	})
 }
@@ -27,9 +36,9 @@ func (v *Vault) BackupIsolatedClaude(profileRoot, target string) error {
 // Preparation is injected for deterministic failure/concurrent-write tests.
 // Production always uses BackupWithOptions: credential validation, account
 // conflict checks, metadata generation and snapshot format have one owner.
-func (v *Vault) backupIsolatedClaude(profileRoot, target string, prepare func(*Vault, AuthFileSet, string) error) error {
+func (v *Vault) backupIsolated(tool, profileRoot, target string, prepare func(*Vault, AuthFileSet, string) error) error {
 	target = strings.TrimSpace(target)
-	destination, err := v.safeProfileDir("claude", target)
+	destination, err := v.safeProfileDir(tool, target)
 	if err != nil {
 		return err
 	}
@@ -37,12 +46,20 @@ func (v *Vault) backupIsolatedClaude(profileRoot, target string, prepare func(*V
 		return fmt.Errorf("%w: choose a user vault name", errProtectedSystemProfile)
 	}
 	if _, err := os.Lstat(destination); err == nil {
-		return fmt.Errorf("vault profile claude/%s already exists; choose a new name with --as: %w", target, os.ErrExist)
+		return fmt.Errorf("vault profile %s/%s already exists; choose a new name with --as: %w", tool, target, os.ErrExist)
 	} else if !os.IsNotExist(err) {
 		return fmt.Errorf("inspect vault destination: %w", err)
 	}
 
-	source, err := captureIsolatedClaude(profileRoot)
+	var source *isolatedBackupSource
+	switch tool {
+	case "claude":
+		source, err = captureIsolatedClaude(profileRoot)
+	case "codex":
+		source, err = captureIsolatedCodex(profileRoot)
+	default:
+		return fmt.Errorf("isolated backup does not support %q", tool)
+	}
 	if err != nil {
 		return err
 	}
@@ -50,6 +67,14 @@ func (v *Vault) backupIsolatedClaude(profileRoot, target string, prepare func(*V
 	ancestor, err := existingIsolatedBackupAncestor(toolDir)
 	if err != nil {
 		return err
+	}
+	sourceDir, err := filepath.EvalSymlinks(source.root)
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(sourceDir, ancestor.path)
+	if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("vault destination is inside the isolated source")
 	}
 	if err := os.MkdirAll(toolDir, 0700); err != nil {
 		return fmt.Errorf("create vault directory: %w", err)
@@ -82,13 +107,13 @@ func (v *Vault) backupIsolatedClaude(profileRoot, target string, prepare func(*V
 	if err := os.Mkdir(captureDir, 0700); err != nil {
 		return err
 	}
-	files := AuthFileSet{Tool: "claude"}
+	files := AuthFileSet{Tool: tool}
 	var originalPaths []string
 	for _, file := range source.files {
 		name := filepath.Base(file.path)
 		path := filepath.Join(captureDir, name)
 		files.Files = append(files.Files, AuthFileSpec{
-			Tool: "claude", Path: path, Required: name == claudeCredentialsFile,
+			Tool: tool, Path: path, Required: tool == "codex" || name == claudeCredentialsFile,
 		})
 		if file.info != nil {
 			if err := writeSwitchFile(path, file.data, true); err != nil {
@@ -111,7 +136,7 @@ func (v *Vault) backupIsolatedClaude(profileRoot, target string, prepare func(*V
 	if err := prepare(prepared, files, target); err != nil {
 		return fmt.Errorf("prepare isolated vault snapshot: %w", err)
 	}
-	stage := prepared.ProfilePath("claude", target)
+	stage := prepared.ProfilePath(tool, target)
 	metadataPath := filepath.Join(stage, "meta.json")
 	data, err := os.ReadFile(metadataPath)
 	if err != nil {
@@ -158,18 +183,19 @@ func (v *Vault) backupIsolatedClaude(profileRoot, target string, prepare func(*V
 	})
 }
 
-type isolatedClaudeSource struct {
+type isolatedBackupSource struct {
 	root          string
 	configDir     string
 	dirs          []isolatedSourceDir
 	metadata      *isolatedSourceFile
+	storeConfig   *isolatedSourceFile
 	files         []*isolatedSourceFile
 	layouts       []*isolatedClaudeLayout
 	identityCache *isolatedSourceFile
 	binding       *identity.ClaudeIdentityBinding
 }
 
-func captureIsolatedClaude(profileRoot string) (*isolatedClaudeSource, error) {
+func readIsolatedBackupRegistration(profileRoot string) (*isolatedBackupSource, error) {
 	if strings.TrimSpace(profileRoot) == "" {
 		return nil, fmt.Errorf("isolated profile path is empty")
 	}
@@ -177,7 +203,7 @@ func captureIsolatedClaude(profileRoot string) (*isolatedClaudeSource, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &isolatedClaudeSource{root: root}
+	s := &isolatedBackupSource{root: root}
 	for _, path := range []string{filepath.Dir(root), root} {
 		dir, err := inspectIsolatedSourceDir(path)
 		if err != nil {
@@ -192,10 +218,61 @@ func captureIsolatedClaude(profileRoot string) (*isolatedClaudeSource, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := validateIsolatedClaudeMetadata(s.metadata.data, root); err != nil {
+	return s, nil
+}
+
+func captureIsolatedCodex(profileRoot string) (*isolatedBackupSource, error) {
+	s, err := readIsolatedBackupRegistration(profileRoot)
+	if err != nil {
 		return nil, err
 	}
-	selected, layouts, err := selectIsolatedClaudeLayout(root, MaxDiscoveryFileBytes, MaxSettingsDocumentBytes)
+	mode, err := isolatedRegistrationMode(s.metadata.data, s.root, "codex")
+	if err != nil {
+		return nil, err
+	}
+	s.configDir = filepath.Join(s.root, "codex_home")
+	home, err := inspectIsolatedSourceDir(s.configDir)
+	if err != nil {
+		return nil, err
+	}
+	s.dirs = append(s.dirs, home)
+	s.storeConfig, err = readIsolatedSourceFile(filepath.Join(s.configDir, "config.toml"), false, codexconfig.MaxConfigBytes)
+	if err != nil {
+		return nil, err
+	}
+	if err := codexconfig.CheckFileStoreData(s.storeConfig.data); err != nil {
+		return nil, fmt.Errorf("isolated Codex credential store: %w", err)
+	}
+	auth, err := readIsolatedSourceFile(filepath.Join(s.configDir, "auth.json"), true, MaxDiscoveryFileBytes)
+	if err != nil {
+		return nil, err
+	}
+	selected, err := ParseCodexCredential(auth.data)
+	if err != nil {
+		return nil, fmt.Errorf("%w: isolated Codex credential: %w", ErrInvalidCredentials, err)
+	}
+	if mode == "device-code" {
+		mode = "oauth"
+	}
+	if selected.Mode != mode {
+		return nil, fmt.Errorf("%w: isolated Codex credential does not match the registered auth mode", ErrInvalidCredentials)
+	}
+	s.files = []*isolatedSourceFile{auth}
+	if err := s.unchanged(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func captureIsolatedClaude(profileRoot string) (*isolatedBackupSource, error) {
+	s, err := readIsolatedBackupRegistration(profileRoot)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateIsolatedClaudeMetadata(s.metadata.data, s.root); err != nil {
+		return nil, err
+	}
+	selected, layouts, err := selectIsolatedClaudeLayout(s.root, MaxDiscoveryFileBytes, MaxSettingsDocumentBytes)
 	if err != nil {
 		return nil, fmt.Errorf("%w: capture isolated Claude source: %w", ErrInvalidCredentials, err)
 	}
@@ -243,16 +320,16 @@ func captureIsolatedClaude(profileRoot string) (*isolatedClaudeSource, error) {
 	return s, nil
 }
 
-func (s *isolatedClaudeSource) checkSessionStopped() error {
+func (s *isolatedBackupSource) checkSessionStopped() error {
 	if _, err := os.Lstat(filepath.Join(s.root, ".lock")); err == nil {
-		return fmt.Errorf("isolated profile is locked; exit its caam exec/login session before backing it up (the live Claude session may keep running)")
+		return fmt.Errorf("isolated profile is locked; exit its caam exec/login session before backing it up (the live session may keep running)")
 	} else if !os.IsNotExist(err) {
 		return fmt.Errorf("inspect isolated session lock: %w", err)
 	}
 	return nil
 }
 
-func (s *isolatedClaudeSource) unchanged() error {
+func (s *isolatedBackupSource) unchanged() error {
 	if err := s.checkSessionStopped(); err != nil {
 		return err
 	}
@@ -263,6 +340,16 @@ func (s *isolatedClaudeSource) unchanged() error {
 	}
 	if err := s.metadata.unchanged(); err != nil {
 		return err
+	}
+	if s.storeConfig != nil {
+		if err := s.storeConfig.unchanged(); err != nil {
+			return err
+		}
+		for _, file := range s.files {
+			if err := file.unchanged(); err != nil {
+				return err
+			}
+		}
 	}
 	if s.identityCache != nil {
 		if err := s.identityCache.unchanged(); err != nil {

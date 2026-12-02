@@ -410,8 +410,19 @@ func (s *isolatedClaudeLayout) unchanged() error {
 // while caam exec deliberately permits API-key environment/helper inputs.
 // Never reinterpret those leftovers as the account the user asked to save.
 func validateIsolatedClaudeMetadata(data []byte, root string) error {
+	mode, err := isolatedRegistrationMode(data, root, "claude")
+	if err != nil {
+		return err
+	}
+	if mode != "oauth" {
+		return fmt.Errorf("isolated source must select OAuth (auth_mode=oauth); cached OAuth files in other profile modes cannot be imported")
+	}
+	return nil
+}
+
+func isolatedRegistrationMode(data []byte, root, tool string) (string, error) {
 	if root == "" || !filepath.IsAbs(root) {
-		return fmt.Errorf("isolated profile root must be absolute")
+		return "", fmt.Errorf("isolated profile root must be absolute")
 	}
 	var metadata struct {
 		Name     string `json:"name"`
@@ -420,16 +431,13 @@ func validateIsolatedClaudeMetadata(data []byte, root string) error {
 		BasePath string `json:"base_path"`
 	}
 	if err := json.Unmarshal(data, &metadata); err != nil ||
-		metadata.Provider != "claude" || metadata.Name != filepath.Base(root) {
-		return fmt.Errorf("isolated source metadata does not identify this Claude profile")
-	}
-	if metadata.AuthMode != "oauth" {
-		return fmt.Errorf("isolated source must select OAuth (auth_mode=oauth); cached OAuth files in other profile modes cannot be imported")
+		metadata.Provider != tool || metadata.Name != filepath.Base(root) {
+		return "", fmt.Errorf("isolated source metadata does not identify this %s profile", tool)
 	}
 	if !MatchesIsolatedRegistrationPath(root, metadata.BasePath) {
-		return fmt.Errorf("isolated profile metadata points outside its store location")
+		return "", fmt.Errorf("isolated profile metadata points outside its store location")
 	}
-	return nil
+	return metadata.AuthMode, nil
 }
 
 // validateIsolatedClaudeOAuthSelection checks the frozen settings, not the

@@ -112,6 +112,12 @@ func CheckFileStore(home string) error {
 	if err != nil {
 		return fmt.Errorf("read native Codex config: %w", err)
 	}
+	return CheckFileStoreData(data)
+}
+
+// CheckFileStoreData checks an already captured config without reopening its
+// path. An absent config selects the native default file store.
+func CheckFileStoreData(data []byte) error {
 	start, end, err := codexCredentialStoreValue(string(data))
 	if err != nil {
 		return fmt.Errorf("inspect Codex credential store: %w", err)

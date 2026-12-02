@@ -37,6 +37,128 @@ func isolatedClaudeFixture(t *testing.T) (string, *Vault, map[string]string) {
 	return root, NewVault(filepath.Join(t.TempDir(), "vault")), files
 }
 
+func isolatedCodexFixture(t *testing.T, mode, auth string) (string, *Vault) {
+	t.Helper()
+	root := filepath.Join(t.TempDir(), "profiles", "codex", "isolated")
+	meta, err := json.Marshal(map[string]string{"name": "isolated", "provider": "codex", "auth_mode": mode, "base_path": root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	putIsolatedTestFile(t, filepath.Join(root, "profile.json"), string(meta))
+	putIsolatedTestFile(t, filepath.Join(root, "codex_home", "auth.json"), auth)
+	return root, NewVault(filepath.Join(t.TempDir(), "vault"))
+}
+
+func TestIsolatedCodexVaultHandoff(t *testing.T) {
+	const oauth = `{"auth_mode":"chatgpt","tokens":{"access_token":"isolated-access","refresh_token":"isolated-refresh","account_id":"isolated-team"}}`
+	const key = `{"auth_mode":"apikey","OPENAI_API_KEY":"isolated-key"}`
+	for _, tc := range []struct{ mode, credential string }{{"oauth", oauth}, {"device-code", oauth}, {"api-key", key}} {
+		t.Run(tc.mode, func(t *testing.T) {
+			root, vault := isolatedCodexFixture(t, tc.mode, tc.credential)
+			t.Setenv("CODEX_HOME", t.TempDir())
+			live := filepath.Join(os.Getenv("CODEX_HOME"), "auth.json")
+			putIsolatedTestFile(t, live, `{"OPENAI_API_KEY":"live-account"}`)
+			before, err := readIsolatedSourceFile(live, true, MaxDiscoveryFileBytes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			native := filepath.Join(root, "codex_home", "auth.json")
+			source, err := readIsolatedSourceFile(native, true, MaxDiscoveryFileBytes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := vault.BackupIsolatedCodex(root, "work"); err != nil {
+				t.Fatal(err)
+			}
+			if err := before.unchanged(); err != nil {
+				t.Fatal("handoff changed the active native login", err)
+			}
+			if err := source.unchanged(); err != nil {
+				t.Fatal("handoff changed the isolated account", err)
+			}
+			path := vault.BackupPath("codex", "work", "auth.json")
+			saved, err := os.ReadFile(path)
+			if err != nil || string(saved) != tc.credential {
+				t.Fatalf("incorrect saved account: %v", err)
+			}
+			if err := vault.BackupIsolatedCodex(root, "work"); !errors.Is(err, os.ErrExist) {
+				t.Fatalf("second handoff did not refuse existing name: %v", err)
+			}
+			if err := vault.Restore(CodexAuthFiles(), "work"); err != nil {
+				t.Fatal(err)
+			}
+			activated, err := os.ReadFile(live)
+			if err != nil || string(activated) != tc.credential {
+				t.Fatalf("cannot activate saved account: %v", err)
+			}
+		})
+	}
+}
+
+func TestIsolatedCodexVaultRejectsWrongAuthorityAndConcurrentChanges(t *testing.T) {
+	const key = `{"OPENAI_API_KEY":"saved-key"}`
+	for _, fault := range []string{"keyring", "mode", "locked", "invalid", "linked-auth", "linked-config", "vault-in-source", "grant-changed", "store-changed", "registration-changed"} {
+		t.Run(fault, func(t *testing.T) {
+			root, vault := isolatedCodexFixture(t, "api-key", key)
+			home := filepath.Join(root, "codex_home")
+			config := filepath.Join(home, "config.toml")
+			auth := filepath.Join(home, "auth.json")
+			switch fault {
+			case "keyring":
+				putIsolatedTestFile(t, config, "cli_auth_credentials_store = 'keyring'\n")
+			case "mode":
+				putIsolatedTestFile(t, filepath.Join(root, "profile.json"), `{"provider":"codex","name":"isolated","auth_mode":"oauth"}`)
+			case "locked":
+				putIsolatedTestFile(t, filepath.Join(root, ".lock"), "{}")
+			case "invalid":
+				putIsolatedTestFile(t, auth, "{}")
+			case "linked-auth", "linked-config":
+				path, data := config, "cli_auth_credentials_store = 'file'\n"
+				if fault == "linked-auth" {
+					path, data = auth, key
+					if err := os.Rename(auth, auth+".previous"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				other := filepath.Join(t.TempDir(), "external")
+				putIsolatedTestFile(t, other, data)
+				if err := os.Symlink(other, path); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+			case "vault-in-source":
+				vault = NewVault(filepath.Join(home, "vault"))
+			}
+			err := vault.backupIsolated("codex", root, "work", func(staging *Vault, files AuthFileSet, name string) error {
+				if err := staging.BackupWithOptions(files, name, BackupOptions{}); err != nil {
+					return err
+				}
+				switch fault {
+				case "grant-changed":
+					putIsolatedTestFile(t, auth, `{"OPENAI_API_KEY":"new-generation"}`)
+				case "store-changed":
+					putIsolatedTestFile(t, config, "cli_auth_credentials_store = 'auto'\n")
+				case "registration-changed":
+					putIsolatedTestFile(t, filepath.Join(root, "profile.json"), `{"provider":"codex","name":"other"}`)
+				default:
+					t.Fatalf("invalid source reached preparation: %s", fault)
+				}
+				return nil
+			})
+			if err == nil {
+				t.Fatal("accepted an invalid or changing source")
+			}
+			if _, err := os.Lstat(vault.ProfilePath("codex", "work")); !os.IsNotExist(err) {
+				t.Fatalf("failed handoff published a snapshot: %v", err)
+			}
+			if fault == "vault-in-source" {
+				if _, err := os.Lstat(vault.BasePath()); !os.IsNotExist(err) {
+					t.Fatalf("handoff modified source directory: %v", err)
+				}
+			}
+		})
+	}
+}
+
 func assertIsolatedUnchanged(t *testing.T, root string, files map[string]string) {
 	t.Helper()
 	for name, want := range files {
@@ -439,7 +561,7 @@ func TestBackupIsolatedClaudePublicationRaces(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			err := vault.backupIsolatedClaude(root, "saved", func(prepared *Vault, files AuthFileSet, name string) error {
+			err := vault.backupIsolated("claude", root, "saved", func(prepared *Vault, files AuthFileSet, name string) error {
 				if err := prepared.BackupWithOptions(files, name, BackupOptions{}); err != nil {
 					return err
 				}
