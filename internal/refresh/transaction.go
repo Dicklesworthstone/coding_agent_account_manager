@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/codexconfig"
 	caamdb "github.com/Dicklesworthstone/coding_agent_account_manager/internal/db"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	profilepkg "github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
@@ -69,6 +70,9 @@ type credentialSnapshot struct {
 	// Refresh publication must still target the selected auth method. For
 	// Gemini the selector lives in a sibling settings file, not this token file.
 	provider string
+	// Native Codex destinations may switch backends without touching auth.json.
+	// The saved grant in the vault has no native store selection.
+	nativeCodex bool
 }
 
 func readCredentialSnapshot(path string) (*credentialSnapshot, error) {
@@ -119,6 +123,9 @@ func readCredentialSnapshot(path string) (*credentialSnapshot, error) {
 }
 
 func (s *credentialSnapshot) unchanged() error {
+	if s.nativeCodex && codexconfig.CheckFileStore(filepath.Dir(s.path)) != nil {
+		return ErrCredentialChanged
+	}
 	current, err := readCredentialSnapshot(s.path)
 	if err != nil || current.canonical != s.canonical || !os.SameFile(current.info, s.info) ||
 		current.info.Mode() != s.info.Mode() || !bytes.Equal(current.data, s.data) {
@@ -271,6 +278,11 @@ type refreshDelivery struct {
 func captureRefreshDeliveries(provider, name string, source *credentialSnapshot, options refreshOptions) []refreshDelivery {
 	var candidates []refreshDelivery
 	add := func(path, label string) {
+		if provider == "codex" {
+			if err := codexconfig.CheckFileStore(filepath.Dir(path)); err != nil {
+				return
+			}
+		}
 		target, err := readCredentialSnapshot(path)
 		if err != nil || target.canonical == source.canonical || os.SameFile(target.info, source.info) {
 			return
@@ -280,6 +292,7 @@ func captureRefreshDeliveries(provider, name string, source *credentialSnapshot,
 			return
 		}
 		target.provider = provider
+		target.nativeCodex = provider == "codex"
 		for _, candidate := range candidates {
 			if os.SameFile(candidate.source.info, target.info) {
 				return

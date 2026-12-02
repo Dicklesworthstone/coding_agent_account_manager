@@ -232,18 +232,38 @@ func TestRefreshDiscardsOutcomeWhenSelectedMethodChanges(t *testing.T) {
 }
 
 func TestRefreshDeliveryRespectsSelectedMethod(t *testing.T) {
-	for _, provider := range []string{"codex", "gemini"} {
+	for _, tc := range []struct {
+		provider, mode string
+	}{
+		{"codex", "api-key"},
+		{"gemini", "api-key"},
+		{"codex", "keyring"},
+		{"codex", "unreadable-store"},
+	} {
+		provider := tc.provider
 		for _, destination := range []string{"live", "isolated"} {
 			for _, during := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s/%s/during=%t", provider, destination, during), func(t *testing.T) {
+				t.Run(fmt.Sprintf("%s/%s/%s/during=%t", provider, tc.mode, destination, during), func(t *testing.T) {
 					f := newTransactionFixture(t, provider)
 					target := f.live
 					if destination == "isolated" {
 						target = f.home
 					}
+					changeSelection := func() map[string][]byte {
+						if tc.mode == "api-key" {
+							return selectTransactionAPIKey(t, provider, target)
+						}
+						path := filepath.Join(filepath.Dir(target), "config.toml")
+						data := []byte("cli_auth_credentials_store='keyring'")
+						if tc.mode == "unreadable-store" {
+							data = []byte("cli_auth_credentials_store={")
+						}
+						writeTransactionFile(t, path, data)
+						return map[string][]byte{path: data}
+					}
 					var selected map[string][]byte
 					if !during {
-						selected = selectTransactionAPIKey(t, provider, target)
+						selected = changeSelection()
 					}
 					entered, release := make(chan struct{}), make(chan struct{})
 					transactionServer(t, provider, func(w http.ResponseWriter, r *http.Request) {
@@ -263,7 +283,7 @@ func TestRefreshDeliveryRespectsSelectedMethod(t *testing.T) {
 					}()
 					awaitTransaction(t, entered)
 					if during {
-						selected = selectTransactionAPIKey(t, provider, target)
+						selected = changeSelection()
 					}
 					before, err := os.ReadFile(target)
 					if err != nil {
@@ -278,7 +298,7 @@ func TestRefreshDeliveryRespectsSelectedMethod(t *testing.T) {
 					for path, want := range selected {
 						got, err := os.ReadFile(path)
 						if err != nil || !bytes.Equal(got, want) {
-							t.Fatal("OAuth delivery modified an API-key destination")
+							t.Fatal("OAuth delivery modified an inactive destination")
 						}
 					}
 					for _, path := range []string{f.source, f.live, f.home} {
@@ -287,7 +307,7 @@ func TestRefreshDeliveryRespectsSelectedMethod(t *testing.T) {
 						}
 						got, err := os.ReadFile(path)
 						if err != nil || !bytes.Contains(got, []byte("SYNTHETIC-NEW-ACCESS")) {
-							t.Fatal("API destination prevented renewal of an unchanged OAuth owner")
+							t.Fatal("inactive destination prevented renewal of an unchanged OAuth owner")
 						}
 					}
 				})
