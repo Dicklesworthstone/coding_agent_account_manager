@@ -2265,9 +2265,11 @@ these in the `wrap` section of `~/.config/caam/config.json` (or
 ```
 
 Provider settings inherit omitted values and honor explicit zero and false.
-Explicit CLI flags take precedence. A zero cooldown disables persistent cooldown
-recording while accounts remain excluded for that run. Invalid effective retry
-settings fail before precheck or activation.
+Explicit CLI flags take precedence. A zero cooldown disables the local cooldown.
+A rate-limited child’s explicit provider deadline is still recorded when the
+database is available, even with zero retries. Accounts remain excluded for
+the rest of the run. Invalid effective retry settings fail before precheck or
+activation.
 
 When CLI output includes an explicit `Retry-After` header, CAAM waits at least
 until that deadline, including when it exceeds `max_delay`. This can only honor

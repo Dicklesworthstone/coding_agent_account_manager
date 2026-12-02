@@ -365,9 +365,10 @@ func (w *Wrapper) Run(ctx context.Context) *Result {
 		}
 		result.RateLimitHit = true
 		exhausted[currentProfile] = true
-		if w.db != nil && w.config.CooldownDuration > 0 {
-			cooldown := ratelimit.RetryDelay(w.config.CooldownDuration, attempt.retryAfter, time.Now())
-			if _, err := w.db.SetCooldown(w.config.Provider, currentProfile, time.Now(), cooldown, "auto-detected via caam run"); err != nil {
+		hitAt := time.Now()
+		cooldown := ratelimit.RetryDelay(w.config.CooldownDuration, attempt.retryAfter, hitAt)
+		if w.db != nil && cooldown > 0 {
+			if _, err := w.db.SetCooldown(w.config.Provider, currentProfile, hitAt, cooldown, "auto-detected via caam run"); err != nil {
 				fmt.Fprintf(w.config.Stderr, "Warning: failed to record cooldown: %v\n", err)
 			}
 		}

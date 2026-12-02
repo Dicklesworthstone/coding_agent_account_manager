@@ -543,6 +543,51 @@ func TestWrapperProcessErrorsAreNotRetried(t *testing.T) {
 	}
 }
 
+func TestWrapperPersistsProviderDeadlineWithZeroLocalCooldown(t *testing.T) {
+	deadline := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	for _, tc := range []struct {
+		name       string
+		stderr     string
+		wantRecord bool
+	}{
+		{"limit with deadline", "rate limit exceeded\nRetry-After: " + deadline.Format("Mon, 02 Jan 2006 15:04:05 GMT"), true},
+		{"limit without deadline", "rate limit exceeded\n", false},
+		{"header without limit", "Retry-After: 3600\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vault, cfg, _ := newRetryFixture(t, "alpha")
+			cfg.MaxRetries, cfg.CooldownDuration = 0, 0
+			db, err := caamdb.OpenAt(filepath.Join(t.TempDir(), "usage.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			setRetryProcess(t, func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+				return retryProcess(ctx, 42, "", tc.stderr, "")
+			})
+			result := NewWrapper(vault, db, nil, cfg).Run(context.Background())
+			if result.Err != nil || result.ExitCode != 42 || result.RetryCount != 0 {
+				t.Fatalf("single attempt: %+v", result)
+			}
+			event, err := db.ActiveCooldown("codex", "alpha", time.Now())
+			if err != nil || (event != nil) != tc.wantRecord {
+				t.Fatalf("cooldown = %+v, error = %v, want record = %t", event, err, tc.wantRecord)
+			}
+			if tc.wantRecord {
+				if !event.CooldownUntil.Equal(deadline) {
+					t.Fatalf("cooldown until %v, want %v", event.CooldownUntil, deadline)
+				}
+				// A fresh invocation, including an explicit active profile, must
+				// respect the persisted provider deadline before launching.
+				next := NewWrapper(vault, db, nil, cfg).Run(context.Background())
+				if next.Err == nil || len(next.ProfilesUsed) != 0 {
+					t.Fatalf("provider-limited account relaunched: %+v", next)
+				}
+			}
+		})
+	}
+}
+
 func TestWrapperRetryAfterAndBackoffCancellation(t *testing.T) {
 	t.Run("retry after", func(t *testing.T) {
 		vault, cfg, _ := newRetryFixture(t, "alpha", "beta")
