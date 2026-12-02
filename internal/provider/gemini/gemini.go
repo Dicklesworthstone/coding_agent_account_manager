@@ -83,14 +83,7 @@ func (p *Provider) SupportedAuthModes() []provider.AuthMode {
 
 // geminiHome returns the Gemini home directory.
 func geminiHome() string {
-	if home := os.Getenv("GEMINI_HOME"); home != "" {
-		return home
-	}
-	if home := os.Getenv("GEMINI_CLI_HOME"); home != "" {
-		return filepath.Join(home, ".gemini")
-	}
-	homeDir, _ := os.UserHomeDir()
-	return filepath.Join(homeDir, ".gemini")
+	return authfile.GeminiHome()
 }
 
 // AuthFiles returns the auth file specifications for Gemini CLI.

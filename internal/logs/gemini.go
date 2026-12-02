@@ -8,22 +8,18 @@ import (
 	"path/filepath"
 	"strconv"
 	"time"
+
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 )
 
 // GeminiScanner parses Gemini CLI JSONL logs.
-// Gemini CLI stores logs at ~/.gemini/logs/ or $GEMINI_HOME/logs/.
 type GeminiScanner struct {
 	logDir string
 }
 
 // NewGeminiScanner creates a scanner with the default log directory.
 func NewGeminiScanner() *GeminiScanner {
-	homeDir, _ := os.UserHomeDir()
-	geminiHome := os.Getenv("GEMINI_HOME")
-	if geminiHome == "" {
-		geminiHome = filepath.Join(homeDir, ".gemini")
-	}
-	return &GeminiScanner{logDir: filepath.Join(geminiHome, "logs")}
+	return &GeminiScanner{logDir: filepath.Join(authfile.GeminiHome(), "logs")}
 }
 
 // NewGeminiScannerWithDir creates a scanner with a custom log directory.

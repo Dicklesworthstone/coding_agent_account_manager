@@ -168,17 +168,22 @@ func claudeDesktopConfigPath(homeDir string) string {
 	return filepath.Join(homeDir, "Library", "Application Support", "Claude", "config.json")
 }
 
-// GeminiAuthFiles returns the auth files for Gemini CLI.
-// Gemini CLI stores Google OAuth tokens in ~/.gemini/ directory.
-func GeminiAuthFiles() AuthFileSet {
-	homeDir, _ := os.UserHomeDir()
-
-	// Check for GEMINI_HOME override
-	geminiHome := os.Getenv("GEMINI_HOME")
-	if geminiHome == "" {
-		geminiHome = filepath.Join(homeDir, ".gemini")
+// GeminiHome resolves the native Gemini CLI settings and credential directory.
+// GEMINI_HOME names the directory itself, while GEMINI_CLI_HOME names its parent.
+func GeminiHome() string {
+	if dir := os.Getenv("GEMINI_HOME"); dir != "" {
+		return dir
 	}
+	if home := os.Getenv("GEMINI_CLI_HOME"); home != "" {
+		return filepath.Join(home, ".gemini")
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".gemini")
+}
 
+// GeminiAuthFiles returns the auth files for the current Gemini CLI home.
+func GeminiAuthFiles() AuthFileSet {
+	geminiHome := GeminiHome()
 	return AuthFileSet{
 		Tool: "gemini",
 		Files: []AuthFileSpec{

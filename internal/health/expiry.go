@@ -965,15 +965,9 @@ func parseGrokAuthJSON(data []byte) (*ExpiryInfo, error) {
 // that needs a re-login (issue #102). SelfRefreshing is set only for an OAuth
 // cache that caam cannot renew itself (see geminiCLIRenews).
 func ParseGeminiExpiry(authDir string) (*ExpiryInfo, error) {
-	checkSystem := false
-	if authDir == "" {
-		checkSystem = true
-		geminiHome := os.Getenv("GEMINI_HOME")
-		if geminiHome == "" {
-			homeDir, _ := os.UserHomeDir()
-			geminiHome = filepath.Join(homeDir, ".gemini")
-		}
-		authDir = geminiHome
+	checkSystem := authDir == ""
+	if checkSystem {
+		authDir = authfile.GeminiHome()
 	}
 
 	// The selected method owns health. Old OAuth caches commonly remain after
