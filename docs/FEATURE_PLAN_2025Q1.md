@@ -224,6 +224,12 @@ saved configuration and does not claim that a running daemon has loaded it.
 This completes background capture alongside token monitoring and scheduled
 backups without requiring a separate long-lived foreground watcher.
 
+Continuous discovery uses the same per-artifact bounds as capture: Claude's
+mixed settings and legacy state may reach 256 MiB, while token files and other
+providers retain the 16 MiB limit. Authentication changes remain observable
+even when a native rewrite preserves the file's size and timestamp; unrelated
+shared settings changes do not create or replace saved accounts.
+
 ---
 
 ## EPIC 3: Resilience Configuration

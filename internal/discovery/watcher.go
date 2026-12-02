@@ -488,8 +488,14 @@ func (w *Watcher) fingerprintWatchFile(path string) watchFingerprint {
 		return watchFingerprint{state: "not a regular file"}
 	}
 	// Use the capture reader's bound so polling and one-shot discovery have
-	// the same behavior for unexpectedly large native credential files.
-	if info.Size() > authfile.MaxDiscoveryFileBytes {
+	// the same behavior for native artifacts. Claude's mixed settings/state
+	// can exceed the token-file limit; treating every such document as one
+	// constant oversized state would hide subsequent account changes.
+	limit := authfile.MaxDiscoveryFileBytes
+	for _, provider := range w.paths[path] {
+		limit = max(limit, authfile.CredentialFileSizeLimit(provider, path))
+	}
+	if info.Size() > limit {
 		return watchFingerprint{state: "auth file exceeds watch size limit"}
 	}
 	file, err := os.Open(path)
@@ -497,11 +503,11 @@ func (w *Watcher) fingerprintWatchFile(path string) watchFingerprint {
 		return watchFingerprint{state: err.Error()}
 	}
 	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, authfile.MaxDiscoveryFileBytes+1))
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
 	if err != nil {
 		return watchFingerprint{state: err.Error()}
 	}
-	if int64(len(data)) > authfile.MaxDiscoveryFileBytes {
+	if int64(len(data)) > limit {
 		return watchFingerprint{state: "auth file exceeds watch size limit"}
 	}
 	if w.config.WatchOptionalFiles {

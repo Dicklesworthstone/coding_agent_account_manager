@@ -1276,6 +1276,110 @@ func TestWatchOnceOptionalOnlyCredentialsIgnoreSharedPolicy(t *testing.T) {
 	}
 }
 
+func TestWatcherCapturesAccountChangesInLargeClaudeDocuments(t *testing.T) {
+	for _, filename := range []string{"settings.json", ".claude.json"} {
+		for _, optional := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/optional=%t", filename, optional), func(t *testing.T) {
+				vault, home := watcherFixture(t)
+				path := filepath.Join(home, ".claude", filename)
+				if filename == ".claude.json" {
+					path = filepath.Join(home, filename)
+				}
+				padding := strings.Repeat("x", int(authfile.MaxDiscoveryFileBytes)+1024)
+				document := func(helper, model string) string {
+					return fmt.Sprintf(`{"apiKey":%q,"model":%q,"projects":{"history":{"notes":%q}}}`, helper, model, padding)
+				}
+				initial := document("synthetic-first-helper", "first")
+				writeWatcherFile(t, path, initial)
+				info, err := os.Stat(path)
+				require.NoError(t, err)
+				var discovered []string
+				var failures []error
+				watcher, err := NewWatcher(vault, WatcherConfig{
+					Providers: []string{"claude"}, WatchOptionalFiles: optional,
+					Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+					OnDiscovery: func(_ string, name string, _ *identity.Identity) {
+						discovered = append(discovered, name)
+					},
+					OnError: func(err error) { failures = append(failures, err) },
+				})
+				require.NoError(t, err)
+				run := &watchRun{
+					dirs: make(map[string]os.FileInfo), seen: make(map[string]watchFingerprint),
+					pending: make(map[string]*pendingDiscovery), failures: make(map[string]string),
+				}
+				reconcile := func() {
+					now := time.Now()
+					watcher.reconcile(run, now)
+					watcher.processPending(context.Background(), run, now.Add(watcher.config.DebounceInterval))
+					require.Empty(t, failures)
+					require.Empty(t, run.pending)
+				}
+				reconcile()
+				require.Len(t, discovered, 1)
+				first := discovered[0]
+				before := readWatcherFile(t, vault.BackupPath("claude", first, filename))
+
+				// Native history and preferences may churn while the account stays
+				// unchanged. Neither mode may publish another account for that.
+				writeWatcherFile(t, path, document("synthetic-first-helper", "other"))
+				reconcile()
+				require.Len(t, discovered, 1)
+				require.True(t, before == readWatcherFile(t, vault.BackupPath("claude", first, filename)), "policy-only change rewrote the saved profile")
+
+				// The account change has the same size and timestamp as the first
+				// observation. Filesystem metadata alone cannot prove it unchanged.
+				updated := document("synthetic-other-helper", "other")
+				require.Len(t, updated, len(initial))
+				writeWatcherFile(t, path, updated)
+				require.NoError(t, os.Chtimes(path, info.ModTime(), info.ModTime()))
+				reconcile()
+				require.Len(t, discovered, 2, "continuous discovery missed the changed credential in a large settings document")
+				require.NotEqual(t, first, discovered[1])
+				profiles, err := vault.List("claude")
+				require.NoError(t, err)
+				require.Len(t, profiles, 2)
+				fileSet := authfile.ClaudeAuthFiles()
+				require.NoError(t, vault.ValidateProfileCredentials(fileSet, discovered[1]))
+				saved := readWatcherFile(t, vault.BackupPath("claude", discovered[1], filename))
+				require.True(t, strings.Contains(saved, "synthetic-other-helper"), "discovered profile lost the new credential")
+				require.True(t, strings.Contains(saved, padding), "discovered profile lost its large settings payload")
+			})
+		}
+	}
+}
+
+func TestWatcherFingerprintRetainsArtifactSizeBounds(t *testing.T) {
+	for _, tc := range []struct {
+		tool     string
+		filename string
+		limit    int64
+	}{
+		{"claude", "settings.json", authfile.MaxSettingsDocumentBytes},
+		{"claude", ".claude.json", authfile.MaxSettingsDocumentBytes},
+		{"claude", ".credentials.json", authfile.MaxDiscoveryFileBytes},
+		{"claude", "auth.json", authfile.MaxDiscoveryFileBytes},
+		{"codex", "auth.json", authfile.MaxDiscoveryFileBytes},
+		{"gemini", "settings.json", authfile.MaxDiscoveryFileBytes},
+	} {
+		t.Run(tc.tool+"/"+tc.filename, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), tc.filename)
+			writeWatcherFile(t, path, `{}`)
+			// A sparse file exercises the pre-read limit without allocating an
+			// oversized credential or weakening the accepted native bound.
+			require.NoError(t, os.Truncate(path, tc.limit+1))
+			for _, optional := range []bool{false, true} {
+				watcher := &Watcher{
+					config: WatcherConfig{WatchOptionalFiles: optional},
+					paths:  map[string][]string{path: {tc.tool}},
+				}
+				got := watcher.fingerprintWatchFile(path)
+				require.Equal(t, watchFingerprint{state: "auth file exceeds watch size limit"}, got)
+			}
+		})
+	}
+}
+
 func TestWatchOnceRejectsRefreshOnlyGeminiSettings(t *testing.T) {
 	vault, home := watcherFixture(t)
 	writeWatcherFile(t, filepath.Join(home, ".gemini", "settings.json"), `{"type":"authorized_user","email":"gemini@example.test","refresh_token":"synthetic-gemini-refresh"}`)
