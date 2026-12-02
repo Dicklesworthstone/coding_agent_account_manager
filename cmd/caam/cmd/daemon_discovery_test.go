@@ -220,7 +220,9 @@ func TestDaemonDiscoveryStartRejectsInvalidConfigBeforePIDMutation(t *testing.T)
 		"preflight": func() error { return prepareDaemonStart(&cobra.Command{}, nil) },
 		"start":     func() error { return runDaemonStart(&cobra.Command{}, nil) },
 		"foreground": func() error {
-			return runDaemonForeground(time.Minute, time.Hour, false, false)
+			cmd := &cobra.Command{}
+			cmd.Flags().Bool("fg", true, "")
+			return runDaemonStart(cmd, nil)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

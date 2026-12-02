@@ -888,6 +888,13 @@ func TestDaemon_AcquirePIDLock_Success(t *testing.T) {
 		t.Fatalf("acquirePIDLock() error = %v", err)
 	}
 
+	// Owning the lock while initialization is in progress is not readiness.
+	if running, _, err := GetDaemonStatus(); err != nil || running {
+		t.Fatalf("initializing daemon reported ready: running=%v, err=%v", running, err)
+	}
+	if err := d.publishPID(); err != nil {
+		t.Fatal(err)
+	}
 	// Verify PID file was written
 	data, err := os.ReadFile(pidPath)
 	if err != nil {
@@ -932,6 +939,12 @@ func TestDaemon_AcquirePIDLock_StalePID(t *testing.T) {
 		t.Fatalf("acquirePIDLock() with stale PID error = %v", err)
 	}
 
+	if running, _, err := GetDaemonStatus(); err != nil || running {
+		t.Fatalf("stale PID survived startup preflight: running=%v, err=%v", running, err)
+	}
+	if err := d.publishPID(); err != nil {
+		t.Fatal(err)
+	}
 	// Verify our PID was written
 	data, _ := os.ReadFile(pidPath)
 	var pid int

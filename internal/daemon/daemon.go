@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"log/slog"
 	"os"
@@ -407,6 +408,19 @@ func (d *Daemon) Start() error {
 		d.runLoop()
 	}()
 
+	// The detached parent uses our PID as its readiness acknowledgement.
+	// Publish it after watcher and pool initialization and the launch of the
+	// maintenance loop. Stop can already be joining us at this point.
+	d.mu.Lock()
+	if d.running {
+		err = d.publishPID()
+	}
+	d.mu.Unlock()
+	if err != nil {
+		signal.Stop(sigCh)
+		return errors.Join(fmt.Errorf("publish daemon readiness: %w", err), d.Stop())
+	}
+
 	// Wait for signal
 	for {
 		select {
@@ -722,34 +736,24 @@ func (d *Daemon) acquirePIDLock() error {
 		}
 	}
 
-	// Truncate and write our PID
+	// Retire any previous PID. The locked empty file represents an instance
+	// still initializing, and must stay in place until publication or Stop.
 	if err := f.Truncate(0); err != nil {
 		health.UnlockFile(f)
 		f.Close()
 		return fmt.Errorf("truncate pid file: %w", err)
 	}
-	if _, err := f.Seek(0, 0); err != nil {
-		health.UnlockFile(f)
-		f.Close()
-		return fmt.Errorf("seek pid file: %w", err)
-	}
-
-	if _, err := fmt.Fprintf(f, "%d\n", os.Getpid()); err != nil {
-		health.UnlockFile(f)
-		f.Close()
-		return fmt.Errorf("write pid file: %w", err)
-	}
-
-	// Sync to disk to ensure PID is visible to other processes
-	if err := f.Sync(); err != nil {
-		health.UnlockFile(f)
-		f.Close()
-		return fmt.Errorf("sync pid file: %w", err)
-	}
-
-	// Important: Do NOT close f here. We hold the lock as long as f is open.
 	d.pidFile = f
 	return nil
+}
+
+// publishPID writes through the handle held by this daemon. It never reopens
+// a pathname that might now refer to a different process's file.
+func (d *Daemon) publishPID() error {
+	if _, err := d.pidFile.WriteAt([]byte(fmt.Sprintf("%d\n", os.Getpid())), 0); err != nil {
+		return fmt.Errorf("write pid file: %w", err)
+	}
+	return d.pidFile.Sync()
 }
 
 // checkAndBackup creates a backup if one is due.
@@ -1152,7 +1156,7 @@ func IsProcessRunning(pid int) bool {
 func GetDaemonStatus() (running bool, pid int, err error) {
 	pid, err = ReadPIDFile()
 	if err != nil {
-		if os.IsNotExist(err) {
+		if os.IsNotExist(err) || errors.Is(err, io.EOF) {
 			return false, 0, nil
 		}
 		return false, 0, err
