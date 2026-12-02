@@ -3,6 +3,7 @@ package config
 
 import (
 	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -176,6 +177,111 @@ func TestMigrateDataToCAAMHomeNoCAAMHome(t *testing.T) {
 	}
 	if copied {
 		t.Fatal("MigrateDataToCAAMHome() copied = true, want false")
+	}
+}
+
+func TestMigrationKeepsAccountsWholeAcrossRuns(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	t.Setenv("CAAM_HOME", t.TempDir())
+	legacy, current := LegacyDataPath(), DefaultDataPath()
+	write := func(root, rel, value string, mode os.FileMode) {
+		t.Helper()
+		path := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(value), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, rel := range []string{"vault/claude/work", "profiles/claude/work"} {
+		write(current, rel+"/settings.json", "current account", 0600)
+		write(legacy, rel+"/.credentials.json", "legacy account", 0600)
+	}
+	const fresh = "profiles/codex/personal"
+	write(legacy, fresh+"/profile.json", "registration", 0600)
+	write(legacy, fresh+"/helper", "profile helper", 0700)
+	if copied, err := MigrateDataToCAAMHome(); err != nil || !copied {
+		t.Fatalf("first migration = %v, %v", copied, err)
+	}
+	write(legacy, fresh+"/late-addition", "changed original", 0600)
+	if copied, err := MigrateDataToCAAMHome(); err != nil || copied {
+		t.Fatalf("repeat migration = %v, %v", copied, err)
+	}
+	for _, rel := range []string{"vault/claude/work/.credentials.json", "profiles/claude/work/.credentials.json", fresh + "/late-addition"} {
+		if _, err := os.Lstat(filepath.Join(current, rel)); !os.IsNotExist(err) {
+			t.Fatalf("mixed legacy file %s into existing account: %v", rel, err)
+		}
+	}
+	if b, err := os.ReadFile(filepath.Join(current, fresh, "profile.json")); err != nil || string(b) != "registration" {
+		t.Fatalf("missing registration: %q, %v", b, err)
+	}
+	if before, err := os.Stat(filepath.Join(legacy, fresh, "helper")); err == nil && before.Mode()&0100 != 0 {
+		got, err := os.Stat(filepath.Join(current, fresh, "helper"))
+		if err != nil || got.Mode().Perm() != 0700 {
+			t.Fatalf("executable profile helper lost its private executable mode: %v, %v", got, err)
+		}
+	}
+}
+
+func TestMigrateAdoptedProfileAndPreserveLaterDestination(t *testing.T) {
+	account, native, stageRoot := t.TempDir(), t.TempDir(), t.TempDir()
+	if err := os.Symlink(native, filepath.Join(account, "codex_home")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	dest := filepath.Join(t.TempDir(), "adopted")
+	if published, err := migrateAccount(account, dest, stageRoot); !published || err != nil {
+		t.Fatalf("publish adopted account: %v, %v", published, err)
+	}
+	if target, err := os.Readlink(filepath.Join(dest, "codex_home")); err != nil || target != native {
+		t.Fatalf("lost adopted link: %q, %v", target, err)
+	}
+	occupied := t.TempDir() // An empty destination appearing before publication still wins.
+	if published, err := migrateAccount(account, occupied, stageRoot); published || err != nil {
+		t.Fatalf("occupied destination: %v, %v", published, err)
+	}
+	for _, path := range []string{occupied, stageRoot} {
+		if entries, err := os.ReadDir(path); err != nil || len(entries) != 0 {
+			t.Fatalf("unexpected entries in %s: %v, %v", path, entries, err)
+		}
+	}
+}
+
+func TestMigrateRetry(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	t.Setenv("CAAM_HOME", t.TempDir())
+	account := filepath.Join("vault", "codex", "work")
+	src := filepath.Join(LegacyDataPath(), account)
+	dst := filepath.Join(DefaultDataPath(), account)
+	if err := os.MkdirAll(src, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "auth.json"), []byte("saved login"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// The credential sorts before the socket, so copying already started.
+	socket, err := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(src, "session.sock"), Net: "unix"})
+	if err != nil {
+		t.Skipf("filesystem sockets unavailable: %v", err)
+	}
+	t.Cleanup(func() { socket.Close() })
+	if copied, err := MigrateDataToCAAMHome(); err == nil || copied || !strings.Contains(err.Error(), "session.sock") {
+		t.Fatalf("incomplete account copy = %t, %v", copied, err)
+	}
+	if _, err := os.Lstat(dst); !os.IsNotExist(err) {
+		t.Fatalf("partial account published at %s: %v", dst, err)
+	}
+	if matches, err := filepath.Glob(filepath.Join(DefaultDataPath(), ".caam-migrate-*")); err != nil || len(matches) != 0 {
+		t.Fatalf("abandoned stage: %v, %v", matches, err)
+	}
+	if err := socket.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if copied, err := MigrateDataToCAAMHome(); err != nil || !copied {
+		t.Fatalf("retry = %t, %v", copied, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(dst, "auth.json")); err != nil || string(data) != "saved login" {
+		t.Fatalf("retry lost credential: %q, %v", data, err)
 	}
 }
 

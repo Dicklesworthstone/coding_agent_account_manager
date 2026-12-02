@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/codexconfig"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/fsutil"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 )
 
@@ -193,7 +194,7 @@ func (v *Vault) backupIsolated(tool, profileRoot, target string, prepare func(*V
 		if err := workDir.unchanged(); err != nil {
 			return fmt.Errorf("snapshot transaction changed during isolated backup: %w", err)
 		}
-		return publishBackupSnapshot(stage, destination, "", nil, renameBackupNoReplace)
+		return publishBackupSnapshot(stage, destination, "", nil, fsutil.RenameNoReplace)
 	})
 }
 

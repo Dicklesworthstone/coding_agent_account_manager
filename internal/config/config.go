@@ -13,6 +13,7 @@ import (
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/claudeassets"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/claudesettings"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/fsutil"
 )
 
 // Config holds the global caam configuration.
@@ -131,7 +132,7 @@ func DefaultDataPath() string {
 }
 
 // MigrateDataToCAAMHome copies legacy XDG data into CAAM_HOME/data if needed.
-// It never overwrites existing files and never deletes source data.
+// Existing accounts are kept intact. Other existing files are kept individually.
 // Returns true if any data was copied.
 func MigrateDataToCAAMHome() (bool, error) {
 	sourceBase, err := DataMigrationSource()
@@ -142,7 +143,11 @@ func MigrateDataToCAAMHome() (bool, error) {
 	if err := os.MkdirAll(targetBase, 0700); err != nil {
 		return false, fmt.Errorf("create CAAM_HOME data dir: %w", err)
 	}
-	copied, err := copyTreeSkipExisting(sourceBase, targetBase)
+	sourceBase, err = filepath.EvalSymlinks(sourceBase)
+	if err != nil {
+		return false, err
+	}
+	copied, err := copyMigrationTree(sourceBase, targetBase, true)
 	return copied > 0, err
 }
 
@@ -157,25 +162,58 @@ func DataMigrationSource() (string, error) {
 	targetBase := filepath.Join(caamHome, "data")
 	sourceBase := LegacyDataPath()
 
-	sourceAbs, sourceErr := filepath.Abs(sourceBase)
-	targetAbs, targetErr := filepath.Abs(targetBase)
-	if sourceErr == nil && targetErr == nil {
-		if sourceAbs == targetAbs {
-			return "", nil
-		}
-		if strings.HasPrefix(targetAbs, sourceAbs+string(os.PathSeparator)) {
-			return "", fmt.Errorf("refusing to migrate: CAAM_HOME data path is within legacy data path")
-		}
+	sourceAbs, err := filepath.Abs(sourceBase)
+	if err != nil {
+		return "", err
 	}
 
-	if _, err := os.Stat(sourceBase); err != nil {
+	info, err := os.Stat(sourceBase)
+	if err != nil {
 		if os.IsNotExist(err) {
 			return "", nil
 		}
 		return "", fmt.Errorf("stat legacy data dir: %w", err)
 	}
-
+	if !info.IsDir() {
+		return "", fmt.Errorf("legacy data path %s is not a directory", sourceBase)
+	}
+	realSource, err := filepath.EvalSymlinks(sourceAbs)
+	if err != nil {
+		return "", err
+	}
+	// CAAM_HOME or one of its parents may be a symlink. Detect overlap even
+	// before creating an otherwise missing data directory.
+	realTarget, err := resolveMigrationTarget(targetBase)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(realSource, realTarget)
+	if err == nil && rel == "." {
+		return "", nil
+	}
+	if err == nil && filepath.IsLocal(rel) {
+		return "", fmt.Errorf("refusing to migrate: CAAM_HOME data path is within legacy data path")
+	}
 	return sourceBase, nil
+}
+
+func resolveMigrationTarget(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	parent := abs
+	for {
+		resolved, err := filepath.EvalSymlinks(parent)
+		if err == nil {
+			tail, err := filepath.Rel(parent, abs)
+			return filepath.Join(resolved, tail), err
+		}
+		if !errors.Is(err, os.ErrNotExist) || parent == filepath.Dir(parent) {
+			return "", err
+		}
+		parent = filepath.Dir(parent)
+	}
 }
 
 // LegacyDataPath is the data root used before CAAM_HOME migration.
@@ -190,111 +228,163 @@ func LegacyDataPath() string {
 	return filepath.Join(homeDir, ".local", "share", "caam")
 }
 
-func copyTreeSkipExisting(src, dst string) (int, error) {
+func copyMigrationTree(src, dst string, dataRoot bool) (int, error) {
 	var copied int
-	var errs []error
+	var sourceEntries map[string]os.FileInfo
+	if !dataRoot {
+		sourceEntries = make(map[string]os.FileInfo)
+	}
 
 	walkErr := filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			errs = append(errs, err)
-			return nil
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if sourceEntries != nil {
+			sourceEntries[path] = info
 		}
 
 		rel, err := filepath.Rel(src, path)
 		if err != nil {
-			errs = append(errs, err)
-			return nil
+			return err
 		}
 		if rel == "." {
+			if !info.IsDir() {
+				return fmt.Errorf("migration source %s is not a directory", path)
+			}
 			return nil
 		}
 
 		destPath := filepath.Join(dst, rel)
-
+		existing, statErr := os.Lstat(destPath)
+		if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+			return statErr
+		}
 		if d.IsDir() {
-			if info, err := os.Stat(destPath); err == nil {
-				if !info.IsDir() {
-					errs = append(errs, fmt.Errorf("destination %s exists and is not a directory", destPath))
+			if dataRoot {
+				parts := strings.Split(filepath.ToSlash(rel), "/")
+				if len(parts) == 3 && (parts[0] == "profiles" || parts[0] == "vault") {
+					if existing != nil {
+						return filepath.SkipDir
+					}
+					published, err := migrateAccount(path, destPath, dst)
+					if err != nil {
+						return err
+					}
+					if published {
+						copied++
+					}
+					// Never fill holes in an existing account from a different login.
+					return filepath.SkipDir
+				}
+			}
+			if existing != nil {
+				if !existing.IsDir() {
+					return fmt.Errorf("migration destination %s is not a directory", destPath)
 				}
 				return nil
 			}
-			if err := os.MkdirAll(destPath, 0700); err != nil {
-				errs = append(errs, err)
+			if err := os.Mkdir(destPath, 0700); err != nil {
+				if actual, readErr := os.Lstat(destPath); readErr != nil || !actual.IsDir() {
+					return err
+				}
 			}
 			return nil
 		}
 
-		info, err := d.Info()
-		if err != nil {
-			errs = append(errs, err)
+		if existing != nil {
+			if existing.IsDir() {
+				return fmt.Errorf("migration destination %s is a directory, expected file", destPath)
+			}
 			return nil
 		}
-
 		if info.Mode()&os.ModeSymlink != 0 {
-			if _, err := os.Lstat(destPath); err == nil {
-				return nil
-			}
 			target, err := os.Readlink(path)
 			if err != nil {
-				errs = append(errs, err)
-				return nil
-			}
-			if err := os.MkdirAll(filepath.Dir(destPath), 0700); err != nil {
-				errs = append(errs, err)
-				return nil
+				return err
 			}
 			if err := os.Symlink(target, destPath); err != nil {
-				errs = append(errs, err)
-				return nil
+				if errors.Is(err, os.ErrExist) {
+					return nil
+				}
+				return err
 			}
 			copied++
 			return nil
 		}
 
 		if !info.Mode().IsRegular() {
-			return nil
-		}
-
-		if info, err := os.Stat(destPath); err == nil {
-			if info.IsDir() {
-				errs = append(errs, fmt.Errorf("destination %s is a directory, expected file", destPath))
+			if !dataRoot {
+				return fmt.Errorf("cannot migrate account containing unsupported file %s (%s)", path, info.Mode().Type())
 			}
 			return nil
 		}
-		if err := os.MkdirAll(filepath.Dir(destPath), 0700); err != nil {
-			errs = append(errs, err)
-			return nil
-		}
-		if err := copyFileAtomic(path, destPath, 0600); err != nil {
-			errs = append(errs, err)
-			return nil
+
+		if err := copyFileAtomic(path, destPath, info); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				return nil
+			}
+			return err
 		}
 		copied++
 		return nil
 	})
 
 	if walkErr != nil {
-		errs = append(errs, walkErr)
+		return copied, walkErr
 	}
-
-	if len(errs) > 0 {
-		return copied, errors.Join(errs...)
+	// A provider can update several credential/settings files while the copy is
+	// running. Catch both replaced files and added/removed directory entries.
+	for path, before := range sourceEntries {
+		now, err := os.Lstat(path)
+		if err != nil || !sameMigrationEntry(before, now) {
+			return copied, fmt.Errorf("legacy account changed during migration at %s; retry migration", path)
+		}
 	}
 	return copied, nil
 }
 
-func copyFileAtomic(src, dst string, mode os.FileMode) error {
+// Stage outside both registered profile layouts. A failed or interrupted copy
+// is never offered as a login, and a later invocation can retry from source.
+func migrateAccount(src, dst, dataRoot string) (bool, error) {
+	stage, err := os.MkdirTemp(dataRoot, ".caam-migrate-*")
+	if err != nil {
+		return false, err
+	}
+	if _, err := copyMigrationTree(src, stage, false); err != nil {
+		os.RemoveAll(stage)
+		return false, err
+	}
+	if err := fsutil.RenameNoReplace(stage, dst); err != nil {
+		os.RemoveAll(stage)
+		if errors.Is(err, os.ErrExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+func sameMigrationEntry(before, after os.FileInfo) bool {
+	return os.SameFile(before, after) && before.Size() == after.Size() &&
+		before.Mode() == after.Mode() && before.ModTime().Equal(after.ModTime())
+}
+
+func copyFileAtomic(src, dst string, before os.FileInfo) error {
 	srcFile, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer srcFile.Close()
-
-	dir := filepath.Dir(dst)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
+	opened, err := srcFile.Stat()
+	if err != nil || !sameMigrationEntry(before, opened) {
+		return fmt.Errorf("legacy file changed during migration at %s", src)
 	}
 
+	dir := filepath.Dir(dst)
 	tmpFile, err := os.CreateTemp(dir, filepath.Base(dst)+".tmp.*")
 	if err != nil {
 		return err
@@ -307,7 +397,7 @@ func copyFileAtomic(src, dst string, mode os.FileMode) error {
 		return err
 	}
 
-	if err := tmpFile.Chmod(mode); err != nil {
+	if err := tmpFile.Chmod(0600 | (before.Mode().Perm() & 0100)); err != nil {
 		tmpFile.Close()
 		return err
 	}
@@ -321,7 +411,7 @@ func copyFileAtomic(src, dst string, mode os.FileMode) error {
 		return err
 	}
 
-	return os.Rename(tmpPath, dst)
+	return fsutil.RenameNoReplace(tmpPath, dst)
 }
 
 // Load reads the configuration from disk.

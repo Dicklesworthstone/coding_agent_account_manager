@@ -28,6 +28,7 @@ import (
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/claudesettings"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/codexconfig"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/fsutil"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 )
 
@@ -780,7 +781,7 @@ func (v *Vault) backup(fileSet AuthFileSet, profile string, overwrite bool, expe
 	if !overwrite {
 		// Keep the whole prepared snapshot atomic without replacing even an
 		// empty directory created after our final destination check.
-		rename = renameBackupNoReplace
+		rename = fsutil.RenameNoReplace
 	}
 	if err := publishBackupSnapshot(stage, profileDir, previousPath, previous, rename); err != nil {
 		// A failed rollback must retain the only complete previous snapshot.

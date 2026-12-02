@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/claudesettings"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/fsutil"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 )
 
@@ -323,7 +324,7 @@ func (v *Vault) copyClaudeIdentitySnapshot(ctx context.Context, source *claudePr
 		if err := parent.unchanged(); err != nil {
 			return err
 		}
-		return publishBackupSnapshot(stage, destination, "", nil, renameBackupNoReplace)
+		return publishBackupSnapshot(stage, destination, "", nil, fsutil.RenameNoReplace)
 	})
 }
 
