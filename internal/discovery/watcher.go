@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/codexconfig"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/keychain"
 	"github.com/fsnotify/fsnotify"
@@ -61,14 +62,15 @@ type WatcherConfig struct {
 
 // Watcher monitors auth file changes and auto-discovers new accounts.
 type Watcher struct {
-	vault          *authfile.Vault
-	config         WatcherConfig
-	logger         *slog.Logger
-	fileSets       []authfile.AuthFileSet
-	paths          map[string][]string // full path -> canonical provider IDs
-	newEventSource func() (watchEventSource, error)
-	mu             sync.Mutex
-	run            *watchRun
+	vault           *authfile.Vault
+	config          WatcherConfig
+	logger          *slog.Logger
+	fileSets        []authfile.AuthFileSet
+	paths           map[string][]string // full path -> canonical provider IDs
+	codexConfigPath string              // watched for backend changes, never copied into the vault
+	newEventSource  func() (watchEventSource, error)
+	mu              sync.Mutex
+	run             *watchRun
 }
 
 // Each run owns its notifier and mutable state. A new run never shares events,
@@ -170,6 +172,10 @@ func NewWatcher(vault *authfile.Vault, config WatcherConfig) (*Watcher, error) {
 			spec.Path = filepath.Clean(path)
 			if config.WatchOptionalFiles || discoveryCredentialFile(fileSet.Tool, *spec) {
 				w.paths[spec.Path] = append(w.paths[spec.Path], fileSet.Tool)
+			}
+			if fileSet.Tool == "codex" && filepath.Base(spec.Path) == "auth.json" {
+				w.codexConfigPath = filepath.Join(filepath.Dir(spec.Path), "config.toml")
+				w.paths[w.codexConfigPath] = append(w.paths[w.codexConfigPath], fileSet.Tool)
 			}
 		}
 		w.fileSets = append(w.fileSets, fileSet)
@@ -463,6 +469,14 @@ func (w *Watcher) observePath(run *watchRun, path string, now time.Time) {
 }
 
 func (w *Watcher) fingerprintWatchFile(path string) watchFingerprint {
+	if path == w.codexConfigPath {
+		// With the default or explicit file backend, auth.json drives the
+		// initial observation. Only a backend transition needs another scan.
+		if err := codexconfig.CheckFileStore(filepath.Dir(path)); err != nil {
+			return watchFingerprint{state: err.Error()}
+		}
+		return watchFingerprint{state: "missing"}
+	}
 	info, err := os.Stat(path)
 	if os.IsNotExist(err) {
 		return watchFingerprint{state: "missing"}

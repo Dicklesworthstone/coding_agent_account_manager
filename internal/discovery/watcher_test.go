@@ -987,6 +987,41 @@ func quietWatcherConfig(providers []string, events chan<- string) WatcherConfig 
 		}}
 }
 
+func TestWatcherCapturesCodexLoginOnStoreOnlyChange(t *testing.T) {
+	vault, home := watcherFixture(t)
+	dir := filepath.Join(home, ".codex")
+	configPath := filepath.Join(dir, "config.toml")
+	auth, err := os.ReadFile("testdata/codex_initial_login.json")
+	require.NoError(t, err)
+	writeWatcherFile(t, configPath, "cli_auth_credentials_store='keyring'")
+	writeWatcherFile(t, filepath.Join(dir, "auth.json"), string(auth))
+	captured, err := WatchOnce(vault, []string{"codex"}, nil)
+	require.NoError(t, err)
+	require.Empty(t, captured)
+
+	events := make(chan string, 8)
+	changes := make(chan string, 8)
+	cfg := quietWatcherConfig([]string{"codex"}, events)
+	cfg.OnChange = func(_ string, path string) { changes <- path }
+	watcher, err := NewWatcher(vault, cfg)
+	require.NoError(t, err)
+	require.NoError(t, watcher.Start(context.Background()))
+	t.Cleanup(func() { require.NoError(t, watcher.Stop()) })
+	// Wait for initial reconciliation so the settings edit is the only change.
+	for i := 0; i < 2; i++ {
+		select {
+		case <-changes:
+		case <-time.After(5 * time.Second):
+			t.Fatal("watcher did not observe the initial store and login")
+		}
+	}
+	require.Never(t, func() bool { return len(events) != 0 }, 100*time.Millisecond, 10*time.Millisecond)
+	writeWatcherFile(t, configPath, "cli_auth_credentials_store='file'")
+	awaitWatcherDiscovery(t, events, "codex/codex-user@example.com")
+	require.NoError(t, watcher.Stop())
+	require.Equal(t, string(auth), readWatcherFile(t, vault.BackupPath("codex", "codex-user@example.com", "auth.json")))
+}
+
 func TestWatcherCapturesGeminiSelectorOnlyChanges(t *testing.T) {
 	for _, selectedAPI := range []bool{false, true} {
 		name := "key-to-oauth"

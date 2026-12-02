@@ -27,12 +27,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/browser"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/codexconfig"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/passthrough"
@@ -101,7 +101,7 @@ func EnsureFileCredentialStore(home string) error {
 	if err != nil {
 		return err
 	}
-	updated, err := fileStoreConfig(current)
+	updated, err := codexconfig.WithFileStore(current.Data, current.Exists)
 	if err != nil || bytes.Equal(updated, current.Data) {
 		return err
 	}
@@ -111,355 +111,18 @@ func EnsureFileCredentialStore(home string) error {
 	return atomicWriteFile(configPath, updated, 0600)
 }
 
-func fileStoreConfig(current storeConfig) ([]byte, error) {
-	const settingLine = `cli_auth_credentials_store = "file"`
-	if !current.Exists {
-		return []byte("# Managed by caam to ensure file-based auth storage\n" + settingLine + "\n"), nil
-	}
-	data := current.Data
-	start, end, err := codexCredentialStoreValue(string(data))
-	if err != nil {
-		return nil, fmt.Errorf("inspect config.toml credential store: %w", err)
-	}
-	if start >= 0 {
-		if isFileStoreValue(string(data[start:end])) {
-			return data, nil
-		}
-		updated := string(data[:start]) + `"file"` + string(data[end:])
-		return []byte(updated), nil
-	}
-
-	// The key is absent, so we must add it as a TOP-LEVEL key. Appending to the
-	// end of the file is WRONG: in TOML every bare key after a `[table]` header
-	// belongs to that table, so appending after e.g. `[mcp_servers.foo]` would
-	// make it `mcp_servers.foo.cli_auth_credentials_store` — the file store would
-	// not be enforced at the root, and the MCP table would be polluted. Instead
-	// insert the key into the root table: after any leading comment/blank block
-	// but before the first content line (which is either a top-level key or the
-	// first table header). Everything before the first `[table]` header is root
-	// scope, so inserting at the first non-comment line is always top-level, and
-	// we never have to parse table headers or multi-line array bodies.
-	lines := strings.Split(string(data), "\n")
-	insertAt := 0
-	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			insertAt = i + 1
-			continue
-		}
-		break
-	}
-	newLines := make([]string, 0, len(lines)+1)
-	newLines = append(newLines, lines[:insertAt]...)
-	newLines = append(newLines, settingLine)
-	newLines = append(newLines, lines[insertAt:]...)
-	return []byte(strings.Join(newLines, "\n")), nil
-}
-
-// isFileStoreValue compares a validated TOML string with the native file
-// storage mode, including literal, basic and multiline spellings.
-func isFileStoreValue(value string) bool {
-	quote := value[0]
-	multi := strings.HasPrefix(value, strings.Repeat(string(quote), 3))
-	if multi {
-		value = value[3 : len(value)-3]
-		value = strings.TrimPrefix(strings.TrimPrefix(value, "\r"), "\n")
-	} else {
-		value = value[1 : len(value)-1]
-	}
-	if quote == '\'' {
-		return value == "file"
-	}
-	want := "file"
-	for len(value) > 0 {
-		if multi && value[0] == '\\' {
-			rest := strings.TrimLeft(value[1:], " \t\r\n")
-			if len(rest) < len(value)-1 {
-				value = rest
-				continue
-			}
-		}
-		r, _, rest, err := strconv.UnquoteChar(value, '"')
-		if err != nil || len(want) == 0 || r != rune(want[0]) {
-			return false
-		}
-		value, want = rest, want[1:]
-	}
-	return want == ""
-}
-
-var errNonFileStore = errors.New("Codex config does not select file credential storage")
-
-// Discovery and read-only launches can inspect a linked dotfile. Setup,
-// which replaces the config on disk, intentionally has stricter symlink rules.
-func checkNativeFileStore(home string) error {
-	configPath := filepath.Join(home, "config.toml")
-	path, err := filepath.EvalSymlinks(configPath)
-	if os.IsNotExist(err) {
-		// A dangling link is a configured source that we cannot inspect.
-		if _, statErr := os.Lstat(configPath); os.IsNotExist(statErr) {
-			return nil // Codex defaults to file storage without a config.
-		}
-	}
-	if err != nil {
-		return fmt.Errorf("resolve native Codex config: %w", err)
-	}
-	data, _, err := readStoreFile(path, maxStoreConfigBytes)
-	if err != nil {
-		return fmt.Errorf("read native Codex config: %w", err)
-	}
-	start, end, err := codexCredentialStoreValue(string(data))
-	if err != nil {
-		return fmt.Errorf("inspect Codex credential store: %w", err)
-	}
-	if start >= 0 && !isFileStoreValue(string(data[start:end])) {
-		return errNonFileStore
-	}
-	return nil
-}
-
 // CheckProfileCredentialStore verifies that the native CLI will use this
 // profile's auth.json. Exporting or launching an environment must not rewrite
 // a user's config or silently fall through to the host credential backend.
 func (p *Provider) CheckProfileCredentialStore(prof *profile.Profile) error {
 	home := prof.CodexHomePath()
-	if err := checkNativeFileStore(home); err != nil {
-		if errors.Is(err, errNonFileStore) {
+	if err := codexconfig.CheckFileStore(home); err != nil {
+		if errors.Is(err, codexconfig.ErrNonFileStore) {
 			return fmt.Errorf("%w in %s; preview 'caam setup codex-store' with CODEX_HOME set to this profile directory", err, home)
 		}
 		return err
 	}
 	return nil
-}
-
-// codexCredentialStoreValue finds the root setting's value without re-emitting
-// unrelated TOML. This is a bounded source editor, not a general TOML validator:
-// it rejects malformed structure and ambiguous target assignments before any
-// write, while leaving unrelated settings and string contents verbatim.
-// shallow's source editor cannot be imported here: shallow depends on codex.
-func codexCredentialStoreValue(data string) (int, int, error) {
-	const key = "cli_auth_credentials_store"
-	start, end := -1, -1
-	root := true
-	for pos := 0; pos < len(data); {
-		statement := pos
-		equals, comment := -1, -1
-		var brackets []byte
-		for pos < len(data) {
-			c := data[pos]
-			if c == '\'' || c == '"' {
-				next, err := codexConfigStringEnd(data, pos)
-				if err != nil {
-					return -1, -1, err
-				}
-				pos = next
-				continue
-			}
-			if c == '#' {
-				if len(brackets) == 0 {
-					comment = pos
-				}
-				for pos < len(data) && data[pos] != '\n' {
-					pos++
-				}
-				continue
-			}
-			if c == '\n' && len(brackets) == 0 {
-				break
-			}
-			switch c {
-			case '[', '{':
-				brackets = append(brackets, c)
-			case ']', '}':
-				if len(brackets) == 0 || (c == ']' && brackets[len(brackets)-1] != '[') || (c == '}' && brackets[len(brackets)-1] != '{') {
-					return -1, -1, fmt.Errorf("unbalanced TOML delimiters")
-				}
-				brackets = brackets[:len(brackets)-1]
-			case '=':
-				if len(brackets) == 0 {
-					if equals >= 0 {
-						return -1, -1, fmt.Errorf("multiple assignment operators")
-					}
-					equals = pos
-				}
-			}
-			pos++
-		}
-		if len(brackets) != 0 {
-			return -1, -1, fmt.Errorf("unterminated TOML container")
-		}
-		limit := pos
-		if comment >= 0 {
-			limit = comment
-		}
-		text := strings.TrimSpace(data[statement:limit])
-		pos++ // A final statement need not end in a newline.
-		if text == "" {
-			continue
-		}
-		if strings.HasPrefix(text, "[") {
-			width := 1
-			if strings.HasPrefix(text, "[[") {
-				width = 2
-			}
-			if len(text) < 2*width || !strings.HasSuffix(text, strings.Repeat("]", width)) {
-				return -1, -1, fmt.Errorf("malformed TOML table header")
-			}
-			path, err := codexConfigKey(text[width : len(text)-width])
-			if err != nil {
-				return -1, -1, err
-			}
-			if path[0] == key {
-				return -1, -1, fmt.Errorf("credential store must be a root string, not a table")
-			}
-			root = false
-			continue
-		}
-		if equals < 0 || equals >= limit {
-			return -1, -1, fmt.Errorf("missing TOML assignment")
-		}
-		path, err := codexConfigKey(data[statement:equals])
-		if err != nil {
-			return -1, -1, err
-		}
-		value := strings.TrimSpace(data[equals+1 : limit])
-		if value == "" {
-			return -1, -1, fmt.Errorf("missing TOML value")
-		}
-		if !root || path[0] != key {
-			continue
-		}
-		if len(path) != 1 || start >= 0 {
-			return -1, -1, fmt.Errorf("ambiguous root credential store assignment")
-		}
-		if value[0] != '\'' && value[0] != '"' {
-			return -1, -1, fmt.Errorf("credential store must be a string")
-		}
-		next, err := codexConfigStringEnd(value, 0)
-		if err != nil || next != len(value) {
-			return -1, -1, fmt.Errorf("malformed credential store string")
-		}
-		start = equals + 1 + strings.Index(data[equals+1:limit], value)
-		end = start + len(value)
-	}
-	return start, end, nil
-}
-
-// codexConfigStringEnd skips both TOML string forms, including multiline strings
-// with escaped delimiters. The returned offset is just after the closing quote.
-func codexConfigStringEnd(data string, pos int) (int, error) {
-	quote := data[pos]
-	multi := strings.HasPrefix(data[pos:], strings.Repeat(string(quote), 3))
-	pos++
-	if multi {
-		pos += 2
-	}
-	for pos < len(data) {
-		c := data[pos]
-		if (c < 0x20 && c != '\t' && c != '\n' && c != '\r') || c == 0x7f || (c == '\r' && (pos+1 >= len(data) || data[pos+1] != '\n')) {
-			return 0, fmt.Errorf("invalid control character in TOML string")
-		}
-		if c == '\n' && !multi {
-			return 0, fmt.Errorf("newline in single-line TOML string")
-		}
-		if c == '\\' && quote == '"' {
-			pos++
-			if pos >= len(data) {
-				break
-			}
-			if multi && strings.ContainsRune(" \t\r\n", rune(data[pos])) {
-				newline := false
-				for pos < len(data) && strings.ContainsRune(" \t\r\n", rune(data[pos])) {
-					newline = newline || data[pos] == '\n'
-					pos++
-				}
-				if !newline {
-					return 0, fmt.Errorf("TOML string continuation requires a newline")
-				}
-				continue
-			}
-			if !strings.ContainsRune("btnfr\"\\uU", rune(data[pos])) {
-				return 0, fmt.Errorf("invalid TOML string escape")
-			}
-			if data[pos] == 'u' || data[pos] == 'U' {
-				count := 4
-				if data[pos] == 'U' {
-					count = 8
-				}
-				if pos+count >= len(data) {
-					return 0, fmt.Errorf("incomplete TOML unicode escape")
-				}
-				if _, err := strconv.Unquote(`"\` + data[pos:pos+count+1] + `"`); err != nil {
-					return 0, fmt.Errorf("invalid TOML unicode escape")
-				}
-				pos += count
-			}
-			pos++
-			continue
-		}
-		if c == quote {
-			if !multi {
-				return pos + 1, nil
-			}
-			end := pos
-			for end < len(data) && data[end] == quote {
-				end++
-			}
-			if end-pos >= 3 {
-				if end-pos > 5 {
-					return 0, fmt.Errorf("invalid TOML closing quotes")
-				}
-				return end, nil
-			}
-			pos = end
-			continue
-		}
-		pos++
-	}
-	return 0, fmt.Errorf("unterminated TOML string")
-}
-
-func codexConfigKey(text string) ([]string, error) {
-	var path []string
-	for {
-		text = strings.TrimSpace(text)
-		if text == "" {
-			return nil, fmt.Errorf("empty TOML key")
-		}
-		end := 0
-		key := ""
-		if text[0] == '\'' || text[0] == '"' {
-			var err error
-			end, err = codexConfigStringEnd(text, 0)
-			if err != nil || strings.HasPrefix(text, `"""`) || strings.HasPrefix(text, `'''`) {
-				return nil, fmt.Errorf("malformed quoted TOML key")
-			}
-			key = text[1 : end-1]
-			if text[0] == '"' {
-				key, err = strconv.Unquote(text[:end])
-				if err != nil {
-					return nil, fmt.Errorf("malformed quoted TOML key")
-				}
-			}
-		} else {
-			for end < len(text) && ((text[end] >= 'a' && text[end] <= 'z') || (text[end] >= 'A' && text[end] <= 'Z') || (text[end] >= '0' && text[end] <= '9') || text[end] == '_' || text[end] == '-') {
-				end++
-			}
-			if end == 0 {
-				return nil, fmt.Errorf("malformed TOML key")
-			}
-			key = text[:end]
-		}
-		path = append(path, key)
-		text = strings.TrimSpace(text[end:])
-		if text == "" {
-			return path, nil
-		}
-		if text[0] != '.' {
-			return nil, fmt.Errorf("malformed dotted TOML key")
-		}
-		text = text[1:]
-	}
 }
 
 // AuthFiles returns the auth file specifications for Codex.
@@ -773,8 +436,8 @@ func (p *Provider) DetectExistingAuth() (*provider.AuthDetection, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve Codex credential path: %w", err)
 	}
-	if err := checkNativeFileStore(filepath.Dir(path)); err != nil {
-		if errors.Is(err, errNonFileStore) {
+	if err := codexconfig.CheckFileStore(filepath.Dir(path)); err != nil {
+		if errors.Is(err, codexconfig.ErrNonFileStore) {
 			return nil, fmt.Errorf("%w; preview 'caam setup codex-store' or use 'caam auth import codex --source <file>' for an explicitly chosen login", err)
 		}
 		return nil, err
@@ -823,7 +486,7 @@ func detectedImportGuard(path string, fingerprint [sha256.Size]byte) func(*profi
 			return err
 		}
 		prof.GuardImportSource(func() error {
-			if err := checkNativeFileStore(filepath.Dir(path)); err != nil {
+			if err := codexconfig.CheckFileStore(filepath.Dir(path)); err != nil {
 				return err
 			}
 			return checkCredential(path)

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/claudesettings"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/codexconfig"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 )
 
@@ -486,6 +487,9 @@ func (v *Vault) CaptureDiscovery(fileSet AuthFileSet) (*DiscoveryResult, error) 
 	switchMu.Lock()
 	defer switchMu.Unlock()
 
+	if err := checkDiscoveryStore(fileSet); err != nil {
+		return nil, err
+	}
 	liveState, err := readSwitchStateLimited(fileSet, "", MaxDiscoveryFileBytes)
 	if err != nil {
 		return nil, fmt.Errorf("read native %s credentials: %w", fileSet.Tool, err)
@@ -882,7 +886,29 @@ func agyAccessString(values map[string]interface{}) string {
 	return ""
 }
 
+// A residual Codex auth.json can contain a valid grant for a different login
+// after native configuration moves authentication to the keyring. Consult the
+// configuration beside the captured file, including at publication time.
+func checkDiscoveryStore(fileSet AuthFileSet) error {
+	if fileSet.Tool != "codex" {
+		return nil
+	}
+	for _, spec := range fileSet.Files {
+		if filepath.Base(spec.Path) == "auth.json" {
+			err := codexconfig.CheckFileStore(filepath.Dir(spec.Path))
+			if errors.Is(err, codexconfig.ErrNonFileStore) {
+				return fmt.Errorf("%w: %v", ErrNoCredentials, err)
+			}
+			return err
+		}
+	}
+	return fmt.Errorf("%w: no native Codex auth path", ErrNoCredentials)
+}
+
 func checkDiscoveryUnchanged(fileSet AuthFileSet, captured switchState) error {
+	if err := checkDiscoveryStore(fileSet); err != nil {
+		return fmt.Errorf("native %s store changed during discovery: %w", fileSet.Tool, err)
+	}
 	current, err := readSwitchStateLimited(fileSet, "", MaxDiscoveryFileBytes)
 	if err != nil {
 		return fmt.Errorf("native %s credentials changed during discovery; retry after the CLI finishes writing", fileSet.Tool)

@@ -1060,6 +1060,49 @@ func TestDiscoveryFileFingerprintIgnoresPolicyButTracksAuth(t *testing.T) {
 	}
 }
 
+func TestCaptureDiscoveryConsultsLiveCodexStoreAtPublication(t *testing.T) {
+	v, set, live := discoveryFixture(t, "codex", map[string]string{"auth.json": `{"OPENAI_API_KEY":"synthetic-key"}`})
+	captured, err := readSwitchStateLimited(set, "", MaxDiscoveryFileBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(live, "config.toml")
+	for _, tc := range []struct {
+		name, config string
+		inactive     bool
+	}{
+		{"keyring", "cli_auth_credentials_store='keyring'", true},
+		{"automatic", "cli_auth_credentials_store='auto'", true},
+		{"ephemeral", "cli_auth_credentials_store='ephemeral'", true},
+		{"malformed", "cli_auth_credentials_store={", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeFixtureFile(t, configPath, tc.config)
+			if err := checkDiscoveryUnchanged(set, captured); err == nil {
+				t.Fatal("a store change after credential capture allowed publication")
+			}
+			result, err := v.CaptureDiscovery(set)
+			if result != nil || err == nil || errors.Is(err, ErrNoCredentials) != tc.inactive {
+				t.Fatalf("capture from inactive or unreadable store = %+v, %v", result, err)
+			}
+			if _, err := os.Stat(v.BasePath()); !os.IsNotExist(err) {
+				t.Fatalf("a skipped native credential initialized the vault: %v", err)
+			}
+		})
+	}
+	writeFixtureFile(t, configPath, "model='updated'\n[profiles.work]\ncli_auth_credentials_store='keyring'")
+	if err := checkDiscoveryUnchanged(set, captured); err != nil {
+		t.Fatalf("unrelated settings interrupted capture: %v", err)
+	}
+	result, err := v.CaptureDiscovery(set)
+	if err != nil || !result.Created {
+		t.Fatalf("file-backed capture = %+v, %v", result, err)
+	}
+	if _, err := os.Stat(v.BackupPath("codex", result.Profile, "config.toml")); !os.IsNotExist(err) {
+		t.Fatalf("native policy was copied into the saved login: %v", err)
+	}
+}
+
 func TestDiscoveryFingerprintTracksGeminiSelectorWithoutTreatingItAsCredential(t *testing.T) {
 	oauth := []byte(`{"selectedAuthType":"oauth-personal","theme":"light"}`)
 	key := []byte(`{"security":{"auth":{"selectedType":"gemini-api-key"}},"theme":"dark"}`)

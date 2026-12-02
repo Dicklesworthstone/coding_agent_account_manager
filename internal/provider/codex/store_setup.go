@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -14,10 +13,11 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/codexconfig"
 )
 
 const configHistory = ".caam-store-history"
-const maxStoreConfigBytes = 16 << 20
+const maxStoreConfigBytes = codexconfig.MaxConfigBytes
 
 // StoreSetupResult describes an edit without exposing any of the native config.
 type StoreSetupResult struct {
@@ -37,45 +37,8 @@ func (s storeConfig) equal(other storeConfig) bool {
 	return s.Exists == other.Exists && s.Mode == other.Mode && bytes.Equal(s.Data, other.Data)
 }
 
-// readStoreFile bounds native settings and recovery records and refuses to
-// replace a link in place of the file that the operator would expect to edit.
-func readStoreFile(path string, limit int64) ([]byte, os.FileMode, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return nil, 0, err
-	}
-	if !info.Mode().IsRegular() || info.Size() > limit {
-		return nil, 0, fmt.Errorf("%s must be a regular file of at most %d bytes", path, limit)
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer f.Close()
-	opened, err := f.Stat()
-	if err != nil {
-		return nil, 0, err
-	}
-	if !os.SameFile(info, opened) {
-		// A concurrent atomic rename can legitimately replace the regular
-		// inode between Lstat and Open. Verify the replacement at the path.
-		info, err = os.Lstat(path)
-	}
-	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
-		return nil, 0, fmt.Errorf("%s changed while opening", path)
-	}
-	data, err := io.ReadAll(io.LimitReader(f, limit+1))
-	if err != nil {
-		return nil, 0, err
-	}
-	if int64(len(data)) > limit {
-		return nil, 0, fmt.Errorf("%s exceeds %d bytes", path, limit)
-	}
-	return data, opened.Mode().Perm(), nil
-}
-
 func readStoreConfig(path string) (storeConfig, error) {
-	data, mode, err := readStoreFile(path, maxStoreConfigBytes)
+	data, mode, err := codexconfig.ReadRegularFile(path, maxStoreConfigBytes)
 	if errors.Is(err, os.ErrNotExist) {
 		return storeConfig{}, nil
 	}
@@ -84,7 +47,7 @@ func readStoreConfig(path string) (storeConfig, error) {
 
 // ReadStoreConfigFile reads a bounded regular config file for a managed profile.
 func ReadStoreConfigFile(path string) ([]byte, error) {
-	data, _, err := readStoreFile(path, maxStoreConfigBytes)
+	data, _, err := codexconfig.ReadRegularFile(path, maxStoreConfigBytes)
 	return data, err
 }
 
@@ -95,7 +58,7 @@ func WithFileCredentialStore(data []byte) ([]byte, error) {
 	if len(data) > maxStoreConfigBytes {
 		return nil, errors.New("Codex config exceeds size limit")
 	}
-	updated, err := fileStoreConfig(storeConfig{Exists: true, Data: data})
+	updated, err := codexconfig.WithFileStore(data, true)
 	if len(updated) > maxStoreConfigBytes {
 		return nil, errors.New("updated Codex config would exceed size limit")
 	}
@@ -153,7 +116,7 @@ func loadStoreBackup(dir, id, configPath string) (*storeBackup, error) {
 	if err := privateHistory(dir, false); err != nil {
 		return nil, err
 	}
-	data, _, err := readStoreFile(filepath.Join(dir, id), 2*maxStoreConfigBytes)
+	data, _, err := codexconfig.ReadRegularFile(filepath.Join(dir, id), 2*maxStoreConfigBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -187,7 +150,7 @@ func ConfigureNativeStore(home string, apply bool, rollbackID string) (StoreSetu
 
 	var next storeConfig
 	if rollbackID == "" {
-		updated, err := fileStoreConfig(current)
+		updated, err := codexconfig.WithFileStore(current.Data, current.Exists)
 		if err != nil {
 			return result, err
 		}
