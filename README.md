@@ -1398,6 +1398,14 @@ Selection fails before changing live auth when every candidate needs a new
 login. Cooldown overrides do not bypass this check. Renewable access tokens
 remain eligible after their cached expiry; unknown expiry remains unknown.
 
+When selection uses a vault, it also inspects the saved native credential
+files. Missing, empty, malformed or unreadable authentication cannot be made
+eligible by cached health, available quota or a cooldown override. The native
+authentication choice remains authoritative: a selected API key ignores unused
+OAuth slots, while a selected OAuth login cannot borrow a different key or an
+obsolete credential cache. Passive validation and robot advice use the same
+check, and legacy supported files are read without migration or renewal.
+
 When quota data is requested, every algorithm and policy also requires a
 successful measurement and unspent general and applicable model quotas. This
 applies to Claude, Codex, Grok, and Cursor, including sole candidates and forced

@@ -7,7 +7,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -54,6 +56,367 @@ func ValidateCredentialData(tool, filename string, data []byte) error {
 		return ErrNoCredentials
 	}
 	return nil
+}
+
+// ErrUnsupportedCodexAuthMode identifies a native auth method that caam cannot
+// validate or launch as an OAuth or API-key profile.
+var ErrUnsupportedCodexAuthMode = errors.New("unsupported Codex auth_mode")
+
+// CodexCredential describes the selected native login after structural checks.
+// Mode is "oauth" or "api-key"; unused native credential slots are ignored.
+type CodexCredential struct {
+	Mode        string
+	APIKey      string
+	AccessToken string
+	AccountID   string
+	ExpiresAt   time.Time
+	HasRefresh  bool
+}
+
+// ParseCodexCredential checks one captured native credential without changing
+// it or contacting the provider. It is shared by isolated validation and saved
+// account selection so nullable slots, aliases, and mode precedence agree.
+func ParseCodexCredential(data []byte) (CodexCredential, error) {
+	var result CodexCredential
+	if int64(len(data)) > MaxDiscoveryFileBytes {
+		return result, fmt.Errorf("Codex credential exceeds %d bytes", MaxDiscoveryFileBytes)
+	}
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(data, &root); err != nil || root == nil {
+		return result, fmt.Errorf("expected a JSON object")
+	}
+	// An explicitly selected API key is independent of unused OAuth fields.
+	// A stale token or malformed leftover OAuth slot must not invalidate it.
+	selectedKey, selected, err := CodexSelectedAPIKey(data)
+	if err != nil {
+		return result, err
+	}
+	if selected {
+		return CodexCredential{Mode: "api-key", APIKey: selectedKey}, nil
+	}
+	apiKey, err := codexCredentialAliases(root, true, "OPENAI_API_KEY", "api_key", "apiKey")
+	if err != nil {
+		return result, err
+	}
+	authMode, err := codexCredentialAliases(root, true, "auth_mode")
+	if err != nil {
+		return result, err
+	}
+	if raw, exists := root["last_refresh"]; exists && strings.TrimSpace(string(raw)) != "null" {
+		var stamp string
+		if json.Unmarshal(raw, &stamp) != nil {
+			return result, fmt.Errorf("last_refresh must be a timestamp")
+		}
+		if _, err := time.Parse(time.RFC3339Nano, stamp); err != nil {
+			return result, fmt.Errorf("last_refresh must be a timestamp")
+		}
+	}
+	entry := root
+	if raw, exists := root["tokens"]; exists && strings.TrimSpace(string(raw)) != "null" {
+		var tokens map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &tokens); err != nil || tokens == nil {
+			return result, fmt.Errorf("tokens must be an object")
+		}
+		entry = tokens
+	}
+	access, err := codexCredentialAliases(entry, false, "access_token", "accessToken", "token")
+	if err != nil {
+		return result, err
+	}
+	refresh, err := codexCredentialAliases(entry, false, "refresh_token", "refreshToken")
+	if err != nil {
+		return result, err
+	}
+	for _, key := range []string{"refresh_token", "refreshToken"} {
+		if _, exists := entry[key]; exists && refresh == "" {
+			return result, fmt.Errorf("refresh credential is empty")
+		}
+	}
+	if refresh != "" && access == "" {
+		return result, fmt.Errorf("access credential is missing")
+	}
+	if _, nested := root["tokens"]; nested {
+		flatAccess, err := codexCredentialAliases(root, false, "access_token", "accessToken", "token")
+		if err != nil {
+			return result, err
+		}
+		flatRefresh, err := codexCredentialAliases(root, false, "refresh_token", "refreshToken")
+		if err != nil {
+			return result, err
+		}
+		if (flatAccess != "" && flatAccess != access) || (flatRefresh != "" && flatRefresh != refresh) {
+			return result, fmt.Errorf("flat and nested credentials conflict")
+		}
+	}
+	for _, obj := range []map[string]json.RawMessage{root, entry} {
+		if _, err := codexCredentialAliases(obj, true, "id_token", "idToken"); err != nil {
+			return result, err
+		}
+		accountID, err := codexCredentialAliases(obj, true, "account_id", "accountId")
+		if err != nil {
+			return result, err
+		}
+		if accountID != "" {
+			result.AccountID = accountID
+		}
+	}
+	switch strings.ToLower(authMode) {
+	case "apikey", "api-key":
+		if apiKey == "" {
+			return result, fmt.Errorf("API-key auth mode has no API key")
+		}
+		result.Mode = "api-key"
+	case "chatgpt", "oauth", "chatgptauthtokens":
+		if access == "" {
+			return result, fmt.Errorf("ChatGPT auth mode has no access token")
+		}
+		result.Mode = "oauth"
+	case "":
+		if access != "" && apiKey != "" {
+			return result, fmt.Errorf("multiple authentication methods require an auth_mode")
+		}
+		if access != "" {
+			result.Mode = "oauth"
+		} else if apiKey != "" {
+			result.Mode = "api-key"
+		} else {
+			return result, fmt.Errorf("credential has no access token or API key")
+		}
+	default:
+		return result, ErrUnsupportedCodexAuthMode
+	}
+	if result.Mode == "api-key" {
+		result.APIKey = apiKey
+		return result, nil
+	}
+	result.AccessToken = access
+	if result.AccountID == "" {
+		result.AccountID = identity.ChatGPTAccountID(access)
+	}
+	result.HasRefresh = refresh != ""
+	for _, obj := range []map[string]json.RawMessage{root, entry} {
+		for _, key := range []string{"expires_at", "expiresAt", "expires"} {
+			if raw, exists := obj[key]; exists {
+				var value any
+				if err := json.Unmarshal(raw, &value); err != nil {
+					return result, fmt.Errorf("credential expiry is malformed")
+				}
+				var expiry time.Time
+				switch v := value.(type) {
+				case string:
+					expiry, _ = parseCodexExpiryTime(v)
+				case float64:
+					expiry = parseCodexUnixTime(v)
+				}
+				if expiry.IsZero() || expiry.Year() < 1970 || expiry.Year() > 9999 {
+					return result, fmt.Errorf("credential expiry is malformed")
+				}
+				if !result.ExpiresAt.IsZero() && !result.ExpiresAt.Equal(expiry) {
+					return result, fmt.Errorf("credential expiry fields conflict")
+				}
+				result.ExpiresAt = expiry
+			}
+		}
+	}
+	if result.ExpiresAt.IsZero() {
+		if id, err := identity.ExtractFromJWT(access); err == nil {
+			result.ExpiresAt = id.ExpiresAt
+		}
+	}
+	return result, nil
+}
+
+func codexCredentialAliases(obj map[string]json.RawMessage, allowNull bool, keys ...string) (string, error) {
+	var selected string
+	for _, key := range keys {
+		raw, exists := obj[key]
+		if !exists {
+			continue
+		}
+		if strings.TrimSpace(string(raw)) == "null" {
+			if allowNull {
+				continue
+			}
+			return "", fmt.Errorf("%s must be a string", key)
+		}
+		var value string
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return "", fmt.Errorf("%s must be a string", key)
+		}
+		value = strings.TrimSpace(value)
+		if selected != "" && value != "" && selected != value {
+			return "", fmt.Errorf("credential aliases conflict")
+		}
+		if value != "" {
+			selected = value
+		}
+	}
+	return selected, nil
+}
+
+func parseCodexExpiryTime(s string) (time.Time, error) {
+	formats := []string{
+		time.RFC3339,
+		time.RFC3339Nano,
+		"2006-01-02T15:04:05Z",
+		"2006-01-02T15:04:05-07:00",
+	}
+	for _, format := range formats {
+		if t, err := time.Parse(format, s); err == nil {
+			return t, nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("cannot parse time: %s", s)
+}
+
+func parseCodexUnixTime(f float64) time.Time {
+	if math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 || f >= float64(math.MaxInt64) || math.Trunc(f) != f {
+		return time.Time{}
+	}
+	// Unix timestamps are absolute. Keep their year bounds independent of the
+	// machine's local zone, including timestamps near the beginning of 1970.
+	if f > 1e12 {
+		return time.UnixMilli(int64(f)).UTC()
+	}
+	return time.Unix(int64(f), 0).UTC()
+}
+
+// ValidateProfileForSelection checks the captured native authentication that a
+// selected account would restore. A profile directory or cached health entry
+// alone is not a login. The read is bounded and offline: it never migrates
+// snapshots, consults the live keychain, runs helpers, or renews tokens.
+// Expired renewable grants and opaque credentials remain valid local sources;
+// expiry and provider rejection are separate selection constraints.
+func (v *Vault) ValidateProfileForSelection(fileSet AuthFileSet, profile string) error {
+	dir, err := v.safeProfileDir(fileSet.Tool, profile)
+	if err != nil {
+		return err
+	}
+	state, err := readSwitchStateLimited(fileSet, dir, MaxDiscoveryFileBytes)
+	if err != nil {
+		return fmt.Errorf("%w: read saved %s authentication: %v", ErrInvalidCredentials, fileSet.Tool, err)
+	}
+	if state.identityConflict {
+		return fmt.Errorf("%w: saved %s authentication selection or identity conflicts", ErrInvalidCredentials, fileSet.Tool)
+	}
+	if state.selectedKey != "" {
+		// Native selection was checked while reading the snapshot. An unused
+		// OAuth cache cannot invalidate the selected API key.
+		return nil
+	}
+	switch fileSet.Tool {
+	case "codex":
+		_, err := ParseCodexCredential(state.files["auth.json"])
+		return err
+	case "claude":
+		// Match the native restore contract, including legacy/helper modes
+		// and access tokens with a blank optional refresh token. Import's
+		// stricter complete-grant rules must not replace expiry eligibility.
+		hasCredential := false
+		for _, spec := range fileSet.Files {
+			name := filepath.Base(spec.Path)
+			data, present := state.files[name]
+			if !present {
+				continue
+			}
+			hasAuth, err := ClaudeCredentialMaterial(data, name)
+			if err != nil {
+				return fmt.Errorf("%w: saved Claude %s: %v", ErrInvalidCredentials, name, err)
+			}
+			if !hasAuth && (name == claudeCredentialsFile || name == "auth.json") {
+				return fmt.Errorf("%w: saved Claude %s contains no access credential", ErrNoCredentials, name)
+			}
+			hasCredential = hasCredential || hasAuth
+		}
+		if !hasCredential {
+			return ErrNoCredentials
+		}
+		return nil
+	case "cursor":
+		// The native metadata fallback is supported only when auth.json is
+		// absent. A malformed primary must not revive the ignored login.
+		if data, present := state.files["auth.json"]; present {
+			return ValidateCredentialData("cursor", "auth.json", data)
+		}
+		hasAuth, err := CursorConfigAuthInfo(state.files["cli-config.json"])
+		if err != nil {
+			return fmt.Errorf("%w: invalid saved Cursor authentication", ErrInvalidCredentials)
+		}
+		if !hasAuth {
+			return ErrNoCredentials
+		}
+		return nil
+	case "gemini":
+		if state.authMethod == "vertex-ai" {
+			// Ambient ADC is not part of this saved account. Its old OAuth
+			// cache cannot make this selected method restorable.
+			return fmt.Errorf("%w: selected Vertex ADC is outside the saved file set", ErrNoCredentials)
+		}
+		if data, present := state.files["oauth_creds.json"]; present {
+			// The native OAuth cache is authoritative even when malformed;
+			// never borrow a superseded grant from settings or .env.
+			return validateGeminiSelectionOAuth(data)
+		}
+		selected, err := GeminiSelectedAuthType(state.files["settings.json"])
+		if err != nil {
+			return fmt.Errorf("%w: invalid saved Gemini authentication selection", ErrInvalidCredentials)
+		}
+		if selected == "oauth-personal" {
+			// Settings-only OAuth profiles predate the separate cache. An
+			// API key in settings or .env cannot satisfy an OAuth choice.
+			return validateGeminiSelectionOAuth(state.files["settings.json"])
+		}
+		if fields, err := discoveryObject(state.files["settings.json"]); err == nil &&
+			discoveryHasFields(fields, "access_token", "accessToken", "refresh_token", "refreshToken") {
+			return validateGeminiSelectionOAuth(state.files["settings.json"])
+		}
+	}
+	_, err = inspectDiscovery(fileSet, state)
+	return err
+}
+
+// validateGeminiSelectionOAuth checks the chosen OAuth source without borrowing
+// API keys. Empty optional refresh slots do not invalidate an access token;
+// health decides whether that token can still launch or needs another login.
+func validateGeminiSelectionOAuth(data []byte) error {
+	fields, err := discoveryObject(data)
+	if err != nil {
+		return fmt.Errorf("%w: invalid saved Gemini OAuth source", ErrInvalidCredentials)
+	}
+	if completeGeminiRefreshGrant(fields) {
+		return nil
+	}
+	for _, key := range []string{"refresh_token", "refreshToken"} {
+		if raw, present := fields[key]; present {
+			var value string
+			if json.Unmarshal(raw, &value) == nil && strings.TrimSpace(value) == "" && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+				delete(fields, key)
+			}
+		}
+	}
+	hasAuth, err := discoveryGrant(fields, []string{"access_token", "accessToken"}, []string{"refresh_token", "refreshToken"}, nil)
+	if err != nil {
+		return fmt.Errorf("%w: invalid saved Gemini OAuth grant: %v", ErrInvalidCredentials, err)
+	}
+	if !hasAuth {
+		return fmt.Errorf("%w: saved Gemini OAuth source has no access credential", ErrNoCredentials)
+	}
+	return nil
+}
+
+func completeGeminiRefreshGrant(fields map[string]json.RawMessage) bool {
+	for _, key := range []string{"access_token", "accessToken"} {
+		if _, present := fields[key]; present {
+			return false
+		}
+	}
+	for _, key := range []string{"client_id", "client_secret", "refresh_token"} {
+		var value string
+		if json.Unmarshal(fields[key], &value) != nil || strings.TrimSpace(value) == "" {
+			return false
+		}
+	}
+	return true
 }
 
 // ReadAuthJSON captures and checks a single-file native login. An explicit

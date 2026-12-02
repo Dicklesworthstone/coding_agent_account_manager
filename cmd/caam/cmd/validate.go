@@ -333,13 +333,13 @@ func readVaultProfileHealth(tool, profileName string) (*health.ProfileHealth, er
 	if !ok {
 		return ph, fmt.Errorf("unknown tool: %s", tool)
 	}
-	if err := vault.ValidateProfileCredentials(fileSet(), profileName); err != nil {
+	if err := vault.ValidateProfileForSelection(fileSet(), profileName); err != nil {
 		return ph, err
 	}
 
 	dir := vault.ProfilePath(tool, profileName)
-	// These providers' legacy presence checks accept arbitrary JSON or any
-	// nonempty file. Check the selected native credential's actual material.
+	// Keep provider-specific diagnostics alongside the native-source
+	// eligibility shared with automatic selection.
 	credentialFile := ""
 	switch tool {
 	case "agy":

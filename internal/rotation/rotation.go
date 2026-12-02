@@ -119,6 +119,7 @@ type Selector struct {
 	algorithm      Algorithm
 	healthStore    *health.Storage
 	profileHealth  map[string]*health.ProfileHealth // Optional authoritative snapshots for isolated candidates
+	vaultPath      string                           // Explicit vault whose saved credentials will be restored
 	db             *caamdb.DB
 	rng            *rand.Rand
 	avoidRecent    time.Duration         // Don't select profiles used within this duration
@@ -194,11 +195,13 @@ func (s *Selector) SetUsageData(usage map[string]*UsageInfo) {
 	s.usageData = usage
 }
 
-// SetVaultPath binds credential hydration to the vault this selector will use.
+// SetVaultPath binds credential inspection and hydration to the vault this
+// selector will use. Missing or malformed saved credentials are ineligible.
 // A selector without a health store reads metadata next to that vault.
 func (s *Selector) SetVaultPath(root string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.vaultPath = root
 	if s.healthStore == nil {
 		s.healthStore = health.NewStorage(filepath.Join(filepath.Dir(root), "health.json"))
 	}
@@ -206,7 +209,7 @@ func (s *Selector) SetVaultPath(root string) {
 }
 
 // SetProfileHealth supplies authoritative health for the next selections,
-// keyed by candidate name. A non-nil map disables vault health lookup entirely:
+// keyed by candidate name. A non-nil map disables vault inspection entirely:
 // an absent or nil snapshot means unknown, never a same-named vault account.
 // Pass nil to resume reading the health store. Values are copied on assignment.
 func (s *Selector) SetProfileHealth(profiles map[string]*health.ProfileHealth) {
@@ -326,6 +329,16 @@ func (s *Selector) CheckExplicit(tool, name string) error {
 // selectEligible applies shared launch eligibility and ranking after the
 // caller has classified profile names. The caller must hold s.mu.
 func (s *Selector) selectEligible(tool string, available []string, currentProfile string) (*Result, error) {
+	var vault *authfile.Vault
+	var fileSet authfile.AuthFileSet
+	if s.vaultPath != "" && s.profileHealth == nil {
+		var ok bool
+		fileSet, ok = authfile.GetAuthFileSet(tool)
+		if !ok {
+			return nil, fmt.Errorf("cannot inspect saved authentication for unsupported provider %s", tool)
+		}
+		vault = authfile.NewVault(s.vaultPath)
+	}
 
 	// Credential eligibility is independent of ranking, quota policy and a
 	// cooldown override. A rejected or hard-expired non-renewable credential
@@ -333,7 +346,15 @@ func (s *Selector) selectEligible(tool string, available []string, currentProfil
 	eligible := make([]string, 0, len(available))
 	var blocked []ProfileScore
 	var blockedNames []string
+	var unavailableNames []string
 	for _, name := range available {
+		if vault != nil {
+			if err := vault.ValidateProfileForSelection(fileSet, name); err != nil {
+				blocked = append(blocked, ProfileScore{Name: name, Score: -10000, Reasons: []Reason{{Text: "Saved credential unavailable: missing, invalid, or unreadable native authentication"}}})
+				unavailableNames = append(unavailableNames, name)
+				continue
+			}
+		}
 		h := s.healthFor(tool, name)
 		signals := health.CredentialSignals(h, health.DefaultHealthConfig())
 		if signals.LoginRequired != nil && *signals.LoginRequired {
@@ -348,6 +369,13 @@ func (s *Selector) selectEligible(tool string, available []string, currentProfil
 		eligible = append(eligible, name)
 	}
 	if len(eligible) == 0 {
+		if len(unavailableNames) > 0 {
+			reason := "saved credentials unavailable for " + strings.Join(unavailableNames, ", ")
+			if len(blockedNames) > 0 {
+				reason += "; login required for " + strings.Join(blockedNames, ", ")
+			}
+			return nil, fmt.Errorf("no launchable profiles for %s: %s; repair or replace the saved credentials before rotating", tool, reason)
+		}
 		return nil, fmt.Errorf("no launchable profiles for %s: login required for %s; log in again and save the replacement credentials before rotating", tool, strings.Join(blockedNames, ", "))
 	}
 

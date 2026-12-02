@@ -588,6 +588,80 @@ func TestWrapperPersistsProviderDeadlineWithZeroLocalCooldown(t *testing.T) {
 	}
 }
 
+func TestWrapperPersistsProviderCooldownWithoutLocalCooldown(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		local      time.Duration
+		header     string
+		retries    int
+		minimum    time.Duration
+		concurrent time.Duration
+	}{
+		{name: "disabled retries", header: "Retry-After: 120\n", minimum: 119 * time.Second},
+		{name: "no backup accounts", header: "Retry-After: 120\n", retries: 3, minimum: 119 * time.Second},
+		{name: "longer provider deadline", local: 30 * time.Second, header: "Retry-After: 120\n", minimum: 119 * time.Second},
+		{name: "longer local duration", local: 3 * time.Minute, header: "Retry-After: 30\n", minimum: 179 * time.Second},
+		{name: "no configured or provider delay"},
+		{name: "invalid provider header", header: "Retry-After: invalid\n"},
+		{name: "expired provider deadline", header: "Retry-After: Wed, 21 Oct 2015 07:28:00 GMT\n"},
+		{name: "concurrent longer cooldown", header: "Retry-After: 120\n", minimum: 3599 * time.Second, concurrent: time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vault, cfg, _ := newRetryFixture(t, "limited")
+			cfg.CooldownDuration, cfg.MaxRetries = tc.local, tc.retries
+			databasePath := filepath.Join(t.TempDir(), "history.db")
+			database, err := caamdb.OpenAt(databasePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer database.Close()
+			calls := 0
+			var started time.Time
+			setRetryProcess(t, func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+				calls++
+				started = time.Now()
+				if tc.concurrent > 0 {
+					if _, err := database.SetCooldown("codex", "limited", started, tc.concurrent, "another session reported this limit"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return retryProcess(ctx, 42, "", "rate limit exceeded\n"+tc.header, "")
+			})
+			result := NewWrapper(vault, database, nil, cfg).Run(context.Background())
+			if result.Err != nil || result.ExitCode != 42 || !result.RateLimitHit || result.RetryCount != 0 || calls != 1 {
+				t.Fatalf("unexpected single-attempt result: %+v, calls=%d", result, calls)
+			}
+			// A separate connection observes persisted eligibility, not wrapper
+			// state retained only for this process's exhausted-account set.
+			reader, err := caamdb.OpenAt(databasePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			cooldown, err := reader.ActiveCooldown("codex", "limited", time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.minimum == 0 {
+				if cooldown != nil {
+					t.Fatalf("invented a cooldown without a deadline: %+v", cooldown)
+				}
+				return
+			}
+			if cooldown == nil || cooldown.CooldownUntil.Before(started.Add(tc.minimum)) {
+				t.Fatalf("provider/local deadline was lost: %+v, start=%v", cooldown, started)
+			}
+			for _, algorithm := range []rotation.Algorithm{rotation.AlgorithmSmart, rotation.AlgorithmRoundRobin, rotation.AlgorithmRandom} {
+				selector := rotation.NewSelector(algorithm, nil, reader)
+				selector.SetVaultPath(vault.BasePath())
+				if selected, err := selector.Select("codex", []string{"limited"}, ""); err == nil {
+					t.Fatalf("%s reused the limited account: %+v", algorithm, selected)
+				}
+			}
+		})
+	}
+}
+
 func TestWrapperRetryAfterAndBackoffCancellation(t *testing.T) {
 	t.Run("retry after", func(t *testing.T) {
 		vault, cfg, _ := newRetryFixture(t, "alpha", "beta")

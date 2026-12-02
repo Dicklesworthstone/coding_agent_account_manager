@@ -1766,3 +1766,107 @@ func TestRobotCredentialMonitoringRejectsPersistedHealthyMetadata(t *testing.T) 
 		t.Error("status omitted the usable opaque credential")
 	}
 }
+
+func TestRobotGeminiCredentialsRequireSelectedNativeSource(t *testing.T) {
+	home := setupRobotCredentialEnv(t)
+	nativeDir := filepath.Join(home, ".gemini")
+	t.Setenv("GEMINI_HOME", nativeDir)
+	tools["gemini"] = authfile.GeminiAuthFiles
+	expired, future := time.Now().Add(-time.Hour), time.Now().Add(time.Hour)
+	renewable := fmt.Sprintf(`{"access_token":"synthetic-access","refresh_token":"synthetic-refresh","expiry_date":%d}`, expired.UnixMilli())
+	writeNativeTestCredential(t, filepath.Join(nativeDir, "oauth_creds.json"), renewable)
+	cases := []struct {
+		name    string
+		files   map[string]string
+		valid   bool
+		expired bool
+	}{
+		{name: "metadata-only"},
+		{name: "settings-only", files: map[string]string{"settings.json": `{"theme":"dark"}`}},
+		{name: "oauth-with-only-api-keys", files: map[string]string{"settings.json": `{"selectedAuthType":"oauth-personal","api_key":"SYNTHETIC-PRIVATE-SETTINGS-KEY"}`, ".env": "GEMINI_API_KEY=SYNTHETIC-PRIVATE-IGNORED-KEY\n"}},
+		{name: "api-key-without-selected-key", files: map[string]string{"settings.json": `{"selectedAuthType":"gemini-api-key"}`, "oauth_creds.json": renewable}},
+		{name: "malformed-current-cache", files: map[string]string{"oauth_creds.json": `{"access_token":"SYNTHETIC-PRIVATE-PARSE-SECRET"`, "oauth_credentials.json": renewable}},
+		{name: "renewable", files: map[string]string{"oauth_creds.json": renewable}, valid: true, expired: true},
+		{name: "legacy-cache", files: map[string]string{"oauth_credentials.json": renewable}, valid: true, expired: true},
+		{name: "blank-refresh-future", files: map[string]string{"oauth_creds.json": fmt.Sprintf(`{"access_token":"synthetic-access","refresh_token":" ","expiry_date":%d}`, future.UnixMilli())}, valid: true},
+		{name: "blank-refresh-expired", files: map[string]string{"oauth_creds.json": fmt.Sprintf(`{"access_token":"synthetic-access","refresh_token":" ","expiry_date":%d}`, expired.UnixMilli())}, expired: true},
+	}
+	valid := make(map[string]bool)
+	for _, tc := range cases {
+		writeRobotCredentialProfile(t, "gemini", tc.name, tc.files)
+		if tc.valid {
+			valid[tc.name] = true
+		}
+		// Neither an old healthy record nor the live account can authenticate
+		// an incomplete saved snapshot.
+		if err := healthStore.SetTokenExpiry("gemini", tc.name, future); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := snapshotRobotQuotaFiles(t, vault.BasePath(), nativeDir)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plain, _ := validateVaultProfile("gemini", tc.name)
+			if plain.Valid != tc.valid {
+				t.Fatalf("passive verdict=%+v, want valid=%v", plain, tc.valid)
+			}
+			out, err := runRobotCredentialCommand(t, robotValidateCmd, "gemini", tc.name)
+			if tc.valid && err != nil {
+				t.Fatalf("supported saved credential was refused: %v", err)
+			}
+			var data RobotValidateData
+			if err := json.Unmarshal(out.Data, &data); err != nil {
+				t.Fatal(err)
+			}
+			if len(data.Profiles) != 1 || data.Profiles[0].Valid != tc.valid || out.Success != tc.valid {
+				t.Fatalf("robot and passive validation disagree: %+v", data)
+			}
+			got := data.Profiles[0]
+			if !tc.valid && (got.LoginRequired == nil || !*got.LoginRequired ||
+				got.LaunchUsable == nil || *got.LaunchUsable || got.Error == "") {
+				t.Fatalf("unusable snapshot lacks an actionable block: %+v", got)
+			}
+			if tc.expired && got.ExpiresIn != "expired" {
+				t.Fatalf("native expiry was lost while checking structure: %+v", got)
+			}
+			if tc.valid && tc.expired && (got.LoginRequired == nil || *got.LoginRequired ||
+				got.LaunchUsable == nil || !*got.LaunchUsable) {
+				t.Fatalf("renewable expired access was blocked: %+v", got)
+			}
+			if strings.Contains(string(out.Data), "SYNTHETIC-PRIVATE-") || strings.Contains(plain.Error, "SYNTHETIC-PRIVATE-") {
+				t.Fatal("credential inspection exposed saved authentication")
+			}
+		})
+	}
+	for _, args := range [][]string{{"gemini"}, {"gemini", "--include-cooldown"}} {
+		out, err := runRobotCredentialCommand(t, robotNextCmd, args...)
+		if err != nil || !out.Success {
+			t.Fatalf("robot next failed despite usable saved credentials: %+v, %v", out, err)
+		}
+		var data RobotNextData
+		if err := json.Unmarshal(out.Data, &data); err != nil {
+			t.Fatal(err)
+		}
+		if !valid[data.Profile] || data.AlternateChoice == nil || !valid[data.AlternateChoice.Profile] {
+			t.Fatalf("robot next suggested a malformed or missing source: %+v", data)
+		}
+	}
+	out, err := runRobotCredentialCommand(t, robotPrecheckCmd, "gemini", "--no-fetch")
+	if err != nil || !out.Success {
+		t.Fatalf("offline precheck failed despite usable saved credentials: %+v, %v", out, err)
+	}
+	var data RobotPrecheckData
+	if err := json.Unmarshal(out.Data, &data); err != nil {
+		t.Fatal(err)
+	}
+	if data.Recommended == nil || !valid[data.Recommended.Name] || data.Summary.Ready != len(valid) ||
+		len(data.Blocked) != len(cases)-len(valid) {
+		t.Fatalf("precheck eligibility disagrees with saved credential validation: %+v", data)
+	}
+	for _, backup := range data.Backups {
+		if !valid[backup.Name] {
+			t.Fatalf("unusable snapshot became a precheck backup: %+v", backup)
+		}
+	}
+	requireRobotQuotaFilesUnchanged(t, before, vault.BasePath(), nativeDir)
+}

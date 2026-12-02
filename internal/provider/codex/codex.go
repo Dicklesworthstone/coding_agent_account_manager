@@ -20,11 +20,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -911,194 +909,24 @@ type codexCredential struct {
 	hasRefresh  bool
 }
 
-var errUnsupportedCodexAuthMode = errors.New("unsupported Codex auth_mode")
-
 // ValidateCredentialData checks a saved native credential without changing it
 // or contacting the provider. It uses the same rules as isolated validation.
 func ValidateCredentialData(data []byte) error {
-	if int64(len(data)) > maxCodexCredentialBytes {
-		return fmt.Errorf("Codex credential exceeds %d bytes", maxCodexCredentialBytes)
-	}
-	_, err := parseCodexCredential(data)
+	_, err := authfile.ParseCodexCredential(data)
 	return err
 }
 
-// parseCodexCredential recognizes native ChatGPT and API-key records as well
-// as flat OAuth records. Optional native API-key/tokens slots can be null, but
-// a present malformed credential field cannot be treated as a usable login.
+// parseCodexCredential adapts the shared native credential to provider types.
 func parseCodexCredential(data []byte) (codexCredential, error) {
-	var result codexCredential
-	var root map[string]json.RawMessage
-	if err := json.Unmarshal(data, &root); err != nil || root == nil {
-		return result, fmt.Errorf("expected a JSON object")
-	}
-	// An explicitly selected API key is independent of unused OAuth fields.
-	// A stale token or malformed leftover OAuth slot must not invalidate it.
-	selectedKey, selected, err := authfile.CodexSelectedAPIKey(data)
-	if err != nil {
-		return result, err
-	}
-	if selected {
-		return codexCredential{mode: provider.AuthModeAPIKey, apiKey: selectedKey}, nil
-	}
-	apiKey, err := codexCredentialAliases(root, true, "OPENAI_API_KEY", "api_key", "apiKey")
-	if err != nil {
-		return result, err
-	}
-	authMode, err := codexCredentialAliases(root, true, "auth_mode")
-	if err != nil {
-		return result, err
-	}
-	if raw, exists := root["last_refresh"]; exists && strings.TrimSpace(string(raw)) != "null" {
-		var stamp string
-		if json.Unmarshal(raw, &stamp) != nil {
-			return result, fmt.Errorf("last_refresh must be a timestamp")
-		}
-		if _, err := time.Parse(time.RFC3339Nano, stamp); err != nil {
-			return result, fmt.Errorf("last_refresh must be a timestamp")
-		}
-	}
-	entry := root
-	if raw, exists := root["tokens"]; exists && strings.TrimSpace(string(raw)) != "null" {
-		var tokens map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &tokens); err != nil || tokens == nil {
-			return result, fmt.Errorf("tokens must be an object")
-		}
-		entry = tokens
-	}
-	access, err := codexCredentialAliases(entry, false, "access_token", "accessToken", "token")
-	if err != nil {
-		return result, err
-	}
-	refresh, err := codexCredentialAliases(entry, false, "refresh_token", "refreshToken")
-	if err != nil {
-		return result, err
-	}
-	for _, key := range []string{"refresh_token", "refreshToken"} {
-		if _, exists := entry[key]; exists && refresh == "" {
-			return result, fmt.Errorf("refresh credential is empty")
-		}
-	}
-	if refresh != "" && access == "" {
-		return result, fmt.Errorf("access credential is missing")
-	}
-	if _, nested := root["tokens"]; nested {
-		flatAccess, err := codexCredentialAliases(root, false, "access_token", "accessToken", "token")
-		if err != nil {
-			return result, err
-		}
-		flatRefresh, err := codexCredentialAliases(root, false, "refresh_token", "refreshToken")
-		if err != nil {
-			return result, err
-		}
-		if (flatAccess != "" && flatAccess != access) || (flatRefresh != "" && flatRefresh != refresh) {
-			return result, fmt.Errorf("flat and nested credentials conflict")
-		}
-	}
-	for _, obj := range []map[string]json.RawMessage{root, entry} {
-		if _, err := codexCredentialAliases(obj, true, "id_token", "idToken"); err != nil {
-			return result, err
-		}
-		accountID, err := codexCredentialAliases(obj, true, "account_id", "accountId")
-		if err != nil {
-			return result, err
-		}
-		if accountID != "" {
-			result.accountID = accountID
-		}
-	}
-	switch strings.ToLower(authMode) {
-	case "apikey", "api-key":
-		if apiKey == "" {
-			return result, fmt.Errorf("API-key auth mode has no API key")
-		}
-		result.mode = provider.AuthModeAPIKey
-	case "chatgpt", "oauth", "chatgptauthtokens":
-		if access == "" {
-			return result, fmt.Errorf("ChatGPT auth mode has no access token")
-		}
-		result.mode = provider.AuthModeOAuth
-	case "":
-		if access != "" && apiKey != "" {
-			return result, fmt.Errorf("multiple authentication methods require an auth_mode")
-		}
-		if access != "" {
-			result.mode = provider.AuthModeOAuth
-		} else if apiKey != "" {
-			result.mode = provider.AuthModeAPIKey
-		} else {
-			return result, fmt.Errorf("credential has no access token or API key")
-		}
-	default:
-		return result, errUnsupportedCodexAuthMode
-	}
-	if result.mode == provider.AuthModeAPIKey {
-		result.apiKey = apiKey
-		return result, nil
-	}
-	result.accessToken = access
-	if result.accountID == "" {
-		result.accountID = identity.ChatGPTAccountID(access)
-	}
-	result.hasRefresh = refresh != ""
-	for _, obj := range []map[string]json.RawMessage{root, entry} {
-		for _, key := range []string{"expires_at", "expiresAt", "expires"} {
-			if raw, exists := obj[key]; exists {
-				var value any
-				if err := json.Unmarshal(raw, &value); err != nil {
-					return result, fmt.Errorf("credential expiry is malformed")
-				}
-				var expiry time.Time
-				switch v := value.(type) {
-				case string:
-					expiry, _ = parseCodexExpiryTime(v)
-				case float64:
-					expiry = parseCodexUnixTime(v)
-				}
-				if expiry.IsZero() || expiry.Year() < 1970 || expiry.Year() > 9999 {
-					return result, fmt.Errorf("credential expiry is malformed")
-				}
-				if !result.expiresAt.IsZero() && !result.expiresAt.Equal(expiry) {
-					return result, fmt.Errorf("credential expiry fields conflict")
-				}
-				result.expiresAt = expiry
-			}
-		}
-	}
-	if result.expiresAt.IsZero() {
-		if id, err := identity.ExtractFromJWT(access); err == nil {
-			result.expiresAt = id.ExpiresAt
-		}
-	}
-	return result, nil
-}
-
-func codexCredentialAliases(obj map[string]json.RawMessage, allowNull bool, keys ...string) (string, error) {
-	var selected string
-	for _, key := range keys {
-		raw, exists := obj[key]
-		if !exists {
-			continue
-		}
-		if strings.TrimSpace(string(raw)) == "null" {
-			if allowNull {
-				continue
-			}
-			return "", fmt.Errorf("%s must be a string", key)
-		}
-		var value string
-		if err := json.Unmarshal(raw, &value); err != nil {
-			return "", fmt.Errorf("%s must be a string", key)
-		}
-		value = strings.TrimSpace(value)
-		if selected != "" && value != "" && selected != value {
-			return "", fmt.Errorf("credential aliases conflict")
-		}
-		if value != "" {
-			selected = value
-		}
-	}
-	return selected, nil
+	credential, err := authfile.ParseCodexCredential(data)
+	return codexCredential{
+		mode:        provider.AuthMode(credential.Mode),
+		apiKey:      credential.APIKey,
+		accessToken: credential.AccessToken,
+		accountID:   credential.AccountID,
+		expiresAt:   credential.ExpiresAt,
+		hasRefresh:  credential.HasRefresh,
+	}, err
 }
 
 // atomicWriteFile writes data to a file atomically using temp file + fsync + rename.
@@ -1173,7 +1001,7 @@ func VerifyCredentialFile(ctx context.Context, path string) (*provider.Credentia
 	}
 	credential, err := parseCodexCredential(data)
 	if err != nil {
-		if errors.Is(err, errUnsupportedCodexAuthMode) {
+		if errors.Is(err, authfile.ErrUnsupportedCodexAuthMode) {
 			result.Outcome = provider.VerificationUnsupported
 			result.Code = "unsupported_auth_mode"
 		}
@@ -1350,33 +1178,6 @@ func (p *Provider) validateTokenActive(ctx context.Context, prof *profile.Profil
 		result.Error = verification.Error
 	}
 	return result, err
-}
-
-func parseCodexExpiryTime(s string) (time.Time, error) {
-	formats := []string{
-		time.RFC3339,
-		time.RFC3339Nano,
-		"2006-01-02T15:04:05Z",
-		"2006-01-02T15:04:05-07:00",
-	}
-	for _, format := range formats {
-		if t, err := time.Parse(format, s); err == nil {
-			return t, nil
-		}
-	}
-	return time.Time{}, fmt.Errorf("cannot parse time: %s", s)
-}
-
-func parseCodexUnixTime(f float64) time.Time {
-	if math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 || f >= float64(math.MaxInt64) || math.Trunc(f) != f {
-		return time.Time{}
-	}
-	// Unix timestamps are absolute. Keep their year bounds independent of the
-	// machine's local zone, including timestamps near the beginning of 1970.
-	if f > 1e12 {
-		return time.UnixMilli(int64(f)).UTC()
-	}
-	return time.Unix(int64(f), 0).UTC()
 }
 
 // Ensure Provider implements the interface.
