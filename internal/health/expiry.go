@@ -882,7 +882,9 @@ func ParseAgyExpiry(path string) (*ExpiryInfo, error) {
 
 // ParseAgyToken extracts expiry from Antigravity token bytes. A nested token
 // object is parsed as the OAuth grant. An opaque or legacy string token has
-// no expiry.
+// no expiry unless the file itself carries an absolute deadline.
+// expires_in is the lifetime at issuance, not a deadline: reading it back
+// later would report now+expires_in and disagree with discovery.
 func ParseAgyToken(data []byte) (*ExpiryInfo, error) {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || trimmed[0] != '{' {
@@ -898,7 +900,7 @@ func ParseAgyToken(data []byte) (*ExpiryInfo, error) {
 		if len(token) == 0 || token[0] != '{' {
 			// Legacy string, null, or a non-object token. Top-level OAuth
 			// fields still count; otherwise there is no deadline to report.
-			info, err := parseOAuthJSON(trimmed)
+			info, err := parseOAuthJSON(agyDropRelativeLifetime(trimmed))
 			if err != nil {
 				return nil, ErrNoExpiry
 			}
@@ -910,7 +912,7 @@ func ParseAgyToken(data []byte) (*ExpiryInfo, error) {
 		}
 		grant = token
 	}
-	info, err := parseOAuthJSON(grant)
+	info, err := parseOAuthJSON(agyDropRelativeLifetime(grant))
 	if err != nil {
 		return nil, err
 	}
@@ -919,6 +921,27 @@ func ParseAgyToken(data []byte) (*ExpiryInfo, error) {
 		info.SelfRefreshing = true
 	}
 	return info, nil
+}
+
+// agyDropRelativeLifetime removes expires_in and expiresIn before the shared
+// OAuth parser runs. The saved bytes are never rewritten from this copy.
+func agyDropRelativeLifetime(data []byte) []byte {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(data, &obj); err != nil || obj == nil {
+		return data
+	}
+	if _, snake := obj["expires_in"]; !snake {
+		if _, camel := obj["expiresIn"]; !camel {
+			return data
+		}
+	}
+	delete(obj, "expires_in")
+	delete(obj, "expiresIn")
+	encoded, err := json.Marshal(obj)
+	if err != nil {
+		return data
+	}
+	return encoded
 }
 
 // parseGrokAuthJSON extracts expiry info from the contents of a Grok

@@ -40,6 +40,11 @@ func ParseAgyIdentity(data []byte) (*Identity, error) {
 			if err != nil || jwtID == nil {
 				continue
 			}
+			// id_token_email names the account. A JWT for a different mailbox
+			// must not contribute its account id, plan, or expiry.
+			if jwtEmail := strings.TrimSpace(jwtID.Email); jwtEmail != "" && id.Email != "" && !strings.EqualFold(jwtEmail, id.Email) {
+				continue
+			}
 			if id.Email == "" {
 				id.Email = strings.TrimSpace(jwtID.Email)
 			}

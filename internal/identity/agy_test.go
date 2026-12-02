@@ -1,6 +1,9 @@
 package identity
 
 import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -30,4 +33,41 @@ func TestExtractFromAgyToken(t *testing.T) {
 	if err != nil || id.Email != "agy@example.com" {
 		t.Fatalf("ExtractFromAgyToken() = %+v, %v", id, err)
 	}
+}
+
+func TestParseAgyIdentitySkipsConflictingJWT(t *testing.T) {
+	other := agyTestJWT(t, map[string]interface{}{
+		"email": "other@example.com", "account_id": "other-account", "plan_type": "pro", "exp": 1893456000,
+	})
+	same := agyTestJWT(t, map[string]interface{}{
+		"email": "agy@example.com", "account_id": "agy-account", "plan_type": "ultra",
+	})
+	data := []byte(fmt.Sprintf(`{"id_token_email":" agy@example.com ","token":{"access_token":%q,"id_token":%q}}`, other, same))
+	id, err := ParseAgyIdentity(data)
+	if err != nil {
+		t.Fatalf("ParseAgyIdentity() error = %v", err)
+	}
+	if id.Email != "agy@example.com" || id.AccountID != "agy-account" || id.PlanType != "ultra" || !id.ExpiresAt.IsZero() {
+		t.Fatalf("identity = %+v, want the explicit mailbox and only the matching JWT claims", id)
+	}
+
+	folded := agyTestJWT(t, map[string]interface{}{"email": "agy@example.com", "account_id": "folded-account"})
+	data = []byte(fmt.Sprintf(`{"id_token_email":"Agy@Example.com","token":{"access_token":%q}}`, folded))
+	id, err = ParseAgyIdentity(data)
+	if err != nil {
+		t.Fatalf("folded email error = %v", err)
+	}
+	if id.Email != "Agy@Example.com" || id.AccountID != "folded-account" {
+		t.Fatalf("folded identity = %+v", id)
+	}
+}
+
+func agyTestJWT(t *testing.T, claims map[string]interface{}) string {
+	t.Helper()
+	payload, err := json.Marshal(claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none"}`)) + "." +
+		base64.RawURLEncoding.EncodeToString(payload) + ".sig"
 }

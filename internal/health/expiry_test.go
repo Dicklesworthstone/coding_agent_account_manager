@@ -1567,6 +1567,56 @@ func TestParseAgyExpiry(t *testing.T) {
 		}
 	})
 
+	t.Run("relative lifetime is not a deadline", func(t *testing.T) {
+		info, err := ParseAgyToken([]byte(`{"auth_method":"oauth","id_token_email":"agy@example.com","token":{"access_token":"synthetic-access","refresh_token":"synthetic-refresh","expires_in":3600,"expiresIn":60}}`))
+		if err != nil {
+			t.Fatalf("ParseAgyToken() error = %v", err)
+		}
+		if !info.ExpiresAt.IsZero() {
+			t.Errorf("ExpiresAt = %v, want zero when only expires_in is present", info.ExpiresAt)
+		}
+		if !info.HasRefreshToken || !info.Renewable || !info.SelfRefreshing {
+			t.Errorf("grant flags = refresh:%v renewable:%v self:%v", info.HasRefreshToken, info.Renewable, info.SelfRefreshing)
+		}
+		health := &ProfileHealth{TokenExpiresAt: info.ExpiresAt, TokenRenewable: info.Renewable, SelfRefreshing: info.SelfRefreshing}
+		if got := CalculateStatus(health); got != StatusHealthy {
+			t.Errorf("CalculateStatus() = %v, want StatusHealthy for a refreshable grant with no absolute expiry", got)
+		}
+
+		bad, err := ParseAgyToken([]byte(`{"token":{"access_token":"synthetic-access","refresh_token":"synthetic-refresh","expiry":"tomorrow","expires_in":10}}`))
+		if err != nil {
+			t.Fatalf("unparseable expiry error = %v", err)
+		}
+		if !bad.ExpiresAt.IsZero() {
+			t.Errorf("ExpiresAt = %v, want zero when expiry is unparseable", bad.ExpiresAt)
+		}
+
+		absolute := "2026-12-01T17:48:40.555383-05:00"
+		info, err = ParseAgyToken([]byte(`{"token":{"access_token":"synthetic-access","refresh_token":"synthetic-refresh","expiry":"` + absolute + `","expires_in":10}}`))
+		if err != nil {
+			t.Fatalf("absolute expiry error = %v", err)
+		}
+		want, err := time.Parse(time.RFC3339Nano, absolute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !info.ExpiresAt.Equal(want) {
+			t.Errorf("ExpiresAt = %v, want absolute expiry %v", info.ExpiresAt, want)
+		}
+
+		legacy, err := ParseAgyToken([]byte(`{"token":"SYNTHETIC-AGY-TOKEN-NOT-REAL","refresh_token":"synthetic-refresh","expiry":"2099-01-01T00:00:00Z","expires_in":10}`))
+		if err != nil {
+			t.Fatalf("legacy expiry error = %v", err)
+		}
+		want, err = time.Parse(time.RFC3339, "2099-01-01T00:00:00Z")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !legacy.ExpiresAt.Equal(want) || !legacy.HasRefreshToken {
+			t.Errorf("legacy ExpiresAt = %v refresh:%v, want %v with refresh", legacy.ExpiresAt, legacy.HasRefreshToken, want)
+		}
+	})
+
 	t.Run("legacy string has no expiry", func(t *testing.T) {
 		path := write(t, `{"auth_method":"oauth","token":"SYNTHETIC-AGY-TOKEN-NOT-REAL"}`)
 		if _, err := ParseAgyExpiry(path); !errors.Is(err, ErrNoExpiry) {
