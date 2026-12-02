@@ -245,8 +245,53 @@ func TestRefreshClaudeSettingsPolicyAndAbsentSources(t *testing.T) {
 	}
 }
 
+func TestRefreshClaudeSettingsRelocatedVault(t *testing.T) {
+	vault, paths := claudeSettingsRefreshFixture(t)
+	ctx := context.Background()
+	alias := filepath.Join(t.TempDir(), "vault")
+	if err := os.Symlink(vault.BasePath(), alias); err != nil {
+		t.Skipf("fixture links unavailable: %v", err)
+	}
+	relocated := NewVault(alias)
+	preview, err := relocated.RefreshClaudeSettings(ctx, "saved", false)
+	if err != nil || !preview.DryRun || !preview.Changed {
+		t.Fatalf("preview through vault root alias = %+v, %v", preview, err)
+	}
+	applied, err := relocated.RefreshClaudeSettings(ctx, "saved", true)
+	if err != nil || !applied.Applied || !applied.Changed {
+		t.Fatalf("apply through vault root alias = %+v, %v", applied, err)
+	}
+	writeClaudeSettingsTestFile(t, paths["live-settings"], `{"model":"later"}`)
+	plan, err := relocated.prepareClaudeSettingsRefresh(ctx, "saved")
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := readIsolatedSourceFile(paths["settings"], true, MaxSettingsDocumentBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The replacement deliberately leads back to the same profile. Checking
+	// only the final destination would allow the changed root to go unnoticed.
+	other := t.TempDir()
+	if err := os.Symlink(filepath.Join(vault.BasePath(), "claude"), filepath.Join(other, "claude")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(alias, alias+".previous"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.apply(); err == nil {
+		t.Fatal("published a refresh after the configured vault root changed")
+	}
+	if err := before.unchanged(); err != nil {
+		t.Fatalf("retargeted refresh changed the snapshot: %v", err)
+	}
+}
+
 func TestRefreshClaudeSettingsRejectsInvalidInputsWithoutWriting(t *testing.T) {
-	for _, scenario := range []string{"live-settings", "live-state", "settings", "state", "policy", "system", "transaction", "noncanonical", "missing profile", "native inside vault", "linked destination", "hardlinked destination"} {
+	for _, scenario := range []string{"live-settings", "live-state", "settings", "state", "policy", "system", "transaction", "noncanonical", "missing profile", "native inside vault", "linked provider", "linked profile", "linked destination", "hardlinked destination"} {
 		t.Run(scenario, func(t *testing.T) {
 			vault, paths := claudeSettingsRefreshFixture(t)
 			profile := "saved"
@@ -265,6 +310,17 @@ func TestRefreshClaudeSettingsRejectsInvalidInputsWithoutWriting(t *testing.T) {
 				profile = "missing"
 			case "native inside vault":
 				t.Setenv("CLAUDE_CONFIG_DIR", vault.ProfilePath("claude", "saved"))
+			case "linked provider", "linked profile":
+				dir := vault.ProfilePath("claude", "saved")
+				if scenario == "linked provider" {
+					dir = filepath.Dir(dir)
+				}
+				if err := os.Rename(dir, dir+".preserved"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(dir+".preserved", dir); err != nil {
+					t.Skipf("fixture links unavailable: %v", err)
+				}
 			case "linked destination", "hardlinked destination":
 				if err := os.Rename(paths["settings"], paths["settings"]+".preserved"); err != nil {
 					t.Fatal(err)

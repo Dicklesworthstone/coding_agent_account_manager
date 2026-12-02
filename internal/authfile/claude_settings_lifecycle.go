@@ -160,20 +160,22 @@ func (v *Vault) prepareClaudeSettingsRefresh(ctx context.Context, profile string
 	if err != nil {
 		return nil, err
 	}
-	// Never create a profile or traverse a profile/provider-directory alias.
+	// Resolve the operator-selected vault root, just as the mutation lock
+	// does. Everything below it must be a direct, non-symlink directory.
+	configuredRoot := filepath.Dir(filepath.Dir(destination))
+	vaultRoot, err := filepath.EvalSymlinks(configuredRoot)
+	if err != nil {
+		return nil, err
+	}
+	canonicalDestination := filepath.Join(vaultRoot, "claude", profile)
 	var destinations []isolatedSourceDir
-	for _, path := range []string{filepath.Dir(filepath.Dir(destination)), filepath.Dir(destination), destination} {
+	for _, path := range []string{vaultRoot, filepath.Dir(canonicalDestination), canonicalDestination} {
 		dir, err := inspectIsolatedSourceDir(path)
 		if err != nil {
 			return nil, err
 		}
 		destinations = append(destinations, dir)
 	}
-	canonicalDestination, err := filepath.EvalSymlinks(destination)
-	if err != nil {
-		return nil, err
-	}
-	vaultRoot := filepath.Dir(filepath.Dir(canonicalDestination))
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil, err
@@ -220,9 +222,9 @@ func (v *Vault) prepareClaudeSettingsRefresh(ctx context.Context, profile string
 		if settings != sharedSettings || legacy != sharedLegacy {
 			return fmt.Errorf("Claude shared settings selection changed; retry")
 		}
-		resolved, err := filepath.EvalSymlinks(destination)
-		if err != nil || resolved != canonicalDestination {
-			return fmt.Errorf("Claude vault profile selection changed; retry")
+		resolved, err := filepath.EvalSymlinks(configuredRoot)
+		if err != nil || resolved != vaultRoot {
+			return fmt.Errorf("Claude vault root selection changed; retry")
 		}
 		for _, dir := range destinations {
 			if err := dir.unchanged(); err != nil {
