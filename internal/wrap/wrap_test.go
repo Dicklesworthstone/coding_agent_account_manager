@@ -690,6 +690,38 @@ func TestWrapperRefreshesAutomaticInitialSelection(t *testing.T) {
 	}
 }
 
+func TestWrapperReplacesBackupThatEnteredCooldown(t *testing.T) {
+	vault, cfg, livePath := newRetryFixture(t, "alpha", "beta", "gamma")
+	cfg.MaxRetries, cfg.NotifyOnSwitch = 1, true
+	db, err := caamdb.OpenAt(filepath.Join(t.TempDir(), "usage.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	cfg.Stderr = retryWriterFunc(func(p []byte) (int, error) {
+		if bytes.Contains(p, []byte("before retry with 'beta'")) {
+			_, err := db.SetCooldown("codex", "beta", time.Now(), time.Hour, "another run reached a limit")
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		return len(p), nil
+	})
+	calls := 0
+	setRetryProcess(t, func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+		calls++
+		if calls == 1 {
+			return retryProcess(ctx, 42, "", "rate limit exceeded\n", "")
+		}
+		assertWrapSwitchFile(t, livePath, retryCredentials("gamma"))
+		return retryProcess(ctx, 0, "", "", "")
+	})
+	result := NewWrapper(vault, db, nil, cfg).Run(context.Background())
+	if result.Err != nil || result.ExitCode != 0 || result.RetryCount != 1 || strings.Join(result.ProfilesUsed, ",") != "alpha,gamma" {
+		t.Fatalf("retry with alternative backup: %+v", result)
+	}
+}
+
 func TestWrapperRefreshFailureAfterBackoffDoesNotActivate(t *testing.T) {
 	for _, cancelRefresh := range []bool{false, true} {
 		t.Run(fmt.Sprintf("cancel=%v", cancelRefresh), func(t *testing.T) {

@@ -10,9 +10,11 @@
 package rotation
 
 import (
+	"context"
 	"fmt"
 	"math/rand"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -257,6 +259,54 @@ func (s *Selector) Select(tool string, profiles []string, currentProfile string)
 		return nil, fmt.Errorf("no user profiles available for %s (only system or hidden entries found)", tool)
 	}
 	return s.selectEligible(tool, available, currentProfile)
+}
+
+// SelectBackup selects an untried account from the current vault inventory.
+// After backoff, pass the previously selected account as preferred. Recheck it
+// first, then measure and select the other candidates only if it disappeared
+// or became ineligible. Refresh errors and cancellation abort the operation.
+// An empty name with no error means there are no untried accounts.
+func (s *Selector) SelectBackup(ctx context.Context, vault *authfile.Vault, tool string, tried map[string]bool, preferred string, refresh func(context.Context, []string) error) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	candidates, err := vault.ListCandidates(tool)
+	if err != nil {
+		return "", fmt.Errorf("list backup profiles: %w", err)
+	}
+	candidates = slices.DeleteFunc(candidates, func(name string) bool { return tried[name] })
+	check := func(names []string) error {
+		if refresh != nil {
+			if err := refresh(ctx, names); err != nil {
+				return fmt.Errorf("refresh backup profile eligibility: %w", err)
+			}
+		}
+		return ctx.Err()
+	}
+	if i := slices.Index(candidates, preferred); i >= 0 {
+		if err := check([]string{preferred}); err != nil {
+			return "", err
+		}
+		_, err := s.Select(tool, []string{preferred}, "")
+		if err == nil {
+			return preferred, nil
+		}
+		if len(candidates) == 1 {
+			return "", err
+		}
+		candidates = slices.Delete(candidates, i, i+1)
+	}
+	if len(candidates) == 0 {
+		return "", nil
+	}
+	if err := check(candidates); err != nil {
+		return "", err
+	}
+	selected, err := s.Select(tool, candidates, "")
+	if err != nil {
+		return "", err
+	}
+	return selected.Selected, nil
 }
 
 // CheckExplicit checks one caller-selected account without selecting a

@@ -323,16 +323,15 @@ func (w *Wrapper) Run(ctx context.Context) *Result {
 		}
 		// RetryCount is still zero until the second child starts. RateLimitHit
 		// identifies recovery even before its first retry has been launched.
-		if result.RateLimitHit && w.config.BeforeSelection != nil {
-			if err := w.config.BeforeSelection(ctx, []string{currentProfile}); err != nil {
-				result.Err = fmt.Errorf("refresh retry profile eligibility: %w", err)
-				return result
-			}
-		}
 		// A token or quota can change while waiting; eligibility is checked again
 		// immediately before Switch, which validates the actual file bytes.
 		var eligibilityErr error
-		if w.config.InitialProfile != "" && !result.RateLimitHit {
+		if result.RateLimitHit {
+			currentProfile, eligibilityErr = selector.SelectBackup(ctx, w.vault, w.config.Provider, exhausted, currentProfile, w.config.BeforeSelection)
+			if eligibilityErr == nil && currentProfile == "" {
+				return result // The remaining accounts disappeared during backoff.
+			}
+		} else if w.config.InitialProfile != "" {
 			eligibilityErr = selector.CheckExplicit(w.config.Provider, currentProfile)
 		} else {
 			_, eligibilityErr = selector.Select(w.config.Provider, []string{currentProfile}, "")
@@ -379,38 +378,17 @@ func (w *Wrapper) Run(ctx context.Context) *Result {
 			result.Err = fmt.Errorf("cannot safely retry consumed or untracked stdin; redirect input from a file (< file) to enable replay")
 			return result
 		}
-		profiles, err = w.vault.ListCandidates(w.config.Provider)
-		if err != nil {
-			result.Err = fmt.Errorf("list backup profiles: %w", err)
-			return result
-		}
-		candidates := make([]string, 0, len(profiles))
-		for _, name := range profiles {
-			if !exhausted[name] && authfile.IsAutoSelectableProfile(name) {
-				candidates = append(candidates, name)
-			}
-		}
-		if len(candidates) == 0 {
-			return result // Preserve the last child status after exhausting accounts.
-		}
-		if w.config.BeforeSelection != nil {
-			if err := w.config.BeforeSelection(ctx, candidates); err != nil {
-				result.Err = fmt.Errorf("refresh backup profile eligibility: %w", err)
-				return result
-			}
-		}
-		selection, err = selector.Select(w.config.Provider, candidates, currentProfile)
+		backup, err := selector.SelectBackup(ctx, w.vault, w.config.Provider, exhausted, "", w.config.BeforeSelection)
 		if err != nil {
 			result.Err = fmt.Errorf("select unused backup profile: %w", err)
 			return result
 		}
-		if selection == nil || selection.Selected == "" || exhausted[selection.Selected] {
-			result.Err = fmt.Errorf("no unused backup profile selected for %s", w.config.Provider)
-			return result
+		if backup == "" {
+			return result // Preserve the last child status after exhausting accounts.
 		}
 		delay := ratelimit.RetryDelay(w.config.NextDelay(result.RetryCount), attempt.retryAfter, time.Now())
 		if w.config.NotifyOnSwitch {
-			fmt.Fprintf(w.config.Stderr, "Rate limit reached; waiting %v before retry with '%s'...\n", delay.Round(time.Millisecond), selection.Selected)
+			fmt.Fprintf(w.config.Stderr, "Rate limit reached; waiting %v before retry with '%s'...\n", delay.Round(time.Millisecond), backup)
 		}
 		timer := time.NewTimer(delay)
 		select {
@@ -420,7 +398,7 @@ func (w *Wrapper) Run(ctx context.Context) *Result {
 			return result
 		case <-timer.C:
 		}
-		currentProfile = selection.Selected
+		currentProfile = backup
 	}
 }
 

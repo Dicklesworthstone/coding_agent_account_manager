@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"strings"
@@ -457,36 +458,16 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 	// Select and validate a target before preserving or changing live auth.
 	r.setState(SelectingBackup)
 
-	// Get all profiles
-	profiles, err := r.vault.ListCandidates(r.loginHandler.Provider())
-	if err != nil {
-		r.failWithManual("failed to list profiles: %v", err)
-		return
-	}
 	r.mu.Lock()
-	available := make([]string, 0, len(profiles))
-	for _, name := range profiles {
-		if !r.triedProfiles[name] {
-			available = append(available, name)
-		}
-	}
+	tried := maps.Clone(r.triedProfiles)
 	r.mu.Unlock()
 
-	// Select best
-	if r.beforeSelection != nil {
-		if err := r.beforeSelection(ctx, available); err != nil {
-			r.failWithManual("refresh backup profile eligibility: %v", err)
-			return
-		}
-	}
-	selection, err := r.rotation.Select(r.loginHandler.Provider(), available, currentProfile)
+	nextProfile, err := r.rotation.SelectBackup(ctx, r.vault, r.loginHandler.Provider(), tried, "", r.beforeSelection)
 	if err != nil {
 		r.failWithManual("no backup available: %v", err)
 		return
 	}
-	nextProfile := selection.Selected
-
-	if nextProfile == currentProfile {
+	if nextProfile == "" {
 		r.failWithManual("no other profiles available")
 		return
 	}
@@ -501,14 +482,13 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 	}
 	// Expiry, quota, provider verdicts, and cooldowns can change during the wait.
 	// Recheck the chosen target before consuming a retry or changing live auth.
-	if r.beforeSelection != nil {
-		if err := r.beforeSelection(ctx, []string{nextProfile}); err != nil {
-			r.failWithManual("refresh selected profile eligibility: %v", err)
-			return
-		}
-	}
-	if _, err := r.rotation.Select(r.loginHandler.Provider(), []string{nextProfile}, ""); err != nil {
+	nextProfile, err = r.rotation.SelectBackup(ctx, r.vault, r.loginHandler.Provider(), tried, nextProfile, r.beforeSelection)
+	if err != nil {
 		r.failWithManual("selected profile is no longer launchable: %v", err)
+		return
+	}
+	if nextProfile == "" {
+		r.failWithManual("no other profiles available after backoff")
 		return
 	}
 	if err := ctx.Err(); err != nil {

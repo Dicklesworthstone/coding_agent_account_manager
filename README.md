@@ -1394,7 +1394,9 @@ accounts remain eligible when their session limit is legitimately absent.
 With `--precheck`, automatic recovery also requires fresh, measured quota.
 Headless retries and supported interactive handoffs query the remaining
 candidates before selection, then recheck the chosen account after backoff and
-before changing live authentication. A failed read cannot reuse an earlier
+before changing live authentication. If that account disappeared or became
+ineligible, CAAM checks the other untried accounts and can use an eligible
+replacement in the same retry. A failed read cannot reuse an earlier
 positive measurement. Exhausted weekly and applicable model limits block a
 retry; the proactive threshold is a preference for the initial switch, not a
 hard ceiling on recovery. If no account is active, automatic initial selection

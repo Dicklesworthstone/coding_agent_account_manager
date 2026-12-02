@@ -623,6 +623,7 @@ func TestSmartRunner_RefreshesQuotaBeforeRecoveryAndActivation(t *testing.T) {
 		{name: "candidate refresh error", stopAt: 1, failure: "error"},
 		{name: "candidate refresh cancellation", stopAt: 1, failure: "cancel"},
 		{name: "exhausted after backoff", stopAt: 2, failure: "quota"},
+		{name: "another account recovers during backoff", stopAt: 2, failure: "replace"},
 		{name: "unmeasured after backoff", stopAt: 2, failure: "missing"},
 		{name: "refresh error after backoff", stopAt: 2, failure: "error"},
 		{name: "refresh cancellation after backoff", stopAt: 2, failure: "cancel"},
@@ -653,7 +654,7 @@ func TestSmartRunner_RefreshesQuotaBeforeRecoveryAndActivation(t *testing.T) {
 							}
 							if len(refreshes) == tc.stopAt {
 								switch tc.failure {
-								case "quota":
+								case "quota", "replace":
 									snapshot["bob"].SecondaryPercent = 100
 									snapshot["bob"].AvailScore = 0
 								case "missing":
@@ -666,6 +667,10 @@ func TestSmartRunner_RefreshesQuotaBeforeRecoveryAndActivation(t *testing.T) {
 									cancel()
 									return ctx.Err()
 								}
+							}
+							if tc.failure == "replace" && len(refreshes) == 3 {
+								snapshot["carol"].SecondaryPercent = 20
+								snapshot["carol"].AvailScore = 80
 							}
 							selector.SetUsageData(snapshot)
 							return nil
@@ -685,6 +690,9 @@ func TestSmartRunner_RefreshesQuotaBeforeRecoveryAndActivation(t *testing.T) {
 				start := time.Now()
 				sr.handleRateLimit(ctx)
 				wantRefreshes := [][]string{{"bob", "carol"}, {"bob"}}
+				if tc.stopAt == 2 && (tc.failure == "quota" || tc.failure == "missing" || tc.failure == "replace") {
+					wantRefreshes = append(wantRefreshes, []string{"carol"})
+				}
 				wantElapsed := time.Minute
 				if tc.stopAt == 1 {
 					wantRefreshes = wantRefreshes[:1]
@@ -700,14 +708,21 @@ func TestSmartRunner_RefreshesQuotaBeforeRecoveryAndActivation(t *testing.T) {
 					t.Fatal("the original account's rate limit was lost")
 				}
 
-				if tc.stopAt == 0 {
-					if !reflect.DeepEqual(logins, []string{"bob"}) ||
+				if tc.stopAt == 0 || tc.failure == "replace" {
+					wantProfile := "bob"
+					if tc.failure == "replace" {
+						wantProfile = "carol"
+						if sr.triedProfiles["bob"] {
+							t.Fatal("skipped backup was charged a handoff")
+						}
+					}
+					if !reflect.DeepEqual(logins, []string{wantProfile}) ||
 						sr.handoffAttempts != 1 || sr.handoffCount != 1 ||
-						sr.currentProfile != "bob" || sr.getState() != Running {
+						sr.currentProfile != wantProfile || sr.getState() != Running {
 						t.Fatalf("eligible backup did not complete handoff: logins=%v attempts=%d successes=%d profile=%s state=%s",
 							logins, sr.handoffAttempts, sr.handoffCount, sr.currentProfile, sr.getState())
 					}
-					assertSmartSwitchFile(t, livePath, credentials["bob"])
+					assertSmartSwitchFile(t, livePath, credentials[wantProfile])
 					return
 				}
 
