@@ -259,6 +259,22 @@ func TestStatus(t *testing.T) {
 		}
 	})
 
+	t.Run("token email outranks the shared account cache", func(t *testing.T) {
+		prof := &profile.Profile{Name: "test", Provider: "agy", BasePath: t.TempDir()}
+		p := New()
+		p.PrepareProfile(context.Background(), prof)
+		writeProfileToken(t, prof, `{"id_token_email":" token@example.com ","token":{"access_token":"synthetic-access","refresh_token":"synthetic-refresh","expiry":"2030-01-01T00:00:00Z"}}`)
+		writeProfileAccounts(t, prof, fakeAccounts)
+
+		status, err := p.Status(context.Background(), prof)
+		if err != nil {
+			t.Fatalf("Status() error = %v", err)
+		}
+		if !status.LoggedIn || status.AccountID != "token@example.com" {
+			t.Fatalf("status = %+v, want the token email", status)
+		}
+	})
+
 	t.Run("reports lock file status", func(t *testing.T) {
 		prof := &profile.Profile{Name: "test", Provider: "agy", BasePath: t.TempDir()}
 		p := New()

@@ -47,10 +47,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/browser"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/keychain"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/passthrough"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
@@ -272,8 +274,9 @@ func (p *Provider) Logout(ctx context.Context, prof *profile.Profile) error {
 }
 
 // Status checks the current authentication state of the profile.
-// agy is considered logged in when its token file is present. The active Google
-// account email (if available) is reported as AccountID.
+// agy is logged in when its token file is present. The token's own email, or
+// its account id when it has no email, is the account. google_accounts.json
+// is consulted only for an older opaque token that carries no identity.
 func (p *Provider) Status(ctx context.Context, prof *profile.Profile) (*provider.ProfileStatus, error) {
 	status := &provider.ProfileStatus{
 		HasLockFile: prof.IsLocked(),
@@ -283,14 +286,27 @@ func (p *Provider) Status(ctx context.Context, prof *profile.Profile) (*provider
 	tokenPath := filepath.Join(geminiDir, "antigravity-cli", "antigravity-oauth-token")
 	accountsPath := filepath.Join(geminiDir, "google_accounts.json")
 
-	if _, err := readTokenFile(tokenPath); err == nil {
+	if data, err := readTokenFile(tokenPath); err == nil {
 		status.LoggedIn = true
-		status.AccountID = activeAccountEmail(accountsPath)
+		status.AccountID = agyAccountID(data, accountsPath)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		status.Error = err.Error()
 	}
 
 	return status, nil
+}
+
+// agyAccountID reports the account named by the token. A parsed token wins
+// even when its email is empty, so the shared Google account cache cannot
+// label this login as a different CLI's active account.
+func agyAccountID(token []byte, accountsPath string) string {
+	if id, err := identity.ParseAgyIdentity(token); err == nil && id != nil {
+		if email := strings.TrimSpace(id.Email); email != "" {
+			return email
+		}
+		return strings.TrimSpace(id.AccountID)
+	}
+	return activeAccountEmail(accountsPath)
 }
 
 // ValidateProfile checks if a profile is correctly configured.
@@ -527,7 +543,7 @@ func activeAccountEmail(accountsPath string) string {
 	if err := json.Unmarshal(data, &parsed); err != nil {
 		return ""
 	}
-	return parsed.Active
+	return strings.TrimSpace(parsed.Active)
 }
 
 func readKeychainToken() ([]byte, error) {

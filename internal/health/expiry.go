@@ -836,9 +836,9 @@ func ParseGrokExpiry(authPath string) (*ExpiryInfo, error) {
 // An empty path reads the live credential: the macOS login keychain when
 // GEMINI_HOME is unset, otherwise the token file under GEMINI_HOME or
 // ~/.gemini/antigravity-cli. The current agy CLI nests the grant under
-// token; older files store token as an opaque string with no expiry.
-// A nested refresh token is renewed by agy itself, so a short access TTL is
-// not a fault. caam does not refresh agy.
+// token. Older files store token as an opaque string, and a deadline is
+// then an absolute field on the file. A nested refresh token is renewed by
+// agy itself, so a short access TTL is not a fault. caam does not refresh agy.
 func ParseAgyExpiry(path string) (*ExpiryInfo, error) {
 	if path == "" && os.Getenv("GEMINI_HOME") == "" && keychain.Enabled() {
 		data, err := keychain.ReadAgy()

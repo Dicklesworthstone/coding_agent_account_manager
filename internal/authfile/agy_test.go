@@ -401,6 +401,27 @@ func TestAgy_ProfileIdentityPrefersTokenEmail(t *testing.T) {
 	}
 }
 
+func TestAgy_ProfileIdentityDoesNotBorrowSharedCache(t *testing.T) {
+	v := NewVault(t.TempDir())
+	token, err := json.Marshal(map[string]interface{}{
+		"auth_method": "oauth",
+		"token": map[string]interface{}{
+			"access_token":  discoveryJWT(t, map[string]interface{}{"account_id": "agy-account"}),
+			"refresh_token": "synthetic-refresh",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeSwitchProfile(t, v, "agy", "renamed", map[string]string{
+		"antigravity-oauth-token": string(token),
+		"google_accounts.json":    `{"active":" accounts@example.com "}`,
+	})
+	if got := v.ProfileIdentity("agy", "renamed"); got != "agy-account" {
+		t.Fatalf("ProfileIdentity() = %q, want the token account id", got)
+	}
+}
+
 func TestAgy_KeychainBackupSwitchRestoreClear(t *testing.T) {
 	items := testutil.FakeKeychain(t)
 	home := filepath.Join(t.TempDir(), "home")

@@ -2716,15 +2716,18 @@ func (v *Vault) ProfileIdentity(tool, profile string) string {
 	}
 }
 
-// agyProfileIdentity extracts the Antigravity account email. The token file's
-// id_token_email is authoritative. google_accounts.json remains the fallback
-// for snapshots whose token is the older opaque string and carries no email.
+// agyProfileIdentity extracts the Antigravity account comparison key. A token
+// that identifies an account is authoritative, even when it has an account id
+// and no email. google_accounts.json is shared with the legacy Gemini CLI and
+// is consulted only when the token is missing or is the older opaque string,
+// which carries no identity of its own.
 func (v *Vault) agyProfileIdentity(profileDir string) string {
 	if data, err := os.ReadFile(filepath.Join(profileDir, agyTokenFile)); err == nil {
 		if id, err := identity.ParseAgyIdentity(data); err == nil && id != nil {
 			if email := strings.TrimSpace(id.Email); email != "" {
 				return email
 			}
+			return strings.TrimSpace(id.AccountID)
 		}
 	}
 	accountsPath := filepath.Join(profileDir, "google_accounts.json")
@@ -2738,7 +2741,7 @@ func (v *Vault) agyProfileIdentity(profileDir string) string {
 	if err := json.Unmarshal(data, &parsed); err != nil {
 		return ""
 	}
-	return parsed.Active
+	return strings.TrimSpace(parsed.Active)
 }
 
 // codexProfileIdentity extracts identity from a Codex vault profile by parsing
