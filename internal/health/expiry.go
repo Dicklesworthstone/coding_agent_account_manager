@@ -253,33 +253,28 @@ func parseSavedClaudeOAuth(grant []byte) (*ExpiryInfo, error) {
 			return info, nil
 		}
 	}
+	info.ExpiresAt = oauth.relativeExpiry()
+	return info, nil
+}
+
+// A lifetime in a saved grant starts when the provider issued it. Inspection
+// time (or the file's modification time after a copy) cannot supply that date.
+func (oauth oauthJSON) relativeExpiry() time.Time {
 	issued := parseExpiryField(oauth.IssuedAt)
 	if issued.IsZero() {
 		issued = parseExpiryField(oauth.IssuedTime)
 	}
 	if issued.IsZero() {
-		return info, nil // A saved lifetime alone is not a deadline.
+		return time.Time{}
 	}
 	const maxLifetimeSeconds int64 = (1<<63 - 1) / int64(time.Second)
 	for _, raw := range []any{oauth.ExpiresIn, oauth.ExpiresInCamel} {
-		var seconds int64
-		switch value := raw.(type) {
-		case float64:
-			if value > 0 && value <= float64(maxLifetimeSeconds) && value == float64(int64(value)) {
-				seconds = int64(value)
-			}
-		case string:
-			parsed, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
-			if err == nil {
-				seconds = parsed
-			}
-		}
+		seconds := parseExpiresIn(raw)
 		if seconds > 0 && seconds <= maxLifetimeSeconds {
-			info.ExpiresAt = issued.Add(time.Duration(seconds) * time.Second)
-			break
+			return issued.Add(time.Duration(seconds) * time.Second)
 		}
 	}
-	return info, nil
+	return time.Time{}
 }
 
 // Parse only the captured .env, following Gemini's stored-key syntax and mode
@@ -1288,29 +1283,8 @@ func parseOAuthJSON(data []byte) (*ExpiryInfo, error) {
 		return info, nil
 	}
 
-	// Try expires_in with issued_at
-	if expiresIn := parseExpiresIn(oauth.ExpiresIn); expiresIn > 0 {
-		issuedAt := parseExpiryField(oauth.IssuedAt)
-		if issuedAt.IsZero() {
-			issuedAt = parseExpiryField(oauth.IssuedTime)
-		}
-		if issuedAt.IsZero() {
-			// If issued_at is missing, assume now (common for OAuth tokens).
-			issuedAt = time.Now()
-		}
-		info.ExpiresAt = issuedAt.Add(time.Duration(expiresIn) * time.Second)
-		return info, nil
-	}
-	if expiresIn := parseExpiresIn(oauth.ExpiresInCamel); expiresIn > 0 {
-		issuedAt := parseExpiryField(oauth.IssuedAt)
-		if issuedAt.IsZero() {
-			issuedAt = parseExpiryField(oauth.IssuedTime)
-		}
-		if issuedAt.IsZero() {
-			// Without issued_at, assume now (less accurate but better than nothing)
-			issuedAt = time.Now()
-		}
-		info.ExpiresAt = issuedAt.Add(time.Duration(expiresIn) * time.Second)
+	if expiry := oauth.relativeExpiry(); !expiry.IsZero() {
+		info.ExpiresAt = expiry
 		return info, nil
 	}
 
@@ -1448,16 +1422,18 @@ func parseExpiresIn(v any) int64 {
 
 	switch val := v.(type) {
 	case float64:
-		return int64(val)
+		if val == float64(int64(val)) {
+			return int64(val)
+		}
 	case int64:
 		return val
 	case int:
 		return int64(val)
 	case string:
 		// Sometimes expires_in is a string number
-		var n int64
-		fmt.Sscanf(val, "%d", &n)
-		return n
+		if n, err := strconv.ParseInt(strings.TrimSpace(val), 10, 64); err == nil {
+			return n
+		}
 	}
 
 	return 0

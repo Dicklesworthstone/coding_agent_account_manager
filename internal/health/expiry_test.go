@@ -1106,36 +1106,33 @@ func TestParseADCFile_InvalidJSON(t *testing.T) {
 	}
 }
 
-func TestParseOAuthFile_ExpiresInWithIssuedAt(t *testing.T) {
-	tmpDir := t.TempDir()
-
-	t.Run("expires_in with issued_at", func(t *testing.T) {
-		path := filepath.Join(tmpDir, "expires_in.json")
-		// 3600 seconds (1 hour) from a known timestamp
-		issuedAt := time.Now().Add(-30 * time.Minute).Unix()
-		data := `{
-			"access_token": "test",
-			"refresh_token": "test_refresh",
-			"expires_in": 3600,
-			"issued_at": ` + string(rune(issuedAt)) + `
-		}`
-		// Use a simple numeric value
-		data = `{
-			"access_token": "test",
-			"refresh_token": "test_refresh",
-			"expiresIn": 3600
-		}`
-		os.WriteFile(path, []byte(data), 0600)
-
-		info, err := parseOAuthFile(path)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		// With only expiresIn (camel case), it assumes now as issued time
-		if info.ExpiresAt.IsZero() {
-			t.Error("expected expiry to be set from expiresIn")
-		}
-	})
+func TestSavedOAuthRelativeExpiry(t *testing.T) {
+	deadline := time.Unix(1700003600, 0)
+	for _, tc := range []struct {
+		name, fields string
+		want         time.Time
+	}{
+		{"snake case", `"issued_at":1700000000,"expires_in":3600`, deadline},
+		{"camel case", `"issuedTime":"2023-11-14T22:13:20Z","expiresIn":"3600"`, deadline},
+		{"no issue time", `"expires_in":3600`, time.Time{}},
+		{"invalid issue time", `"issuedTime":"unknown","expiresIn":3600`, time.Time{}},
+		{"overflow", `"issued_at":1700000000,"expires_in":9223372037`, time.Time{}},
+		{"malformed lifetime", `"issued_at":1700000000,"expires_in":"3600 seconds"`, time.Time{}},
+		{"fraction", `"issued_at":1700000000,"expires_in":1.5`, time.Time{}},
+		{"explicit deadline", `"expires_at":1700003600,"expires_in":30`, deadline},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "oauth_creds.json")
+			body := `{"access_token":"synthetic-access","refresh_token":"synthetic-refresh",` + tc.fields + `}`
+			if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			info, err := ParseGeminiExpiry(filepath.Dir(path))
+			if err != nil || !info.ExpiresAt.Equal(tc.want) || !info.Renewable {
+				t.Fatalf("saved OAuth health = %+v, %v; want deadline %v and renewable", info, err, tc.want)
+			}
+		})
+	}
 }
 
 func TestParseExpiryField_AdditionalFormats(t *testing.T) {
