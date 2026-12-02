@@ -77,6 +77,33 @@ func TestCredentialEnvironmentSelectsProviderAccount(t *testing.T) {
 	}
 }
 
+func TestClaudeSavedKeyEnvironmentRemovesInheritedRoutes(t *testing.T) {
+	for _, goos := range []string{"linux", "darwin", "windows"} {
+		t.Run(goos, func(t *testing.T) {
+			set := map[string]string{"ANTHROPIC_API_KEY": "synthetic-selected-key"}
+			changes := credentialEnvironmentForOS("claude", AuthModeAPIKey, set, goos)
+			inherited := []string{"ANTHROPIC_API_KEY=synthetic-ambient-key", "OPENAI_API_KEY=synthetic-unrelated"}
+			for _, key := range []string{"ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS"} {
+				inherited = append(inherited, key+"=synthetic-ambient")
+			}
+			got := environmentTestMap(mergeEnvironmentForOS(inherited, changes, nil, goos))
+			if got["ANTHROPIC_API_KEY"] != "synthetic-selected-key" || got["OPENAI_API_KEY"] != "synthetic-unrelated" {
+				t.Fatal("saved key or unrelated provider input was lost")
+			}
+			for _, key := range []string{"ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS"} {
+				if _, present := got[key]; present {
+					t.Errorf("inherited %s could redirect the saved account", key)
+				}
+			}
+			explicit := map[string]string{"ANTHROPIC_API_KEY": "synthetic-explicit-key", "ANTHROPIC_BASE_URL": "https://explicit.invalid"}
+			got = environmentTestMap(mergeEnvironmentForOS(inherited, changes, explicit, goos))
+			if got["ANTHROPIC_API_KEY"] != explicit["ANTHROPIC_API_KEY"] || got["ANTHROPIC_BASE_URL"] != explicit["ANTHROPIC_BASE_URL"] {
+				t.Fatal("explicit caller inputs lost their final priority")
+			}
+		})
+	}
+}
+
 func TestProfileEnvironmentReadOnlyAndExplicitPriority(t *testing.T) {
 	set := map[string]string{"HOME": "/selected", "CLAUDE_CONFIG_DIR": "/selected/config"}
 	prov := &testProvider{id: "claude", envVars: set}

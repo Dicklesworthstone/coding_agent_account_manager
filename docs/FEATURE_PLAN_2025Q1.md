@@ -175,6 +175,13 @@ retains the complete previous profile outside the routable profile layout and
 reports its backup path; imported credentials and helper paths belong to the
 selected account.
 
+Claude imports recognize direct API keys in settings, `auth.json`, and legacy
+state and register the selected source with the appropriate authentication
+mode. Stored keys then select the account for execution, shell exports, and
+active verification, even when the parent shell contains another key.
+Secondary documents cannot relabel an authoritative OAuth source. Helpers and
+unenrolled API-key profiles retain their supported ambient key inputs.
+
 Claude detection reads the selected native authority without materializing a
 keychain mirror. An explicit config directory remains isolated from the default
 keychain. Both import entrypoints can capture a keychain-only login directly

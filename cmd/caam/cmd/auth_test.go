@@ -5,8 +5,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -14,9 +18,143 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/keychain"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/agy"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/claude"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/testutil"
 	"github.com/spf13/cobra"
 )
+
+func TestClaudeImportedKeysSelectTheirNativeAuthMode(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		filename string
+		data     string
+	}{
+		{"auth key", "auth.json", `{"apiKey":"synthetic-selected-key"}`},
+		{"auth key alias", "auth.json", `{"api_key":"synthetic-selected-key"}`},
+		{"legacy key", ".claude.json", `{"apiKey":"synthetic-selected-key"}`},
+		{"legacy key alias", ".claude.json", `{"api_key":"synthetic-selected-key"}`},
+		{"legacy primary key", ".claude.json", `{"primaryApiKey":"synthetic-selected-key"}`},
+		{"settings key", "settings.json", `{"apiKey":"synthetic-selected-key"}`},
+		{"settings key alias", "settings.json", `{"api_key":"synthetic-selected-key"}`},
+		{"settings environment", "settings.json", `{"env":{"ANTHROPIC_API_KEY":"synthetic-selected-key"}}`},
+	} {
+		for _, detected := range []bool{false, true} {
+			flow := "explicit"
+			if detected {
+				flow = "detected"
+			}
+			t.Run(tc.name+"/"+flow, func(t *testing.T) {
+				setupInitImport(t)
+				t.Setenv("USERPROFILE", os.Getenv("HOME"))
+				t.Setenv("CLAUDE_CONFIG_DIR", "")
+				t.Setenv("CAAM_KEYCHAIN", "0")
+				t.Setenv("ANTHROPIC_API_KEY", "synthetic-ambient-key")
+				t.Setenv("ANTHROPIC_AUTH_TOKEN", "synthetic-ambient-token")
+				t.Setenv("ANTHROPIC_BASE_URL", "https://synthetic.invalid")
+				t.Setenv("ANTHROPIC_CUSTOM_HEADERS", "X-Api-Key: synthetic-ambient-header")
+				t.Setenv(environmentContextKey, "")
+				if err := os.Unsetenv(environmentContextKey); err != nil {
+					t.Fatal(err)
+				}
+				p := claude.New()
+				registry.Register(p)
+				var source string
+				for _, file := range p.AuthFiles() {
+					if filepath.Base(file.Path) == tc.filename {
+						source = file.Path
+						break
+					}
+				}
+				if source == "" {
+					t.Fatal("fixture has no native source")
+				}
+				writeInitCredential(t, source, tc.data)
+				requests := 0
+				originalTransport := http.DefaultTransport
+				t.Cleanup(func() { http.DefaultTransport = originalTransport })
+				http.DefaultTransport = quotaTestTransport(func(req *http.Request) (*http.Response, error) {
+					requests++
+					if req.Method != http.MethodGet || req.URL.Host != "api.anthropic.com" || req.URL.Path != "/v1/models" ||
+						req.Header.Get("X-Api-Key") != "synthetic-selected-key" || req.Header.Get("Authorization") != "" {
+						t.Error("verification did not use the imported key at the read-only API-key endpoint")
+					}
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"data":[{"id":"synthetic-model","type":"model"}],"has_more":false}`))}, nil
+				})
+				cmd := &cobra.Command{}
+				cmd.SetContext(context.Background())
+				cmd.Flags().String("name", "imported", "")
+				explicitSource := source
+				if detected {
+					explicitSource = ""
+				}
+				cmd.Flags().String("source", explicitSource, "")
+				cmd.Flags().Bool("json", true, "")
+				var output bytes.Buffer
+				cmd.SetOut(&output)
+				if err := runAuthImport(cmd, []string{"claude"}); err != nil {
+					t.Fatalf("import selected key: %v", err)
+				}
+				if requests != 0 || strings.Contains(output.String(), "synthetic-selected-key") {
+					t.Fatal("import contacted a provider or exposed its credential")
+				}
+				prof, err := profileStore.Load("claude", "imported")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if prof.AuthMode != string(provider.AuthModeAPIKey) {
+					t.Errorf("import registered %s, want api-key", prof.AuthMode)
+				}
+				if err := p.PrepareRun(context.Background(), prof); err != nil {
+					t.Fatalf("prepare imported key for execution: %v", err)
+				}
+				exportCmd, envOutput := envOutputCommand(t, false, true, false)
+				if err := envCmd.RunE(exportCmd, []string{"claude", prof.Name}); err != nil {
+					t.Fatalf("export imported account: %v", err)
+				}
+				var changes provider.EnvironmentChanges
+				if err := json.Unmarshal(envOutput.Bytes(), &changes); err != nil {
+					t.Fatal(err)
+				}
+				if changes.Set["ANTHROPIC_API_KEY"] != "synthetic-selected-key" ||
+					strings.Contains(changes.Set[environmentContextKey], "synthetic-") {
+					t.Fatal("saved key was lost or credentials entered recovery context")
+				}
+				for _, key := range []string{"ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS"} {
+					if !slices.Contains(changes.Unset, key) {
+						t.Fatalf("saved account retained inherited %s", key)
+					}
+				}
+				if tc.name == "auth key" && !detected && runtime.GOOS != "windows" {
+					launch, _, diagnostics := profileShellTestCommand(context.Background(), "claude", prof.Name,
+						"--shell", profileShellTestBash(t), "--no-rc", "--", "-c", `
+test "$ANTHROPIC_API_KEY" = synthetic-selected-key || exit 11
+test -z "${ANTHROPIC_AUTH_TOKEN+present}${ANTHROPIC_BASE_URL+present}${ANTHROPIC_CUSTOM_HEADERS+present}" || exit 12
+`)
+					if err := launch.Execute(); err != nil {
+						t.Fatalf("launch imported account: %v; %s", err, diagnostics)
+					}
+				}
+				result, err := p.VerifyCredential(context.Background(), prof)
+				if err != nil || result == nil || result.Outcome != provider.VerificationAccepted || result.AuthMode != provider.AuthModeAPIKey || requests != 1 {
+					t.Fatalf("imported key could not be actively verified: %+v, %v, requests=%d", result, err, requests)
+				}
+				if data, err := os.ReadFile(source); err != nil || string(data) != tc.data {
+					t.Fatal("import or verification changed the original native login")
+				}
+				t.Setenv(environmentContextKey, changes.Set[environmentContextKey])
+				reset, resetOutput := envOutputCommand(t, false, true, true)
+				if err := envCmd.RunE(reset, []string{"claude", prof.Name}); err != nil {
+					t.Fatalf("clear imported account: %v", err)
+				}
+				var restored provider.EnvironmentChanges
+				if err := json.Unmarshal(resetOutput.Bytes(), &restored); err != nil ||
+					!slices.Contains(restored.Unset, "ANTHROPIC_API_KEY") || strings.Contains(resetOutput.String(), "synthetic-") {
+					t.Fatal("cleanup retained a selected key or serialized an earlier credential")
+				}
+			})
+		}
+	}
+}
 
 func TestAgyKeychainImportCommand(t *testing.T) {
 	store := setupAuthImportStore(t)

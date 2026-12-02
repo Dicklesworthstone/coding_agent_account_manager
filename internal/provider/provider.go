@@ -94,7 +94,11 @@ func credentialEnvironmentForOS(providerID string, mode AuthMode, set map[string
 			"CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
 			"ANTHROPIC_PROFILE", "ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_ORGANIZATION_ID",
 			"ANTHROPIC_IDENTITY_TOKEN_FILE")
-		if !apiKey {
+		_, savedKey := changes.Set["ANTHROPIC_API_KEY"]
+		if !apiKey || savedKey {
+			// Imported direct keys select an account. Ambient bearer tokens,
+			// endpoints, or headers must not redirect that saved credential.
+			// Helpers and unenrolled API-key profiles still keep ambient input.
 			unset = append(unset, "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS")
 		}
 	case "codex":

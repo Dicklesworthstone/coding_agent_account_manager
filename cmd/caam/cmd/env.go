@@ -33,7 +33,8 @@ with the same profile, instead of using 'caam exec' wrapper each time.
 
 The output is valid shell syntax (bash/zsh compatible). It clears inherited
 credentials that would override the selected profile's authentication mode.
-API-key profiles keep the ambient key inputs supported by their provider.
+Stored API keys select the saved account. Helper-based and unenrolled API-key
+profiles keep the ambient key inputs supported by their provider.
 
 Examples:
   # Set up environment for codex work profile
@@ -185,7 +186,7 @@ func environmentAssignmentKey(key string) bool {
 	// Only names are recorded for these assignments; their values can contain
 	// secrets. Clearing a selection must never serialize an old credential.
 	switch key {
-	case "OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", "GEMINI_API_KEY", "GOOGLE_API_KEY",
+	case "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", "GEMINI_API_KEY", "GOOGLE_API_KEY",
 		"GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA", "GOOGLE_CLOUD_PROJECT",
 		"GOOGLE_CLOUD_PROJECT_ID", "GOOGLE_CLOUD_LOCATION":
 		return true
