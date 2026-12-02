@@ -705,6 +705,10 @@ func (p *Provider) Status(ctx context.Context, prof *profile.Profile) (*provider
 	status := &provider.ProfileStatus{
 		HasLockFile: prof.IsLocked(),
 	}
+	if err := p.CheckProfileCredentialStore(prof); err != nil {
+		status.Error = err.Error()
+		return status, nil
+	}
 
 	// Check if auth.json exists
 	authPath := filepath.Join(prof.CodexHomePath(), "auth.json")
@@ -721,6 +725,9 @@ func (p *Provider) ValidateProfile(ctx context.Context, prof *profile.Profile) e
 	codexHomePath := prof.CodexHomePath()
 	if _, err := os.Stat(codexHomePath); os.IsNotExist(err) {
 		return fmt.Errorf("codex_home directory missing")
+	}
+	if err := p.CheckProfileCredentialStore(prof); err != nil {
+		return err
 	}
 
 	// Check passthrough symlinks if profile has a home directory
@@ -1260,7 +1267,26 @@ func VerifyCredentialFile(ctx context.Context, path string) (*provider.Credentia
 // VerifyCredential verifies the selected isolated profile without preparing
 // its environment, refreshing a grant, or launching the native CLI.
 func (p *Provider) VerifyCredential(ctx context.Context, prof *profile.Profile) (*provider.CredentialVerification, error) {
-	return VerifyCredentialFile(ctx, filepath.Join(prof.CodexHomePath(), "auth.json"))
+	if err := ctx.Err(); err != nil {
+		return &provider.CredentialVerification{
+			Outcome: provider.VerificationInconclusive, Code: "verification_canceled", Error: err.Error(), CheckedAt: time.Now(),
+		}, err
+	}
+	if err := p.CheckProfileCredentialStore(prof); err != nil {
+		return &provider.CredentialVerification{
+			Outcome: provider.VerificationInconclusive, Code: "credential_store_unavailable", Error: err.Error(), CheckedAt: time.Now(),
+		}, nil
+	}
+	result, err := VerifyCredentialFile(ctx, filepath.Join(prof.CodexHomePath(), "auth.json"))
+	if err == nil && result.Attempts > 0 {
+		// Identical auth.json bytes no longer identify the running account
+		// when the native config selects a different backend mid-request.
+		if storeErr := p.CheckProfileCredentialStore(prof); storeErr != nil {
+			result.Outcome, result.Code = provider.VerificationChanged, "credential_store_changed"
+			result.Error = "Codex credential store changed during verification; verify the current login again"
+		}
+	}
+	return result, err
 }
 
 // ValidateToken validates that the authentication token works.
@@ -1284,6 +1310,10 @@ func (p *Provider) validateTokenPassive(ctx context.Context, prof *profile.Profi
 	result.Method = "passive"
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if err := p.CheckProfileCredentialStore(prof); err != nil {
+		result.Error = err.Error()
+		return result, nil
 	}
 	data, err := readCodexCredentialSource(filepath.Join(prof.CodexHomePath(), "auth.json"))
 	if err != nil {

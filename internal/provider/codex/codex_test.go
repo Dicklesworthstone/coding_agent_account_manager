@@ -258,6 +258,56 @@ func TestCodexActiveVerificationRejectsChangedSources(t *testing.T) {
 	}
 }
 
+func TestIsolatedCredentialDiagnosticsFollowNativeStore(t *testing.T) {
+	ctx := context.Background()
+	p := New()
+	prof := &profile.Profile{Name: "isolated", Provider: "codex", BasePath: t.TempDir()}
+	if err := os.MkdirAll(prof.CodexHomePath(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(prof.CodexHomePath(), "auth.json")
+	writeJSON(t, path, map[string]string{"OPENAI_API_KEY": "synthetic-selected-key"})
+	config := filepath.Join(prof.CodexHomePath(), "config.toml")
+	const keyring = "cli_auth_credentials_store = 'keyring'\n"
+	if err := os.WriteFile(config, []byte(keyring), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		if err := os.WriteFile(config, []byte(keyring), 0600); err != nil {
+			t.Error(err)
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer server.Close()
+	setCodexVerificationEndpoints(t, server.URL)
+
+	if status, err := p.Status(ctx, prof); err != nil || status.LoggedIn || status.Error == "" {
+		t.Fatalf("ignored auth.json reported as logged in: %+v, %v", status, err)
+	}
+	if err := p.ValidateProfile(ctx, prof); err == nil {
+		t.Fatal("profile using keyring reported as correctly configured")
+	}
+	if result, err := p.ValidateToken(ctx, prof, true); err != nil || result.Valid || result.Error == "" {
+		t.Fatalf("passive check accepted ignored auth.json: %+v, %v", result, err)
+	}
+	if result, err := p.VerifyCredential(ctx, prof); err != nil || result.Outcome != provider.VerificationInconclusive || calls.Load() != 0 {
+		t.Fatalf("probed an unselected file: %+v, %v", result, err)
+	}
+	if err := os.WriteFile(config, []byte("cli_auth_credentials_store = 'file'\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := p.VerifyCredential(ctx, prof); err != nil || result.Outcome != provider.VerificationChanged || calls.Load() != 1 {
+		t.Fatalf("provider rejection applied after backend changed: %+v, %v", result, err)
+	}
+	// Explicit-file probes (including saved vault snapshots) keep their own
+	// source contract and are independent of a native profile's config.
+	if result, err := VerifyCredentialFile(ctx, path); err != nil || result.Outcome != provider.VerificationRejected || calls.Load() != 2 {
+		t.Fatalf("explicit-file verification consulted native config: %+v, %v", result, err)
+	}
+}
+
 func TestCodexActiveVerificationKeepsExpiryAndRenewalSeparate(t *testing.T) {
 	for _, knownExpiry := range []bool{false, true} {
 		t.Run(fmt.Sprintf("known-expiry=%v", knownExpiry), func(t *testing.T) {
