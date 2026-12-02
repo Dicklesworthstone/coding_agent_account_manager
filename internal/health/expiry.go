@@ -616,18 +616,28 @@ func ParseCodexCredentialExpiry(data []byte) (*ExpiryInfo, error) {
 // auth.json. CAAM also persists expires_at from the refresh response so opaque
 // access tokens retain their known lifetime.
 type codexTokensJSON struct {
-	IDToken      string `json:"id_token"`
-	AccessToken  string `json:"access_token"`
-	RefreshToken string `json:"refresh_token"`
-	ExpiresAt    any    `json:"expires_at"`
+	IDToken           string `json:"id_token"`
+	IDTokenCamel      string `json:"idToken"`
+	AccessToken       string `json:"access_token"`
+	AccessTokenCamel  string `json:"accessToken"`
+	Token             string `json:"token"`
+	RefreshToken      string `json:"refresh_token"`
+	RefreshTokenCamel string `json:"refreshToken"`
+	ExpiresAt         any    `json:"expires_at"`
+	ExpiresAtCamel    any    `json:"expiresAt"`
+	Expires           any    `json:"expires"`
 }
 
 // codexAuthJSON is the subset of a Codex auth.json needed to locate JWTs in
 // either layout (nested under "tokens", or flat at the top level).
 type codexAuthJSON struct {
-	IDToken     string          `json:"id_token"`
-	AccessToken string          `json:"access_token"`
-	Tokens      codexTokensJSON `json:"tokens"`
+	IDToken          string          `json:"id_token"`
+	IDTokenCamel     string          `json:"idToken"`
+	AccessToken      string          `json:"access_token"`
+	AccessTokenCamel string          `json:"accessToken"`
+	Token            string          `json:"token"`
+	Expires          any             `json:"expires"`
+	Tokens           codexTokensJSON `json:"tokens"`
 }
 
 // parseCodexAuthJSON extracts expiry info from the contents of a Codex
@@ -650,14 +660,17 @@ func parseCodexAuthJSON(data []byte) (*ExpiryInfo, error) {
 		return nil, fmt.Errorf("parse JSON: %w", err)
 	}
 
-	if auth.Tokens.RefreshToken != "" {
+	if strings.TrimSpace(auth.Tokens.RefreshToken) != "" || strings.TrimSpace(auth.Tokens.RefreshTokenCamel) != "" {
 		info.HasRefreshToken = true
 	}
 
 	if info.ExpiresAt.IsZero() {
+		info.ExpiresAt = parseExpiryField(auth.Expires)
+	}
+	if info.ExpiresAt.IsZero() {
 		// A native rotation can retain old CAAM metadata. The current access
 		// token's own expiry takes precedence over that cached timestamp.
-		for _, token := range []string{auth.Tokens.AccessToken, auth.AccessToken} {
+		for _, token := range []string{auth.Tokens.AccessToken, auth.Tokens.AccessTokenCamel, auth.Tokens.Token, auth.AccessToken, auth.AccessTokenCamel, auth.Token} {
 			if exp := jwtExpiry(token); !exp.IsZero() {
 				info.ExpiresAt = exp
 				break
@@ -665,10 +678,15 @@ func parseCodexAuthJSON(data []byte) (*ExpiryInfo, error) {
 		}
 	}
 	if info.ExpiresAt.IsZero() {
-		info.ExpiresAt = parseExpiryField(auth.Tokens.ExpiresAt)
+		for _, expiry := range []any{auth.Tokens.ExpiresAt, auth.Tokens.ExpiresAtCamel, auth.Tokens.Expires} {
+			if parsed := parseExpiryField(expiry); !parsed.IsZero() {
+				info.ExpiresAt = parsed
+				break
+			}
+		}
 	}
 	if info.ExpiresAt.IsZero() {
-		for _, token := range []string{auth.Tokens.IDToken, auth.IDToken} {
+		for _, token := range []string{auth.Tokens.IDToken, auth.Tokens.IDTokenCamel, auth.IDToken, auth.IDTokenCamel} {
 			if exp := jwtExpiry(token); !exp.IsZero() {
 				info.ExpiresAt = exp
 				break

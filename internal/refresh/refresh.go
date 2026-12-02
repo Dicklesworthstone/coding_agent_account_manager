@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
@@ -281,7 +282,8 @@ func exchangeRefresh(ctx context.Context, provider string, data []byte) (func([]
 			return nil, err
 		}
 		response, err := RefreshCodexToken(ctx, token)
-		return func(before []byte) ([]byte, error) { return updatedCodexAuth(before, response) }, err
+		refreshedAt := time.Now().UTC()
+		return func(before []byte) ([]byte, error) { return updatedCodexAuth(before, response, refreshedAt) }, err
 	}
 	adc, err := parseADC(data)
 	if err != nil {
@@ -294,20 +296,30 @@ func exchangeRefresh(ctx context.Context, provider string, data []byte) (func([]
 // Codex's nested store is authoritative when present. A leftover flat token
 // must not refresh one grant and then be merged into another nested grant.
 func codexRefreshToken(data []byte) (string, error) {
+	selected, err := authfile.ParseCodexCredential(data)
+	if err != nil || selected.Mode != "oauth" || !selected.HasRefresh {
+		return "", fmt.Errorf("selected Codex credential has no usable OAuth refresh token")
+	}
 	var auth map[string]json.RawMessage
 	if err := json.Unmarshal(data, &auth); err != nil {
 		return "", fmt.Errorf("invalid Codex credential object")
 	}
-	if nested, exists := auth["tokens"]; exists {
-		var tokens struct {
-			Refresh string `json:"refresh_token"`
-		}
-		if json.Unmarshal(nested, &tokens) != nil || tokens.Refresh == "" {
+	if nested, exists := auth["tokens"]; exists && strings.TrimSpace(string(nested)) != "null" {
+		var tokens map[string]json.RawMessage
+		if json.Unmarshal(nested, &tokens) != nil || tokens == nil {
 			return "", fmt.Errorf("nested Codex credential has no refresh token")
 		}
-		return tokens.Refresh, nil
+		auth = tokens
 	}
-	return refreshTokenFromJSON(data)
+	// The shared parser above rejects conflicting aliases and grants before
+	// any request. Use exactly the selected entry, including native aliases.
+	for _, key := range []string{"refresh_token", "refreshToken"} {
+		var token string
+		if json.Unmarshal(auth[key], &token) == nil && strings.TrimSpace(token) != "" {
+			return strings.TrimSpace(token), nil
+		}
+	}
+	return "", fmt.Errorf("selected Codex credential has no refresh token")
 }
 
 // readGeminiADC uses the same credential precedence before and after migration.

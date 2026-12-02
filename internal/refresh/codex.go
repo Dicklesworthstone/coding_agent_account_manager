@@ -3,6 +3,7 @@ package refresh
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 )
 
 // Codex Constants
@@ -91,16 +94,20 @@ func UpdateCodexAuth(path string, resp *TokenResponse) error {
 	if err != nil {
 		return fmt.Errorf("read auth file: %w", err)
 	}
-	data, err := updatedCodexAuth(source.data, resp)
+	data, err := updatedCodexAuth(source.data, resp, time.Now().UTC())
 	if err != nil {
 		return err
 	}
 	return source.publish(data)
 }
 
-func updatedCodexAuth(data []byte, resp *TokenResponse) ([]byte, error) {
+func updatedCodexAuth(data []byte, resp *TokenResponse, refreshedAt time.Time) ([]byte, error) {
 	if resp == nil || strings.TrimSpace(resp.AccessToken) == "" || resp.ExpiresIn < 0 {
 		return nil, fmt.Errorf("refresh returned an invalid access credential")
+	}
+	selected, err := authfile.ParseCodexCredential(data)
+	if err != nil || selected.Mode != "oauth" {
+		return nil, fmt.Errorf("refresh requires a valid selected Codex OAuth credential")
 	}
 	var auth map[string]interface{}
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -109,38 +116,117 @@ func updatedCodexAuth(data []byte, resp *TokenResponse) ([]byte, error) {
 		return nil, fmt.Errorf("auth file must contain a JSON object")
 	}
 	clearCredentialExpiry(auth)
+	delete(auth, "expires")
 
 	// Prefer updating nested tokens if present (newer format).
-	if rawTokens, ok := auth["tokens"]; ok {
-		tokens, ok := rawTokens.(map[string]interface{})
+	tokens := auth
+	if rawTokens, ok := auth["tokens"]; ok && rawTokens != nil {
+		var ok bool
+		tokens, ok = rawTokens.(map[string]interface{})
 		if !ok {
 			return nil, fmt.Errorf("invalid tokens format")
 		}
-
-		tokens["access_token"] = resp.AccessToken
-		clearCredentialExpiry(tokens)
-		if resp.RefreshToken != "" {
-			tokens["refresh_token"] = resp.RefreshToken
-		}
-		if resp.ExpiresIn > 0 {
-			tokens["expires_at"] = time.Now().Add(time.Duration(resp.ExpiresIn) * time.Second).Unix()
-		}
-		auth["tokens"] = tokens
-		return json.MarshalIndent(auth, "", "  ")
 	}
 
-	// Update root fields (legacy format).
-	auth["access_token"] = resp.AccessToken
+	// Codex persists the complete returned token generation and the time of
+	// its renewal. Leaving last_refresh stale can trigger another native
+	// refresh and makes an opaque renewed grant look no newer than a spent
+	// snapshot to CAAM's restore guard. Reuse one timestamp for every delivery.
+	if resp.IDToken != "" {
+		if err := checkCodexRefreshIDToken(tokens, selected.AccountID, resp); err != nil {
+			return nil, err
+		}
+		setCodexRefreshedToken(auth, tokens, "id_token", resp.IDToken, "idToken")
+	}
+	setCodexRefreshedToken(auth, tokens, "access_token", resp.AccessToken, "accessToken", "token")
 	if resp.RefreshToken != "" {
-		auth["refresh_token"] = resp.RefreshToken
+		setCodexRefreshedToken(auth, tokens, "refresh_token", resp.RefreshToken, "refreshToken")
 	}
-
-	// Calculate expires_at from expires_in
+	clearCredentialExpiry(tokens)
+	delete(tokens, "expires")
 	if resp.ExpiresIn > 0 {
-		auth["expires_at"] = time.Now().Add(time.Duration(resp.ExpiresIn) * time.Second).Unix()
+		tokens["expires_at"] = refreshedAt.Add(time.Duration(resp.ExpiresIn) * time.Second).Unix()
 	}
+	auth["last_refresh"] = refreshedAt.UTC().Format(time.RFC3339Nano)
 
 	return json.MarshalIndent(auth, "", "  ")
+}
+
+// Accepted native aliases and duplicate flat/nested fields must describe the
+// same new generation. Retain their existing layout, but do not leave an old
+// credential beside a newly refreshed primary field. Unrelated fields stay put.
+func setCodexRefreshedToken(auth, tokens map[string]interface{}, primary, value string, aliases ...string) {
+	tokens[primary] = value
+	for _, fields := range []map[string]interface{}{auth, tokens} {
+		if _, exists := fields[primary]; exists {
+			fields[primary] = value
+		}
+		for _, key := range aliases {
+			if _, exists := fields[key]; exists {
+				fields[key] = value
+			}
+		}
+	}
+}
+
+// The ID token came from the selected refresh endpoint, but its local claims
+// must still agree with the captured login. These are consistency checks, not
+// signature verification or authority to change the selected account_id.
+// Missing response ID tokens retain the previous ID token, as native Codex does.
+func checkCodexRefreshIDToken(tokens map[string]interface{}, selectedAccount string, resp *TokenResponse) error {
+	subject, account, err := codexRefreshClaims(resp.IDToken)
+	if err != nil {
+		return fmt.Errorf("refresh returned an invalid ID token")
+	}
+	conflicts := func(otherSubject, otherAccount string) bool {
+		return subject != "" && otherSubject != "" && subject != otherSubject ||
+			account != "" && otherAccount != "" && account != otherAccount
+	}
+	if conflicts("", selectedAccount) {
+		return fmt.Errorf("refresh returned an ID token for a different account")
+	}
+	// Nested tokens select the login. Unused legacy identity fields at the
+	// document root must not overrule that selection or block its renewal.
+	for _, key := range []string{"id_token", "idToken", "access_token", "accessToken", "token"} {
+		previous, _ := tokens[key].(string)
+		otherSubject, otherAccount, parseErr := codexRefreshClaims(previous)
+		if parseErr == nil && conflicts(otherSubject, otherAccount) {
+			return fmt.Errorf("refresh returned an ID token for a different account")
+		}
+	}
+	if otherSubject, otherAccount, err := codexRefreshClaims(resp.AccessToken); err == nil && conflicts(otherSubject, otherAccount) {
+		return fmt.Errorf("refresh returned conflicting token identities")
+	}
+	return nil
+}
+
+func codexRefreshClaims(token string) (subject, account string, err error) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" || strings.TrimSpace(token) != token {
+		return "", "", fmt.Errorf("invalid token claims")
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return "", "", fmt.Errorf("invalid token claims")
+	}
+	var claims *struct {
+		Subject   string `json:"sub"`
+		AccountID string `json:"account_id"`
+		OpenAI    *struct {
+			AccountID string `json:"chatgpt_account_id"`
+		} `json:"https://api.openai.com/auth"`
+	}
+	if json.Unmarshal(payload, &claims) != nil || claims == nil {
+		return "", "", fmt.Errorf("invalid token claims")
+	}
+	account = claims.AccountID
+	if claims.OpenAI != nil && claims.OpenAI.AccountID != "" {
+		if account != "" && account != claims.OpenAI.AccountID {
+			return "", "", fmt.Errorf("conflicting token account claims")
+		}
+		account = claims.OpenAI.AccountID
+	}
+	return claims.Subject, account, nil
 }
 
 // CodexVerifyURL is the authenticated endpoint VerifyCodexToken probes. It is

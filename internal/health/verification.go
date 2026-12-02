@@ -227,18 +227,49 @@ func sanitizeRejectionReason(reason string) string {
 // on the refresh token, which is what a revocation kills and what a new login
 // replaces; an access-token-only file falls back to its access token.
 func CodexCredentialFingerprint(data []byte) string {
-	var auth struct {
-		RefreshToken string `json:"refresh_token"`
-		AccessToken  string `json:"access_token"`
-		Tokens       struct {
-			RefreshToken string `json:"refresh_token"`
-			AccessToken  string `json:"access_token"`
-		} `json:"tokens"`
-	}
-	if err := json.Unmarshal(data, &auth); err != nil {
+	var auth map[string]json.RawMessage
+	if json.Unmarshal(data, &auth) != nil || auth == nil {
 		return ""
 	}
-	return credentialFingerprint(auth.Tokens.RefreshToken, auth.RefreshToken, auth.Tokens.AccessToken, auth.AccessToken)
+	// Match native selection. A present nested store owns the grant; a stale
+	// flat credential must not fingerprint it or clear a provider rejection.
+	if nested, exists := auth["tokens"]; exists && strings.TrimSpace(string(nested)) != "null" {
+		var tokens map[string]json.RawMessage
+		if json.Unmarshal(nested, &tokens) != nil || tokens == nil {
+			return ""
+		}
+		auth = tokens
+	}
+	alias := func(keys ...string) (string, bool) {
+		var selected string
+		for _, key := range keys {
+			raw, exists := auth[key]
+			if !exists {
+				continue
+			}
+			var value string
+			if json.Unmarshal(raw, &value) != nil || strings.TrimSpace(string(raw)) == "null" {
+				return "", false
+			}
+			value = strings.TrimSpace(value)
+			if selected != "" && value != "" && selected != value {
+				return "", false
+			}
+			if value != "" {
+				selected = value
+			}
+		}
+		return selected, true
+	}
+	refresh, ok := alias("refresh_token", "refreshToken")
+	if !ok {
+		return ""
+	}
+	access, ok := alias("access_token", "accessToken", "token")
+	if !ok {
+		return ""
+	}
+	return credentialFingerprint(refresh, access)
 }
 
 // CodexUsesAPIKey reports whether the captured native auth record selects its

@@ -193,6 +193,23 @@ func TestCodexCredentialFingerprint(t *testing.T) {
 	if d := CodexCredentialFingerprint(flat); d != a {
 		t.Errorf("flat layout fingerprint %q differs from nested %q for the same token", d, a)
 	}
+	for _, data := range []string{
+		`{"accessToken":"at1","refreshToken":"rt-secret-1"}`,
+		`{"tokens":{"token":"at1","refreshToken":"rt-secret-1"}}`,
+		`{"refresh_token":"unused-root-grant","tokens":{"accessToken":"at1","refreshToken":"rt-secret-1"}}`,
+	} {
+		if fingerprint := CodexCredentialFingerprint([]byte(data)); fingerprint != a {
+			t.Error("native alias or unused flat grant changed the selected renewal fingerprint")
+		}
+	}
+	for _, data := range []string{
+		`{"accessToken":"at1","refreshToken":"rt-secret-1","refresh_token":"conflicting-grant"}`,
+		`{"refresh_token":"unused-root-grant","tokens":{}}`,
+	} {
+		if CodexCredentialFingerprint([]byte(data)) != "" {
+			t.Error("conflicting or unselected credentials were fingerprinted")
+		}
+	}
 	if CodexCredentialFingerprint([]byte(`not json`)) != "" || CodexCredentialFingerprint([]byte(`{}`)) != "" {
 		t.Error("fingerprint invented for an unreadable credential")
 	}

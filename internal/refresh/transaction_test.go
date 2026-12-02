@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -98,6 +100,392 @@ func transactionServer(t *testing.T, provider string, handler http.HandlerFunc) 
 func transactionResponse(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write([]byte(`{"access_token":"SYNTHETIC-NEW-ACCESS","refresh_token":"SYNTHETIC-NEW-REFRESH","expires_in":3600}`))
+}
+
+func codexRefreshTestJWT(payload string) string {
+	return "eyJhbGciOiJub25lIn0." + base64.RawURLEncoding.EncodeToString([]byte(payload)) + ".SYNTHETIC"
+}
+
+func nativeCodexRefreshFixture(t *testing.T, nested bool) (transactionFixture, string) {
+	t.Helper()
+	f := newTransactionFixture(t, "codex")
+	idToken := codexRefreshTestJWT(`{"sub":"synthetic-user","https://api.openai.com/auth":{"chatgpt_account_id":"synthetic-account","chatgpt_plan_type":"plus"}}`)
+	tokens := map[string]any{
+		"access_token": "SYNTHETIC-OLD-ACCESS", "refresh_token": "SYNTHETIC-OLD-REFRESH",
+		"id_token": idToken, "account_id": "synthetic-account", "other_token_field": "preserve-token-metadata",
+	}
+	auth := tokens
+	if nested {
+		auth = map[string]any{"tokens": tokens}
+	}
+	auth["auth_mode"], auth["OPENAI_API_KEY"] = "chatgpt", nil
+	auth["last_refresh"] = "2020-01-01T00:00:00Z"
+	auth["large_counter"] = json.Number("9007199254740993")
+	for _, location := range []struct{ path, label string }{
+		{f.source, "vault"}, {f.live, "live"}, {f.home, "isolated"},
+	} {
+		auth["local_metadata"] = location.label
+		data, err := json.Marshal(auth)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeTransactionFile(t, location.path, data)
+		if location.path == f.source {
+			f.original = data
+		}
+	}
+	return f, idToken
+}
+
+// Exercise the real exchange and guarded publication, then try to restore the
+// pre-refresh snapshot. Opaque access tokens make last_refresh the only proof
+// of freshness, independent of any JWT issued-at value.
+func TestCodexRefreshPublishesNativeGeneration(t *testing.T) {
+	for _, nested := range []bool{false, true} {
+		for _, returnedID := range []string{"returned", "omitted", "null"} {
+			t.Run(fmt.Sprintf("nested=%v/id=%s", nested, returnedID), func(t *testing.T) {
+				f, oldID := nativeCodexRefreshFixture(t, nested)
+				newID := codexRefreshTestJWT(`{"sub":"synthetic-user","https://api.openai.com/auth":{"chatgpt_account_id":"synthetic-account","chatgpt_plan_type":"pro"}}`)
+				response := map[string]any{
+					"access_token": "SYNTHETIC-NEW-ACCESS", "refresh_token": "SYNTHETIC-NEW-REFRESH", "expires_in": 3600,
+				}
+				wantID := oldID
+				if returnedID == "returned" {
+					response["id_token"], wantID = newID, newID
+				} else if returnedID == "null" {
+					response["id_token"] = nil
+				}
+				var requests atomic.Int32
+				transactionServer(t, "codex", func(w http.ResponseWriter, r *http.Request) {
+					requests.Add(1)
+					var request map[string]string
+					if json.NewDecoder(r.Body).Decode(&request) != nil || request["refresh_token"] != "SYNTHETIC-OLD-REFRESH" {
+						t.Error("refresh did not use the captured renewal token")
+					}
+					_ = json.NewEncoder(w).Encode(response)
+				})
+				started := time.Now()
+				if err := RefreshProfile(context.Background(), "codex", "work", f.vault, f.health, WithProfileStore(f.profiles)); err != nil {
+					t.Fatal(err)
+				}
+				finished := time.Now()
+				if requests.Load() != 1 {
+					t.Fatalf("refresh requests = %d, want one", requests.Load())
+				}
+				var stamp string
+				for _, location := range []struct{ path, label string }{
+					{f.source, "vault"}, {f.live, "live"}, {f.home, "isolated"},
+				} {
+					data, err := os.ReadFile(location.path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					var auth map[string]any
+					decoder := json.NewDecoder(bytes.NewReader(data))
+					decoder.UseNumber()
+					if err := decoder.Decode(&auth); err != nil {
+						t.Fatal(err)
+					}
+					tokens := auth
+					if nested {
+						tokens = auth["tokens"].(map[string]any)
+					}
+					if tokens["id_token"] != wantID || tokens["access_token"] != "SYNTHETIC-NEW-ACCESS" || tokens["refresh_token"] != "SYNTHETIC-NEW-REFRESH" {
+						t.Fatalf("%s did not receive the complete refresh generation", location.label)
+					}
+					if tokens["account_id"] != "synthetic-account" || tokens["other_token_field"] != "preserve-token-metadata" ||
+						auth["local_metadata"] != location.label || auth["large_counter"] != json.Number("9007199254740993") ||
+						auth["auth_mode"] != "chatgpt" || auth["OPENAI_API_KEY"] != nil {
+						t.Fatalf("%s lost selected-account or destination-local metadata", location.label)
+					}
+					value, _ := auth["last_refresh"].(string)
+					refreshedAt, err := time.Parse(time.RFC3339Nano, value)
+					if err != nil || refreshedAt.Before(started) || refreshedAt.After(finished) {
+						t.Fatalf("%s last_refresh does not describe this exchange", location.label)
+					}
+					if stamp != "" && value != stamp {
+						t.Fatal("refresh destinations received different generation timestamps")
+					}
+					stamp = value
+				}
+				older := filepath.Join(f.vault.ProfilePath("codex", "older"), "auth.json")
+				writeTransactionFile(t, older, f.original)
+				if !authfile.CodexLiveIsNewer(f.live, older) {
+					t.Fatal("renewed live grant is not protected from the older snapshot")
+				}
+				before, err := os.ReadFile(f.live)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := f.vault.Restore(authfile.CodexAuthFiles(), "older"); err != nil {
+					t.Fatal(err)
+				}
+				after, err := os.ReadFile(f.live)
+				if err != nil || !bytes.Equal(before, after) {
+					t.Fatal("restoring the older snapshot replaced a freshly renewed login")
+				}
+			})
+		}
+	}
+}
+
+func TestCodexRefreshPreservesAcceptedCredentialAliases(t *testing.T) {
+	for _, layout := range []string{"flat aliases", "nested aliases", "duplicate fields", "flat with null tokens"} {
+		t.Run(layout, func(t *testing.T) {
+			f := newTransactionFixture(t, "codex")
+			oldID := codexRefreshTestJWT(`{"sub":"synthetic-user"}`)
+			newID := codexRefreshTestJWT(`{"sub":"synthetic-user","email":"synthetic@example.com"}`)
+			tokens := map[string]any{
+				"token": "SYNTHETIC-OLD-ACCESS", "refreshToken": "SYNTHETIC-OLD-REFRESH", "idToken": oldID,
+				"expires": time.Now().Add(time.Hour).Unix(), "accountId": "synthetic-account",
+			}
+			auth := tokens
+			if layout == "nested aliases" || layout == "duplicate fields" {
+				auth = map[string]any{"tokens": tokens}
+			} else if layout == "flat with null tokens" {
+				auth["tokens"] = nil
+			}
+			if layout == "duplicate fields" {
+				for _, fields := range []map[string]any{auth, tokens} {
+					fields["access_token"], fields["accessToken"], fields["token"] = "SYNTHETIC-OLD-ACCESS", "SYNTHETIC-OLD-ACCESS", "SYNTHETIC-OLD-ACCESS"
+					fields["refresh_token"], fields["refreshToken"] = "SYNTHETIC-OLD-REFRESH", "SYNTHETIC-OLD-REFRESH"
+					fields["id_token"], fields["idToken"] = oldID, oldID
+					fields["expires"] = tokens["expires"]
+				}
+			}
+			auth["auth_mode"], auth["last_refresh"] = "chatgpt", "2020-01-01T00:00:00Z"
+			before, err := json.Marshal(auth)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if selected, err := authfile.ParseCodexCredential(before); err != nil || selected.Mode != "oauth" || selected.AccessToken != "SYNTHETIC-OLD-ACCESS" || !selected.HasRefresh {
+				t.Fatalf("fixture is not an accepted OAuth layout: %v", err)
+			}
+			for _, path := range []string{f.source, f.live, f.home} {
+				writeTransactionFile(t, path, before)
+			}
+			var requests atomic.Int32
+			transactionServer(t, "codex", func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				var request map[string]string
+				if json.NewDecoder(r.Body).Decode(&request) != nil || request["refresh_token"] != "SYNTHETIC-OLD-REFRESH" {
+					t.Error("refresh did not use the selected native alias")
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token": "SYNTHETIC-NEW-ACCESS", "refresh_token": "SYNTHETIC-NEW-REFRESH", "id_token": newID, "expires_in": 3600,
+				})
+			})
+			if err := RefreshProfile(context.Background(), "codex", "work", f.vault, f.health, WithProfileStore(f.profiles)); err != nil {
+				t.Fatal(err)
+			}
+			if requests.Load() != 1 {
+				t.Fatalf("refresh requests = %d, want one", requests.Load())
+			}
+			for _, path := range []string{f.source, f.live, f.home} {
+				data, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				selected, err := authfile.ParseCodexCredential(data)
+				if err != nil || selected.Mode != "oauth" || selected.AccessToken != "SYNTHETIC-NEW-ACCESS" || !selected.HasRefresh || selected.AccountID != "synthetic-account" {
+					t.Fatalf("refreshed aliases are no longer launchable: %v", err)
+				}
+				if bytes.Contains(data, []byte("SYNTHETIC-OLD")) || bytes.Contains(data, []byte(oldID)) {
+					t.Fatal("refreshed document retained a stale credential alias")
+				}
+				var document map[string]any
+				if err := json.Unmarshal(data, &document); err != nil {
+					t.Fatal(err)
+				}
+				entry := document
+				if nested, ok := document["tokens"].(map[string]any); ok {
+					entry = nested
+				}
+				if entry["token"] != "SYNTHETIC-NEW-ACCESS" || entry["refreshToken"] != "SYNTHETIC-NEW-REFRESH" || entry["idToken"] != newID {
+					t.Fatal("existing alias fields were not preserved with the new generation")
+				}
+			}
+		})
+	}
+}
+
+func TestCodexRefreshAliasGenerationDoesNotOverwriteAnotherLogin(t *testing.T) {
+	f := newTransactionFixture(t, "codex")
+	before := []byte(`{"tokens":{"token":"SYNTHETIC-OLD-ACCESS","refreshToken":"SYNTHETIC-OLD-REFRESH"}}`)
+	other := []byte(`{"tokens":{"token":"SYNTHETIC-OTHER-ACCESS","refreshToken":"SYNTHETIC-OLD-REFRESH"}}`)
+	writeTransactionFile(t, f.source, before)
+	writeTransactionFile(t, f.live, other)
+	writeTransactionFile(t, f.home, before)
+	transactionServer(t, "codex", func(w http.ResponseWriter, r *http.Request) { transactionResponse(w) })
+	if err := RefreshProfile(context.Background(), "codex", "work", f.vault, f.health, WithProfileStore(f.profiles)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(f.live)
+	if err != nil || !bytes.Equal(got, other) {
+		t.Fatal("matching renewal alias authorized overwriting a different access-token generation")
+	}
+	for _, path := range []string{f.source, f.home} {
+		got, err := os.ReadFile(path)
+		if err != nil || !bytes.Contains(got, []byte("SYNTHETIC-NEW-ACCESS")) || bytes.Contains(got, []byte("SYNTHETIC-OLD")) {
+			t.Fatal("matching alias credential generation was not renewed")
+		}
+	}
+}
+
+func TestCodexRefreshUsesSelectedNestedIdentity(t *testing.T) {
+	f, _ := nativeCodexRefreshFixture(t, true)
+	staleID := codexRefreshTestJWT(`{"sub":"unused-root-user","https://api.openai.com/auth":{"chatgpt_account_id":"unused-root-account"}}`)
+	newID := codexRefreshTestJWT(`{"sub":"synthetic-user","https://api.openai.com/auth":{"chatgpt_account_id":"synthetic-account","chatgpt_plan_type":"pro"}}`)
+	for _, path := range []string{f.source, f.live, f.home} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var auth map[string]json.RawMessage
+		if err := json.Unmarshal(data, &auth); err != nil {
+			t.Fatal(err)
+		}
+		auth["id_token"], _ = json.Marshal(staleID)
+		auth["account_id"], _ = json.Marshal("unused-root-account")
+		data, err = json.Marshal(auth)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeTransactionFile(t, path, data)
+	}
+	transactionServer(t, "codex", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "SYNTHETIC-NEW-ACCESS", "refresh_token": "SYNTHETIC-NEW-REFRESH", "id_token": newID,
+		})
+	})
+	if err := RefreshProfile(context.Background(), "codex", "work", f.vault, f.health, WithProfileStore(f.profiles)); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{f.source, f.live, f.home} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		selected, err := authfile.ParseCodexCredential(data)
+		if err != nil || selected.AccountID != "synthetic-account" || selected.AccessToken != "SYNTHETIC-NEW-ACCESS" {
+			t.Fatalf("unused root identity displaced the selected login: %v", err)
+		}
+		var auth map[string]any
+		if err := json.Unmarshal(data, &auth); err != nil {
+			t.Fatal(err)
+		}
+		if auth["id_token"] != newID || auth["account_id"] != "unused-root-account" {
+			t.Fatal("refresh failed to update the token mirror or reassigned unrelated account metadata")
+		}
+	}
+}
+
+func TestCodexAliasRefreshRejectionStaysBoundToItsGrant(t *testing.T) {
+	for _, nested := range []bool{false, true} {
+		for _, accessField := range []string{"accessToken", "token"} {
+			t.Run(fmt.Sprintf("nested=%v/access=%s", nested, accessField), func(t *testing.T) {
+				f := newTransactionFixture(t, "codex")
+				tokens := map[string]any{accessField: "SYNTHETIC-OLD-ACCESS", "refreshToken": "SYNTHETIC-REJECTED-REFRESH"}
+				auth := tokens
+				if nested {
+					auth = map[string]any{"tokens": tokens}
+				}
+				writeSource := func() []byte {
+					t.Helper()
+					data, err := json.Marshal(auth)
+					if err != nil {
+						t.Fatal(err)
+					}
+					writeTransactionFile(t, f.source, data)
+					return data
+				}
+				before := writeSource()
+				var requests atomic.Int32
+				transactionServer(t, "codex", func(w http.ResponseWriter, r *http.Request) {
+					requests.Add(1)
+					w.WriteHeader(http.StatusUnauthorized)
+					_, _ = io.WriteString(w, `{"error":"invalid_grant"}`)
+				})
+				err := RefreshProfile(context.Background(), "codex", "work", f.vault, f.health, WithProfileStore(f.profiles))
+				var rejected *RefreshRejectedError
+				if !errors.As(err, &rejected) || requests.Load() != 1 {
+					t.Fatalf("alias refresh did not record the endpoint's rejection: %v", err)
+				}
+				h, err := f.health.GetProfile("codex", "work")
+				if err != nil || h == nil || !h.ProviderRejected() || !h.TokenRenewable ||
+					h.RejectedFingerprint == "" || h.RejectedFingerprint != health.CodexCredentialFingerprint(before) {
+					t.Fatalf("rejection is not bound to the selected alias grant: %v", err)
+				}
+				tokens[accessField] = "SYNTHETIC-ROTATED-ACCESS"
+				writeSource()
+				h, err = f.health.GetProfile("codex", "work")
+				if err != nil || h == nil || !h.ProviderRejected() {
+					t.Fatal("changing only the access token erased a refresh-grant rejection")
+				}
+				tokens["refreshToken"] = "SYNTHETIC-NEW-LOGIN-REFRESH"
+				writeSource()
+				h, err = f.health.GetProfile("codex", "work")
+				if err != nil || h == nil || h.ProviderRejected() || !h.TokenRenewable || h.CredentialFingerprint == "" {
+					t.Fatal("the previous rejection blocked a new alias login")
+				}
+			})
+		}
+	}
+}
+
+func TestCodexRefreshRejectsInvalidIdentityResponse(t *testing.T) {
+	for _, tc := range []struct{ name, idToken, accessToken string }{
+		{"malformed JWT", "SYNTHETIC-INVALID-ID", ""},
+		{"null claims", codexRefreshTestJWT(`null`), ""},
+		{"array claims", codexRefreshTestJWT(`[]`), ""},
+		{"trailing claims", codexRefreshTestJWT(`{} {}`), ""},
+		{"malformed subject", codexRefreshTestJWT(`{"sub":123}`), ""},
+		{"malformed workspace", codexRefreshTestJWT(`{"https://api.openai.com/auth":{"chatgpt_account_id":123}}`), ""},
+		{"conflicting workspace claims", codexRefreshTestJWT(`{"account_id":"synthetic-account","https://api.openai.com/auth":{"chatgpt_account_id":"another-account"}}`), ""},
+		{"different subject", codexRefreshTestJWT(`{"sub":"another-user"}`), ""},
+		{"different workspace", codexRefreshTestJWT(`{"sub":"synthetic-user","https://api.openai.com/auth":{"chatgpt_account_id":"another-account"}}`), ""},
+		{"conflicting new access token", codexRefreshTestJWT(`{"sub":"synthetic-user"}`), codexRefreshTestJWT(`{"sub":"another-user"}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, _ := nativeCodexRefreshFixture(t, true)
+			before := make(map[string][]byte)
+			for _, path := range []string{f.source, f.live, f.home} {
+				data, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				before[path] = data
+			}
+			access := tc.accessToken
+			if access == "" {
+				access = "SYNTHETIC-NEW-ACCESS"
+			}
+			transactionServer(t, "codex", func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token": access, "refresh_token": "SYNTHETIC-NEW-REFRESH", "id_token": tc.idToken,
+				})
+			})
+			err := RefreshProfile(context.Background(), "codex", "work", f.vault, f.health, WithProfileStore(f.profiles))
+			if err == nil {
+				t.Fatal("invalid identity response was published")
+			}
+			for _, secret := range []string{tc.idToken, access, "SYNTHETIC-NEW-REFRESH", "SYNTHETIC-OLD-REFRESH"} {
+				if strings.Contains(err.Error(), secret) {
+					t.Fatal("refresh diagnostic disclosed credential material")
+				}
+			}
+			for path, want := range before {
+				got, err := os.ReadFile(path)
+				if err != nil || !bytes.Equal(got, want) {
+					t.Fatal("invalid identity response modified a credential or timestamp")
+				}
+			}
+			stored, loadErr := f.health.Load()
+			if loadErr != nil || stored.Profiles["codex/work"] != nil {
+				t.Fatal("invalid identity response recorded a provider-verification verdict")
+			}
+		})
+	}
 }
 
 func awaitTransaction(t *testing.T, ready <-chan struct{}) {
@@ -587,12 +975,20 @@ func TestRefreshUpdatesOnlyTheRequestedJSONGrant(t *testing.T) {
 			}
 			if provider == "codex" {
 				auth["tokens"] = map[string]any{"access_token": "SYNTHETIC-NESTED-ACCESS", "refresh_token": "SYNTHETIC-NESTED-REFRESH"}
-			} else {
-				auth["oauth"] = map[string]any{"access_token": "SYNTHETIC-UNRELATED", "refresh_token": "SYNTHETIC-UNRELATED-REFRESH"}
+				// Flat/nested credential mirrors must agree. An unrelated
+				// metadata block is not a second native credential selector.
+				delete(auth, "access_token")
+				delete(auth, "refresh_token")
 			}
+			auth["oauth"] = map[string]any{"access_token": "SYNTHETIC-UNRELATED", "refresh_token": "SYNTHETIC-UNRELATED-REFRESH"}
 			body, err := json.Marshal(auth)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if provider == "codex" {
+				if selected, err := authfile.ParseCodexCredential(body); err != nil || selected.AccessToken != "SYNTHETIC-NESTED-ACCESS" {
+					t.Fatalf("fixture is not an accepted selected Codex grant: %v", err)
+				}
 			}
 			writeTransactionFile(t, f.source, body)
 			transactionServer(t, provider, func(w http.ResponseWriter, r *http.Request) {
@@ -614,13 +1010,55 @@ func TestRefreshUpdatesOnlyTheRequestedJSONGrant(t *testing.T) {
 				t.Fatalf("read published grant: %v", err)
 			}
 			if provider == "codex" {
-				if auth["access_token"] != "SYNTHETIC-OLD-ACCESS" || auth["tokens"].(map[string]any)["access_token"] != "SYNTHETIC-NEW-ACCESS" {
+				if auth["access_token"] != nil || auth["tokens"].(map[string]any)["access_token"] != "SYNTHETIC-NEW-ACCESS" ||
+					auth["oauth"].(map[string]any)["access_token"] != "SYNTHETIC-UNRELATED" {
 					t.Fatal("Codex response updated the wrong JSON grant")
 				}
 			} else if auth["access_token"] != "SYNTHETIC-NEW-ACCESS" || auth["oauth"].(map[string]any)["access_token"] != "SYNTHETIC-UNRELATED" {
 				t.Fatal("Gemini response updated the wrong JSON grant")
 			}
 		})
+	}
+}
+
+func TestCodexRefreshRejectsConflictingFlatAndNestedGrants(t *testing.T) {
+	f := newTransactionFixture(t, "codex")
+	var auth map[string]any
+	if err := json.Unmarshal(f.original, &auth); err != nil {
+		t.Fatal(err)
+	}
+	// Retain the previous successful-exchange test's conflicting fixture:
+	// saved-account selection rejects it, so refresh must not consume either
+	// grant and turn an unlaunchable document into another login's generation.
+	auth["tokens"] = map[string]any{"access_token": "SYNTHETIC-NESTED-ACCESS", "refresh_token": "SYNTHETIC-NESTED-REFRESH"}
+	body, err := json.Marshal(auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authfile.ParseCodexCredential(body); err == nil {
+		t.Fatal("conflicting fixture was accepted by saved-account selection")
+	}
+	writeTransactionFile(t, f.source, body)
+	var requests atomic.Int32
+	transactionServer(t, "codex", func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		transactionResponse(w)
+	})
+	if err := RefreshProfile(context.Background(), "codex", "work", f.vault, f.health, WithProfileStore(f.profiles)); err == nil {
+		t.Fatal("refresh accepted conflicting native credential selectors")
+	}
+	if requests.Load() != 0 {
+		t.Fatal("invalid credential selection consumed a refresh grant")
+	}
+	for path, want := range map[string][]byte{f.source: body, f.live: f.original, f.home: f.original} {
+		got, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatal("conflicting source changed saved, live, or isolated credentials")
+		}
+	}
+	stored, err := f.health.Load()
+	if err != nil || len(stored.Profiles) != 0 {
+		t.Fatal("invalid local selection recorded a provider-verification verdict")
 	}
 }
 

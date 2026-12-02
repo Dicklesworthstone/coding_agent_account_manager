@@ -10,12 +10,12 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/codexconfig"
 	caamdb "github.com/Dicklesworthstone/coding_agent_account_manager/internal/db"
-	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	profilepkg "github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 )
 
@@ -246,10 +246,10 @@ func credentialGeneration(provider string, data []byte) []byte {
 		return nil
 	}
 	if provider == "codex" {
-		if selected, err := health.CodexUsesAPIKey(data); err != nil || selected {
+		if selected, err := authfile.ParseCodexCredential(data); err != nil || selected.Mode != "oauth" {
 			return nil
 		}
-		if tokens, ok := raw["tokens"]; ok {
+		if tokens, ok := raw["tokens"]; ok && strings.TrimSpace(string(tokens)) != "null" {
 			var nested map[string]json.RawMessage
 			if json.Unmarshal(tokens, &nested) != nil {
 				return nil
@@ -258,7 +258,7 @@ func credentialGeneration(provider string, data []byte) []byte {
 		}
 	}
 	selected := make(map[string]json.RawMessage)
-	for _, key := range []string{"access_token", "accessToken", "refresh_token", "refreshToken", "id_token", "account_id", "client_id", "client_secret"} {
+	for _, key := range []string{"access_token", "accessToken", "token", "refresh_token", "refreshToken", "id_token", "idToken", "account_id", "accountId", "client_id", "client_secret"} {
 		if value, ok := raw[key]; ok {
 			selected[key] = value
 		}

@@ -468,6 +468,13 @@ credentials match and their files remain unchanged. Partial delivery is
 reported without discarding a successful vault renewal or poisoning pool
 eligibility. The default daemon can recover expired renewable access tokens.
 
+Codex renewal publishes the complete native token generation, including a
+returned ID token and one shared `last_refresh` timestamp across the vault,
+live store, and matching isolated home. Omitted ID tokens retain their prior
+value, supported token aliases stay consistent, and an unexpected account or
+subject in a returned ID token stops publication. Rejection evidence remains
+bound to the selected renewal grant, including alias-based credentials.
+
 Switch ownership, discovery and Codex restore also honor the selected native
 authentication method. API-key profiles use the selected key as their identity;
 unused OAuth tokens and timestamps cannot skip activation or authorize an
