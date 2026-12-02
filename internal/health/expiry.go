@@ -847,7 +847,7 @@ func ParseAgyExpiry(path string) (*ExpiryInfo, error) {
 		}
 		path = filepath.Join(geminiHome, "antigravity-cli", "antigravity-oauth-token")
 	}
-	data, err := os.ReadFile(path)
+	data, err := readBoundedAuthFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, ErrNoAuthFile
@@ -875,26 +875,31 @@ func ParseAgyToken(data []byte) (*ExpiryInfo, error) {
 		return nil, fmt.Errorf("parse JSON: %w", err)
 	}
 	grant := trimmed
+	legacy := false
 	if raw, ok := root["token"]; ok {
 		token := bytes.TrimSpace(raw)
-		if len(token) == 0 || token[0] != '{' {
-			// Legacy string, null, or a non-object token. Top-level OAuth
-			// fields still count; otherwise there is no deadline to report.
-			info, err := parseOAuthJSON(trimmed)
-			if err != nil {
-				return nil, ErrNoExpiry
-			}
-			if info.HasRefreshToken {
-				info.Renewable = true
-				info.SelfRefreshing = true
-			}
-			return info, nil
+		if len(token) > 0 && token[0] == '{' {
+			grant = token
+		} else {
+			legacy = true
 		}
-		grant = token
 	}
 	info, err := parseOAuthJSON(grant)
 	if err != nil {
+		if legacy {
+			return nil, ErrNoExpiry
+		}
 		return nil, err
+	}
+	if info.Fingerprint == "" {
+		// Antigravity also accepts "token" as the access-token field of
+		// the selected grant. Bind its deadline to that credential.
+		var alias struct {
+			Token string `json:"token"`
+		}
+		if json.Unmarshal(grant, &alias) == nil {
+			info.Fingerprint = credentialFingerprint(alias.Token)
+		}
 	}
 	if info.HasRefreshToken {
 		info.Renewable = true
@@ -968,7 +973,7 @@ func ParseGeminiExpiry(authDir string) (*ExpiryInfo, error) {
 	// The selected method owns health. Old OAuth caches commonly remain after
 	// switching to an API key or Vertex and must not supply that method's TTL.
 	settingsPath := filepath.Join(authDir, "settings.json")
-	settings, settingsErr := readGeminiModeFile(settingsPath)
+	settings, settingsErr := readBoundedAuthFile(settingsPath)
 	if settingsErr != nil && !os.IsNotExist(settingsErr) {
 		return nil, settingsErr
 	}
@@ -979,7 +984,7 @@ func ParseGeminiExpiry(authDir string) (*ExpiryInfo, error) {
 	switch selected {
 	case "gemini-api-key":
 		path := filepath.Join(authDir, ".env")
-		data, err := readGeminiModeFile(path)
+		data, err := readBoundedAuthFile(path)
 		if err != nil {
 			return nil, fmt.Errorf("%w: selected Gemini API key: %v", authfile.ErrInvalidCredentials, err)
 		}
@@ -1080,7 +1085,7 @@ func GeminiAuthMethod(authDir string, settings []byte) (string, error) {
 
 func readGeminiDotenv(authDir string) ([]byte, error) {
 	path := filepath.Join(authDir, ".env")
-	dotenv, err := readGeminiModeFile(path)
+	dotenv, err := readBoundedAuthFile(path)
 	if os.IsNotExist(err) {
 		// A dangling link is a configured source, not proof of an empty home.
 		if _, linkErr := os.Lstat(path); os.IsNotExist(linkErr) {
@@ -1163,15 +1168,15 @@ func geminiCLIRenews(data []byte, info *ExpiryInfo) bool {
 	return client.ID == "" || client.Secret == ""
 }
 
-// readGeminiModeFile bounds the small settings/key files required to choose a
-// credential before opening any potentially unused OAuth cache.
-func readGeminiModeFile(path string) ([]byte, error) {
+// readBoundedAuthFile reads a regular credential or settings file within the
+// native credential size limit.
+func readBoundedAuthFile(path string) ([]byte, error) {
 	fi, err := os.Stat(path)
 	if err != nil {
 		return nil, err
 	}
 	if !fi.Mode().IsRegular() || fi.Size() > authfile.MaxDiscoveryFileBytes {
-		return nil, fmt.Errorf("%w: Gemini settings/key source must be a bounded regular file", authfile.ErrInvalidCredentials)
+		return nil, fmt.Errorf("%w: credential source must be a bounded regular file", authfile.ErrInvalidCredentials)
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -1183,7 +1188,7 @@ func readGeminiModeFile(path string) ([]byte, error) {
 		return nil, err
 	}
 	if int64(len(data)) > authfile.MaxDiscoveryFileBytes {
-		return nil, fmt.Errorf("%w: Gemini settings/key source is too large", authfile.ErrInvalidCredentials)
+		return nil, fmt.Errorf("%w: credential source is too large", authfile.ErrInvalidCredentials)
 	}
 	return data, nil
 }
@@ -1307,7 +1312,7 @@ type adcJSON struct {
 // parseADCFile reads Google ADC credentials.
 // ADC files don't contain expiry - they contain refresh tokens.
 func parseADCFile(path string) (*ExpiryInfo, error) {
-	data, err := readGeminiModeFile(path)
+	data, err := readBoundedAuthFile(path)
 	if err != nil {
 		return nil, err
 	}

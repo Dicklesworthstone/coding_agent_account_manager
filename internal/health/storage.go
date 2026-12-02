@@ -303,6 +303,8 @@ func hydrateVaultHealth(root, provider, name string, stored *ProfileHealth) *Pro
 	}
 	var candidates []string
 	switch provider {
+	case "agy":
+		candidates = []string{"antigravity-oauth-token"}
 	case "claude":
 		candidates = []string{".credentials.json", ".claude.json", "auth.json", filepath.Join("claude-code", "auth.json")}
 	case "gemini":
@@ -349,6 +351,8 @@ func hydrateVaultHealth(root, provider, name string, stored *ProfileHealth) *Pro
 	}
 	var info *ExpiryInfo
 	switch provider {
+	case "agy":
+		info, err = ParseAgyExpiry(filepath.Join(dir, "antigravity-oauth-token"))
 	case "claude":
 		// A present primary credential is authoritative. Do not revive an
 		// older login from an optional state file when the primary is bad.

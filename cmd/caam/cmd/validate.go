@@ -441,6 +441,8 @@ func readVaultProfileHealth(tool, profileName string) (*health.ProfileHealth, er
 	var info *health.ExpiryInfo
 	var err error
 	switch tool {
+	case "agy":
+		info, err = health.ParseAgyExpiry(filepath.Join(dir, "antigravity-oauth-token"))
 	case "claude":
 		info, err = health.ParseClaudeExpiry(dir)
 	case "codex":
