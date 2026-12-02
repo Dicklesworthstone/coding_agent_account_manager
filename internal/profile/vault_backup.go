@@ -7,15 +7,24 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 )
 
-// BackupClaudeToVault bridges a registered isolated profile to a new vault
+// BackupToVault bridges a registered isolated profile to a new vault
 // snapshot. The snapshot reader validates the registration and credentials
 // together under the mutation lock, so no preliminary identity read is needed.
-func (s *Store) BackupClaudeToVault(vault *authfile.Vault, name, target string) error {
+func (s *Store) BackupToVault(vault *authfile.Vault, tool, name, target string) error {
 	if vault == nil {
 		return fmt.Errorf("vault is required")
 	}
-	return s.withVaultBackupSource(name, func(root string) error {
-		return vault.BackupIsolatedClaude(root, target)
+	var backup func(string, string) error
+	switch tool {
+	case "claude":
+		backup = vault.BackupIsolatedClaude
+	case "codex":
+		backup = vault.BackupIsolatedCodex
+	default:
+		return fmt.Errorf("isolated-to-vault backup supports claude and codex")
+	}
+	return s.withVaultBackupSource(tool, name, func(root string) error {
+		return backup(root, target)
 	})
 }
 
@@ -26,9 +35,9 @@ func (s *Store) BackupClaudeToVault(vault *authfile.Vault, name, target string) 
 // publication, leaving a new vault snapshot with an already-rotated grant.
 //
 // The lock is outside the source profile; do not create/remove its session lock
-// or clear a stale one. BackupIsolatedClaude still checks native writers that
+// or clear a stale one. The snapshot reader still checks native writers that
 // do not participate in CAAM's locking protocol.
-func (s *Store) withVaultBackupSource(name string, backup func(string) error) error {
+func (s *Store) withVaultBackupSource(tool, name string, backup func(string) error) error {
 	if s == nil || strings.TrimSpace(s.basePath) == "" {
 		return fmt.Errorf("profile store base path is empty")
 	}
@@ -36,10 +45,10 @@ func (s *Store) withVaultBackupSource(name string, backup func(string) error) er
 	if err != nil {
 		return err
 	}
-	unlock, err := s.lockMutation("claude", name)
+	unlock, err := s.lockMutation(tool, name)
 	if err != nil {
 		return fmt.Errorf("hold isolated backup source: %w", err)
 	}
 	defer unlock()
-	return backup(s.ProfilePath("claude", name))
+	return backup(s.ProfilePath(tool, name))
 }

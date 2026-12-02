@@ -114,6 +114,67 @@ func TestBackupFromProfilePublishesUsableVaultWithoutTouchingLive(t *testing.T) 
 	assertBackupTreeUnchanged(t, sourceRoot, sourceBefore)
 }
 
+func TestImportedCodexAccountCanEnterVaultWithoutSwitchingLiveLogin(t *testing.T) {
+	setupInitImport(t)
+	native := filepath.Join(os.Getenv("CODEX_HOME"), "auth.json")
+	writeInitCredential(t, native, initCodexCredential)
+	cmd := initImportCommand(context.Background())
+	if err := cmd.ParseFlags([]string{"--provider", "codex", "--name", "imported"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := captureStdout(t, func() error { return runInitWizard(cmd, nil) }); err != nil {
+		t.Fatal(err)
+	}
+	writeInitCredential(t, native, `{"OPENAI_API_KEY":"synthetic-unrelated-live-key"}`)
+	nativeConfig := filepath.Join(os.Getenv("CODEX_HOME"), "config.toml")
+	writeInitCredential(t, nativeConfig, "cli_auth_credentials_store = 'keyring'\n")
+	source := profileStore.ProfilePath("codex", "imported")
+	sourceTree, err := captureBackupTree(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveTree, err := captureBackupTree(filepath.Dir(native))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := authfile.NewVault(authfile.DefaultVaultPath())
+	for _, tc := range []struct {
+		name string
+		run  func(*testing.T, ...string) (string, string, error)
+		args []string
+	}{
+		{"first", executeBackupSourceTest, []string{"CODEX", "first", "--from-profile", "imported", "--json"}},
+		{"second", executeProfileBackupTest, []string{"codex", "imported", "--as", "second", "--json"}},
+	} {
+		out, stderr, err := tc.run(t, tc.args...)
+		var result profileBackupResult
+		if err != nil || stderr != "" || json.Unmarshal([]byte(out), &result) != nil ||
+			!result.Published || !result.Success || result.Tool != "codex" || result.SourceProfile != "imported" ||
+			result.Profile != tc.name || result.Path != v.ProfilePath("codex", tc.name) || strings.Contains(out, "synthetic-") {
+			t.Fatalf("unexpected %s command result: %s, %s, %v", tc.name, out, stderr, err)
+		}
+		assertBackupTreeUnchanged(t, source, sourceTree)
+		assertBackupTreeUnchanged(t, filepath.Dir(native), liveTree)
+		saved, err := os.ReadFile(filepath.Join(result.Path, "auth.json"))
+		if err != nil || string(saved) != initCodexCredential {
+			t.Fatalf("vault entry %s does not contain the isolated login: %v", tc.name, err)
+		}
+	}
+	// A future activation must still honor the native store's own policy.
+	if err := v.Restore(authfile.CodexAuthFiles(), "second"); err == nil {
+		t.Fatal("activated an inactive native credential file")
+	}
+	assertBackupTreeUnchanged(t, filepath.Dir(native), liveTree)
+	writeInitCredential(t, nativeConfig, "cli_auth_credentials_store = 'file'\n")
+	if err := v.Restore(authfile.CodexAuthFiles(), "second"); err != nil {
+		t.Fatal(err)
+	}
+	activated, err := os.ReadFile(native)
+	if err != nil || string(activated) != initCodexCredential {
+		t.Fatalf("failed to activate the isolated login from the vault: %v", err)
+	}
+}
+
 // cacheSyntheticImportedClaudeIdentity models a historical provider check of
 // setupProfileBackupCommand's exact expired token pair. It never derives an
 // owner from the imported profile's name, settings, or credentials' label fields.
@@ -206,6 +267,7 @@ func TestBackupFromProfileFailuresNeverFallBackToNative(t *testing.T) {
 		{"claude", "../escape", "--from-profile", "isolated"},
 		{"claude", "_original", "--from-profile", "isolated"},
 		{"codex", "saved", "--from-profile", "isolated"},
+		{"gemini", "saved", "--from-profile", "isolated"},
 	} {
 		out, stderr, err := executeBackupSourceTest(t, append(args, "--json")...)
 		var result profileBackupResult

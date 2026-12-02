@@ -27,8 +27,9 @@ To remove the old profile after copying, use --delete-old (requires confirmation
 
 Only vault profiles (the ones 'caam backup' saves and 'caam activate' switches
 to) can be renamed. Isolated profiles from 'caam profile add' or 'caam auth
-import' are a separate store. To save an isolated Claude login to the vault:
+import' are a separate store. To save an isolated Claude or Codex login to the vault:
   caam backup claude <vault-name> --from-profile <isolated-name>
+  caam backup codex <vault-name> --from-profile <isolated-name>
 
 Examples:
   caam rename claude auto-20260121-143022 work    # Copy to friendly name
@@ -49,7 +50,7 @@ func init() {
 // renameMissingSourceError explains a rename whose source is not in the vault.
 // Rename copies vault profiles only. An isolated profile of the same name
 // (from `caam profile add` or `caam auth import`) lives in a different store,
-// so say that instead of "not found", and for Claude name the command that
+// so say that instead of "not found", and for Claude and Codex name the command that
 // saves an isolated login to the vault.
 func renameMissingSourceError(tool, oldName, newName string) error {
 	store := profileStore
@@ -59,9 +60,9 @@ func renameMissingSourceError(tool, oldName, newName string) error {
 	if !store.Exists(tool, oldName) {
 		return fmt.Errorf("source profile %s/%s not found; run 'caam ls %s' to see available profiles", tool, oldName, tool)
 	}
-	if tool == "claude" {
-		return fmt.Errorf("%s/%s is an isolated profile, not a vault profile, and rename only copies vault profiles; to save it to the vault as %q without touching the live login, exit its session and run 'caam backup claude %s --from-profile %s'",
-			tool, oldName, newName, newName, oldName)
+	if tool == "claude" || tool == "codex" {
+		return fmt.Errorf("%s/%s is an isolated profile, not a vault profile, and rename only copies vault profiles; to save it to the vault as %q without touching the live login, exit its session and run 'caam backup %s %s --from-profile %s'",
+			tool, oldName, newName, tool, newName, oldName)
 	}
 	return fmt.Errorf("%s/%s is an isolated profile, not a vault profile, and rename only copies vault profiles", tool, oldName)
 }

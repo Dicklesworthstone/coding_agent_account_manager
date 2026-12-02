@@ -151,9 +151,10 @@ allowing you to manage multiple accounts without re-authenticating.
 
 The result is an isolated profile, used by 'caam exec' and listed by
 'caam profile ls'. It is not a vault entry for 'caam activate'; 'caam backup'
-creates those. To save an isolated Claude login to the vault without touching
+creates those. To save an isolated Claude or Codex login to the vault without touching
 the live login:
   caam backup claude <vault-name> --from-profile <isolated-name>
+  caam backup codex <vault-name> --from-profile <isolated-name>
 
 Credentials are validated before the profile becomes available. With --force,
 the previous profile is retained at the backup path printed in the result.

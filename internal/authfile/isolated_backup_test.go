@@ -52,8 +52,14 @@ func isolatedCodexFixture(t *testing.T, mode, auth string) (string, *Vault) {
 func TestIsolatedCodexVaultHandoff(t *testing.T) {
 	const oauth = `{"auth_mode":"chatgpt","tokens":{"access_token":"isolated-access","refresh_token":"isolated-refresh","account_id":"isolated-team"}}`
 	const key = `{"auth_mode":"apikey","OPENAI_API_KEY":"isolated-key"}`
-	for _, tc := range []struct{ mode, credential string }{{"oauth", oauth}, {"device-code", oauth}, {"api-key", key}} {
-		t.Run(tc.mode, func(t *testing.T) {
+	for _, tc := range []struct{ name, mode, credential string }{
+		{"oauth", "oauth", oauth},
+		{"device-code", "device-code", oauth},
+		{"api-key", "api-key", key},
+		{"native-oauth-after-api-key-login", "api-key", oauth},
+		{"expired-renewable", "oauth", `{"tokens":{"access_token":"expired","refresh_token":"renewable","expires_at":1600000000}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			root, vault := isolatedCodexFixture(t, tc.mode, tc.credential)
 			t.Setenv("CODEX_HOME", t.TempDir())
 			live := filepath.Join(os.Getenv("CODEX_HOME"), "auth.json")
@@ -97,7 +103,7 @@ func TestIsolatedCodexVaultHandoff(t *testing.T) {
 
 func TestIsolatedCodexVaultRejectsWrongAuthorityAndConcurrentChanges(t *testing.T) {
 	const key = `{"OPENAI_API_KEY":"saved-key"}`
-	for _, fault := range []string{"keyring", "mode", "locked", "invalid", "linked-auth", "linked-config", "vault-in-source", "grant-changed", "store-changed", "registration-changed"} {
+	for _, fault := range []string{"keyring", "wrong-registration", "locked", "invalid", "expired", "linked-auth", "linked-config", "vault-in-source", "grant-changed", "store-changed", "registration-changed"} {
 		t.Run(fault, func(t *testing.T) {
 			root, vault := isolatedCodexFixture(t, "api-key", key)
 			home := filepath.Join(root, "codex_home")
@@ -106,12 +112,14 @@ func TestIsolatedCodexVaultRejectsWrongAuthorityAndConcurrentChanges(t *testing.
 			switch fault {
 			case "keyring":
 				putIsolatedTestFile(t, config, "cli_auth_credentials_store = 'keyring'\n")
-			case "mode":
-				putIsolatedTestFile(t, filepath.Join(root, "profile.json"), `{"provider":"codex","name":"isolated","auth_mode":"oauth"}`)
+			case "wrong-registration":
+				putIsolatedTestFile(t, filepath.Join(root, "profile.json"), `{"provider":"codex","name":"different-account","auth_mode":"api-key"}`)
 			case "locked":
 				putIsolatedTestFile(t, filepath.Join(root, ".lock"), "{}")
 			case "invalid":
 				putIsolatedTestFile(t, auth, "{}")
+			case "expired":
+				putIsolatedTestFile(t, auth, `{"tokens":{"access_token":"expired","expires_at":1600000000}}`)
 			case "linked-auth", "linked-config":
 				path, data := config, "cli_auth_credentials_store = 'file'\n"
 				if fault == "linked-auth" {

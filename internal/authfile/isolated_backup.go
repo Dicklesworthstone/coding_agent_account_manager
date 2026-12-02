@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/codexconfig"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
@@ -226,8 +227,7 @@ func captureIsolatedCodex(profileRoot string) (*isolatedBackupSource, error) {
 	if err != nil {
 		return nil, err
 	}
-	mode, err := isolatedRegistrationMode(s.metadata.data, s.root, "codex")
-	if err != nil {
+	if _, err := isolatedRegistrationMode(s.metadata.data, s.root, "codex"); err != nil {
 		return nil, err
 	}
 	s.configDir = filepath.Join(s.root, "codex_home")
@@ -251,11 +251,11 @@ func captureIsolatedCodex(profileRoot string) (*isolatedBackupSource, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: isolated Codex credential: %w", ErrInvalidCredentials, err)
 	}
-	if mode == "device-code" {
-		mode = "oauth"
-	}
-	if selected.Mode != mode {
-		return nil, fmt.Errorf("%w: isolated Codex credential does not match the registered auth mode", ErrInvalidCredentials)
+	// Codex can change login methods before profile.json is updated. Its
+	// active file selects the credential, as it does for isolated launches.
+	// An expired access token is usable only when the CLI can renew it.
+	if !selected.ExpiresAt.IsZero() && !selected.ExpiresAt.After(time.Now()) && !selected.HasRefresh {
+		return nil, fmt.Errorf("%w: isolated Codex access token has expired and cannot be renewed", ErrInvalidCredentials)
 	}
 	s.files = []*isolatedSourceFile{auth}
 	if err := s.unchanged(); err != nil {

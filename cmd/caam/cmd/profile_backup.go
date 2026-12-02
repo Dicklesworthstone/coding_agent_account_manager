@@ -54,16 +54,16 @@ func configureClaudeLoginVaultGuidance(cmd *cobra.Command) {
 // the flag is absent. An explicitly empty flag must fail, never fall back to
 // reading the live account. Both isolated interfaces use the same store API.
 func configureBackupSource(cmd *cobra.Command) {
-	cmd.Flags().String("from-profile", "", "Read an isolated Claude profile instead of the live login; destination must be new")
+	cmd.Flags().String("from-profile", "", "Read an isolated Claude or Codex profile instead of the live login; destination must be new")
 	cmd.Long += `
 
-To save an isolated Claude login without touching the live account:
+To save a stopped, isolated Claude or Codex login without touching the live account:
   caam backup claude new-vault-name --from-profile isolated-name
+  caam backup codex new-vault-name --from-profile isolated-name
 
-Finish /login and exit the isolated session first. Existing vault names are
-never overwritten in this mode. The source is retained unchanged; this is a
-snapshot, not an independent OAuth login. Keep the isolated session stopped
-while using the vault copy because refreshing either can invalidate the other.`
+Existing vault names are never overwritten in this mode. For OAuth logins,
+keep the isolated session stopped while using the vault copy because refreshing
+either can invalidate the other.`
 	liveRun := cmd.RunE
 	cmd.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
 		if cmd.Flags().Changed("from-profile") {
@@ -92,11 +92,16 @@ while using the vault copy because refreshing either can invalidate the other.`
 func newProfileBackupCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "backup <tool> <profile-name>",
-		Short: "Save an isolated Claude login to a new vault entry without switching accounts",
-		Long: `Save an existing isolated Claude OAuth login to the account vault.
+		Short: "Save an isolated Claude or Codex login to a new vault entry without switching accounts",
+		Long: `Save an existing isolated Claude or Codex login to the account vault.
+
+For Codex, exit the isolated session and run:
+  caam profile backup codex work --as work-snapshot
+This snapshots auth.json selected by the profile's file credential store.
+OAuth, device-code logins and API keys are supported.
 
 Unlike 'caam backup' without --from-profile, this command reads the named
-isolated profile, not the currently active login. It captures .credentials.json,
+isolated profile, not the currently active login. For Claude it captures .credentials.json,
 .claude.json, settings.json and auth.json from its selected config directory.
 XDG authentication takes precedence; legacy-only home/.claude logins are also
 supported without migrating or mixing the two stores. It does not clear,
@@ -165,19 +170,14 @@ func runIsolatedVaultBackup(cmd *cobra.Command, tool, source, target string) err
 	result := profileBackupResult{Tool: tool, Profile: target, SourceProfile: source}
 
 	backup := func() error {
-		if tool != "claude" {
-			return fmt.Errorf("isolated-to-vault backup currently supports only claude")
-		}
 		store := profile.NewStore(profile.DefaultStorePath())
 		vault := authfile.NewVault(authfile.DefaultVaultPath())
-		if err := store.BackupClaudeToVault(vault, source, target); err != nil {
+		if err := store.BackupToVault(vault, tool, source, target); err != nil {
 			return err
 		}
 		result.Success = true
 		result.Published = true
-		result.Path = vault.ProfilePath("claude", target)
-		result.Warnings = []string{isolatedBackupWarning}
-		result.Warnings = append(result.Warnings, claudeBackupIdentityWarnings(result.Path)...)
+		result.Path = vault.ProfilePath(tool, target)
 		return nil
 	}
 	err = backup()
@@ -189,8 +189,13 @@ func runIsolatedVaultBackup(cmd *cobra.Command, tool, source, target string) err
 			// another process may already be using this complete snapshot.
 			result.Published = true
 			result.Path = published.Path
-			result.Warnings = []string{isolatedBackupWarning}
-			result.Warnings = append(result.Warnings, claudeBackupIdentityWarnings(result.Path)...)
+		}
+	}
+	if result.Published {
+		if tool == "claude" {
+			result.Warnings = append([]string{isolatedBackupWarning}, claudeBackupIdentityWarnings(result.Path)...)
+		} else {
+			result.Warnings = []string{"The snapshot shares the isolated profile's credential. For OAuth accounts, keep the isolated session stopped while using the vault copy because a refresh can invalidate the other copy."}
 		}
 	}
 	if jsonOutput {
@@ -203,7 +208,7 @@ func runIsolatedVaultBackup(cmd *cobra.Command, tool, source, target string) err
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(cmd.OutOrStdout(), "Saved isolated claude/%s to vault claude/%s. The live login was not changed.\n", source, target)
+	fmt.Fprintf(cmd.OutOrStdout(), "Saved isolated %s/%s to vault %s/%s. The live login was not changed.\n", tool, source, tool, target)
 	for _, warning := range result.Warnings {
 		fmt.Fprintln(cmd.ErrOrStderr(), "Warning:", warning)
 	}

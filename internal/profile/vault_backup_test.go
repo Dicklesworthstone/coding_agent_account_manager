@@ -21,7 +21,7 @@ func TestVaultBackupHoldsSourceAgainstManagedWriters(t *testing.T) {
 		t.Fatal(err)
 	}
 	injected := errors.New("snapshot preparation failed")
-	err = store.withVaultBackupSource("source", func(root string) error {
+	err = store.withVaultBackupSource("claude", "source", func(root string) error {
 		if root != source.BasePath {
 			t.Fatalf("wrong source path: %s", root)
 		}
@@ -46,7 +46,7 @@ func TestVaultBackupHoldsSourceAgainstManagedWriters(t *testing.T) {
 		if _, err := store.Clone("claude", "source", "copy", CloneOptions{WithAuth: true}); err == nil {
 			t.Error("source cloned during backup")
 		}
-		if err := store.withVaultBackupSource("source", func(string) error {
+		if err := store.withVaultBackupSource("claude", "source", func(string) error {
 			t.Error("second backup entered the source")
 			return nil
 		}); err == nil {
@@ -82,24 +82,28 @@ func TestVaultBackupHoldsSourceAgainstManagedWriters(t *testing.T) {
 	if err := source.Unlock(); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.withVaultBackupSource("source", func(string) error { return nil }); err != nil {
+	if err := store.withVaultBackupSource("claude", "source", func(string) error { return nil }); err != nil {
 		t.Fatalf("subsequent backup failed: %v", err)
 	}
 }
 
 func TestVaultBackupRejectsBusySourceBeforeCapture(t *testing.T) {
 	store := NewStore(filepath.Join(t.TempDir(), "profiles"))
-	unlock, err := store.lockMutation("claude", "source")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer unlock()
-	entered := false
-	if err := store.withVaultBackupSource("source", func(string) error {
-		entered = true
-		return nil
-	}); err == nil || entered {
-		t.Fatalf("busy source was read: entered=%v, error=%v", entered, err)
+	for _, tool := range []string{"claude", "codex"} {
+		t.Run(tool, func(t *testing.T) {
+			unlock, err := store.lockMutation(tool, "source")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer unlock()
+			entered := false
+			if err := store.withVaultBackupSource(tool, "source", func(string) error {
+				entered = true
+				return nil
+			}); err == nil || entered {
+				t.Fatalf("busy source was read: entered=%v, error=%v", entered, err)
+			}
+		})
 	}
 }
 
@@ -109,7 +113,7 @@ func TestVaultBackupSourceLockAcrossProcesses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.withVaultBackupSource("source", func(string) error {
+	if err := store.withVaultBackupSource("claude", "source", func(string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		child := exec.CommandContext(ctx, exe, "-test.run=^TestVaultBackupSourceLockChild$", "-test.count=1")
@@ -130,7 +134,7 @@ func TestVaultBackupSourceLockChild(t *testing.T) {
 	}
 	store := NewStore(root)
 	entered := false
-	if err := store.withVaultBackupSource("source", func(string) error {
+	if err := store.withVaultBackupSource("claude", "source", func(string) error {
 		entered = true
 		return nil
 	}); err == nil || entered {

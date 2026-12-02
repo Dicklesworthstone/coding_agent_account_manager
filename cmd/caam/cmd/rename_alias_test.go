@@ -127,8 +127,8 @@ func TestRenameExplainsIsolatedOnlySource(t *testing.T) {
 	}
 
 	err = runRename(c, []string{"codex", "iso", "work"})
-	if err == nil || !strings.Contains(err.Error(), "codex/iso is an isolated profile") || strings.Contains(err.Error(), "--from-profile") {
-		t.Errorf("codex error = %v, want the isolated-profile explanation without the Claude-only --from-profile hint", err)
+	if err == nil || !strings.Contains(err.Error(), "codex/iso is an isolated profile") || !strings.Contains(err.Error(), "caam backup codex work --from-profile iso") {
+		t.Errorf("codex error = %v, want the isolated-profile handoff command", err)
 	}
 
 	if err := runRename(c, []string{"codex", "missing", "work"}); err == nil || !strings.Contains(err.Error(), "codex/missing not found") {
