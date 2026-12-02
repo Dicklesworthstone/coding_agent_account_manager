@@ -584,9 +584,15 @@ func (d *Daemon) Stop() error {
 	// Release PID lock
 	d.mu.Lock()
 	if d.pidFile != nil {
-		health.UnlockFile(d.pidFile)
+		registration, err := lockPIDRegistration(d.pidFile.Name(), false)
+		if err == nil {
+			err = removeOwnedPIDFile(d.pidFile)
+			registration.Close()
+		}
+		if err != nil && !os.IsNotExist(err) {
+			d.logger.Printf("preserving changed or inaccessible PID file: %v", err)
+		}
 		d.pidFile.Close()
-		os.Remove(d.pidFile.Name()) // Clean up file
 		d.pidFile = nil
 	}
 	d.mu.Unlock()
@@ -706,40 +712,34 @@ func (d *Daemon) acquirePIDLock() error {
 		return fmt.Errorf("create pid dir: %w", err)
 	}
 
-	// Open file (CREATE | RDWR)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	registration, err := lockPIDRegistration(path, true)
+	if err != nil {
+		return err
+	}
+	defer registration.Close()
+	f, err := openPIDFile(path, true)
 	if err != nil {
 		return fmt.Errorf("open pid file: %w", err)
 	}
 
 	// Try to lock
-	if err := health.LockFile(f); err != nil {
+	locked, err := tryPIDLock(f)
+	if err != nil {
 		f.Close()
-		return fmt.Errorf("lock pid file (is another daemon running?): %w", err)
+		return fmt.Errorf("lock pid file: %w", err)
 	}
-
-	// Check if another process wrote a PID and is still running
-	// Note: We have the lock, so no one else is writing now.
-	// But previous process might have crashed leaving PID.
-	// Or we are the first.
-
-	// Read existing PID
-	data, err := os.ReadFile(path)
-	if err == nil && len(data) > 0 {
-		var pid int
-		if _, err := fmt.Sscanf(string(data), "%d", &pid); err == nil {
-			if IsProcessRunning(pid) && pid != os.Getpid() {
-				health.UnlockFile(f)
-				f.Close()
-				return fmt.Errorf("daemon already running (pid %d); stop it with 'caam daemon stop' first", pid)
-			}
-		}
+	if !locked {
+		f.Close()
+		return fmt.Errorf("another daemon owns the PID file")
+	}
+	if err := checkPIDFile(f); err != nil {
+		f.Close()
+		return err
 	}
 
 	// Retire any previous PID. The locked empty file represents an instance
 	// still initializing, and must stay in place until publication or Stop.
 	if err := f.Truncate(0); err != nil {
-		health.UnlockFile(f)
 		f.Close()
 		return fmt.Errorf("truncate pid file: %w", err)
 	}
@@ -750,6 +750,14 @@ func (d *Daemon) acquirePIDLock() error {
 // publishPID writes through the handle held by this daemon. It never reopens
 // a pathname that might now refer to a different process's file.
 func (d *Daemon) publishPID() error {
+	registration, err := lockPIDRegistration(d.pidFile.Name(), false)
+	if err != nil {
+		return err
+	}
+	defer registration.Close()
+	if err := checkPIDFile(d.pidFile); err != nil {
+		return err
+	}
 	if _, err := d.pidFile.WriteAt([]byte(fmt.Sprintf("%d\n", os.Getpid())), 0); err != nil {
 		return fmt.Errorf("write pid file: %w", err)
 	}
@@ -1108,22 +1116,41 @@ func LogFilePath() string {
 
 // RemovePIDFile removes the PID file.
 func RemovePIDFile() error {
-	return os.Remove(PIDFilePath())
+	path := PIDFilePath()
+	registration, err := lockPIDRegistration(path, false)
+	if err != nil {
+		return err
+	}
+	defer registration.Close()
+	f, err := openPIDFile(path, false)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	locked, err := tryPIDLock(f)
+	if err != nil {
+		return err
+	}
+	if !locked {
+		return fmt.Errorf("another daemon owns the PID file")
+	}
+	return removeOwnedPIDFile(f)
 }
 
 // ReadPIDFile reads the PID from the PID file.
 func ReadPIDFile() (int, error) {
-	data, err := os.ReadFile(PIDFilePath())
+	path := PIDFilePath()
+	registration, err := lockPIDRegistration(path, false)
 	if err != nil {
 		return 0, err
 	}
-
-	var pid int
-	if _, err := fmt.Sscanf(string(data), "%d", &pid); err != nil {
+	defer registration.Close()
+	f, err := openPIDFile(path, false)
+	if err != nil {
 		return 0, err
 	}
-
-	return pid, nil
+	defer f.Close()
+	return readPID(f)
 }
 
 // IsProcessRunning checks if a process with the given PID is running.
@@ -1154,30 +1181,71 @@ func IsProcessRunning(pid int) bool {
 
 // GetDaemonStatus returns the current daemon status.
 func GetDaemonStatus() (running bool, pid int, err error) {
-	pid, err = ReadPIDFile()
+	path := PIDFilePath()
+	registration, err := lockPIDRegistration(path, false)
 	if err != nil {
-		if os.IsNotExist(err) || errors.Is(err, io.EOF) {
+		if os.IsNotExist(err) {
 			return false, 0, nil
 		}
 		return false, 0, err
 	}
-
-	if IsProcessRunning(pid) {
-		return true, pid, nil
+	defer registration.Close()
+	f, err := openPIDFile(path, false)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, 0, nil
+		}
+		return false, 0, err
 	}
-
-	// PID file exists but process is not running - stale PID file
-	_ = RemovePIDFile()
-	return false, 0, nil
+	defer f.Close()
+	locked, err := tryPIDLock(f)
+	if err != nil {
+		return false, 0, err
+	}
+	pid, err = readPID(f)
+	if errors.Is(err, io.EOF) {
+		return false, 0, nil // Empty startup markers are never stale PID claims.
+	}
+	if err != nil {
+		return false, 0, err
+	}
+	if locked {
+		// Even a live PID may have been recycled since a crash. Acquiring
+		// the lock proves this registration is no longer owned.
+		if err := removeOwnedPIDFile(f); err != nil && !os.IsNotExist(err) {
+			return false, 0, err
+		}
+		return false, 0, nil
+	}
+	if pid <= 0 {
+		return false, 0, nil // Initializing daemon has not published its PID.
+	}
+	if err := checkPIDFile(f); err != nil {
+		if os.IsNotExist(err) {
+			return false, 0, nil
+		}
+		return false, 0, err
+	}
+	return true, pid, nil
 }
 
 // StopDaemonByPID sends SIGTERM to the daemon process.
 func StopDaemonByPID(pid int) error {
+	if pid <= 0 {
+		return fmt.Errorf("invalid daemon PID")
+	}
 	proc, err := os.FindProcess(pid)
 	if err != nil {
 		return fmt.Errorf("find process: %w", err)
 	}
-
+	defer proc.Release()
+	running, owner, err := GetDaemonStatus()
+	if err != nil {
+		return err
+	}
+	if !running || owner != pid {
+		return fmt.Errorf("PID %d does not own the daemon registration", pid)
+	}
 	if err := proc.Signal(syscall.SIGTERM); err != nil {
 		return fmt.Errorf("send SIGTERM: %w", err)
 	}

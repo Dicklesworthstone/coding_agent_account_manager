@@ -751,11 +751,14 @@ func TestGetDaemonStatus_Running(t *testing.T) {
 	SetPIDFilePath(customPath)
 	defer SetPIDFilePath(originalPath)
 
-	// Write our own PID (current process)
-	if err := os.WriteFile(customPath, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0600); err != nil {
-		t.Fatalf("WriteFile failed: %v", err)
+	d := New(authfile.NewVault(tmpDir), nil, DefaultConfig())
+	if err := d.acquirePIDLock(); err != nil {
+		t.Fatal(err)
 	}
-	defer os.Remove(customPath)
+	defer d.pidFile.Close()
+	if err := d.publishPID(); err != nil {
+		t.Fatal(err)
+	}
 
 	// GetDaemonStatus should report running
 	running, pid, err := GetDaemonStatus()

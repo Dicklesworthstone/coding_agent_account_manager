@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/config"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/daemon"
 	"github.com/spf13/cobra"
@@ -237,6 +238,40 @@ func TestDaemonDiscoveryStartRejectsInvalidConfigBeforePIDMutation(t *testing.T)
 	}
 }
 
+// Run a real daemon in the test process. A bare numeric PID left on disk
+// after a crash has no live owner and cannot establish a running service.
+func startDaemonForStatus(t *testing.T, path string) {
+	t.Helper()
+	old := daemon.PIDFilePath()
+	daemon.SetPIDFilePath(path)
+	t.Cleanup(func() { daemon.SetPIDFilePath(old) })
+	d := daemon.New(authfile.NewVault(t.TempDir()), nil, daemon.DefaultConfig())
+	exited := make(chan error, 1)
+	go func() { exited <- d.Start() }()
+	timeout := time.After(5 * time.Second)
+	for {
+		if pid, err := daemon.ReadPIDFile(); err == nil && pid == os.Getpid() {
+			break
+		}
+		select {
+		case err := <-exited:
+			t.Fatalf("daemon exited before status test: %v", err)
+		case <-timeout:
+			_ = d.Stop()
+			t.Fatal("timed out waiting for daemon registration")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	t.Cleanup(func() {
+		if err := d.Stop(); err != nil {
+			t.Error(err)
+		}
+		if err := <-exited; err != nil {
+			t.Error(err)
+		}
+	})
+}
+
 func TestDaemonStatusLabelsDiscoveryAsSavedConfiguration(t *testing.T) {
 	t.Setenv("CAAM_HOME", t.TempDir())
 	cfg := config.DefaultSPMConfig()
@@ -245,13 +280,8 @@ func TestDaemonStatusLabelsDiscoveryAsSavedConfiguration(t *testing.T) {
 	if err := cfg.Save(); err != nil {
 		t.Fatal(err)
 	}
-	oldPIDPath := daemon.PIDFilePath()
 	pidPath := filepath.Join(t.TempDir(), "daemon.pid")
-	daemon.SetPIDFilePath(pidPath)
-	t.Cleanup(func() { daemon.SetPIDFilePath(oldPIDPath) })
-	if err := os.WriteFile(pidPath, []byte(fmt.Sprint(os.Getpid())), 0600); err != nil {
-		t.Fatal(err)
-	}
+	startDaemonForStatus(t, pidPath)
 	var output bytes.Buffer
 	cmd := &cobra.Command{}
 	cmd.Flags().Bool("json", true, "")
@@ -273,14 +303,10 @@ func TestDaemonStatusLabelsDiscoveryAsSavedConfiguration(t *testing.T) {
 
 func TestDaemonStatusFindsCustomPIDWithInvalidDiscovery(t *testing.T) {
 	t.Setenv("CAAM_HOME", t.TempDir())
-	oldPIDPath := daemon.PIDFilePath()
-	daemon.SetPIDFilePath(filepath.Join(t.TempDir(), "unused-default.pid"))
-	t.Cleanup(func() { daemon.SetPIDFilePath(oldPIDPath) })
 	pidPath := filepath.Join(t.TempDir(), "running-daemon.pid")
-	pidData := []byte(fmt.Sprint(os.Getpid()))
-	if err := os.WriteFile(pidPath, pidData, 0600); err != nil {
-		t.Fatal(err)
-	}
+	startDaemonForStatus(t, pidPath)
+	daemon.SetPIDFilePath(filepath.Join(t.TempDir(), "unused-default.pid"))
+	pidData := []byte(fmt.Sprintln(os.Getpid()))
 	configData := []byte(fmt.Sprintf("runtime:\n  pid_file_path: %q\ndaemon:\n  discovery:\n    enabled: true\n    providers: [unknown]\n", pidPath))
 	if err := os.WriteFile(config.SPMConfigPath(), configData, 0600); err != nil {
 		t.Fatal(err)

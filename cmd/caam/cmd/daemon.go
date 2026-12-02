@@ -304,11 +304,15 @@ func waitForDaemonStartup(ctx context.Context, cmd *exec.Cmd) error {
 }
 
 func runDaemonStop(cmd *cobra.Command, args []string) error {
-	// Load global config to check for PID file setting
-	if spmCfg, err := config.LoadSPMConfig(); err == nil {
-		if spmCfg.Runtime.PIDFilePath != "" {
-			daemon.SetPIDFilePath(spmCfg.Runtime.PIDFilePath)
-		}
+	// Later edits to unrelated daemon settings cannot change which running
+	// process the operator intends to stop. An unreadable PID location must
+	// not silently redirect a stop to the default daemon.
+	pidPath, err := readDaemonStatusPIDPath()
+	if err != nil {
+		return fmt.Errorf("locate daemon PID file: %w", err)
+	}
+	if pidPath != "" {
+		daemon.SetPIDFilePath(pidPath)
 	}
 
 	running, pid, err := daemon.GetDaemonStatus()
@@ -327,22 +331,20 @@ func runDaemonStop(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("stop daemon: %w", err)
 	}
 
-	// Wait for process to exit
+	// Wait for this registration to be relinquished. A new daemon may
+	// already own the path; only that owner may remove its registration.
 	for i := 0; i < 30; i++ {
 		time.Sleep(100 * time.Millisecond)
-		if !daemon.IsProcessRunning(pid) {
-			break
+		running, current, err := daemon.GetDaemonStatus()
+		if err != nil {
+			return fmt.Errorf("check stopping daemon: %w", err)
+		}
+		if !running || current != pid {
+			fmt.Println("Daemon stopped")
+			return nil
 		}
 	}
-
-	if daemon.IsProcessRunning(pid) {
-		fmt.Println("Warning: daemon did not stop within 3 seconds")
-		return nil
-	}
-
-	daemon.RemovePIDFile()
-	fmt.Println("Daemon stopped")
-	return nil
+	return fmt.Errorf("daemon (pid %d) is still stopping after 3 seconds", pid)
 }
 
 func runDaemonStatus(cmd *cobra.Command, args []string) error {
