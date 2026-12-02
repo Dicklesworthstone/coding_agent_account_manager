@@ -730,3 +730,46 @@ func TestSetupNamedUnattendedAccounts(t *testing.T) {
 		t.Fatal("named setup wrote an unselected profile")
 	}
 }
+
+func TestInitAndSetupValidateBeforeMigratingLegacyData(t *testing.T) {
+	setupInitImport(t)
+	oldVault, oldProjects, oldHealth, oldRunner, oldCfg := vault, projectStore, healthStore, runner, cfg
+	t.Cleanup(func() {
+		vault, projectStore, healthStore, runner, cfg = oldVault, oldProjects, oldHealth, oldRunner, oldCfg
+	})
+	legacy := filepath.Join(os.Getenv("XDG_DATA_HOME"), "caam", "legacy-marker")
+	writeInitCredential(t, legacy, "saved account data")
+	run := func(wizard *cobra.Command, args ...string) error {
+		t.Helper()
+		root := &cobra.Command{Use: "caam", PersistentPreRunE: rootCmd.PersistentPreRunE}
+		cmd := &cobra.Command{Use: wizard.Use, Args: wizard.Args, RunE: wizard.RunE}
+		initFlags(cmd)
+		root.AddCommand(cmd)
+		root.SetIn(unexpectedInitInput{t})
+		root.SetOut(io.Discard)
+		root.SetErr(io.Discard)
+		root.SetArgs(append([]string{cmd.Name()}, args...))
+		_, err := captureStdout(t, func() error { return root.ExecuteContext(context.Background()) })
+		return err
+	}
+	for _, wizard := range []*cobra.Command{initCmd, setupCmd} {
+		for _, args := range [][]string{{"--yes", "--name", "../escape"}, {"--yes", "--provider", "absent-provider"}} {
+			if err := run(wizard, args...); err == nil {
+				t.Fatalf("%s accepted %v", wizard.Name(), args)
+			}
+		}
+		if err := run(wizard, "--dry-run", "--provider", "codex", "--json"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(os.Getenv("CAAM_HOME")); !os.IsNotExist(err) {
+			t.Fatalf("%s copied legacy data on a rejected request or preview: %v", wizard.Name(), err)
+		}
+	}
+	if err := run(setupCmd, "--yes", "--provider", "codex"); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(config.DefaultDataPath(), "legacy-marker"))
+	if err != nil || string(data) != "saved account data" {
+		t.Fatalf("valid setup failed to migrate legacy data: %v", err)
+	}
+}

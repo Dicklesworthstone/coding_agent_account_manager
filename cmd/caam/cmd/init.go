@@ -117,6 +117,7 @@ func runInitWizard(cmd *cobra.Command, args []string) error {
 		cmd.SilenceUsage = true
 		return previewInit(ctx, cmd.OutOrStdout(), providers, defaultName, installShell, asJSON, discoveryPlan)
 	}
+	migrateLegacyData(cmd)
 
 	// Quiet mode: just create directories
 	if quiet {

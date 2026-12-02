@@ -147,11 +147,10 @@ Run 'caam' without arguments to launch the interactive TUI.`,
 		return tui.Run()
 	},
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
-		// Inspection and environment exports must not migrate a legacy store.
-		if !isEnvironmentExport(cmd) && !isReadOnlyDiscovery(cmd) {
-			if _, err := config.MigrateDataToCAAMHome(); err != nil {
-				fmt.Fprintf(os.Stderr, "Warning: data migration skipped: %v\n", err)
-			}
+		// The first-run wizard migrates only after validating the requested
+		// profile, providers and configuration. Inspection never migrates.
+		if !isFirstRunWizard(cmd) && !isEnvironmentExport(cmd) && !isReadOnlyDiscovery(cmd) {
+			migrateLegacyData(cmd)
 		}
 
 		// Initialize vault
@@ -201,6 +200,16 @@ Run 'caam' without arguments to launch the interactive TUI.`,
 			globalDB.Close()
 		}
 	},
+}
+
+func isFirstRunWizard(cmd *cobra.Command) bool {
+	return cmd.Parent() == cmd.Root() && (cmd.Name() == "init" || cmd.Name() == "setup")
+}
+
+func migrateLegacyData(cmd *cobra.Command) {
+	if _, err := config.MigrateDataToCAAMHome(); err != nil {
+		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: data migration skipped: %v\n", err)
+	}
 }
 
 // Execute runs the root command.
