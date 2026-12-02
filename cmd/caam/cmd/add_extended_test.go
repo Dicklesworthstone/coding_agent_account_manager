@@ -243,7 +243,11 @@ func TestAddEnrollmentHelperProcess(t *testing.T) {
 	}
 	if policyPath := os.Getenv("CAAM_ADD_TEST_POLICY_PATH"); policyPath != "" {
 		data, err := os.ReadFile(policyPath)
-		if err != nil || !addTestJSONEqual(data, []byte(os.Getenv("CAAM_ADD_TEST_POLICY"))) {
+		if want := os.Getenv("CAAM_ADD_TEST_POLICY"); want == "" {
+			if !os.IsNotExist(err) {
+				os.Exit(22)
+			}
+		} else if err != nil || !addTestJSONEqual(data, []byte(want)) {
 			os.Exit(22)
 		}
 	}
@@ -1038,4 +1042,54 @@ func TestAddRecoveryRefusesAnInterveningCredential(t *testing.T) {
 	profiles, err := vault.List("codex")
 	require.NoError(t, err)
 	require.Equal(t, []string{"prior"}, profiles)
+}
+
+func TestAddGeminiRestoresOriginalAuthenticationMethod(t *testing.T) {
+	const oauth = `{"access_token":"synthetic-original-access","refresh_token":"synthetic-original-refresh"}`
+	const apiKey = "GEMINI_API_KEY=synthetic-enrolled-key\n"
+	const keySettings = `{"security":{"auth":{"selectedType":"gemini-api-key"}}}`
+	for _, mode := range []string{"success", "fail"} {
+		t.Run(mode, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("GEMINI_HOME", home)
+			t.Setenv("CAAM_KEYCHAIN", "0")
+			oauthPath := filepath.Join(home, "oauth_creds.json")
+			keyPath := filepath.Join(home, ".env")
+			settingsPath := filepath.Join(home, "settings.json")
+			require.NoError(t, os.WriteFile(oauthPath, []byte(oauth), 0600))
+			oldVault, oldExec := vault, execCommand
+			t.Cleanup(func() { vault, execCommand = oldVault, oldExec })
+			vault = authfile.NewVault(t.TempDir())
+			fs := authfile.GeminiAuthFiles()
+			require.NoError(t, vault.BackupWithOptions(fs, "oauth-account", authfile.BackupOptions{}))
+			execCommand = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+				child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAddEnrollmentHelperProcess$")
+				child.Env = append(os.Environ(), "GO_WANT_HELPER_PROCESS=1",
+					"CAAM_ADD_TEST_MODE="+mode, "CAAM_ADD_TEST_AUTH_PATH="+keyPath,
+					"CAAM_ADD_TEST_AUTH="+apiKey, "CAAM_ADD_TEST_EXPECT_LOGGED_OUT=1",
+					"CAAM_ADD_TEST_POLICY_PATH="+settingsPath, "CAAM_ADD_TEST_POLICY=",
+					"CAAM_ADD_TEST_POLICY_AFTER="+keySettings)
+				return child
+			}
+			cmd, _ := addEnrollmentCommand(t, context.Background(), mode == "success", 5*time.Second)
+			err := runAdd(cmd, []string{"gemini", "key-account"})
+			if mode == "success" {
+				require.NoError(t, err)
+				saved, err := os.ReadFile(vault.BackupPath("gemini", "key-account", ".env"))
+				require.NoError(t, err)
+				require.Equal(t, apiKey, string(saved))
+			} else {
+				require.ErrorContains(t, err, "login process failed")
+				require.NoDirExists(t, vault.ProfilePath("gemini", "key-account"))
+			}
+			require.NoFileExists(t, keyPath)
+			require.NoFileExists(t, settingsPath, "a stale selector would pick the new API key over the restored OAuth account")
+			got, err := os.ReadFile(oauthPath)
+			require.NoError(t, err)
+			require.Equal(t, oauth, string(got))
+			active, err := vault.CurrentProfile(fs)
+			require.NoError(t, err)
+			require.Equal(t, "oauth-account", active)
+		})
+	}
 }

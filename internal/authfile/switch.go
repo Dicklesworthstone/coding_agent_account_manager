@@ -137,6 +137,11 @@ func (s *LiveAuthSnapshot) HasFiles() bool {
 // WithMutationLock. Native clients do not take that lock; callers must still
 // use the captured-state ExpectedLive guard for later backup or restoration.
 func (s *LiveAuthSnapshot) CheckUnchanged(fileSet AuthFileSet) error {
+	if fileSet.Tool == "gemini" {
+		if err := checkGeminiEnrollmentFiles(fileSet); err != nil {
+			return err
+		}
+	}
 	current, err := readSwitchStateLimited(fileSet, "", MaxDiscoveryFileBytes)
 	if err != nil {
 		return fmt.Errorf("cannot confirm unchanged native authentication: %w", err)
@@ -517,16 +522,68 @@ func (v *Vault) prepareSwitchRecovery(fileSet AuthFileSet, live, incoming switch
 
 func (recovery *SwitchRecovery) checkProfiles(v *Vault, fileSet AuthFileSet) error {
 	for name, expected := range recovery.profiles {
-		dir, err := v.safeProfileDir(fileSet.Tool, name)
-		if err != nil {
+		if err := v.checkRecoveryProfile(fileSet, name, expected); err != nil {
 			return err
-		}
-		current, err := readSwitchStateLimited(fileSet, dir, MaxDiscoveryFileBytes)
-		if err != nil || !sameSwitchFiles(expected.files, current.files) {
-			return fmt.Errorf("saved profile %s changed; refusing handoff recovery", name)
 		}
 	}
 	return nil
+}
+
+func (v *Vault) checkRecoveryProfile(fileSet AuthFileSet, name string, expected switchState) error {
+	dir, err := v.safeProfileDir(fileSet.Tool, name)
+	if err != nil {
+		return err
+	}
+	current, err := readSwitchStateLimited(fileSet, dir, MaxDiscoveryFileBytes)
+	if err != nil || !sameSwitchFiles(expected.files, current.files) {
+		return fmt.Errorf("saved profile %s changed; refusing recovery", name)
+	}
+	return nil
+}
+
+// RecoverGeminiEnrollment restores the exact authenticated predecessor, including
+// absent files. A normal profile activation can leave optional files behind.
+// Here an OAuth cache, API key or auth-method selector created by the login child
+// must never survive merely because the predecessor had no file at that path.
+func (v *Vault) RecoverGeminiEnrollment(fileSet AuthFileSet, previous, observed *LiveAuthSnapshot, previousProfile string) (string, error) {
+	if fileSet.Tool != "gemini" || observed == nil || previousProfile == "" {
+		return "", fmt.Errorf("Gemini enrollment recovery requires a captured login and its saved predecessor")
+	}
+	if err := previous.checkSelection(fileSet); err != nil {
+		return "", err
+	}
+	if err := previous.Validate(); err != nil {
+		return "", err
+	}
+	var outgoingBackup string
+	err := v.WithMutationLock(func() error {
+		checkSources := func() error {
+			if err := v.checkRecoveryProfile(fileSet, previousProfile, previous.state); err != nil {
+				return err
+			}
+			if outgoingBackup != "" {
+				return v.checkRecoveryProfile(fileSet, outgoingBackup, observed.state)
+			}
+			return nil
+		}
+		if err := checkSources(); err != nil {
+			return err
+		}
+		if err := observed.CheckUnchanged(fileSet); err != nil {
+			return err
+		}
+		if observed.HasFiles() && !sameSwitchFiles(previous.state.files, observed.state.files) {
+			// A failed child can leave an incomplete grant. Keep those bytes
+			// independently recoverable before removing any native artifact.
+			name, err := v.saveSwitchRecovery(fileSet, observed.state, "")
+			if err != nil {
+				return fmt.Errorf("preserve post-login Gemini files: %w", err)
+			}
+			outgoingBackup = name
+		}
+		return publishGuardedSwitch(fileSet, observed, previous, checkSources)
+	})
+	return outgoingBackup, err
 }
 
 // RecoverSwitch restores the captured native predecessor only while both the
@@ -1111,7 +1168,11 @@ func readSwitchState(fileSet AuthFileSet, profileDir string) (switchState, error
 // limit is enforced on the opened file, including growth after the size check.
 func readSwitchStateLimited(fileSet AuthFileSet, profileDir string, maxFileBytes int64) (switchState, error) {
 	state := switchState{files: make(map[string][]byte)}
-	if profileDir != "" {
+	if profileDir == "" {
+		if err := fileSet.checkNativeStore(); err != nil {
+			return state, err
+		}
+	} else {
 		for _, dir := range []string{filepath.Dir(profileDir), profileDir} {
 			info, err := os.Lstat(dir)
 			if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {

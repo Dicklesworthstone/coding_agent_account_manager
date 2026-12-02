@@ -414,6 +414,13 @@ func restoreAddLogin(ctx context.Context, cmd *cobra.Command, fileSet authfile.A
 			return authfile.RestoreLoggedOutAuth(fileSet, before, expected)
 		})
 	}
+	if fileSet.Tool == "gemini" {
+		outgoing, err := vault.RecoverGeminiEnrollment(fileSet, before, expected, previous)
+		if outgoing != "" {
+			fmt.Fprintf(cmd.ErrOrStderr(), "Post-login Gemini files saved at %s\n", vault.ProfilePath(fileSet.Tool, outgoing))
+		}
+		return err
+	}
 	result, err := vault.Switch(fileSet, previous, authfile.SwitchOptions{
 		BackupMode: "always", ExpectedLive: expected,
 	})

@@ -1126,7 +1126,7 @@ func switchRecoveryFixture(t *testing.T, tool string) (*Vault, AuthFileSet, stri
 		target = map[string]string{
 			"settings.json":    `{"selectedAuthType":"oauth-personal","theme":"target"}`,
 			"oauth_creds.json": `{"access_token":"synthetic-target","refresh_token":"target-refresh","email":"target@example.com"}`,
-			".env":            "GEMINI_API_KEY=synthetic-target-key\n",
+			".env":             "GEMINI_API_KEY=synthetic-target-key\n",
 		}
 	} else {
 		add("auth.json", true)
@@ -1326,5 +1326,40 @@ func TestSwitchRecoveryRejectsDifferentSelection(t *testing.T) {
 	}
 	if got := readFixtureFile(t, filepath.Join(liveDir, "auth.json")); got != target["auth.json"] {
 		t.Fatal("refused recovery changed the selected native account")
+	}
+}
+
+func TestGeminiEnrollmentRecoveryRefusesChangedSources(t *testing.T) {
+	for _, change := range []string{"post-login files", "saved predecessor"} {
+		t.Run(change, func(t *testing.T) {
+			v, fs, liveDir, _, enrolled := switchRecoveryFixture(t, "gemini")
+			previous, err := CaptureLiveAuth(fs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for name, data := range enrolled {
+				writeFixtureFile(t, filepath.Join(liveDir, name), data)
+			}
+			observed, err := CaptureLiveAuth(fs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(liveDir, "oauth_creds.json")
+			if change == "saved predecessor" {
+				path = v.BackupPath("gemini", "original", "oauth_creds.json")
+			}
+			writeFixtureFile(t, path, `{"access_token":"synthetic-independent","refresh_token":"independent-refresh"}`)
+			changed, err := CaptureLiveAuth(fs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			backup, err := v.RecoverGeminiEnrollment(fs, previous, observed, "original")
+			if err == nil || backup != "" {
+				t.Fatalf("recovery accepted a changed source or made a backup: %q, %v", backup, err)
+			}
+			if err := changed.CheckUnchanged(fs); err != nil {
+				t.Fatalf("refusal changed native files: %v", err)
+			}
+		})
 	}
 }
