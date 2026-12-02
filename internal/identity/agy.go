@@ -40,9 +40,11 @@ func ParseAgyIdentity(data []byte) (*Identity, error) {
 			if err != nil || jwtID == nil {
 				continue
 			}
-			// id_token_email names the account. A JWT for a different mailbox
-			// must not contribute its account id, plan, or expiry.
-			if jwtEmail := strings.TrimSpace(jwtID.Email); jwtEmail != "" && id.Email != "" && !strings.EqualFold(jwtEmail, id.Email) {
+			// id_token_email names the account. Once it is set, a JWT may add
+			// account id, plan, or expiry only when it names that same mailbox.
+			// An email-less access token is scanned first and must not stick a
+			// stranger's claims on the named account before a matching id token.
+			if jwtEmail := strings.TrimSpace(jwtID.Email); id.Email != "" && !strings.EqualFold(jwtEmail, id.Email) {
 				continue
 			}
 			if id.Email == "" {

@@ -1055,16 +1055,23 @@ func discoveryIdentity(snapshot *discoverySnapshot) error {
 		id.ExpiresAt = switchExpiry(entry["expiresAt"], true)
 	}
 	for _, key := range []string{"id_token", "idToken", "access_token", "accessToken"} {
-		if tokenID, err := identity.ExtractFromJWT(jsonString(entry, key)); err == nil {
-			if id.PlanType == "" {
-				id.PlanType = tokenID.PlanType
-			}
-			if id.Organization == "" {
-				id.Organization = tokenID.Organization
-			}
-			if id.ExpiresAt.IsZero() {
-				id.ExpiresAt = tokenID.ExpiresAt
-			}
+		tokenID, err := identity.ExtractFromJWT(jsonString(entry, key))
+		if err != nil || tokenID == nil {
+			continue
+		}
+		// Antigravity already named the mailbox. An access token that does
+		// not repeat that mailbox must not supply the plan watch prints.
+		if s.provider == "agy" && id.Email != "" && !strings.EqualFold(strings.TrimSpace(tokenID.Email), id.Email) {
+			continue
+		}
+		if id.PlanType == "" {
+			id.PlanType = tokenID.PlanType
+		}
+		if id.Organization == "" {
+			id.Organization = tokenID.Organization
+		}
+		if id.ExpiresAt.IsZero() {
+			id.ExpiresAt = tokenID.ExpiresAt
 		}
 	}
 	if s.provider == "cursor" {

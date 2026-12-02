@@ -501,6 +501,33 @@ func TestCaptureDiscoveryKeepsAnotherAgyAccount(t *testing.T) {
 	}
 }
 
+func TestCaptureDiscoveryIgnoresEmailLessAgyAccessClaims(t *testing.T) {
+	access := discoveryJWT(t, map[string]interface{}{
+		"account_id": "stranger-account", "sub": "stranger-subject", "plan_type": "pro",
+	})
+	body := agyNestedToken("agy@example.com", access, "synthetic-refresh", "2030-01-01T00:00:00Z")
+	v, set, live := discoveryFixture(t, "agy", map[string]string{"antigravity-oauth-token": body})
+	result, err := v.CaptureDiscovery(set)
+	if err != nil || !result.Created || result.Profile != "agy@example.com" || result.Identity == nil {
+		t.Fatalf("email-less agy access claims = %+v, %v", result, err)
+	}
+	if result.Identity.Email != "agy@example.com" || result.Identity.AccountID != "" || result.Identity.PlanType != "" || result.Identity.Organization != "" {
+		t.Fatalf("discovery identity borrowed email-less JWT claims: %+v", result.Identity)
+	}
+
+	rotated := agyNestedToken("agy@example.com", discoveryJWT(t, map[string]interface{}{
+		"account_id": "other-stranger", "sub": "other-subject", "plan_type": "ultra",
+	}), "synthetic-refresh", "2030-06-01T00:00:00Z")
+	writeFixtureFile(t, filepath.Join(live, "antigravity-oauth-token"), rotated)
+	update, err := v.CaptureDiscovery(set)
+	if err != nil || !update.Updated || update.Profile != "agy@example.com" {
+		t.Fatalf("email-less claim rotation = %+v, %v", update, err)
+	}
+	if update.Identity == nil || update.Identity.AccountID != "" || update.Identity.PlanType != "" {
+		t.Fatalf("rotated identity = %+v, want the mailbox without the new JWT claims", update.Identity)
+	}
+}
+
 func TestCaptureDiscoveryRejectsConflictingAgyIdentity(t *testing.T) {
 	jwt := discoveryJWT(t, map[string]interface{}{"email": "other@example.com", "sub": "user"})
 	for _, body := range []string{

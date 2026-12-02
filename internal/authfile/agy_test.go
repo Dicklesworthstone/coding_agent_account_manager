@@ -422,6 +422,23 @@ func TestAgy_ProfileIdentityDoesNotBorrowSharedCache(t *testing.T) {
 	}
 }
 
+func TestAgy_ProfileIdentityDoesNotBorrowCacheWhenTokenIsUnreadable(t *testing.T) {
+	v := NewVault(t.TempDir())
+	dir := v.ProfilePath("agy", "blocked")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "antigravity-oauth-token"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "google_accounts.json"), []byte(`{"active":"other@example.com"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := v.ProfileIdentity("agy", "blocked"); got != "" {
+		t.Fatalf("ProfileIdentity() = %q, want empty when the token cannot be read", got)
+	}
+}
+
 func TestAgy_KeychainBackupSwitchRestoreClear(t *testing.T) {
 	items := testutil.FakeKeychain(t)
 	home := filepath.Join(t.TempDir(), "home")

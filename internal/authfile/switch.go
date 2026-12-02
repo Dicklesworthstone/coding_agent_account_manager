@@ -1387,11 +1387,24 @@ func (s *switchState) identify(fileSet AuthFileSet) {
 		s.account = switchAccount{email: email}
 		access := agyAccessString(grant)
 		if account, ok := switchJWTAccount(access); ok {
-			var consistent bool
-			s.account, consistent = mergeSwitchAccount(s.account, account)
-			if !consistent {
-				s.identityConflict = true
-				return
+			account.email = strings.TrimSpace(account.email)
+			account.account = strings.TrimSpace(account.account)
+			account.subject = strings.TrimSpace(account.subject)
+			// The named mailbox owns this grant. A JWT with a different email
+			// still conflicts. A JWT with no email must not donate its account
+			// id or subject, or a later rotation looks like another account.
+			if email != "" && !strings.EqualFold(account.email, email) {
+				if account.email != "" {
+					s.identityConflict = true
+					return
+				}
+			} else {
+				var consistent bool
+				s.account, consistent = mergeSwitchAccount(s.account, account)
+				if !consistent {
+					s.identityConflict = true
+					return
+				}
 			}
 		}
 		refresh := strings.TrimSpace(jsonString(grant, "refresh_token"))

@@ -2719,16 +2719,19 @@ func (v *Vault) ProfileIdentity(tool, profile string) string {
 // agyProfileIdentity extracts the Antigravity account comparison key. A token
 // that identifies an account is authoritative, even when it has an account id
 // and no email. google_accounts.json is shared with the legacy Gemini CLI and
-// is consulted only when the token is missing or is the older opaque string,
-// which carries no identity of its own.
+// is consulted only when the token file is absent or does not identify an
+// account. An unreadable token file is not labeled with that shared cache.
 func (v *Vault) agyProfileIdentity(profileDir string) string {
-	if data, err := os.ReadFile(filepath.Join(profileDir, agyTokenFile)); err == nil {
+	data, readErr := os.ReadFile(filepath.Join(profileDir, agyTokenFile))
+	if readErr == nil {
 		if id, err := identity.ParseAgyIdentity(data); err == nil && id != nil {
 			if email := strings.TrimSpace(id.Email); email != "" {
 				return email
 			}
 			return strings.TrimSpace(id.AccountID)
 		}
+	} else if !os.IsNotExist(readErr) {
+		return ""
 	}
 	accountsPath := filepath.Join(profileDir, "google_accounts.json")
 	data, err := os.ReadFile(accountsPath)

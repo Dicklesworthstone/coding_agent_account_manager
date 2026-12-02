@@ -3,8 +3,11 @@ package agy
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -272,6 +275,27 @@ func TestStatus(t *testing.T) {
 		}
 		if !status.LoggedIn || status.AccountID != "token@example.com" {
 			t.Fatalf("status = %+v, want the token email", status)
+		}
+	})
+
+	t.Run("token account id outranks the shared account cache", func(t *testing.T) {
+		prof := &profile.Profile{Name: "test", Provider: "agy", BasePath: t.TempDir()}
+		p := New()
+		p.PrepareProfile(context.Background(), prof)
+		claims, err := json.Marshal(map[string]interface{}{"account_id": "agy-account"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		token := "e30." + base64.RawURLEncoding.EncodeToString(claims) + ".synthetic-signature"
+		writeProfileToken(t, prof, fmt.Sprintf(`{"auth_method":"oauth","token":{"access_token":%q,"refresh_token":"synthetic-refresh"}}`, token))
+		writeProfileAccounts(t, prof, fakeAccounts)
+
+		status, err := p.Status(context.Background(), prof)
+		if err != nil {
+			t.Fatalf("Status() error = %v", err)
+		}
+		if !status.LoggedIn || status.AccountID != "agy-account" {
+			t.Fatalf("status = %+v, want the token account id", status)
 		}
 	})
 
