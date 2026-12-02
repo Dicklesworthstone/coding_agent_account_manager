@@ -353,6 +353,103 @@ func TestRefreshClaudeSettingsRejectsInvalidInputsWithoutWriting(t *testing.T) {
 	}
 }
 
+func TestRefreshClaudeSettingsRejectsForeignHardlinkedDocuments(t *testing.T) {
+	for _, document := range []string{"settings", "state"} {
+		for _, source := range []string{"other-profile", "raw-credentials"} {
+			for _, apply := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/apply=%v", document, source, apply), func(t *testing.T) {
+					vault, paths := claudeSettingsRefreshFixture(t)
+					foreign := vault.BackupPath("claude", "other", filepath.Base(paths[document]))
+					if source == "raw-credentials" {
+						foreign = paths["credentials"]
+					}
+					// A foreign settings document or raw credential can be valid
+					// JSON carrying helper/env auth. It must not become this
+					// profile's authentication source through a hard-linked name.
+					writeClaudeSettingsTestFile(t, foreign, `{"claudeAiOauth":{"accessToken":"foreign-access","refreshToken":"foreign-refresh"},"apiKeyHelper":"foreign-helper","env":{"ANTHROPIC_AUTH_TOKEN":"foreign-token"},"oauthAccount":{"accountUuid":"foreign-account"},"sessionKey":"foreign-session"}`)
+					paths["foreign"] = foreign
+					path := paths[document]
+					paths["preserved"] = path + ".preserved"
+					if err := os.Rename(path, paths["preserved"]); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Link(foreign, path); err != nil {
+						t.Skipf("fixture hardlinks unavailable: %v", err)
+					}
+					var frozen []*isolatedSourceFile
+					for _, path := range paths {
+						file, err := readIsolatedSourceFile(path, true, MaxSettingsDocumentBytes)
+						if err != nil {
+							t.Fatal(err)
+						}
+						frozen = append(frozen, file)
+					}
+					if _, err := vault.RefreshClaudeSettings(context.Background(), "saved", apply); err == nil {
+						t.Fatal("refresh accepted another file's authentication through a hardlinked destination")
+					}
+					for _, file := range frozen {
+						if err := file.unchanged(); err != nil {
+							t.Fatalf("rejected hardlink changed a captured file: %v", err)
+						}
+					}
+					if _, err := os.Lstat(filepath.Join(vault.BasePath(), vaultMutationLockName)); !os.IsNotExist(err) {
+						t.Fatalf("invalid preparation created a mutation lock: %v", err)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestRefreshClaudeSettingsRejectsNewHardlinksAfterPreparation(t *testing.T) {
+	for _, document := range []string{"settings", "state"} {
+		for _, current := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/current=%v", document, current), func(t *testing.T) {
+				vault, paths := claudeSettingsRefreshFixture(t)
+				if current {
+					if _, err := vault.RefreshClaudeSettings(context.Background(), "saved", true); err != nil {
+						t.Fatal(err)
+					}
+				}
+				plan, err := vault.prepareClaudeSettingsRefresh(context.Background(), "saved")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if plan.result.Changed == current {
+					t.Fatalf("wrong change status for current=%v: %+v", current, plan.result)
+				}
+				// Adding a second name changes no content, inode, size or mtime.
+				// The target's single-owner check must still invalidate the plan,
+				// including when policy refresh would otherwise be a no-op.
+				alias := vault.BackupPath("claude", "other", filepath.Base(paths[document]))
+				if err := os.MkdirAll(filepath.Dir(alias), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Link(paths[document], alias); err != nil {
+					t.Skipf("fixture hardlinks unavailable: %v", err)
+				}
+				paths["alias"] = alias
+				var frozen []*isolatedSourceFile
+				for _, path := range paths {
+					file, err := readIsolatedSourceFile(path, true, MaxSettingsDocumentBytes)
+					if err != nil {
+						t.Fatal(err)
+					}
+					frozen = append(frozen, file)
+				}
+				if err := plan.apply(); err == nil {
+					t.Fatal("refresh ignored a new hardlink added after preparation")
+				}
+				for _, file := range frozen {
+					if err := file.unchanged(); err != nil {
+						t.Fatalf("rejected hardlink changed a captured file: %v", err)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestRefreshClaudeSettingsRejectsReplacedSourcesAndDestinations(t *testing.T) {
 	for _, scenario := range []string{"source bytes", "same-byte source replacement", "destination replacement", "profile directory replacement", "policy replacement", "source selection", "cancelled"} {
 		t.Run(scenario, func(t *testing.T) {

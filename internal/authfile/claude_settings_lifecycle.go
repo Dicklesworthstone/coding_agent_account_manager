@@ -260,6 +260,14 @@ func (v *Vault) prepareClaudeSettingsRefresh(ctx context.Context, profile string
 		if err != nil {
 			return nil, err
 		}
+		// Comparing only known source paths cannot detect a hardlink to
+		// another profile or raw credential. Require a private target before
+		// interpreting this mixed document as the selected account's state.
+		if captured.info != nil {
+			if err := CheckSingleFileLink(path, captured.info); err != nil {
+				return nil, err
+			}
+		}
 		prepare := claudesettings.PrepareRefresh
 		if filename == ".claude.json" {
 			prepare = claudesettings.PrepareLegacyRefresh
@@ -272,7 +280,15 @@ func (v *Vault) prepareClaudeSettingsRefresh(ctx context.Context, profile string
 			if err := guard(); err != nil {
 				return err
 			}
-			return captured.unchanged()
+			if err := captured.unchanged(); err != nil {
+				return err
+			}
+			// A new hardlink leaves the captured bytes and inode unchanged.
+			// Recheck ownership even when the update itself is a no-op.
+			if captured.info != nil {
+				return CheckSingleFileLink(path, captured.info)
+			}
+			return nil
 		}); err != nil {
 			return nil, err
 		}

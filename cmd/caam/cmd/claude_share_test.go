@@ -265,6 +265,85 @@ func TestClaudeRefreshSettingsPreviewApplyAndRepeat(t *testing.T) {
 	for path := range captured {
 		assertUnchanged(path)
 	}
+
+	// Explicit resets and later deletions must reach an inactive snapshot
+	// without changing its account or touching the native login (issue #143).
+	for _, step := range []struct {
+		name        string
+		preferences string
+		want        map[string]any
+	}{
+		{
+			name:        "explicit reset",
+			preferences: `,"lspRecommendationDisabled":false,"lspRecommendationNeverPlugins":[],"lspRecommendationIgnoredCount":0`,
+			want: map[string]any{
+				"lspRecommendationDisabled":     false,
+				"lspRecommendationNeverPlugins": []any{},
+				"lspRecommendationIgnoredCount": float64(0),
+			},
+		},
+		{name: "deleted preferences"},
+	} {
+		liveStatePath := filepath.Join(home, ".claude.json")
+		nativeState := `{"oauthAccount":{"accountUuid":"host-account"},"oauthToken":"private-host-oauth","cachedUsageUtilization":91` + step.preferences + `}`
+		writeClaudeConfigImportFile(t, liveStatePath, nativeState)
+		info, err := os.Stat(liveStatePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		captured[liveStatePath] = capturedFile{[]byte(nativeState), info}
+		preview := execute("work", "--dry-run")
+		wantChanges := []authfile.ClaudeSettingsRefreshChange{{
+			File: ".claude.json",
+			Keys: []string{"lspRecommendationDisabled", "lspRecommendationIgnoredCount", "lspRecommendationNeverPlugins"},
+		}}
+		if !preview.DryRun || preview.Applied || !preview.Changed || !reflect.DeepEqual(preview.Changes, wantChanges) {
+			t.Fatalf("%s preview = %+v, want changes %+v", step.name, preview, wantChanges)
+		}
+		for path := range captured {
+			assertUnchanged(path)
+		}
+		applied := execute("work", "--apply")
+		if applied.DryRun || !applied.Applied || !applied.Changed || !reflect.DeepEqual(applied.Changes, preview.Changes) {
+			t.Fatalf("%s apply differs from preview: %+v vs %+v", step.name, applied, preview)
+		}
+		data, err := os.ReadFile(statePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var refreshed map[string]any
+		if err := json.Unmarshal(data, &refreshed); err != nil {
+			t.Fatal(err)
+		}
+		want := map[string]any{
+			"oauthAccount":           map[string]any{"accountUuid": "saved-account"},
+			"oauthToken":             "private-saved-oauth",
+			"cachedUsageUtilization": float64(17),
+		}
+		for key, value := range step.want {
+			want[key] = value
+		}
+		if !reflect.DeepEqual(refreshed, want) {
+			t.Fatalf("%s did not preserve the saved account and exact preference state: %#v", step.name, refreshed)
+		}
+		for path := range captured {
+			if path != statePath {
+				assertUnchanged(path)
+			}
+		}
+		info, err = os.Stat(statePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		captured[statePath] = capturedFile{data, info}
+		repeated := execute("work", "--apply")
+		if repeated.Changed || len(repeated.Changes) != 0 {
+			t.Fatalf("%s repeat was not idempotent: %+v", step.name, repeated)
+		}
+		for path := range captured {
+			assertUnchanged(path)
+		}
+	}
 }
 
 func TestClaudeRefreshSettingsCommandSkipsStartupSideEffects(t *testing.T) {

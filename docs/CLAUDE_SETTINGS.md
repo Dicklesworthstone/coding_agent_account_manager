@@ -284,6 +284,31 @@ retain backups. Subsequent vault switches preserve that live policy. Do not copy
 one entire account's settings over every vault snapshot: that can duplicate
 `apiKeyHelper` or environment-based authentication across accounts.
 
+To update an existing vault profile's shared preferences without activating it:
+
+```bash
+caam claude refresh-settings work                  # preview changed field names
+caam claude refresh-settings work --apply           # save the shared preferences
+caam claude refresh-settings work --dry-run --json  # machine-readable preview
+```
+
+The command merges the live machine's shared policy into that profile's
+`settings.json` and `.claude.json`, including LSP recommendation preferences.
+It preserves the saved account's authentication, private environment variables,
+session caches and configured `profile_keys` exceptions. Raw credential files,
+profile metadata and the live login remain unchanged. Preview is read-only,
+and output lists changed field names without exposing their values.
+
+The normal `claude_settings` policy applies: existing live documents are
+authoritative, including explicit resets and deleted keys; missing live
+documents retain the saved policy. `per-profile` mode keeps the saved settings
+unchanged. Repeated refreshes with no semantic changes leave the files untouched.
+The destination must be an existing user profile with private settings files.
+Symlinks or hard links to another file cannot supply the saved account's
+authentication, including links introduced while the refresh is being prepared.
+Both documents are validated before publication, and detected changes abort
+the update. System recovery snapshots cannot be refreshed.
+
 New private-key exceptions cannot establish the provenance of fields already
 copied into an older profile. Review those profile-owned values against that
 account's trusted settings; CAAM must not guess that an existing private helper,
