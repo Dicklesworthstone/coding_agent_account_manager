@@ -1110,6 +1110,15 @@ func discoveryMaterial(tool, name string, data []byte) ([]byte, error) {
 	access := []string{"access_token", "accessToken"}
 	refresh := []string{"refresh_token", "refreshToken"}
 	apiKeys := []string{"api_key", "apiKey", "OPENAI_API_KEY"}
+	if tool == "cursor" {
+		// Cursor's refreshToken is a session alias, not an OAuth refresh grant.
+		// Keep malformed or conflicting aliases invalid without requiring an
+		// access token alongside a stored API key.
+		if _, err := discoveryCredentialAliases(obj, refresh); err != nil {
+			return nil, err
+		}
+		refresh = nil
+	}
 	if tool == "opencode" || tool == "grok" {
 		if tool == "grok" {
 			access = []string{"key", "access_token", "accessToken"}

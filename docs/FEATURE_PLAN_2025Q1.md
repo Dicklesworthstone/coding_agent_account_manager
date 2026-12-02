@@ -533,6 +533,14 @@ transaction prefixes are rejected by the vault and transfer boundaries even
 when named explicitly. Administrative recovery inventories remain separate
 from automatic account candidates.
 
+Cursor saved-source validation treats `refreshToken` as a session alias, not
+an OAuth renewal grant. A stored API key remains usable when no cached access
+token exists beside that alias, consistently across discovery, passive
+validation, robot advice, precheck and every rotation algorithm and policy.
+Malformed or conflicting aliases remain invalid, an alias alone is not a login,
+and a present invalid credential file cannot fall back to native metadata.
+Provider rejection and expired non-renewable session checks remain in force.
+
 Coordinator reports carry stable account and organization IDs only when the
 identity is proven for the grant held by that specific running pane. Current
 host files, pane titles, working directories and unqualified process IDs cannot
