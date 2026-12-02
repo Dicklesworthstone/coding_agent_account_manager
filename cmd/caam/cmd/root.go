@@ -147,6 +147,26 @@ Run 'caam' without arguments to launch the interactive TUI.`,
 		return tui.Run()
 	},
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+		var environmentOrigin *environmentContext
+		if cmd.Name() == "env" {
+			// Leaving a tracked environment must remain possible even when
+			// its profile or manager configuration is no longer readable.
+			if unset, _ := cmd.Flags().GetBool("unset"); unset {
+				return nil
+			}
+			var err error
+			environmentOrigin, err = readEnvironmentContext()
+			if err != nil {
+				emitEvalFailure(cmd)
+				return err
+			}
+			restore, err := enterEnvironmentOrigin(environmentOrigin)
+			if err != nil {
+				emitEvalFailure(cmd)
+				return err
+			}
+			defer restore()
+		}
 		// The first-run wizard migrates only after validating the requested
 		// profile, providers and configuration. Inspection never migrates.
 		if !isFirstRunWizard(cmd) && !isEnvironmentExport(cmd) && !isReadOnlyDiscovery(cmd) {
@@ -158,6 +178,9 @@ Run 'caam' without arguments to launch the interactive TUI.`,
 
 		// Initialize profile store
 		profileStore = profile.NewStore(profile.DefaultStorePath())
+		if environmentOrigin != nil {
+			profileStore = profile.NewStore(environmentOrigin.Store)
+		}
 
 		// Initialize project store (project-profile associations).
 		projectStore = project.NewStore(project.DefaultPath())

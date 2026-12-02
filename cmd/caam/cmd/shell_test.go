@@ -623,6 +623,15 @@ func TestProfileShellParseErrorsCannotBecomeSuccessfulEval(t *testing.T) {
 
 func TestCodexProfileEnvironmentHonorsChangedCredentialStore(t *testing.T) {
 	prof := setupEnvCommandProfile(t, t.TempDir())
+	export, exported := envOutputCommand(t, false, true, false)
+	if err := envCmd.RunE(export, []string{"codex", prof.Name}); err != nil {
+		t.Fatal(err)
+	}
+	var original provider.EnvironmentChanges
+	if err := json.Unmarshal(exported.Bytes(), &original); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(environmentContextKey, original.Set[environmentContextKey])
 	config := filepath.Join(prof.CodexHomePath(), "config.toml")
 	if err := os.WriteFile(config, []byte("cli_auth_credentials_store = 'keyring'\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -652,8 +661,11 @@ func TestCodexProfileEnvironmentHonorsChangedCredentialStore(t *testing.T) {
 		t.Fatalf("cannot leave environment after backend change: %v", err)
 	}
 	var reset provider.EnvironmentChanges
-	if err := json.Unmarshal(out.Bytes(), &reset); err != nil || !slices.Contains(reset.Unset, "CODEX_HOME") || len(reset.Set) != 0 {
+	if err := json.Unmarshal(out.Bytes(), &reset); err != nil || !slices.Contains(reset.Unset, environmentContextKey) {
 		t.Fatalf("invalid reset plan: %v, %s", err, out)
+	}
+	if value, present := os.LookupEnv("HOME"); present && reset.Set["HOME"] != value {
+		t.Fatal("leaving an unsuitable backend lost the original HOME")
 	}
 	if !reflect.DeepEqual(before, profileShellSnapshot(t, prof.BasePath)) {
 		t.Fatal("store preflight modified the profile")

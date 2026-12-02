@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -53,9 +54,15 @@ diagnostic to stderr AND emits a failing shell command ('false') to stdout, so
 shell's environment. With 'set -e' the script stops; otherwise check $? after
 the eval.
 
-Use --unset to clear the profile's path overrides; this does not restore the
-previous environment or credentials removed when the profile was selected.
-Use --json to print a data-only object with set and unset fields.
+Use --unset to restore the path variables from before the first selection.
+Repeated selections share that original environment; unset the latest profile.
+CAAM_ENV_CONTEXT carries only path values and variable names, never credentials.
+Keep it until --unset succeeds. API keys and tokens removed or replaced by a
+selection are cleared rather than restored. Cleanup works even if the profile
+is removed or its configuration becomes invalid. An untracked or mismatched
+--unset fails.
+Use --json to print a data-only object with set and unset fields. Record its
+context before applying a selection; clear it only after restoration succeeds.
 Use --export-prefix to change the export syntax (default: "export").`,
 	Args: func(cmd *cobra.Command, args []string) error {
 		if err := cobra.ExactArgs(2)(cmd, args); err != nil {
@@ -74,27 +81,51 @@ Use --export-prefix to change the export syntax (default: "export").`,
 			}
 		}()
 		tool := strings.ToLower(args[0])
-		name := args[1]
-
-		prov, ok := registry.Get(tool)
-		if !ok {
-			return fmt.Errorf("unknown provider: %s (supported: %s)", tool, supportedToolsList())
-		}
-
-		prof, err := profileStore.Load(tool, name)
+		name := strings.TrimSpace(args[1])
+		unset, _ := cmd.Flags().GetBool("unset")
+		scope, err := readEnvironmentContext()
 		if err != nil {
 			return err
 		}
-
-		unset, _ := cmd.Flags().GetBool("unset")
-		resolve := provider.ProfileEnvironment
+		var changes provider.EnvironmentChanges
 		if unset {
-			resolve = provider.UnsetProfileEnvironment
+			if scope == nil || scope.Tool != tool || scope.Profile != name {
+				return fmt.Errorf("--unset requires the matching active CAAM_ENV_CONTEXT; no environment changes were emitted")
+			}
+			changes = scope.restoreChanges()
+			changes.Unset = append(changes.Unset, environmentContextKey)
+		} else {
+			restore, err := enterEnvironmentOrigin(scope)
+			if err != nil {
+				return err
+			}
+			defer restore()
+
+			prov, ok := registry.Get(tool)
+			if !ok {
+				return fmt.Errorf("unknown provider: %s (supported: %s)", tool, supportedToolsList())
+			}
+
+			prof, err := profileStore.Load(tool, name)
+			if err != nil {
+				return err
+			}
+			changes, err = provider.ProfileEnvironment(cmd.Context(), prov, prof)
+			if err != nil {
+				return fmt.Errorf("get environment: %w", err)
+			}
+			if scope == nil {
+				scope, err = captureEnvironmentContext()
+				if err != nil {
+					return err
+				}
+			}
+			changes, err = scope.selectProfile(tool, name, changes)
+			if err != nil {
+				return err
+			}
 		}
-		changes, err := resolve(cmd.Context(), prov, prof)
-		if err != nil {
-			return fmt.Errorf("get environment: %w", err)
-		}
+
 		exportPrefix, _ := cmd.Flags().GetString("export-prefix")
 		fishMode, _ := cmd.Flags().GetBool("fish")
 
@@ -112,11 +143,220 @@ Use --export-prefix to change the export syntax (default: "export").`,
 			fmt.Fprintf(out, "# Environment set for %s profile '%s'\n", tool, name)
 			fmt.Fprintf(out, "# Run 'eval \"$(caam env %s %s --unset)\"' to unset\n", tool, name)
 		} else {
-			fmt.Fprintf(out, "# Environment unset for %s profile '%s'\n", tool, name)
+			fmt.Fprintf(out, "# Original paths restored after %s profile '%s'\n", tool, name)
 		}
 
 		return nil
 	},
+}
+
+const environmentContextKey = "CAAM_ENV_CONTEXT"
+const maxEnvironmentContextBytes = 32 << 10
+
+// This allowlist contains paths, never API keys, tokens, headers, or arbitrary
+// inherited variables. Presence is separate from value so empty stays empty.
+var environmentPathKeys = []string{
+	"HOME", "USERPROFILE", "CAAM_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+	"XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "APPDATA", "LOCALAPPDATA",
+	"HOMEDRIVE", "HOMEPATH", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
+	"CLAUDE_SECURESTORAGE_CONFIG_DIR", "GEMINI_HOME", "GEMINI_CLI_HOME",
+	"CURSOR_CONFIG_DIR", "GROK_HOME", "CLOUDSDK_CONFIG", "GOOGLE_APPLICATION_CREDENTIALS",
+}
+
+type environmentPathValue struct {
+	Present bool   `json:"present"`
+	Value   string `json:"value,omitempty"`
+}
+
+type environmentContext struct {
+	Version   int                             `json:"version"`
+	Tool      string                          `json:"tool"`
+	Profile   string                          `json:"profile"`
+	Store     string                          `json:"store"`
+	Directory string                          `json:"directory"`
+	Paths     map[string]environmentPathValue `json:"paths"`
+	Keys      []string                        `json:"keys"`
+}
+
+func environmentAssignmentKey(key string) bool {
+	if slices.Contains(environmentPathKeys, key) {
+		return true
+	}
+	// Only names are recorded for these assignments; their values can contain
+	// secrets. Clearing a selection must never serialize an old credential.
+	switch key {
+	case "OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", "GEMINI_API_KEY", "GOOGLE_API_KEY",
+		"GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA", "GOOGLE_CLOUD_PROJECT",
+		"GOOGLE_CLOUD_PROJECT_ID", "GOOGLE_CLOUD_LOCATION":
+		return true
+	}
+	return false
+}
+
+func validEnvironmentContext(scope *environmentContext) bool {
+	if scope.Version != 1 || !filepath.IsAbs(scope.Store) || !filepath.IsAbs(scope.Directory) ||
+		strings.ContainsRune(scope.Store+scope.Directory, '\x00') || len(scope.Paths) != len(environmentPathKeys) ||
+		scope.Profile == "" || scope.Profile == "." || scope.Profile == ".." {
+		return false
+	}
+	switch scope.Tool {
+	case "codex", "claude", "gemini", "agy", "grok", "opencode", "cursor":
+	default:
+		return false
+	}
+	for _, r := range scope.Profile {
+		if !strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.@+-", r) {
+			return false
+		}
+	}
+	for _, key := range environmentPathKeys {
+		value, ok := scope.Paths[key]
+		if !ok || (!value.Present && value.Value != "") || strings.ContainsRune(value.Value, '\x00') {
+			return false
+		}
+	}
+	seen := make(map[string]bool)
+	for _, key := range scope.Keys {
+		if !environmentAssignmentKey(key) || seen[key] {
+			return false
+		}
+		seen[key] = true
+	}
+	return true
+}
+
+func readEnvironmentContext() (*environmentContext, error) {
+	raw, present := os.LookupEnv(environmentContextKey)
+	if !present {
+		return nil, nil
+	}
+	invalid := fmt.Errorf("invalid CAAM_ENV_CONTEXT; no environment changes were emitted")
+	if len(raw) == 0 || len(raw) > maxEnvironmentContextBytes {
+		return nil, invalid
+	}
+	var scope environmentContext
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&scope); err != nil || !validEnvironmentContext(&scope) {
+		return nil, invalid // Decoder errors can include untrusted secret values.
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		return nil, invalid
+	}
+	return &scope, nil
+}
+
+func captureEnvironmentContext() (*environmentContext, error) {
+	store, err := filepath.Abs(profileStore.ProfilePath("", ""))
+	if err != nil {
+		return nil, fmt.Errorf("cannot resolve the original profile store")
+	}
+	directory, err := os.Getwd()
+	if err != nil {
+		return nil, fmt.Errorf("cannot resolve the original working directory")
+	}
+	scope := &environmentContext{Version: 1, Store: store, Directory: directory, Paths: make(map[string]environmentPathValue)}
+	for _, key := range environmentPathKeys {
+		value, present := os.LookupEnv(key)
+		scope.Paths[key] = environmentPathValue{Present: present, Value: value}
+	}
+	return scope, nil
+}
+
+// Origin lookup is confined to this command process. Shell/JSON output still
+// restores the literal original values, including relative or empty paths.
+func enterEnvironmentOrigin(scope *environmentContext) (func(), error) {
+	if scope == nil {
+		return func() {}, nil
+	}
+	before := make(map[string]environmentPathValue)
+	for _, key := range environmentPathKeys {
+		value, present := os.LookupEnv(key)
+		before[key] = environmentPathValue{Present: present, Value: value}
+	}
+	restore := func() {
+		for key, value := range before {
+			if value.Present {
+				_ = os.Setenv(key, value.Value)
+			} else {
+				_ = os.Unsetenv(key)
+			}
+		}
+	}
+	for _, key := range environmentPathKeys {
+		value := scope.Paths[key]
+		var err error
+		if value.Present {
+			path := value.Value
+			if path != "" && key != "HOMEDRIVE" && key != "HOMEPATH" && !filepath.IsAbs(path) {
+				path = filepath.Join(scope.Directory, path)
+			}
+			err = os.Setenv(key, path)
+		} else {
+			err = os.Unsetenv(key)
+		}
+		if err != nil {
+			restore()
+			return nil, fmt.Errorf("cannot select the original environment paths")
+		}
+	}
+	return restore, nil
+}
+
+func (scope *environmentContext) restoreChanges() provider.EnvironmentChanges {
+	changes := provider.EnvironmentChanges{Set: make(map[string]string), Unset: []string{}}
+	for _, key := range scope.Keys {
+		if value, path := scope.Paths[key]; path && value.Present {
+			changes.Set[key] = value.Value
+		} else {
+			changes.Unset = append(changes.Unset, key)
+		}
+	}
+	sort.Strings(changes.Unset)
+	return changes
+}
+
+func (scope *environmentContext) selectProfile(tool, name string, next provider.EnvironmentChanges) (provider.EnvironmentChanges, error) {
+	changes := scope.restoreChanges()
+	keys := make(map[string]bool)
+	for _, key := range scope.Keys {
+		keys[key] = true // Keep recovery possible if restoring an old assignment fails.
+	}
+	for _, key := range next.Unset {
+		delete(changes.Set, key)
+		changes.Unset = append(changes.Unset, key)
+		if slices.Contains(environmentPathKeys, key) {
+			keys[key] = true
+		}
+	}
+	for key, value := range next.Set {
+		if !environmentAssignmentKey(key) {
+			return provider.EnvironmentChanges{}, fmt.Errorf("profile returned an unsupported environment assignment")
+		}
+		changes.Set[key] = value
+		keys[key] = true
+	}
+	scope.Tool, scope.Profile = tool, name
+	scope.Keys = make([]string, 0, len(keys))
+	for key := range keys {
+		scope.Keys = append(scope.Keys, key)
+	}
+	sort.Strings(scope.Keys)
+	if !validEnvironmentContext(scope) {
+		return provider.EnvironmentChanges{}, fmt.Errorf("cannot record the profile environment context")
+	}
+	encoded, err := json.Marshal(scope)
+	if err != nil || len(encoded) > maxEnvironmentContextBytes {
+		return provider.EnvironmentChanges{}, fmt.Errorf("profile environment context exceeds its size limit")
+	}
+	changes.Set[environmentContextKey] = string(encoded)
+	changes.Unset = slices.DeleteFunc(changes.Unset, func(key string) bool {
+		_, assigned := changes.Set[key]
+		return assigned
+	})
+	sort.Strings(changes.Unset)
+	changes.Unset = slices.Compact(changes.Unset)
+	return changes, nil
 }
 
 // writeEnvironmentChanges renders the complete isolation policy, including
@@ -124,13 +364,32 @@ Use --export-prefix to change the export syntax (default: "export").`,
 // shell wrappers even though MergeEnvironment removes them for direct launches.
 func writeEnvironmentChanges(out io.Writer, changes provider.EnvironmentChanges, exportPrefix string, fishMode bool) error {
 	var commands []string
+	context, tracked := changes.Set[environmentContextKey]
+	tracked = tracked || slices.Contains(changes.Unset, environmentContextKey)
+	if context != "" {
+		// Record recovery before changing even the first path or credential.
+		if fishMode {
+			commands = append(commands, fmt.Sprintf("set -gx %s %s", environmentContextKey, fishQuote(context)))
+		} else {
+			commands = append(commands, fmt.Sprintf("%s %s=%s", exportPrefix, environmentContextKey, shellQuote(context)))
+		}
+	}
 	unsets := append([]string(nil), changes.Unset...)
 	sort.Strings(unsets)
+	clearContext := false
 	for i, k := range unsets {
+		if k == environmentContextKey {
+			clearContext = true
+			continue
+		}
 		if i > 0 && unsets[i-1] == k {
 			continue
 		}
-		if fishMode {
+		if fishMode && tracked {
+			// Erasing an absent Fish variable returns false. Treat absence as
+			// success while retaining real removal failures in the chain.
+			commands = append(commands, fmt.Sprintf("if set -q %s\nset -e %s\nelse\ntrue\nend", k, k))
+		} else if fishMode {
 			commands = append(commands, fmt.Sprintf("set -e %s", k))
 		} else {
 			commands = append(commands, fmt.Sprintf("unset %s", k))
@@ -142,17 +401,29 @@ func writeEnvironmentChanges(out io.Writer, changes provider.EnvironmentChanges,
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
+		if k == environmentContextKey {
+			continue
+		}
 		if fishMode {
 			commands = append(commands, fmt.Sprintf("set -gx %s %s", k, fishQuote(changes.Set[k])))
 		} else {
 			commands = append(commands, fmt.Sprintf("%s %s=%s", exportPrefix, k, shellQuote(changes.Set[k])))
 		}
 	}
+	if clearContext {
+		if fishMode {
+			commands = append(commands, "set -e "+environmentContextKey)
+		} else {
+			commands = append(commands, "unset "+environmentContextKey)
+		}
+	}
 	if len(commands) == 0 {
 		return nil
 	}
 	separator := "\n"
-	if !fishMode {
+	if fishMode && tracked {
+		separator = "\nand "
+	} else if !fishMode {
 		// A readonly ambient credential or HOME must make eval fail rather
 		// than let a later successful assignment hide the isolation failure.
 		separator = " &&\n"
@@ -434,7 +705,7 @@ func init() {
 	rootCmd.AddCommand(envCmd)
 	profileCmd.AddCommand(newProfileShellCommand())
 	envCmd.SetFlagErrorFunc(environmentFlagError)
-	envCmd.Flags().Bool("unset", false, "print unset commands instead of export")
+	envCmd.Flags().Bool("unset", false, "restore paths from the matching tracked environment")
 	envCmd.Flags().String("export-prefix", "export", "export syntax prefix (default: export)")
 	envCmd.Flags().Bool("fish", false, "use fish shell syntax")
 	envCmd.Flags().Bool("json", false, "print environment changes as JSON without shell commands")

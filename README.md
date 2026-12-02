@@ -830,7 +830,7 @@ inspection does not prepare, migrate or refresh files:
 ```bash
 caam env claude work                 # safely quoted shell assignments
 caam env claude work --json          # {"set": {...}, "unset": [...]}
-caam env claude work --unset --json  # {"set": {}, "unset": [...]}
+caam env claude work --unset --json  # restore paths from an applied export
 ```
 
 Profile execution, native login commands, shallow sessions, and `caam env`
@@ -842,8 +842,23 @@ to workflow tools. Explicit API-key profile modes retain their documented
 enrollment or helper inputs; saved Codex and Gemini keys take precedence over
 ambient keys. Callers of the Go runner can also supply deliberate environment
 overrides. `caam env --json` describes removals in `unset`, and
-shell output applies them before exporting the profile paths. `--unset`
-clears those path overrides; it cannot restore earlier environment values.
+shell output applies them before exporting the profile paths. Exports include
+`CAAM_ENV_CONTEXT`, a bounded record of original path values and variable names.
+Keep that variable while the environment is active. It contains no API keys or
+tokens; deliberately exported saved keys remain credentials.
+
+`eval "$(caam env claude work --unset)"` restores the original path values,
+including whether each variable was absent or explicitly empty. Repeated
+selections retain the environment from before the first export; use the latest
+provider and profile with `--unset`. Later selections still find the original
+CAAM store and configuration when `HOME` or XDG paths point into a profile.
+Cleanup works even if that profile has since been removed or its configuration
+is invalid. Missing, malformed, or mismatched context produces a failing shell
+command and makes no environment changes. Removed or replaced API keys and
+tokens are cleared rather than restored. JSON callers must apply both `set`
+and `unset`, recording `CAAM_ENV_CONTEXT` before applying a selection and
+clearing it only after restoration succeeds, to preserve the same recovery
+behavior as shell output.
 
 **Notes:** Claude Max has a 5-hour rolling usage window. When you hit it, you'll see rate limit messages. Switch accounts to continue.
 
