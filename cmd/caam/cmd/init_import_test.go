@@ -8,12 +8,14 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/spf13/cobra"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/config"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/codex"
@@ -142,7 +144,7 @@ func TestCodexOnboardingNonFileStoreRequiresExplicitSource(t *testing.T) {
 		t.Fatalf("detection did not explain unavailable native store: %+v", report)
 	}
 	var out bytes.Buffer
-	if err := previewInit(context.Background(), &out, agents, false, true); err == nil || strings.Contains(out.String(), "attempt_import") {
+	if err := previewInit(context.Background(), &out, agents, false, true, nil); err == nil || strings.Contains(out.String(), "attempt_import") {
 		t.Fatalf("preview selected inactive credential: %s, %v", out.String(), err)
 	}
 	cmd := &cobra.Command{}
@@ -566,5 +568,98 @@ func TestInitPreviewReportsAllProvidersOnDetectionError(t *testing.T) {
 	}
 	if len(plan.Profiles) != 2 || plan.Profiles[0].Action != "no_usable_login" || plan.Profiles[1].Action != "error" || plan.Profiles[1].Error == "" {
 		t.Fatalf("missing independent results: %+v", plan)
+	}
+}
+
+func TestInitAutoDiscoveryFromPreviewThroughRepeatSetup(t *testing.T) {
+	setupInitImport(t)
+	seedInitCredentials(t)
+	cmd := initImportCommand(context.Background())
+	cmd.SetIn(unexpectedInitInput{t})
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	if err := cmd.ParseFlags([]string{"--auto-discover", "--provider", "codex,codex", "--dry-run", "--json"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runInitWizard(cmd, nil); err != nil {
+		t.Fatal(err)
+	}
+	var plan initPlan
+	if err := json.Unmarshal(out.Bytes(), &plan); err != nil {
+		t.Fatal(err)
+	}
+	d := plan.AutoDiscovery
+	if d == nil || d.Path != config.SPMConfigPath() || !d.Changed || !d.Configured.Enabled || d.Configured.AllProviders ||
+		!slices.Equal(d.Configured.Providers, []string{"codex"}) || d.Configured.AppliesOn != "daemon_start" {
+		t.Fatalf("incorrect discovery preview: %+v", d)
+	}
+	if _, err := os.Stat(os.Getenv("CAAM_HOME")); !os.IsNotExist(err) {
+		t.Fatalf("preview wrote under CAAM_HOME: %v", err)
+	}
+	if err := cmd.ParseFlags([]string{"--dry-run=false", "--json=false"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := captureStdout(t, func() error { return runInitWizard(cmd, nil) }); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadDaemonSPMConfig()
+	if err != nil || !cfg.Daemon.Discovery.Enabled || !slices.Equal(cfg.Daemon.Discovery.Providers, []string{"codex"}) {
+		t.Fatalf("incorrect saved discovery settings: %+v, %v", cfg, err)
+	}
+	if !profileStore.Exists("codex", "default") || profileStore.Exists("gemini", "default") || !strings.Contains(out.String(), "caam daemon start") {
+		t.Fatal("setup lost the selected import or activation guidance")
+	}
+	before, err := os.Stat(config.SPMConfigPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := captureStdout(t, func() error { return runInitWizard(cmd, nil) }); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(config.SPMConfigPath())
+	if err != nil || !os.SameFile(before, after) || !before.ModTime().Equal(after.ModTime()) {
+		t.Fatalf("repeat setup rewrote discovery configuration: %v", err)
+	}
+}
+
+func TestInitAutoDiscoveryKeepsConfiguredScopeAndTimings(t *testing.T) {
+	setupInitImport(t)
+	t.Setenv("CAAM_ALERTS_NOTIFICATIONS_WEBHOOK", "https://example.invalid/synthetic-webhook")
+	writeInitCredential(t, config.SPMConfigPath(), "daemon:\n  discovery:\n    providers: [gemini]\n    poll_interval: 19s\n    debounce_interval: 3s\n")
+	cmd := initImportCommand(context.Background())
+	if err := cmd.Flags().Set("auto-discover", "true"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := captureStdout(t, func() error { return runInitWizard(cmd, nil) }); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadDaemonSPMConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := daemonDiscoveryConfiguration(cfg.Daemon.Discovery)
+	if !d.Enabled || !slices.Equal(d.Providers, []string{"gemini"}) || d.PollInterval != "19s" || d.DebounceInterval != "3s" {
+		t.Fatalf("enabling capture lost existing policy: %+v", d)
+	}
+	stored, err := os.ReadFile(config.SPMConfigPath())
+	if err != nil || bytes.Contains(stored, []byte("synthetic-webhook")) {
+		t.Fatalf("saved discovery settings included an environment-only webhook: %v", err)
+	}
+}
+
+func TestInitAutoDiscoveryRequiresSuccessfulSetup(t *testing.T) {
+	setupInitImport(t)
+	seedInitCredentials(t)
+	registry.Register(failedInitProvider{gemini.New()})
+	cmd := initImportCommand(context.Background())
+	if err := cmd.Flags().Set("auto-discover", "true"); err != nil {
+		t.Fatal(err)
+	}
+	_, err := captureStdout(t, func() error { return runInitWizard(cmd, nil) })
+	if err == nil || !profileStore.Exists("codex", "default") {
+		t.Fatalf("partial import returned %v", err)
+	}
+	if _, err := os.Stat(config.SPMConfigPath()); !os.IsNotExist(err) {
+		t.Fatalf("failed setup enabled continuing capture: %v", err)
 	}
 }

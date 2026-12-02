@@ -1716,6 +1716,14 @@ Repeated quick imports preserve an existing profile of that name.
 `--quick` skips browser and shell setup. Add `--install-shell` to
 write the shell integration to the detected shell's startup file.
 
+To capture future native logins as well, use
+`caam init --quick --provider codex --provider gemini --auto-discover`.
+After setup succeeds, run `caam daemon start`, or restart an existing daemon.
+The daemon saves subsequent account changes in the vault. An explicit
+`--provider` selection sets the capture scope. Omitting it preserves any
+previously configured scope, with all supported providers as the initial default.
+Include `--auto-discover` in a dry run to preview the config path and scope.
+
 `caam init --dry-run --provider codex --json` previews this unattended
 import without creating the data directory, migrating legacy data, or
 writing a profile. Each row shows the destination and whether setup would

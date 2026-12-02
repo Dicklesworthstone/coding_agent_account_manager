@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -107,7 +108,10 @@ func prepareDaemonStart(cmd *cobra.Command, args []string) error {
 }
 
 func loadDaemonSPMConfig() (*config.SPMConfig, error) {
-	cfg, err := config.LoadSPMConfig()
+	return normalizedDaemonConfig(config.LoadSPMConfig())
+}
+
+func normalizedDaemonConfig(cfg *config.SPMConfig, err error) (*config.SPMConfig, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load daemon configuration: %w", err)
 	}
@@ -603,12 +607,11 @@ func runDaemonAutoDiscover(cmd *cobra.Command, _ []string) error {
 	if err := cmd.Context().Err(); err != nil {
 		return err
 	}
-	cfg, err := loadDaemonSPMConfig()
+	cfg, err := normalizedDaemonConfig(config.LoadStoredSPMConfig())
 	if err != nil {
 		return err
 	}
-	previous := cfg.Daemon.Discovery
-	next := previous
+	next := cfg.Daemon.Discovery
 	if cmd.Flags().Changed("enable") {
 		next.Enabled, _ = cmd.Flags().GetBool("enable")
 	}
@@ -645,21 +648,9 @@ func runDaemonAutoDiscover(cmd *cobra.Command, _ []string) error {
 		}
 		next.DebounceInterval = config.Duration(interval)
 	}
-	cfg.Daemon.Discovery = next
-	if err := cfg.Validate(); err != nil {
-		return fmt.Errorf("invalid daemon configuration: %w", err)
-	}
-	changed := previous.Enabled != next.Enabled ||
-		previous.PollInterval != next.PollInterval ||
-		previous.DebounceInterval != next.DebounceInterval ||
-		!slices.Equal(previous.Providers, next.Providers)
-	if changed {
-		if err := cmd.Context().Err(); err != nil {
-			return err
-		}
-		if err := cfg.Save(); err != nil {
-			return fmt.Errorf("save daemon configuration: %w", err)
-		}
+	changed, err := updateDaemonDiscovery(cmd.Context(), cfg, next, true)
+	if err != nil {
+		return err
 	}
 	configured := daemonDiscoveryConfiguration(next)
 	if asJSON, _ := cmd.Flags().GetBool("json"); asJSON {
@@ -673,6 +664,29 @@ func runDaemonAutoDiscover(cmd *cobra.Command, _ []string) error {
 		fmt.Fprintln(cmd.OutOrStdout(), "Saved. Start the daemon with 'caam daemon start', or restart it with 'caam daemon stop && caam daemon start'.")
 	}
 	return nil
+}
+
+// updateDaemonDiscovery uses the same validation and change detection for
+// standalone configuration and the first-run wizard's preview and apply.
+func updateDaemonDiscovery(ctx context.Context, cfg *config.SPMConfig, next config.DiscoveryConfig, apply bool) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	previous := cfg.Daemon.Discovery
+	cfg.Daemon.Discovery = next
+	if err := cfg.Validate(); err != nil {
+		return false, fmt.Errorf("invalid daemon configuration: %w", err)
+	}
+	changed := previous.Enabled != next.Enabled ||
+		previous.PollInterval != next.PollInterval ||
+		previous.DebounceInterval != next.DebounceInterval ||
+		!slices.Equal(previous.Providers, next.Providers)
+	if apply && changed {
+		if err := cfg.Save(); err != nil {
+			return false, fmt.Errorf("save daemon configuration: %w", err)
+		}
+	}
+	return changed, nil
 }
 
 func runDaemonLogs(cmd *cobra.Command, _ []string) error {

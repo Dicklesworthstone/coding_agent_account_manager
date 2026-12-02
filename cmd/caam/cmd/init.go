@@ -41,6 +41,7 @@ Examples:
   caam init           # Interactive wizard (recommended)
   caam init --quick   # Import discovered sessions without prompts or shell edits
   caam init --quick --provider codex --provider gemini
+  caam init --quick --provider codex --auto-discover  # Also capture future Codex logins when the daemon runs
   caam init --dry-run --provider codex --json  # Preview an unattended import
   caam init --quick --install-shell  # Also add shell integration without prompting
   caam init --no-shell  # Skip shell integration step`,
@@ -60,9 +61,11 @@ func initFlags(cmd *cobra.Command) {
 	cmd.Flags().Bool("json", false, "emit the dry-run plan as JSON")
 	cmd.Flags().Bool("no-shell", false, "skip shell integration step")
 	cmd.Flags().Bool("install-shell", false, "add shell integration to the detected shell startup file without prompting")
+	cmd.Flags().Bool("auto-discover", false, "configure daemon capture for future logins (use --provider to set its scope, otherwise keep the configured selection)")
 	cmd.MarkFlagsMutuallyExclusive("no-shell", "install-shell")
 	cmd.MarkFlagsMutuallyExclusive("quiet", "install-shell")
 	cmd.MarkFlagsMutuallyExclusive("quiet", "dry-run")
+	cmd.MarkFlagsMutuallyExclusive("quiet", "auto-discover")
 }
 
 func runInitWizard(cmd *cobra.Command, args []string) error {
@@ -77,6 +80,7 @@ func runInitWizard(cmd *cobra.Command, args []string) error {
 	quick, _ := cmd.Flags().GetBool("quick")
 	noShell, _ := cmd.Flags().GetBool("no-shell")
 	installShell, _ := cmd.Flags().GetBool("install-shell")
+	autoDiscover, _ := cmd.Flags().GetBool("auto-discover")
 	dryRun, _ := cmd.Flags().GetBool("dry-run")
 	asJSON, _ := cmd.Flags().GetBool("json")
 	if asJSON && !dryRun {
@@ -90,9 +94,17 @@ func runInitWizard(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	var discoveryPlan *initDiscoveryPlan
+	if autoDiscover {
+		// Validate before any imports; do not save settings until setup succeeds.
+		discoveryPlan, err = configureInitDiscovery(ctx, ids, false)
+		if err != nil {
+			return err
+		}
+	}
 	if dryRun {
 		cmd.SilenceUsage = true
-		return previewInit(ctx, cmd.OutOrStdout(), providers, installShell, asJSON)
+		return previewInit(ctx, cmd.OutOrStdout(), providers, installShell, asJSON, discoveryPlan)
 	}
 
 	// Quiet mode: just create directories
@@ -145,6 +157,17 @@ func runInitWizard(cmd *cobra.Command, args []string) error {
 	}
 	if prompts != nil && prompts.err != nil {
 		return errors.Join(importErr, prompts.err)
+	}
+
+	if autoDiscover && importErr == nil {
+		// The interactive steps may take time. Re-read the current configuration
+		// so other settings changed during setup are retained.
+		saved, err := configureInitDiscovery(ctx, ids, true)
+		if err != nil {
+			return err
+		}
+		printDaemonDiscoveryConfiguration(cmd.OutOrStdout(), saved.Configured)
+		fmt.Fprintln(cmd.OutOrStdout(), "Start capture with 'caam daemon start', or restart a running daemon with 'caam daemon stop && caam daemon start'.")
 	}
 
 	// Phase 7: Print summary; successful imports remain available if another fails.
@@ -698,19 +721,47 @@ type initPlanRow struct {
 }
 
 type initPlan struct {
-	SchemaVersion int           `json:"schema_version"`
-	DataDirectory string        `json:"data_directory"`
-	MigrateFrom   string        `json:"migrate_from,omitempty"`
-	ShellRC       string        `json:"shell_startup_file,omitempty"`
-	Profiles      []initPlanRow `json:"profiles"`
+	SchemaVersion int                `json:"schema_version"`
+	DataDirectory string             `json:"data_directory"`
+	MigrateFrom   string             `json:"migrate_from,omitempty"`
+	ShellRC       string             `json:"shell_startup_file,omitempty"`
+	Profiles      []initPlanRow      `json:"profiles"`
+	AutoDiscovery *initDiscoveryPlan `json:"auto_discovery,omitempty"`
 }
 
-func previewInit(ctx context.Context, out io.Writer, providers []provider.Provider, installShell, asJSON bool) error {
+type initDiscoveryPlan struct {
+	Path       string                  `json:"path"`
+	Changed    bool                    `json:"changed"`
+	Configured daemonDiscoverySettings `json:"configured"`
+}
+
+func configureInitDiscovery(ctx context.Context, ids []string, apply bool) (*initDiscoveryPlan, error) {
+	cfg, err := normalizedDaemonConfig(config.LoadStoredSPMConfig())
+	if err != nil {
+		return nil, err
+	}
+	next := cfg.Daemon.Discovery
+	next.Enabled = true
+	if len(ids) != 0 {
+		next.Providers, err = watchProviderNames(ids)
+		if err != nil {
+			return nil, err
+		}
+		slices.Sort(next.Providers)
+	}
+	changed, err := updateDaemonDiscovery(ctx, cfg, next, apply)
+	if err != nil {
+		return nil, err
+	}
+	return &initDiscoveryPlan{Path: config.SPMConfigPath(), Changed: changed, Configured: daemonDiscoveryConfiguration(next)}, nil
+}
+
+func previewInit(ctx context.Context, out io.Writer, providers []provider.Provider, installShell, asJSON bool, discoveryPlan *initDiscoveryPlan) error {
 	legacy, err := config.DataMigrationSource()
 	if err != nil {
 		return err
 	}
-	plan := initPlan{SchemaVersion: 1, DataDirectory: config.DefaultDataPath(), MigrateFrom: legacy, Profiles: []initPlanRow{}}
+	plan := initPlan{SchemaVersion: 1, DataDirectory: config.DefaultDataPath(), MigrateFrom: legacy, Profiles: []initPlanRow{}, AutoDiscovery: discoveryPlan}
 	if installShell {
 		shell := detectCurrentShell()
 		if shell == "" {
@@ -782,6 +833,14 @@ func previewInit(ctx context.Context, out io.Writer, providers []provider.Provid
 		}
 		if plan.ShellRC != "" {
 			fmt.Fprintf(&report, "Configure shell integration in %s\n", plan.ShellRC)
+		}
+		if plan.AutoDiscovery != nil {
+			if plan.AutoDiscovery.Changed {
+				fmt.Fprintf(&report, "Would update daemon configuration in %s\n", plan.AutoDiscovery.Path)
+			} else {
+				fmt.Fprintf(&report, "Keep existing daemon configuration in %s\n", plan.AutoDiscovery.Path)
+			}
+			printDaemonDiscoveryConfiguration(&report, plan.AutoDiscovery.Configured)
 		}
 		report.WriteString("Run with --quick in place of --dry-run to validate and import the selected logins.\n")
 		_, err = io.WriteString(out, report.String())

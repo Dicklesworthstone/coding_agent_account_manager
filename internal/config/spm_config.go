@@ -541,30 +541,27 @@ func SPMConfigPath() string {
 // LoadSPMConfig reads the SPM configuration from disk.
 // Returns defaults if the file doesn't exist.
 func LoadSPMConfig() (*SPMConfig, error) {
-	configPath := SPMConfigPath()
+	return loadSPMConfig(true)
+}
 
-	data, err := os.ReadFile(configPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			// No config file: defaults, but environment overrides
-			// (NO_TUI, CAAM_TUI_*, ...) still apply.
-			config := DefaultSPMConfig()
-			config.ApplyEnvOverrides()
-			if err := config.Validate(); err != nil {
-				return nil, fmt.Errorf("invalid SPM config: %w", err)
-			}
-			return config, nil
-		}
+// LoadStoredSPMConfig reads configuration for editing without persisting
+// process-local settings such as NO_TUI or an environment-supplied alert webhook.
+func LoadStoredSPMConfig() (*SPMConfig, error) {
+	return loadSPMConfig(false)
+}
+
+func loadSPMConfig(applyEnv bool) (*SPMConfig, error) {
+	data, err := os.ReadFile(SPMConfigPath())
+	if err != nil && !os.IsNotExist(err) {
 		return nil, fmt.Errorf("read SPM config: %w", err)
 	}
-
-	config := DefaultSPMConfig() // Start with defaults
+	config := DefaultSPMConfig()
 	if err := yaml.Unmarshal(data, config); err != nil {
 		return nil, fmt.Errorf("parse SPM config: %w", err)
 	}
-
-	config.ApplyEnvOverrides()
-
+	if applyEnv {
+		config.ApplyEnvOverrides()
+	}
 	if err := config.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid SPM config: %w", err)
 	}
