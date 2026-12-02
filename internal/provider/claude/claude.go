@@ -1284,6 +1284,10 @@ func (p *Provider) validateTokenPassive(ctx context.Context, prof *profile.Profi
 		result.Error = "no auth files found"
 		return result, nil
 	}
+	if !credentialsExists && authJsonExists && !authJsonHasAuth {
+		result.Error = "no access credential in auth.json"
+		return result, nil
+	}
 
 	// Check the selected .credentials.json candidate if any exists.
 	if credentialsExists {
@@ -1304,8 +1308,12 @@ func (p *Provider) validateTokenPassive(ctx context.Context, prof *profile.Profi
 		}
 	}
 
-	// Policy-only state is not a login and has no authentication expiry.
-	if claudeJsonHasAuth {
+	// A present .credentials.json or auth.json is authoritative for token
+	// expiry. Retain the structural checks above for every document, but
+	// never let a secondary grant overwrite that primary's deadline or
+	// renewal capability. An unknown primary expiry must remain unknown.
+	// Only use legacy state expiry when neither primary file is present.
+	if !credentialsExists && !authJsonExists && claudeJsonHasAuth {
 		data, err := os.ReadFile(claudeJsonPath)
 		if err != nil {
 			result.Valid = false
@@ -1346,8 +1354,8 @@ func (p *Provider) validateTokenPassive(ctx context.Context, prof *profile.Profi
 		// No further validation needed; different versions may use different field names.
 	}
 
-	// Check auth.json if it exists
-	if authJsonExists {
+	// auth.json supplies expiry only when the modern primary is absent.
+	if !credentialsExists && authJsonExists {
 		data, err := os.ReadFile(authJsonPath)
 		if err != nil {
 			result.Valid = false
@@ -1366,10 +1374,7 @@ func (p *Provider) validateTokenPassive(ctx context.Context, prof *profile.Profi
 		if expiresAt, ok := authData["expires_at"]; ok {
 			if expStr, ok := expiresAt.(string); ok {
 				if exp, err := parseExpiryTime(expStr); err == nil {
-					// Use the earliest expiry
-					if result.ExpiresAt.IsZero() || exp.Before(result.ExpiresAt) {
-						result.ExpiresAt = exp
-					}
+					result.ExpiresAt = exp
 					if exp.Before(timeNow()) {
 						result.Valid = false
 						result.Error = "token has expired"

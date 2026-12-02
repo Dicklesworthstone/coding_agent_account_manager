@@ -2668,6 +2668,144 @@ func TestValidateTokenPassive_ClaudeRenewalUsesSelectedGrant(t *testing.T) {
 	}
 }
 
+func TestValidateTokenPassive_ExpiryBelongsToSelectedArtifact(t *testing.T) {
+	past := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
+	future := time.Now().Add(4 * time.Hour).Truncate(time.Second)
+	modern := func(expiry time.Time, refresh bool) string {
+		oauth := map[string]any{"accessToken": "synthetic-primary-access"}
+		if !expiry.IsZero() {
+			oauth["expiresAt"] = expiry.UnixMilli()
+		}
+		if refresh {
+			oauth["refreshToken"] = "synthetic-primary-refresh"
+		}
+		data, err := json.Marshal(map[string]any{"claudeAiOauth": oauth})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	legacyAuth := func(expiry time.Time) string {
+		return fmt.Sprintf(`{"access_token":"synthetic-legacy-access","expires_at":%q}`, expiry.Format(time.RFC3339))
+	}
+	legacyState := func(expiry time.Time) string {
+		return fmt.Sprintf(`{"sessionKey":"synthetic-legacy-session","expiresAt":%d}`, expiry.UnixMilli())
+	}
+	for _, layout := range []string{"XDG", "legacy"} {
+		for _, tc := range []struct {
+			name    string
+			files   map[string]string
+			valid   bool
+			expires time.Time
+		}{
+			{"modern token ignores expired legacy state", map[string]string{".credentials.json": modern(future, false), ".claude.json": legacyState(past)}, true, future},
+			{"modern token ignores expired auth file", map[string]string{".credentials.json": modern(future, false), "auth.json": legacyAuth(past)}, true, future},
+			{"empty secondary auth does not invalidate modern primary", map[string]string{".credentials.json": modern(future, false), "auth.json": `{}`}, true, future},
+			{"renewable modern token ignores expired secondary grants", map[string]string{".credentials.json": modern(past, true), "auth.json": legacyAuth(past), ".claude.json": legacyState(past)}, true, past},
+			{"unknown modern expiry does not borrow old deadline", map[string]string{".credentials.json": modern(time.Time{}, true), ".claude.json": legacyState(past)}, true, time.Time{}},
+			{"expired selected modern token remains invalid", map[string]string{".credentials.json": modern(past, false), "auth.json": legacyAuth(future), ".claude.json": legacyState(future)}, false, past},
+			{"empty modern primary cannot borrow legacy grant", map[string]string{".credentials.json": `{}`, ".claude.json": legacyState(future)}, false, time.Time{}},
+			{"malformed modern primary cannot borrow legacy grant", map[string]string{".credentials.json": `{broken`, ".claude.json": legacyState(future)}, false, time.Time{}},
+			{"malformed secondary auth stays invalid", map[string]string{".credentials.json": modern(future, true), "auth.json": `{broken`}, false, time.Time{}},
+			{"malformed mixed state stays invalid", map[string]string{".credentials.json": modern(future, true), ".claude.json": `{broken`}, false, time.Time{}},
+			{"legacy auth ignores older state", map[string]string{"auth.json": legacyAuth(future), ".claude.json": legacyState(past)}, true, future},
+			{"expired selected legacy auth remains invalid", map[string]string{"auth.json": legacyAuth(past), ".claude.json": legacyState(future)}, false, past},
+			{"empty legacy primary cannot borrow state", map[string]string{"auth.json": `{}`, ".claude.json": legacyState(future)}, false, time.Time{}},
+			{"legacy API key does not borrow state expiry", map[string]string{"auth.json": `{"apiKey":"synthetic-stored-key"}`, ".claude.json": legacyState(past)}, true, time.Time{}},
+			{"selected legacy state retains its expiry", map[string]string{".claude.json": legacyState(future)}, true, future},
+			{"expired selected legacy state remains invalid", map[string]string{".claude.json": legacyState(past)}, false, past},
+			{"configured helper remains usable", map[string]string{"settings.json": `{"apiKeyHelper":"synthetic-helper-must-not-execute"}`, ".claude.json": `{"projects":{},"expiresAt":1}`}, true, time.Time{}},
+		} {
+			t.Run(layout+"/"+tc.name, func(t *testing.T) {
+				_, prof := claudeLifecycleFixture(t)
+				dir := claudeConfigDirForProfile(prof)
+				if layout == "legacy" {
+					dir = claudeLegacyDirForProfile(prof)
+				}
+				before := make(map[string]os.FileInfo)
+				for name, content := range tc.files {
+					path := filepath.Join(dir, name)
+					if layout == "legacy" && name == ".claude.json" {
+						path = filepath.Join(prof.HomePath(), name)
+					}
+					writeClaudeLifecycleJSON(t, path, content)
+					info, err := os.Stat(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					before[path] = info
+				}
+				result, err := New().ValidateToken(context.Background(), prof, true)
+				if err != nil || result == nil || result.Valid != tc.valid {
+					t.Fatalf("validation = %+v, %v; want valid=%v", result, err, tc.valid)
+				}
+				if !result.ExpiresAt.Equal(tc.expires) {
+					t.Fatalf("expiry = %v, want selected artifact expiry %v", result.ExpiresAt, tc.expires)
+				}
+				if result.Method != "passive" || (result.Error == "") != tc.valid {
+					t.Fatalf("inconsistent passive outcome: %+v", result)
+				}
+				for path, info := range before {
+					data, err := os.ReadFile(path)
+					if err != nil || string(data) != tc.files[filepath.Base(path)] {
+						t.Fatalf("validation changed stored authentication at %s: %v", path, err)
+					}
+					after, err := os.Stat(path)
+					if err != nil || !os.SameFile(info, after) || info.Mode() != after.Mode() || !info.ModTime().Equal(after.ModTime()) {
+						t.Fatalf("validation changed file identity at %s: %v", path, err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestValidateTokenPassive_EmptyLegacyAuthPreservesSettingsMode(t *testing.T) {
+	for _, layout := range []string{"XDG", "legacy"} {
+		for _, mode := range []provider.AuthMode{provider.AuthModeOAuth, provider.AuthModeAPIKey} {
+			for _, tc := range []struct {
+				name, settings string
+				valid          bool
+			}{
+				{"helper", `{"apiKeyHelper":"synthetic-helper-must-not-execute"}`, true},
+				{"stored key", `{"apiKey":"synthetic-stored-key"}`, true},
+				{"policy only", `{"model":"sonnet"}`, false},
+				{"invalid helper", `{"apiKeyHelper":42}`, false},
+				{"missing settings", "", false},
+			} {
+				t.Run(layout+"/"+string(mode)+"/"+tc.name, func(t *testing.T) {
+					_, prof := claudeLifecycleFixture(t)
+					prof.AuthMode = string(mode)
+					dir := claudeConfigDirForProfile(prof)
+					if layout == "legacy" {
+						dir = claudeLegacyDirForProfile(prof)
+					}
+					writeClaudeLifecycleJSON(t, filepath.Join(dir, "auth.json"), `{}`)
+					if tc.settings != "" {
+						writeClaudeLifecycleJSON(t, filepath.Join(dir, "settings.json"), tc.settings)
+					}
+					result, err := New().ValidateToken(context.Background(), prof, true)
+					if err != nil || result == nil || result.Valid != tc.valid {
+						t.Fatalf("settings mode validation = %+v, %v; want valid=%v", result, err, tc.valid)
+					}
+					if result.Method != "passive" || !result.ExpiresAt.IsZero() || (result.Error == "") != tc.valid {
+						t.Fatalf("inconsistent settings mode outcome: %+v", result)
+					}
+					for name, want := range map[string]string{"auth.json": `{}`, "settings.json": tc.settings} {
+						if want == "" {
+							continue
+						}
+						data, err := os.ReadFile(filepath.Join(dir, name))
+						if err != nil || string(data) != want {
+							t.Fatalf("passive validation changed %s: %v", name, err)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
 func claudeLifecycleFixture(t *testing.T) (string, *profile.Profile) {
 	t.Helper()
 	realHome := t.TempDir()
