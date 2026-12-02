@@ -190,8 +190,10 @@ func isFileStoreValue(value string) bool {
 	return want == ""
 }
 
-// Native discovery can inspect a linked dotfile. Setup, which replaces the
-// config on disk, intentionally has stricter symlink rules.
+var errNonFileStore = errors.New("Codex config does not select file credential storage")
+
+// Discovery and read-only launches can inspect a linked dotfile. Setup,
+// which replaces the config on disk, intentionally has stricter symlink rules.
 func checkNativeFileStore(home string) error {
 	configPath := filepath.Join(home, "config.toml")
 	path, err := filepath.EvalSymlinks(configPath)
@@ -210,10 +212,24 @@ func checkNativeFileStore(home string) error {
 	}
 	start, end, err := codexCredentialStoreValue(string(data))
 	if err != nil {
-		return fmt.Errorf("inspect native Codex credential store: %w", err)
+		return fmt.Errorf("inspect Codex credential store: %w", err)
 	}
 	if start >= 0 && !isFileStoreValue(string(data[start:end])) {
-		return errors.New("native Codex config does not select file credential storage; preview 'caam setup codex-store' or use 'caam auth import codex --source <file>' for an explicitly chosen login")
+		return errNonFileStore
+	}
+	return nil
+}
+
+// CheckProfileCredentialStore verifies that the native CLI will use this
+// profile's auth.json. Exporting or launching an environment must not rewrite
+// a user's config or silently fall through to the host credential backend.
+func (p *Provider) CheckProfileCredentialStore(prof *profile.Profile) error {
+	home := prof.CodexHomePath()
+	if err := checkNativeFileStore(home); err != nil {
+		if errors.Is(err, errNonFileStore) {
+			return fmt.Errorf("%w in %s; preview 'caam setup codex-store' with CODEX_HOME set to this profile directory", err, home)
+		}
+		return err
 	}
 	return nil
 }
@@ -753,6 +769,9 @@ func (p *Provider) DetectExistingAuth() (*provider.AuthDetection, error) {
 		return nil, fmt.Errorf("resolve Codex credential path: %w", err)
 	}
 	if err := checkNativeFileStore(filepath.Dir(path)); err != nil {
+		if errors.Is(err, errNonFileStore) {
+			return nil, fmt.Errorf("%w; preview 'caam setup codex-store' or use 'caam auth import codex --source <file>' for an explicitly chosen login", err)
+		}
 		return nil, err
 	}
 	loc := provider.AuthLocation{Path: path, Description: description}

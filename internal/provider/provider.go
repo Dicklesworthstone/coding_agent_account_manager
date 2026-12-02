@@ -36,6 +36,30 @@ type EnvironmentChanges struct {
 // ProfileEnvironment resolves the selected profile's paths and credential
 // policy. Like Provider.Env, this is read-only; launch preparation is separate.
 func ProfileEnvironment(ctx context.Context, prov Provider, prof *profile.Profile) (EnvironmentChanges, error) {
+	if checker, ok := prov.(interface{ CheckProfileCredentialStore(*profile.Profile) error }); ok {
+		if err := checker.CheckProfileCredentialStore(prof); err != nil {
+			return EnvironmentChanges{}, err
+		}
+	}
+	return profileEnvironmentChanges(ctx, prov, prof)
+}
+
+// UnsetProfileEnvironment clears exported assignments even when a later
+// config change has made the credential backend unsuitable for a new launch.
+func UnsetProfileEnvironment(ctx context.Context, prov Provider, prof *profile.Profile) (EnvironmentChanges, error) {
+	changes, err := profileEnvironmentChanges(ctx, prov, prof)
+	if err != nil {
+		return EnvironmentChanges{}, err
+	}
+	reset := EnvironmentChanges{Set: map[string]string{}, Unset: []string{}}
+	for key := range changes.Set {
+		reset.Unset = append(reset.Unset, key)
+	}
+	sort.Strings(reset.Unset)
+	return reset, nil
+}
+
+func profileEnvironmentChanges(ctx context.Context, prov Provider, prof *profile.Profile) (EnvironmentChanges, error) {
 	env, err := prov.Env(ctx, prof)
 	if err != nil {
 		return EnvironmentChanges{}, err

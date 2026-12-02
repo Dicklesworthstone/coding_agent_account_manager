@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -617,6 +618,45 @@ func TestProfileShellParseErrorsCannotBecomeSuccessfulEval(t *testing.T) {
 		if err := exec.Command("sh", "-c", out.String()).Run(); err == nil {
 			t.Fatalf("parse failure evaluated successfully: %v", extra)
 		}
+	}
+}
+
+func TestCodexProfileEnvironmentHonorsChangedCredentialStore(t *testing.T) {
+	prof := setupEnvCommandProfile(t, t.TempDir())
+	config := filepath.Join(prof.CodexHomePath(), "config.toml")
+	if err := os.WriteFile(config, []byte("cli_auth_credentials_store = 'keyring'\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	before := profileShellSnapshot(t, prof.BasePath)
+	// Both shell previews and a normal launch must stop before executing
+	// the supplied program or advertising the unusable environment.
+	for _, mode := range []string{"--print", "--json", ""} {
+		args := []string{"codex", prof.Name, "--shell", "missing-shell-that-must-not-be-resolved"}
+		if mode != "" {
+			args = append(args, mode)
+		}
+		cmd, out, _ := profileShellTestCommand(context.Background(), args...)
+		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "file credential storage") {
+			t.Fatalf("profile shell %q did not reject the selected backend: %v", mode, err)
+		}
+		if mode == "--print" && !strings.HasPrefix(out.String(), "false ") || mode != "--print" && out.Len() != 0 {
+			t.Fatalf("unexpected failure output for %q: %q", mode, out)
+		}
+	}
+	cmd, out := envOutputCommand(t, false, true, false)
+	if err := envCmd.RunE(cmd, []string{"codex", prof.Name}); err == nil || out.Len() != 0 {
+		t.Fatalf("caam env exported a non-file store: %v, %s", err, out)
+	}
+	cmd, out = envOutputCommand(t, false, true, true)
+	if err := envCmd.RunE(cmd, []string{"codex", prof.Name}); err != nil {
+		t.Fatalf("cannot leave environment after backend change: %v", err)
+	}
+	var reset provider.EnvironmentChanges
+	if err := json.Unmarshal(out.Bytes(), &reset); err != nil || !slices.Contains(reset.Unset, "CODEX_HOME") || len(reset.Set) != 0 {
+		t.Fatalf("invalid reset plan: %v, %s", err, out)
+	}
+	if !reflect.DeepEqual(before, profileShellSnapshot(t, prof.BasePath)) {
+		t.Fatal("store preflight modified the profile")
 	}
 }
 

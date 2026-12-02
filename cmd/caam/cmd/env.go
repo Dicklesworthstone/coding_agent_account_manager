@@ -86,27 +86,19 @@ Use --export-prefix to change the export syntax (default: "export").`,
 			return err
 		}
 
-		changes, err := provider.ProfileEnvironment(cmd.Context(), prov, prof)
+		unset, _ := cmd.Flags().GetBool("unset")
+		resolve := provider.ProfileEnvironment
+		if unset {
+			resolve = provider.UnsetProfileEnvironment
+		}
+		changes, err := resolve(cmd.Context(), prov, prof)
 		if err != nil {
 			return fmt.Errorf("get environment: %w", err)
 		}
-		envVars := changes.Set
-
-		unset, _ := cmd.Flags().GetBool("unset")
 		exportPrefix, _ := cmd.Flags().GetString("export-prefix")
 		fishMode, _ := cmd.Flags().GetBool("fish")
 
-		// Sort keys for consistent output
-		keys := make([]string, 0, len(envVars))
-		for k := range envVars {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
 		out := cmd.OutOrStdout()
-		if unset {
-			changes.Set = map[string]string{}
-			changes.Unset = keys
-		}
 		if jsonOutput {
 			return json.NewEncoder(out).Encode(changes)
 		}
