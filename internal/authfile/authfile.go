@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/claudesettings"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/codexconfig"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 )
 
@@ -53,6 +54,22 @@ type AuthFileSet struct {
 	// AllowOptionalOnly permits auth states that rely solely on optional files
 	// (e.g., API key or helper-based auth that doesn't create OAuth artifacts).
 	AllowOptionalOnly bool
+}
+
+// checkNativeStore checks the live directory identified by the caller's file
+// set. A vault snapshot is always file-backed, independent of this setting.
+func (s AuthFileSet) checkNativeStore() error {
+	if s.Tool == "codex" {
+		for _, spec := range s.Files {
+			if filepath.Base(spec.Path) == "auth.json" {
+				home := filepath.Dir(spec.Path)
+				if err := codexconfig.CheckFileStore(home); err != nil {
+					return fmt.Errorf("%w in %s; inspect file storage with 'caam setup codex-store'", err, home)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // CodexAuthFiles returns the auth files for Codex CLI.
@@ -1096,6 +1113,11 @@ func (v *Vault) ValidateProfileCredentials(fileSet AuthFileSet, profile string) 
 // explicitly handled any keychain mirror). Other providers keep their existing
 // file formats; Claude's mixed settings/identity files require content checks.
 func validateCredentialFiles(fileSet AuthFileSet, profileDir string) error {
+	if profileDir == "" {
+		if err := fileSet.checkNativeStore(); err != nil {
+			return err
+		}
+	}
 	if fileSet.Tool == "cursor" {
 		return validateCursorCredentialFiles(fileSet, profileDir)
 	}
@@ -1366,6 +1388,9 @@ func (v *Vault) Restore(fileSet AuthFileSet, profile string) error {
 }
 
 func (v *Vault) restoreWithClaudeIdentity(fileSet AuthFileSet, profile string, selected *switchState) error {
+	if err := fileSet.checkNativeStore(); err != nil {
+		return err
+	}
 	var expectedLive *LiveAuthSnapshot
 	if selected != nil {
 		expectedLive = selected.expectedLive
@@ -1590,7 +1615,7 @@ func (v *Vault) restoreWithClaudeIdentity(fileSet AuthFileSet, profile string, s
 		}
 
 		// Copy from vault to original location
-		if err := copyFile(srcPath, spec.Path); err != nil {
+		if err := copyFileWithGuard(srcPath, spec.Path, fileSet.checkNativeStore); err != nil {
 			return fmt.Errorf("restore %s: %w", spec.Path, err)
 		}
 		restored++
@@ -1795,6 +1820,9 @@ func (v *Vault) CopyProfile(tool, srcProfile, dstProfile string) error {
 // hashed so that volatile metadata (e.g., changelogLastFetched, numStartups)
 // does not break profile detection.
 func (v *Vault) ActiveProfile(fileSet AuthFileSet) (string, error) {
+	if err := fileSet.checkNativeStore(); err != nil {
+		return "", err
+	}
 	if fileSet.Tool == "claude" {
 		live, err := readSwitchState(fileSet, "")
 		if err != nil {
@@ -1947,6 +1975,9 @@ func (v *Vault) ActiveProfile(fileSet AuthFileSet) (string, error) {
 
 // HasAuthFiles checks if the tool currently has auth files present.
 func HasAuthFiles(fileSet AuthFileSet) bool {
+	if fileSet.checkNativeStore() != nil {
+		return false
+	}
 	// Best-effort mirror: a macOS Claude/agy login lives in the keychain, and
 	// reporting "not logged in" for it would send callers down the login path
 	// (issues #98, #140).
@@ -1989,6 +2020,9 @@ func HasAuthFiles(fileSet AuthFileSet) bool {
 
 // ClearAuthFiles removes all auth files for a tool (logout).
 func ClearAuthFiles(fileSet AuthFileSet) error {
+	if err := fileSet.checkNativeStore(); err != nil {
+		return err
+	}
 	if err := clearClaudeUserSettings(fileSet); err != nil {
 		return err
 	}
@@ -2213,6 +2247,10 @@ func writeJSONFileAtomic(path string, v interface{}, perm os.FileMode) error {
 // Helper functions
 
 func copyFile(src, dst string) error {
+	return copyFileWithGuard(src, dst, nil)
+}
+
+func copyFileWithGuard(src, dst string, guard func() error) error {
 	// Ensure parent directory exists
 	dir := filepath.Dir(dst)
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -2257,7 +2295,11 @@ func copyFile(src, dst string) error {
 		return err
 	}
 
-	// Atomic rename
+	if guard != nil {
+		if err := guard(); err != nil {
+			return err
+		}
+	}
 	return os.Rename(tmpPath, dst)
 }
 
