@@ -358,7 +358,7 @@ func (v *Vault) ValidateProfileForSelection(fileSet AuthFileSet, profile string)
 			// never borrow a superseded grant from settings or .env.
 			return validateGeminiSelectionOAuth(data)
 		}
-		selected, err := GeminiSelectedAuthType(state.files["settings.json"])
+		selected, err := GeminiEffectiveAuthType(state.files["settings.json"], state.files[".env"])
 		if err != nil {
 			return fmt.Errorf("%w: invalid saved Gemini authentication selection", ErrInvalidCredentials)
 		}
@@ -670,6 +670,14 @@ func DiscoveryFileFingerprint(tool, filename string, data []byte) string {
 			material, err = json.Marshal(fields)
 		}
 	}
+	if tool == "gemini" && filename == ".env" && err == nil {
+		// Changing the route alone can make an unchanged OAuth cache active.
+		var mode string
+		mode, err = GeminiEffectiveAuthType(nil, data)
+		if err == nil && mode != "" {
+			material = append([]byte(mode+"\x00"), material...)
+		}
+	}
 	if err != nil {
 		material = data
 	}
@@ -944,6 +952,9 @@ func inspectDiscovery(fileSet AuthFileSet, state switchState) (discoverySnapshot
 	}
 	for _, spec := range fileSet.Files {
 		name := filepath.Base(spec.Path)
+		if fileSet.Tool == "gemini" && name != state.credentialName {
+			continue // Only the selected credential establishes a login.
+		}
 		data, exists := state.files[name]
 		if !exists {
 			continue
@@ -1150,6 +1161,14 @@ func discoveryMaterial(tool, name string, data []byte) ([]byte, error) {
 			return nil, fmt.Errorf("credential source is empty")
 		}
 		return json.Marshal(obj)
+	}
+	// Native authorized-user credentials can contain a complete renewable
+	// grant before their first access-token exchange.
+	if tool == "gemini" && completeGeminiRefreshGrant(obj) {
+		if _, err := discoveryCredentialAliases(obj, refresh); err != nil {
+			return nil, err
+		}
+		return json.Marshal(discoveryFields(obj, "client_id", "client_secret", "refresh_token"))
 	}
 	ok, err := discoveryGrant(entry, access, refresh, apiKeys)
 	if err != nil {

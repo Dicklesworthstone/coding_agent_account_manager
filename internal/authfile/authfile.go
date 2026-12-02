@@ -1842,6 +1842,11 @@ func (v *Vault) CopyProfile(tool, srcProfile, dstProfile string) error {
 // hashed so that volatile metadata (e.g., changelogLastFetched, numStartups)
 // does not break profile detection.
 func (v *Vault) ActiveProfile(fileSet AuthFileSet) (string, error) {
+	if fileSet.Tool == "gemini" {
+		// settings.json is a required historical artifact but can contain
+		// identical preferences for two completely different accounts.
+		return v.CurrentProfile(fileSet)
+	}
 	if err := fileSet.checkNativeStore(); err != nil {
 		return "", err
 	}

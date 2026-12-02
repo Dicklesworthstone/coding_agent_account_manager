@@ -1488,18 +1488,14 @@ func selectGeminiVerificationCredential(source *geminiVerificationCapture, dir s
 	}
 	envData := source.files[filepath.Join(dir, ".env")].data
 	if mode == "" {
-		values, err := parseGeminiEnv(envData)
+		selection, err := authfile.GeminiEffectiveAuthType(settings, envData)
 		if err != nil {
 			return invalid("Gemini saved environment is malformed")
 		}
-		switch {
-		case values["GOOGLE_GENAI_USE_GCA"] == "true":
-			mode = provider.AuthModeOAuth
-		case values["GOOGLE_GENAI_USE_VERTEXAI"] == "true":
-			mode = provider.AuthModeVertexADC
-		case values["GEMINI_API_KEY"] != "" || values["GOOGLE_API_KEY"] != "":
+		switch selection {
+		case "gemini-api-key":
 			mode = provider.AuthModeAPIKey
-		case geminiEnvSelectsADC(values):
+		case "vertex-ai":
 			mode = provider.AuthModeVertexADC
 		default:
 			mode = provider.AuthModeOAuth

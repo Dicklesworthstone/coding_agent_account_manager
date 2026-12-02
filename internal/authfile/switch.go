@@ -697,6 +697,21 @@ func publishGuardedSwitch(fileSet AuthFileSet, before, after *LiveAuthSnapshot, 
 // authoritative keychain where configured. An unproven owner returns an empty
 // name; callers must not use an identity hint as permission to overwrite it.
 func (v *Vault) CurrentProfile(fileSet AuthFileSet) (string, error) {
+	if fileSet.Tool == "gemini" {
+		live, err := readSwitchStateLimited(fileSet, "", MaxDiscoveryFileBytes)
+		if err != nil {
+			return "", err
+		}
+		owner, _, err := v.switchOwnerLimited(fileSet, live, MaxDiscoveryFileBytes)
+		if err != nil || owner == "" {
+			return owner, err
+		}
+		current, err := readSwitchStateLimited(fileSet, "", MaxDiscoveryFileBytes)
+		if err != nil || !live.sameCredential(current) {
+			return "", fmt.Errorf("live Gemini credentials changed during profile selection; retry")
+		}
+		return owner, nil
+	}
 	live, err := readSwitchState(fileSet, "")
 	if err != nil {
 		return "", err
@@ -753,7 +768,7 @@ func ReadLiveCredential(fileSet AuthFileSet) (name string, data []byte, err erro
 	case "codex", "cursor", "grok":
 		primary = []string{"auth.json"}
 	case "gemini":
-		selected, err := GeminiSelectedAuthType(live.files["settings.json"])
+		selected, err := GeminiEffectiveAuthType(live.files["settings.json"], live.files[".env"])
 		if err != nil {
 			return "", nil, fmt.Errorf("%w: Gemini settings: %v", ErrInvalidCredentials, err)
 		}
@@ -767,7 +782,7 @@ func ReadLiveCredential(fileSet AuthFileSet) (name string, data []byte, err erro
 		if selected == "vertex-ai" {
 			// ADC is outside this captured file set. Keep the selected method
 			// unknown rather than attribute an unused OAuth cache's deadline.
-			return "settings.json", live.files["settings.json"], nil
+			return "", nil, ErrGeminiExternalADC
 		}
 		primary = []string{"oauth_creds.json"}
 	}
@@ -852,7 +867,7 @@ func CodexSelectedAPIKey(data []byte) (string, bool, error) {
 // GeminiSelectedAPIKey resolves a selected API key from captured native dotenv
 // bytes without consulting ambient credentials or an unused OAuth cache.
 func GeminiSelectedAPIKey(data []byte) (string, error) {
-	values, err := parseGeminiEnv(data)
+	values, err := ParseGeminiEnv(data)
 	if err != nil {
 		return "", err
 	}
@@ -863,7 +878,8 @@ func GeminiSelectedAPIKey(data []byte) (string, error) {
 	return key, nil
 }
 
-func parseGeminiEnv(data []byte) (map[string]string, error) {
+// ParseGeminiEnv reads Gemini dotenv assignments without loading process environment variables.
+func ParseGeminiEnv(data []byte) (map[string]string, error) {
 	values := make(map[string]string)
 	for _, raw := range strings.Split(string(data), "\n") {
 		line := strings.TrimSpace(raw)
@@ -1104,6 +1120,16 @@ func (s switchState) sameCredential(other switchState) bool {
 	}
 	if s.selectedKey != "" || other.selectedKey != "" {
 		return s.selectedKey != "" && s.selectedKey == other.selectedKey
+	}
+	if s.provider == "gemini" {
+		if s.authMethod == "vertex-ai" || s.credentialName == "" || s.credentialName != other.credentialName {
+			return false
+		}
+		// A legacy settings file mixes access material with UI preferences.
+		// Compare the grant independently of those preferences and formatting.
+		a, err := discoveryMaterial("gemini", s.credentialName, s.credential)
+		b, otherErr := discoveryMaterial("gemini", other.credentialName, other.credential)
+		return err == nil && otherErr == nil && len(a) != 0 && bytes.Equal(a, b)
 	}
 	if s.provider == "claude" && s.credentialName == claudeCredentialsFile && other.credentialName == claudeCredentialsFile {
 		a, err := identity.ClaudeCredentialFingerprint(s.credential)
@@ -1401,7 +1427,7 @@ func (s *switchState) identify(fileSet AuthFileSet) {
 		}
 	case "gemini":
 		s.authMethod = "oauth"
-		selected, err := GeminiSelectedAuthType(s.files["settings.json"])
+		selected, err := GeminiEffectiveAuthType(s.files["settings.json"], s.files[".env"])
 		if err != nil {
 			s.identityConflict = true
 			return
@@ -1424,6 +1450,23 @@ func (s *switchState) identify(fileSet AuthFileSet) {
 			s.authMethod = "vertex-ai"
 			s.credentialName, s.credential = "settings.json", s.files["settings.json"]
 			return
+		}
+		// Prefer the native OAuth cache. An unselected dotenv key or a
+		// settings file containing only policy cannot identify an OAuth login.
+		if cache, present := s.files["oauth_creds.json"]; present {
+			s.credentialName, s.credential = "oauth_creds.json", cache
+		} else {
+			settings := s.files["settings.json"]
+			material, err := discoveryMaterial("gemini", "settings.json", settings)
+			if err != nil {
+				s.identityConflict = true
+				return
+			}
+			if len(material) == 0 || (selected == "oauth-personal" && validateGeminiSelectionOAuth(settings) != nil) {
+				s.credentialName, s.credential = "", nil
+				return
+			}
+			s.credentialName, s.credential = "settings.json", settings
 		}
 	}
 	var root map[string]interface{}
@@ -1665,7 +1708,7 @@ func (v *Vault) switchOwnerLimited(fileSet AuthFileSet, live switchState, maxFil
 				exactBinding = candidate.claudeIdentity
 			}
 			if !IsSystemProfile(name) {
-				if !modernClaude && !legacyClaude {
+				if !modernClaude && !legacyClaude && fileSet.Tool != "gemini" {
 					return name, &candidate, nil
 				}
 				if exactOwner != "" {
@@ -1689,13 +1732,17 @@ func (v *Vault) switchOwnerLimited(fileSet AuthFileSet, live switchState, maxFil
 		}
 	}
 	finish := func(name string, saved *switchState) (string, *switchState, error) {
-		if (modernClaude || legacyClaude) && saved != nil {
+		if (modernClaude || legacyClaude || fileSet.Tool == "gemini") && saved != nil {
 			dir, err := v.safeProfileDir(fileSet.Tool, name)
 			if err != nil {
 				return "", nil, err
 			}
 			current, err := readSwitchStateLimited(fileSet, dir, maxFileBytes)
-			if err != nil || !sameClaudeSelectionIdentity(*saved, current) {
+			if fileSet.Tool == "gemini" {
+				if err != nil || !saved.sameCredential(current) {
+					return "", nil, fmt.Errorf("saved Gemini credential changed during profile selection; retry")
+				}
+			} else if err != nil || !sameClaudeSelectionIdentity(*saved, current) {
 				return "", nil, fmt.Errorf("saved Claude credentials or verified identity changed during profile selection; retry")
 			}
 		}

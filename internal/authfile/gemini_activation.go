@@ -8,6 +8,10 @@ import (
 	"strings"
 )
 
+// ErrGeminiExternalADC indicates that the selected Vertex credential lies
+// outside Gemini's captured files. Local expiry and renewal are unknown.
+var ErrGeminiExternalADC = fmt.Errorf("%w: selected Vertex ADC is outside the captured Gemini files", ErrNoCredentials)
+
 // Native Gemini settings and dotenv mix account selection with machine-local
 // preferences. When a document exists locally, move only its account fields.
 // A fresh installation can use the saved document unchanged.
@@ -55,6 +59,11 @@ func mergeGeminiAccountSettings(live, saved []byte) ([]byte, error) {
 		"token_type", "scope", "client_id", "client_secret", "apiKey", "api_key", "OPENAI_API_KEY",
 		"account_id", "accountId", "email", "projectId", "project", "quota_project_id")
 	transfer(local, incoming, GeminiExpiryKeys...)
+	// A saved model is an explicit profile choice, including when two
+	// profiles share a credential. An account without one keeps the local model.
+	if model, ok := incoming["model"]; ok {
+		local["model"] = model
+	}
 	security, _ := local["security"].(map[string]any)
 	if security == nil {
 		security = make(map[string]any)
@@ -114,30 +123,45 @@ func checkGeminiEnforcedAuth(files map[string][]byte) error {
 	if err := json.Unmarshal(raw, &required); err != nil || required == "" {
 		return fmt.Errorf("Gemini enforced auth type must be a nonempty string")
 	}
-	selected, err := GeminiSelectedAuthType(settings)
+	selected, err := GeminiEffectiveAuthType(settings, files[".env"])
 	if err != nil {
 		return err
 	}
 	if selected == "" {
-		env, err := parseGeminiEnv(files[".env"])
-		if err != nil {
-			return err
-		}
-		switch {
-		case env["GOOGLE_GENAI_USE_GCA"] == "true":
-			selected = "oauth-personal"
-		case env["GOOGLE_GENAI_USE_VERTEXAI"] == "true":
-			selected = "vertex-ai"
-		case env["GEMINI_API_KEY"] != "" || env["GOOGLE_API_KEY"] != "":
-			selected = "gemini-api-key"
-		default:
-			selected = "oauth-personal"
-		}
+		selected = "oauth-personal"
 	}
 	if required != selected {
 		return fmt.Errorf("target conflicts with local Gemini enforced auth type")
 	}
 	return nil
+}
+
+// GeminiEffectiveAuthType resolves the method selected by captured native
+// files. An explicit setting takes priority. Without one, the loaded dotenv
+// can select GCA, Vertex or an API key. Empty means a legacy, unconfigured
+// selection. Never use the invoking process's credentials to resolve a vault.
+func GeminiEffectiveAuthType(settings, dotenv []byte) (string, error) {
+	selected, err := GeminiSelectedAuthType(settings)
+	if err != nil || selected != "" {
+		return selected, err
+	}
+	env, err := ParseGeminiEnv(dotenv)
+	if err != nil {
+		return "", err
+	}
+	switch {
+	case env["GOOGLE_GENAI_USE_GCA"] == "true":
+		return "oauth-personal", nil
+	case env["GOOGLE_GENAI_USE_VERTEXAI"] == "true":
+		return "vertex-ai", nil
+	case env["GEMINI_API_KEY"] != "" || env["GOOGLE_API_KEY"] != "":
+		return "gemini-api-key", nil
+	case env["GOOGLE_APPLICATION_CREDENTIALS"] != "" || env["CLOUDSDK_CONFIG"] != "",
+		(env["GOOGLE_CLOUD_PROJECT"] != "" || env["GOOGLE_CLOUD_PROJECT_ID"] != "") && env["GOOGLE_CLOUD_LOCATION"] != "":
+		return "vertex-ai", nil
+	default:
+		return "", nil
+	}
 }
 
 func geminiAccountEnv(key string) bool {
@@ -155,7 +179,7 @@ func geminiAccountEnv(key string) bool {
 
 func mergeGeminiAccountEnv(live, saved []byte) ([]byte, error) {
 	for _, data := range [][]byte{live, saved} {
-		if _, err := parseGeminiEnv(data); err != nil {
+		if _, err := ParseGeminiEnv(data); err != nil {
 			return nil, err
 		}
 	}
