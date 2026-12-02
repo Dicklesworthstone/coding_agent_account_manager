@@ -1442,7 +1442,7 @@ func verifyGeminiCredential(ctx context.Context, dir string, prof *profile.Profi
 				return geminiVerificationFailure(result, provider.VerificationInvalid, "invalid_source", "Gemini profile metadata is malformed"), nil
 			}
 			if metadata.Name != prof.Name || metadata.Provider != "gemini" || metadata.AuthMode != prof.AuthMode ||
-				(metadata.BasePath != "" && filepath.Clean(metadata.BasePath) != filepath.Clean(prof.BasePath)) {
+				!authfile.MatchesIsolatedRegistrationPath(prof.BasePath, metadata.BasePath) {
 				return geminiVerificationFailure(result, provider.VerificationChanged, "credential_changed", "Gemini profile selection changed; reload it and retry"), nil
 			}
 		}

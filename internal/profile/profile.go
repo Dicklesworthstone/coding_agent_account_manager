@@ -984,42 +984,55 @@ func (s *Store) Import(ctx context.Context, provider, name, authMode string, for
 
 // Load retrieves a profile from disk.
 func (s *Store) Load(provider, name string) (*Profile, error) {
+	p, check, err := s.LoadRegistration(provider, name)
+	if err != nil {
+		return nil, err
+	}
+	p.LoadIdentity()
+	if err := check(); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// LoadRegistration checks the requested account before any provider credential
+// is inspected. Call the returned check after an operation whose result depends
+// on this particular registration, such as a remote credential probe.
+func (s *Store) LoadRegistration(provider, name string) (*Profile, func() error, error) {
 	if s == nil || strings.TrimSpace(s.basePath) == "" {
-		return nil, fmt.Errorf("profile store base path is empty")
+		return nil, nil, fmt.Errorf("profile store base path is empty")
 	}
 	var err error
 	provider, err = validateStoreSegment("provider", provider)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	name, err = validateStoreSegment("name", name)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	profilePath := s.ProfilePath(provider, name)
-	metaPath := filepath.Join(profilePath, "profile.json")
-
-	data, err := os.ReadFile(metaPath)
+	data, check, err := authfile.CaptureIsolatedRegistration(profilePath)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, fmt.Errorf("profile %s/%s %w", provider, name, ErrNotFound)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil, fmt.Errorf("profile %s/%s %w", provider, name, ErrNotFound)
 		}
-		return nil, fmt.Errorf("read profile: %w", err)
+		return nil, nil, fmt.Errorf("read profile: %w", err)
 	}
 
 	var profile Profile
 	if err := json.Unmarshal(data, &profile); err != nil {
-		return nil, fmt.Errorf("parse profile: %w", err)
+		return nil, nil, fmt.Errorf("parse profile: %w", err)
 	}
-
-	// Ensure BasePath is set (for backwards compatibility)
-	if profile.BasePath == "" {
-		profile.BasePath = profilePath
+	if profile.Provider != provider || profile.Name != name {
+		return nil, nil, fmt.Errorf("profile metadata does not identify the requested %s/%s account", provider, name)
 	}
-
-	profile.LoadIdentity()
-	return &profile, nil
+	if !authfile.MatchesIsolatedRegistrationPath(profilePath, profile.BasePath) {
+		return nil, nil, fmt.Errorf("profile metadata points outside the store location for %s/%s", provider, name)
+	}
+	profile.BasePath = profilePath
+	return &profile, check, nil
 }
 
 // ErrNotFound is returned (wrapped) by Store.Load when no isolated profile

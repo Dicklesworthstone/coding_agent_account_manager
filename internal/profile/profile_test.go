@@ -660,6 +660,112 @@ func TestStoreLoadCorruptedProfileJSON(t *testing.T) {
 	}
 }
 
+func TestLoadRegistrationBindsTheSelectedAccount(t *testing.T) {
+	store := NewStore(t.TempDir())
+	work, err := store.Create("codex", "work", "oauth")
+	if err != nil {
+		t.Fatal(err)
+	}
+	personal, err := store.Create("codex", "personal", "oauth")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, tool, path string }{
+		{"personal", "codex", work.BasePath},
+		{"work", "gemini", work.BasePath},
+		{"work", "codex", personal.BasePath},
+	} {
+		metadata := *work
+		metadata.Name, metadata.Provider, metadata.BasePath = tc.name, tc.tool, tc.path
+		data, err := json.Marshal(metadata)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(work.MetaPath(), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := store.Load("codex", "work"); err == nil || got != nil {
+			t.Fatalf("loaded mismatched registration %+v", tc)
+		}
+		list, err := store.List("codex")
+		if err != nil || len(list) != 1 || list[0].Name != "personal" {
+			t.Fatalf("routable accounts = %v, %v", list, err)
+		}
+	}
+}
+
+func TestLoadRegistrationKeepsMigratedProfilesInTheNewStore(t *testing.T) {
+	xdg, home := t.TempDir(), t.TempDir()
+	t.Setenv("XDG_DATA_HOME", xdg)
+	t.Setenv("CAAM_HOME", home)
+	store := NewStore(DefaultStorePath())
+	work, err := store.Create("codex", "work", "oauth")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, recorded := range []string{"", filepath.Join(xdg, "caam", "profiles", "codex", "work")} {
+		metadata := *work
+		metadata.BasePath = recorded
+		data, err := json.Marshal(metadata)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(work.MetaPath(), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		p, check, err := store.LoadRegistration("codex", "work")
+		if err != nil || p.BasePath != work.BasePath {
+			t.Fatalf("registered path = %v, %v", p, err)
+		}
+		replacement := work.MetaPath() + ".new"
+		if err := os.WriteFile(replacement, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(replacement, work.MetaPath()); err != nil {
+			t.Fatal(err)
+		}
+		if check() == nil {
+			t.Fatal("accepted a replacement registration with identical metadata")
+		}
+	}
+}
+
+func TestLoadRegistrationRejectsLinkedEntriesButAllowsLinkedStoreRoot(t *testing.T) {
+	root := t.TempDir()
+	store := NewStore(root)
+	work, err := store.Create("codex", "work", "oauth")
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(t.TempDir(), "accounts")
+	if err := os.Symlink(root, alias); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	got, err := NewStore(alias).Load("codex", "work")
+	if err != nil || got.BasePath != filepath.Join(alias, "codex", "work") {
+		t.Fatalf("linked store = %v, %v", got, err)
+	}
+	for _, path := range []string{work.MetaPath(), work.BasePath, filepath.Dir(work.BasePath)} {
+		t.Run(filepath.Base(path), func(t *testing.T) {
+			if err := os.Rename(path, path+".original"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(path+".original", path); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.Load("codex", "work"); err == nil {
+				t.Fatalf("accepted a link at %s", path)
+			}
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(path+".original", path); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestStoreCreatedProfileLockRoundTrip(t *testing.T) {
 	store := NewStore(t.TempDir())
 	prof, err := store.Create("codex", "lock-test", "oauth")

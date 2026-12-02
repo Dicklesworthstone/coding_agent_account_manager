@@ -1460,7 +1460,7 @@ func (p *Provider) VerifyCredential(ctx context.Context, prof *profile.Profile) 
 			return failClaudeVerification(result, provider.VerificationInvalid, "invalid_source", "Claude profile metadata is malformed"), nil
 		}
 		if metadata.Name != prof.Name || metadata.Provider != p.ID() || metadata.AuthMode != prof.AuthMode ||
-			(metadata.BasePath != "" && filepath.Clean(metadata.BasePath) != filepath.Clean(prof.BasePath)) {
+			!authfile.MatchesIsolatedRegistrationPath(prof.BasePath, metadata.BasePath) {
 			return failClaudeVerification(result, provider.VerificationChanged, "credential_changed", "Claude profile selection changed; reload it and retry"), nil
 		}
 	}

@@ -8,8 +8,8 @@ import (
 )
 
 // BackupClaudeToVault bridges a registered isolated profile to a new vault
-// snapshot. Validate names without Load: Load extracts identity from files and
-// persisted BasePath before the snapshot reader can enforce its safety checks.
+// snapshot. The snapshot reader validates the registration and credentials
+// together under the mutation lock, so no preliminary identity read is needed.
 func (s *Store) BackupClaudeToVault(vault *authfile.Vault, name, target string) error {
 	if vault == nil {
 		return fmt.Errorf("vault is required")

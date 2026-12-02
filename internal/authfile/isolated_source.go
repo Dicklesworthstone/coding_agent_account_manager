@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/config"
 )
 
 // isolatedSourceFile records absence as well as presence. A settings file
@@ -85,6 +87,75 @@ func (s *isolatedSourceFile) unchanged() error {
 		return fmt.Errorf("isolated source changed; finish login/refresh and retry: %s", s.path)
 	}
 	return nil
+}
+
+// CaptureIsolatedRegistration reads profile.json from a registered account.
+// The configured store root may be a link. Its provider and account directories
+// and the metadata file must remain the same direct entries during inspection.
+func CaptureIsolatedRegistration(dir string) ([]byte, func() error, error) {
+	parent, err := inspectIsolatedSourceDir(filepath.Dir(dir))
+	if err != nil {
+		return nil, nil, err
+	}
+	account, err := inspectIsolatedSourceDir(dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	meta, err := readIsolatedSourceFile(filepath.Join(dir, "profile.json"), true, MaxDiscoveryFileBytes)
+	if err != nil {
+		return nil, nil, err
+	}
+	checkDirs := func() error {
+		if err := parent.unchanged(); err != nil {
+			return err
+		}
+		return account.unchanged()
+	}
+	if err := checkDirs(); err != nil {
+		return nil, nil, err
+	}
+	return meta.data, func() error {
+		if err := checkDirs(); err != nil {
+			return err
+		}
+		return meta.unchanged()
+	}, nil
+}
+
+// MatchesIsolatedRegistrationPath accepts older metadata without base_path,
+// the registered path, and the same registration before CAAM_HOME migration.
+// Callers always use the store-selected directory to access credentials.
+func MatchesIsolatedRegistrationPath(dir, recorded string) bool {
+	if recorded == "" || filepath.Clean(dir) == filepath.Clean(recorded) {
+		return true
+	}
+	current, err := filepath.Abs(dir)
+	if err != nil {
+		return false
+	}
+	stored, err := filepath.Abs(recorded)
+	if err != nil {
+		return false
+	}
+	if current == stored {
+		return true
+	}
+	// Only resolve the selected directory. Never follow metadata to another
+	// location to try to establish equivalence.
+	if real, err := filepath.EvalSymlinks(current); err == nil && real == stored {
+		return true
+	}
+	home := os.Getenv("CAAM_HOME")
+	if home == "" {
+		return false
+	}
+	account := filepath.Join("profiles", filepath.Base(filepath.Dir(current)), filepath.Base(current))
+	target, err := filepath.Abs(filepath.Join(home, "data", account))
+	if err != nil || target != current {
+		return false
+	}
+	legacy, err := filepath.Abs(filepath.Join(config.LegacyDataPath(), account))
+	return err == nil && legacy == stored
 }
 
 type isolatedSourceDir struct {
@@ -355,11 +426,8 @@ func validateIsolatedClaudeMetadata(data []byte, root string) error {
 	if metadata.AuthMode != "oauth" {
 		return fmt.Errorf("isolated source must select OAuth (auth_mode=oauth); cached OAuth files in other profile modes cannot be imported")
 	}
-	if metadata.BasePath != "" {
-		base, err := filepath.Abs(metadata.BasePath)
-		if err != nil || base != root {
-			return fmt.Errorf("isolated profile metadata points outside its store location")
-		}
+	if !MatchesIsolatedRegistrationPath(root, metadata.BasePath) {
+		return fmt.Errorf("isolated profile metadata points outside its store location")
 	}
 	return nil
 }

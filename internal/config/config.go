@@ -155,7 +155,7 @@ func DataMigrationSource() (string, error) {
 	}
 
 	targetBase := filepath.Join(caamHome, "data")
-	sourceBase := legacyDataPath()
+	sourceBase := LegacyDataPath()
 
 	sourceAbs, sourceErr := filepath.Abs(sourceBase)
 	targetAbs, targetErr := filepath.Abs(targetBase)
@@ -178,7 +178,8 @@ func DataMigrationSource() (string, error) {
 	return sourceBase, nil
 }
 
-func legacyDataPath() string {
+// LegacyDataPath is the data root used before CAAM_HOME migration.
+func LegacyDataPath() string {
 	if xdgData := os.Getenv("XDG_DATA_HOME"); xdgData != "" {
 		return filepath.Join(xdgData, "caam")
 	}
