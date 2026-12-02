@@ -1,0 +1,188 @@
+package authfile
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"reflect"
+	"strings"
+)
+
+// Native Gemini settings and dotenv mix account selection with machine-local
+// preferences. When a document exists locally, move only its account fields.
+// A fresh installation can use the saved document unchanged.
+func mergeGeminiAccountSettings(live, saved []byte) ([]byte, error) {
+	read := func(data []byte) (map[string]any, error) {
+		if data == nil {
+			return map[string]any{}, nil
+		}
+		if _, err := GeminiSelectedAuthType(data); err != nil {
+			return nil, err
+		}
+		var fields map[string]any
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.UseNumber()
+		if err := decoder.Decode(&fields); err != nil {
+			return nil, err
+		}
+		if fields == nil {
+			return nil, fmt.Errorf("Gemini settings must be a JSON object")
+		}
+		return fields, nil
+	}
+	local, err := read(live)
+	if err != nil {
+		return nil, err
+	}
+	incoming, err := read(saved)
+	if err != nil {
+		return nil, err
+	}
+	if live == nil || bytes.Equal(live, saved) {
+		return saved, nil
+	}
+	transfer := func(to, from map[string]any, keys ...string) {
+		for _, key := range keys {
+			if value, ok := from[key]; ok {
+				to[key] = value
+			} else {
+				delete(to, key)
+			}
+		}
+	}
+	transfer(local, incoming, "selectedAuthType", "oauth", "credentials", "googleOAuth",
+		"access_token", "accessToken", "refresh_token", "refreshToken", "id_token", "idToken",
+		"token_type", "scope", "client_id", "client_secret", "apiKey", "api_key", "OPENAI_API_KEY",
+		"account_id", "accountId", "email", "projectId", "project", "quota_project_id")
+	transfer(local, incoming, GeminiExpiryKeys...)
+	security, _ := local["security"].(map[string]any)
+	if security == nil {
+		security = make(map[string]any)
+	}
+	auth, _ := security["auth"].(map[string]any)
+	if auth == nil {
+		auth = make(map[string]any)
+	}
+	savedSecurity, _ := incoming["security"].(map[string]any)
+	savedAuth, _ := savedSecurity["auth"].(map[string]any)
+	transfer(auth, savedAuth, "selectedType", "useExternal")
+	if len(auth) > 0 {
+		security["auth"] = auth
+	} else {
+		delete(security, "auth")
+	}
+	if len(security) > 0 {
+		local["security"] = security
+	} else {
+		delete(local, "security")
+	}
+	if len(local) == 0 && saved == nil {
+		return nil, nil
+	}
+	if saved != nil && reflect.DeepEqual(local, incoming) {
+		return saved, nil
+	}
+	before, _ := read(live)
+	if reflect.DeepEqual(local, before) {
+		return live, nil
+	}
+	return json.MarshalIndent(local, "", "  ")
+}
+
+// The enforced method is machine policy. Check it against the full prepared
+// selection, even when a legacy account infers its method from dotenv.
+func checkGeminiEnforcedAuth(files map[string][]byte) error {
+	settings := files["settings.json"]
+	if settings == nil {
+		return nil
+	}
+	var policy struct {
+		Security struct {
+			Auth struct {
+				EnforcedType json.RawMessage
+			}
+		}
+	}
+	if err := json.Unmarshal(settings, &policy); err != nil {
+		return err
+	}
+	raw := policy.Security.Auth.EnforcedType
+	if raw == nil {
+		return nil
+	}
+	var required string
+	if err := json.Unmarshal(raw, &required); err != nil || required == "" {
+		return fmt.Errorf("Gemini enforced auth type must be a nonempty string")
+	}
+	selected, err := GeminiSelectedAuthType(settings)
+	if err != nil {
+		return err
+	}
+	if selected == "" {
+		env, err := parseGeminiEnv(files[".env"])
+		if err != nil {
+			return err
+		}
+		switch {
+		case env["GOOGLE_GENAI_USE_GCA"] == "true":
+			selected = "oauth-personal"
+		case env["GOOGLE_GENAI_USE_VERTEXAI"] == "true":
+			selected = "vertex-ai"
+		case env["GEMINI_API_KEY"] != "" || env["GOOGLE_API_KEY"] != "":
+			selected = "gemini-api-key"
+		default:
+			selected = "oauth-personal"
+		}
+	}
+	if required != selected {
+		return fmt.Errorf("target conflicts with local Gemini enforced auth type")
+	}
+	return nil
+}
+
+func geminiAccountEnv(key string) bool {
+	switch key {
+	case "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA",
+		"GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CONFIG", "GOOGLE_CLOUD_PROJECT",
+		"GOOGLE_CLOUD_PROJECT_ID", "GCLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT",
+		"GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_CLOUD_LOCATION", "GOOGLE_GEMINI_BASE_URL",
+		"GOOGLE_VERTEX_BASE_URL", "CODE_ASSIST_ENDPOINT":
+		return true
+	default:
+		return false
+	}
+}
+
+func mergeGeminiAccountEnv(live, saved []byte) ([]byte, error) {
+	for _, data := range [][]byte{live, saved} {
+		if _, err := parseGeminiEnv(data); err != nil {
+			return nil, err
+		}
+	}
+	if live == nil || bytes.Equal(live, saved) {
+		return saved, nil
+	}
+	// The shared parser validated assignments and quoting. Filter original
+	// lines so comments, export syntax, whitespace and local values survive.
+	filter := func(data []byte, account bool) []byte {
+		var kept bytes.Buffer
+		for line := range strings.SplitAfterSeq(string(data), "\n") {
+			trimmed := strings.TrimSpace(line)
+			key, _, assignment := strings.Cut(strings.TrimPrefix(trimmed, "export "), "=")
+			isAccount := !strings.HasPrefix(trimmed, "#") && assignment && geminiAccountEnv(strings.TrimSpace(key))
+			if isAccount == account {
+				kept.WriteString(line)
+			}
+		}
+		return kept.Bytes()
+	}
+	settings := filter(live, false)
+	account := filter(saved, true)
+	if len(settings) == 0 && len(account) == 0 {
+		return nil, nil
+	}
+	if len(settings) > 0 && len(account) > 0 && settings[len(settings)-1] != '\n' {
+		settings = append(settings, '\n')
+	}
+	return append(settings, account...), nil
+}

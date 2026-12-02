@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1124,7 +1125,7 @@ func switchRecoveryFixture(t *testing.T, tool string) (*Vault, AuthFileSet, stri
 			"oauth_creds.json": `{"access_token":"synthetic-original","refresh_token":"original-refresh","email":"original@example.com"}`,
 		}
 		target = map[string]string{
-			"settings.json":    `{"selectedAuthType":"oauth-personal","theme":"target"}`,
+			"settings.json":    `{"selectedAuthType":"oauth-personal","theme":"original","projectId":"target-project"}`,
 			"oauth_creds.json": `{"access_token":"synthetic-target","refresh_token":"target-refresh","email":"target@example.com"}`,
 			".env":             "GEMINI_API_KEY=synthetic-target-key\n",
 		}
@@ -1359,6 +1360,159 @@ func TestGeminiEnrollmentRecoveryRefusesChangedSources(t *testing.T) {
 			}
 			if err := changed.CheckUnchanged(fs); err != nil {
 				t.Fatalf("refusal changed native files: %v", err)
+			}
+		})
+	}
+}
+
+func TestGeminiActivationReplacesCredentialSelection(t *testing.T) {
+	keyProfile := map[string]string{
+		"settings.json": `{"security":{"auth":{"selectedType":"gemini-api-key"}}}`,
+		".env":          "GEMINI_API_KEY=synthetic-key-account\n",
+	}
+	oauthProfile := map[string]string{
+		"oauth_creds.json": `{"access_token":"synthetic-oauth-account","refresh_token":"synthetic-oauth-refresh"}`,
+	}
+	for _, operation := range []string{"restore", "activate", "handoff"} {
+		for _, direction := range []string{"key to OAuth", "OAuth to key"} {
+			t.Run(operation+"/"+direction, func(t *testing.T) {
+				home := t.TempDir()
+				t.Setenv("GEMINI_HOME", home)
+				fs := GeminiAuthFiles()
+				v := NewVault(t.TempDir())
+				outgoing, incoming := keyProfile, oauthProfile
+				if direction == "OAuth to key" {
+					outgoing, incoming = oauthProfile, keyProfile
+				}
+				for name, data := range outgoing {
+					writeFixtureFile(t, filepath.Join(home, name), data)
+				}
+				writeSwitchProfile(t, v, "gemini", "outgoing", outgoing)
+				writeSwitchProfile(t, v, "gemini", "incoming", incoming)
+				prior, err := CaptureLiveAuth(fs)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var result *SwitchResult
+				if operation == "restore" {
+					err = v.Restore(fs, "incoming")
+				} else {
+					result, err = v.Switch(fs, "incoming", SwitchOptions{CaptureRecovery: operation == "handoff"})
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, spec := range fs.Files {
+					if want, present := incoming[filepath.Base(spec.Path)]; present {
+						if got := readFixtureFile(t, spec.Path); got != want {
+							t.Fatalf("unexpected contents of %s", filepath.Base(spec.Path))
+						}
+					} else if _, err := os.Stat(spec.Path); !os.IsNotExist(err) {
+						t.Fatalf("outgoing %s survived activation", filepath.Base(spec.Path))
+					}
+				}
+				owner, err := v.CurrentProfile(fs)
+				if err != nil || owner != "incoming" {
+					t.Fatalf("native owner = %q: %v", owner, err)
+				}
+				if operation == "handoff" {
+					if err := v.RecoverSwitch(fs, result.Recovery); err != nil {
+						t.Fatal(err)
+					}
+					if err := prior.CheckUnchanged(fs); err != nil {
+						t.Fatalf("failed handoff did not recover outgoing account: %v", err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestGeminiActivationPreservesLocalPreferences(t *testing.T) {
+	const localPolicy = `{"theme":"operator","security":{"trust":true,"auth":{"selectedType":"gemini-api-key"}}}`
+	const localEnv = "# operator comment\nEDITOR=vim\nexport GEMINI_API_KEY='previous-key'\nGOOGLE_CLOUD_PROJECT=old-project\n"
+	const oauth = `{"access_token":"synthetic-access","refresh_token":"synthetic-refresh"}`
+	for _, operation := range []string{"restore", "activate", "handoff"} {
+		for _, savedPolicy := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/target-documents-%t", operation, savedPolicy), func(t *testing.T) {
+				home := t.TempDir()
+				t.Setenv("GEMINI_HOME", home)
+				fs, v := GeminiAuthFiles(), NewVault(t.TempDir())
+				settings, env := filepath.Join(home, "settings.json"), filepath.Join(home, ".env")
+				writeFixtureFile(t, settings, localPolicy)
+				writeFixtureFile(t, env, localEnv)
+				target := map[string]string{"oauth_creds.json": oauth}
+				wantEnv := "# operator comment\nEDITOR=vim\n"
+				if savedPolicy {
+					target["settings.json"] = `{"theme":"old snapshot","security":{"auth":{"selectedType":"oauth-personal"}}}`
+					target[".env"] = "EDITOR=nano\nexport GOOGLE_CLOUD_PROJECT='new-project'\n"
+					wantEnv += "export GOOGLE_CLOUD_PROJECT='new-project'\n"
+				}
+				writeSwitchProfile(t, v, "gemini", "target", target)
+				var result *SwitchResult
+				var err error
+				if operation == "restore" {
+					err = v.Restore(fs, "target")
+				} else {
+					result, err = v.Switch(fs, "target", SwitchOptions{CaptureRecovery: operation == "handoff"})
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw := readFixtureFile(t, settings)
+				var policy struct {
+					Theme    string
+					Security struct {
+						Trust bool
+						Auth  struct{ SelectedType string }
+					}
+				}
+				if err := json.Unmarshal([]byte(raw), &policy); err != nil || policy.Theme != "operator" || !policy.Security.Trust {
+					t.Fatalf("activation lost local settings: %v", err)
+				}
+				wantMode := ""
+				if savedPolicy {
+					wantMode = "oauth-personal"
+				}
+				if policy.Security.Auth.SelectedType != wantMode || readFixtureFile(t, env) != wantEnv {
+					t.Fatal("activation failed to isolate selection and retain unrelated dotenv lines")
+				}
+				if operation == "handoff" {
+					if err := v.RecoverSwitch(fs, result.Recovery); err != nil {
+						t.Fatal(err)
+					}
+					if readFixtureFile(t, settings) != localPolicy || readFixtureFile(t, env) != localEnv {
+						t.Fatal("handoff recovery did not restore the original mixed documents")
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestGeminiActivationChecksLocalAuthPolicy(t *testing.T) {
+	const keyOnly = `{"security":{"auth":{"enforcedType":"gemini-api-key"}}}`
+	const oauthOnly = `{"security":{"auth":{"enforcedType":"oauth-personal"}}}`
+	key := map[string][]byte{".env": []byte("GEMINI_API_KEY=synthetic-key\n")}
+	oauth := map[string][]byte{"oauth_creds.json": []byte(`{"access_token":"synthetic-token"}`)}
+	for _, tc := range []struct {
+		name, live string
+		target map[string][]byte
+		wantError bool
+	}{
+		{"enforced key blocks implicit OAuth", keyOnly, oauth, true},
+		{"enforced OAuth blocks implicit key", oauthOnly, key, true},
+		{"enforced key accepts implicit key", keyOnly, key, false},
+		{"enforced OAuth accepts implicit OAuth", oauthOnly, oauth, false},
+		{"null live settings", "null", oauth, true},
+		{"null saved settings", oauthOnly, map[string][]byte{"settings.json": []byte("null")}, true},
+		{"conflicting key assignments", keyOnly, map[string][]byte{".env": []byte("GEMINI_API_KEY=first\nGEMINI_API_KEY=second\n")}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			live := switchState{files: map[string][]byte{"settings.json": []byte(tc.live)}}
+			_, err := switchTargetSnapshot(AuthFileSet{Tool: "gemini"}, live, switchState{files: tc.target})
+			if (err != nil) != tc.wantError {
+				t.Fatalf("selection policy error = %v, want error = %v", err, tc.wantError)
 			}
 		})
 	}

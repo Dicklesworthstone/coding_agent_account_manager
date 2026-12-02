@@ -479,6 +479,9 @@ func (v *Vault) Switch(fileSet AuthFileSet, target string, opts SwitchOptions) (
 		result.Recovery = recovery
 	} else {
 		incoming.expectedLive = opts.ExpectedLive
+		if fileSet.Tool == "gemini" && incoming.expectedLive == nil {
+			incoming.expectedLive = newLiveAuthSnapshot(fileSet, live)
+		}
 		if err := v.restoreWithClaudeIdentity(fileSet, target, &incoming); err != nil {
 			return result, fmt.Errorf("restore target: %w", err)
 		}
@@ -496,13 +499,9 @@ func (v *Vault) prepareSwitchRecovery(fileSet AuthFileSet, live, incoming switch
 	if err := previous.Validate(); err != nil {
 		return nil, fmt.Errorf("outgoing native authentication cannot be recovered: %w", err)
 	}
-	installed := newLiveAuthSnapshot(fileSet, live)
-	// These two providers restore captured files verbatim and leave optional
-	// files absent from the target untouched. Predict that exact result before
-	// publication instead of accepting an arbitrary post-switch observation.
-	for name, data := range incoming.files {
-		installed.state.files[name] = data
-		installed.state.nativeFiles[name] = data
+	installed, err := switchTargetSnapshot(fileSet, live, incoming)
+	if err != nil {
+		return nil, err
 	}
 	recovery := &SwitchRecovery{
 		vaultPath: v.basePath, previous: previous, installed: installed,
@@ -518,6 +517,41 @@ func (v *Vault) prepareSwitchRecovery(fileSet AuthFileSet, live, incoming switch
 		return nil, err
 	}
 	return recovery, nil
+}
+
+// Gemini selects between OAuth and API keys across multiple files. An absent
+// selector, cache or dotenv file belongs to the target generation just as a
+// present file does. Overlaying a cache onto a previous API-key selection
+// would leave that previous account active.
+func switchTargetSnapshot(fileSet AuthFileSet, live, incoming switchState) (*LiveAuthSnapshot, error) {
+	if fileSet.Tool == "gemini" {
+		target := newLiveAuthSnapshot(fileSet, incoming)
+		for name, merge := range map[string]func([]byte, []byte) ([]byte, error){
+			"settings.json": mergeGeminiAccountSettings,
+			".env":          mergeGeminiAccountEnv,
+		} {
+			data, err := merge(live.files[name], incoming.files[name])
+			if err != nil {
+				return nil, fmt.Errorf("prepare Gemini %s: %w", name, err)
+			}
+			if data == nil {
+				delete(target.state.files, name)
+			} else {
+				target.state.files[name] = data
+			}
+		}
+		if err := checkGeminiEnforcedAuth(target.state.files); err != nil {
+			return nil, err
+		}
+		target.state.nativeFiles = cloneSwitchFiles(target.state.files)
+		return target, nil
+	}
+	target := newLiveAuthSnapshot(fileSet, live)
+	for name, data := range incoming.files {
+		target.state.files[name] = data
+		target.state.nativeFiles[name] = data
+	}
+	return target, nil
 }
 
 func (recovery *SwitchRecovery) checkProfiles(v *Vault, fileSet AuthFileSet) error {
@@ -818,6 +852,18 @@ func CodexSelectedAPIKey(data []byte) (string, bool, error) {
 // GeminiSelectedAPIKey resolves a selected API key from captured native dotenv
 // bytes without consulting ambient credentials or an unused OAuth cache.
 func GeminiSelectedAPIKey(data []byte) (string, error) {
+	values, err := parseGeminiEnv(data)
+	if err != nil {
+		return "", err
+	}
+	key := values["GEMINI_API_KEY"]
+	if key == "" || strings.ContainsAny(key, " \t") || values["GOOGLE_API_KEY"] != "" || values["GOOGLE_GENAI_USE_GCA"] == "true" || values["GOOGLE_GENAI_USE_VERTEXAI"] == "true" {
+		return "", fmt.Errorf("%w: selected Gemini API key is absent or conflicts with another auth method", ErrInvalidCredentials)
+	}
+	return key, nil
+}
+
+func parseGeminiEnv(data []byte) (map[string]string, error) {
 	values := make(map[string]string)
 	for _, raw := range strings.Split(string(data), "\n") {
 		line := strings.TrimSpace(raw)
@@ -828,36 +874,35 @@ func GeminiSelectedAPIKey(data []byte) (string, error) {
 		key, value, ok := strings.Cut(line, "=")
 		key, value = strings.TrimSpace(key), strings.TrimSpace(value)
 		if !ok || key == "" || strings.ContainsAny(key, " \t\r\x00") {
-			return "", fmt.Errorf("%w: expected a Gemini dotenv assignment", ErrInvalidCredentials)
+			return nil, fmt.Errorf("%w: expected a Gemini dotenv assignment", ErrInvalidCredentials)
 		}
 		if len(value) > 0 && (value[0] == '\'' || value[0] == '"') {
 			quote := value[0]
 			end := strings.IndexByte(value[1:], quote)
 			if end < 0 {
-				return "", fmt.Errorf("%w: unterminated Gemini dotenv value", ErrInvalidCredentials)
+				return nil, fmt.Errorf("%w: unterminated Gemini dotenv value", ErrInvalidCredentials)
 			}
 			end++
 			tail := strings.TrimSpace(value[end+1:])
 			if tail != "" && !strings.HasPrefix(tail, "#") {
-				return "", fmt.Errorf("%w: unexpected text after Gemini dotenv value", ErrInvalidCredentials)
+				return nil, fmt.Errorf("%w: unexpected text after Gemini dotenv value", ErrInvalidCredentials)
 			}
 			value = value[1:end]
 		} else if comment := strings.IndexByte(value, '#'); comment >= 0 {
 			value = strings.TrimSpace(value[:comment])
 		}
 		if strings.ContainsAny(value, "\r\n\x00") {
-			return "", fmt.Errorf("%w: invalid Gemini dotenv value", ErrInvalidCredentials)
+			return nil, fmt.Errorf("%w: invalid Gemini dotenv value", ErrInvalidCredentials)
 		}
 		if key == "GEMINI_API_KEY" && (strings.TrimSpace(value) == "" || strings.ContainsAny(value, " \t")) {
-			return "", fmt.Errorf("%w: Gemini API key is empty or contains whitespace", ErrInvalidCredentials)
+			return nil, fmt.Errorf("%w: Gemini API key is empty or contains whitespace", ErrInvalidCredentials)
+		}
+		if previous, ok := values[key]; ok && geminiAccountEnv(key) && previous != value {
+			return nil, fmt.Errorf("%w: conflicting Gemini dotenv assignments for %s", ErrInvalidCredentials, key)
 		}
 		values[key] = value
 	}
-	key := values["GEMINI_API_KEY"]
-	if key == "" || strings.ContainsAny(key, " \t") || values["GOOGLE_API_KEY"] != "" || values["GOOGLE_GENAI_USE_GCA"] == "true" || values["GOOGLE_GENAI_USE_VERTEXAI"] == "true" {
-		return "", fmt.Errorf("%w: selected Gemini API key is absent or conflicts with another auth method", ErrInvalidCredentials)
-	}
-	return key, nil
+	return values, nil
 }
 
 // Native Gemini settings select the credential method before the OAuth cache.

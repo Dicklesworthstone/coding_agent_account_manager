@@ -1476,11 +1476,33 @@ func (v *Vault) restoreWithClaudeIdentity(fileSet AuthFileSet, profile string, s
 		liveClaude = &live
 	}
 
-	// Migrate legacy Gemini OAuth filename in vault.
+	// Gemini's auth selection spans settings, the OAuth cache and dotenv.
+	// Publish the target's complete file set, including absences, so a
+	// leftover selector cannot keep the outgoing account active.
 	if fileSet.Tool == "gemini" {
 		if err := MigrateGeminiVaultDir(profileDir); err != nil {
 			return fmt.Errorf("vault migration (oauth_credentials.json -> oauth_creds.json): %w", err)
 		}
+		incoming, err := readSwitchStateLimited(fileSet, profileDir, MaxDiscoveryFileBytes)
+		if err != nil {
+			return err
+		}
+		if selected != nil && !sameSwitchFiles(selected.files, incoming.files) {
+			return fmt.Errorf("incoming Gemini profile changed before activation")
+		}
+		if expectedLive == nil {
+			expectedLive, err = CaptureLiveAuth(fileSet)
+			if err != nil {
+				return err
+			}
+		}
+		target, err := switchTargetSnapshot(fileSet, expectedLive.state, incoming)
+		if err != nil {
+			return err
+		}
+		return publishGuardedSwitch(fileSet, expectedLive, target, func() error {
+			return v.checkRecoveryProfile(fileSet, profile, incoming)
+		})
 	}
 
 	settingsPlans, err := prepareClaudeSettingsRestoreIdentity(fileSet, profileDir, selected, liveClaude)
