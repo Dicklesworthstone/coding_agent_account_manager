@@ -3,8 +3,8 @@ package config
 
 import (
 	"encoding/json"
-	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -259,13 +259,16 @@ func TestMigrateRetry(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(src, "auth.json"), []byte("saved login"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	// The credential sorts before the socket, so copying already started.
-	socket, err := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(src, "session.sock"), Net: "unix"})
+	// The credential sorts before the named pipe, so copying already started.
+	mkfifo, err := exec.LookPath("mkfifo")
 	if err != nil {
-		t.Skipf("filesystem sockets unavailable: %v", err)
+		t.Skip("mkfifo unavailable")
 	}
-	t.Cleanup(func() { socket.Close() })
-	if copied, err := MigrateDataToCAAMHome(); err == nil || copied || !strings.Contains(err.Error(), "session.sock") {
+	pipe := filepath.Join(src, "session.fifo")
+	if output, err := exec.Command(mkfifo, pipe).CombinedOutput(); err != nil {
+		t.Fatalf("create named pipe: %v: %s", err, output)
+	}
+	if copied, err := MigrateDataToCAAMHome(); err == nil || copied || !strings.Contains(err.Error(), "session.fifo") {
 		t.Fatalf("incomplete account copy = %t, %v", copied, err)
 	}
 	if _, err := os.Lstat(dst); !os.IsNotExist(err) {
@@ -274,7 +277,7 @@ func TestMigrateRetry(t *testing.T) {
 	if matches, err := filepath.Glob(filepath.Join(DefaultDataPath(), ".caam-migrate-*")); err != nil || len(matches) != 0 {
 		t.Fatalf("abandoned stage: %v, %v", matches, err)
 	}
-	if err := socket.Close(); err != nil {
+	if err := os.Remove(pipe); err != nil {
 		t.Fatal(err)
 	}
 	if copied, err := MigrateDataToCAAMHome(); err != nil || !copied {

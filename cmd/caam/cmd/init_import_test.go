@@ -765,10 +765,30 @@ func TestInitAndSetupValidateBeforeMigratingLegacyData(t *testing.T) {
 			t.Fatalf("%s copied legacy data on a rejected request or preview: %v", wizard.Name(), err)
 		}
 	}
+	writeInitCredential(t, filepath.Join(os.Getenv("CODEX_HOME"), "auth.json"), initCodexCredential)
+	marker := filepath.Join(config.DefaultDataPath(), "legacy-marker")
+	if err := os.MkdirAll(marker, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, wizard := range []*cobra.Command{initCmd, setupCmd} {
+		err := run(wizard, "--yes", "--provider", "codex")
+		if err == nil || !strings.Contains(err.Error(), "migrate legacy accounts") {
+			t.Fatalf("%s continued after a migration conflict: %v", wizard.Name(), err)
+		}
+		if profileStore.Exists("codex", "default") {
+			t.Fatalf("%s imported the native account after migration failed", wizard.Name())
+		}
+	}
+	if err := os.Rename(marker, marker+".previous"); err != nil {
+		t.Fatal(err)
+	}
 	if err := run(setupCmd, "--yes", "--provider", "codex"); err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(filepath.Join(config.DefaultDataPath(), "legacy-marker"))
+	if !profileStore.Exists("codex", "default") {
+		t.Fatal("setup did not import the native account after migration recovered")
+	}
+	data, err := os.ReadFile(marker)
 	if err != nil || string(data) != "saved account data" {
 		t.Fatalf("valid setup failed to migrate legacy data: %v", err)
 	}
