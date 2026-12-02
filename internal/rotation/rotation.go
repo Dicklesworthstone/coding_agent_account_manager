@@ -11,6 +11,7 @@ package rotation
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"path/filepath"
@@ -24,6 +25,9 @@ import (
 	caamdb "github.com/Dicklesworthstone/coding_agent_account_manager/internal/db"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 )
+
+// ErrAllProfilesCooling means every otherwise eligible account has a recorded cooldown.
+var ErrAllProfilesCooling = errors.New("all eligible profiles are in cooldown")
 
 // Algorithm identifies a rotation algorithm.
 type Algorithm string
@@ -227,15 +231,14 @@ func (s *Selector) SetProfileHealth(profiles map[string]*health.ProfileHealth) {
 	}
 }
 
-func (s *Selector) healthFor(tool, name string) *health.ProfileHealth {
+func (s *Selector) healthFor(tool, name string) (*health.ProfileHealth, error) {
 	if s.profileHealth != nil {
-		return s.profileHealth[name]
+		return s.profileHealth[name], nil
 	}
 	if s.healthStore != nil {
-		h, _ := s.healthStore.GetProfile(tool, name)
-		return h
+		return s.healthStore.GetProfile(tool, name)
 	}
-	return nil
+	return nil, nil
 }
 
 // Select chooses a profile from the given list using the configured algorithm.
@@ -347,6 +350,10 @@ func (s *Selector) selectEligible(tool string, available []string, currentProfil
 	var blocked []ProfileScore
 	var blockedNames []string
 	var unavailableNames []string
+	var snapshots map[string]*health.ProfileHealth
+	if s.healthStore != nil || s.profileHealth != nil {
+		snapshots = make(map[string]*health.ProfileHealth, len(available))
+	}
 	for _, name := range available {
 		if vault != nil {
 			if err := vault.ValidateProfileForSelection(fileSet, name); err != nil {
@@ -355,7 +362,13 @@ func (s *Selector) selectEligible(tool string, available []string, currentProfil
 				continue
 			}
 		}
-		h := s.healthFor(tool, name)
+		h, err := s.healthFor(tool, name)
+		if err != nil {
+			return nil, fmt.Errorf("read credential health for %s/%s: %w", tool, name, err)
+		}
+		if snapshots != nil {
+			snapshots[name] = h
+		}
 		signals := health.CredentialSignals(h, health.DefaultHealthConfig())
 		if signals.LoginRequired != nil && *signals.LoginRequired {
 			reason := "Login required: credential expired and cannot be renewed"
@@ -397,20 +410,37 @@ func (s *Selector) selectEligible(tool string, available []string, currentProfil
 		eligible = measured
 	}
 
+	// Read each deadline once. Ranking and the explanation must use the
+	// same observation, and a failed query cannot establish availability.
+	var cooldowns map[string]time.Duration
+	if s.db != nil && !s.ignoreCooldown {
+		cooldowns = make(map[string]time.Duration)
+		now := time.Now()
+		for _, name := range eligible {
+			ev, err := s.db.ActiveCooldown(tool, name, now)
+			if err != nil {
+				return nil, fmt.Errorf("read cooldown for %s/%s: %w", tool, name, err)
+			}
+			if ev != nil {
+				cooldowns[name] = ev.CooldownUntil.Sub(now)
+			}
+		}
+	}
+
 	// Opt-in drain policy overrides algorithm scoring (issue #81):
 	// drain quota that resets soonest before it expires unused.
 	var result *Result
 	var err error
 	if s.policy == PolicyDrain {
-		result, err = s.selectDrain(tool, eligible)
+		result, err = s.selectDrain(tool, eligible, cooldowns)
 	} else {
 		switch s.algorithm {
 		case AlgorithmRandom:
-			result, err = s.selectRandom(tool, eligible)
+			result, err = s.selectRandom(tool, eligible, cooldowns)
 		case AlgorithmRoundRobin:
-			result, err = s.selectRoundRobin(tool, eligible, currentProfile)
+			result, err = s.selectRoundRobin(tool, eligible, currentProfile, cooldowns)
 		default:
-			result, err = s.selectSmart(tool, eligible)
+			result, err = s.selectSmart(tool, eligible, cooldowns, snapshots)
 		}
 	}
 	if result != nil {
@@ -428,7 +458,7 @@ func (s *Selector) selectEligible(tool string, available []string, currentProfil
 // times are held in reserve, ranked by availability so the fallback order
 // stays sensible. When quota was requested, failed or exhausted measurements
 // have already been excluded by Select; reserves still have measured headroom.
-func (s *Selector) selectDrain(tool string, profiles []string) (*Result, error) {
+func (s *Selector) selectDrain(tool string, profiles []string, cooldowns map[string]time.Duration) (*Result, error) {
 	now := time.Now()
 	var scores []ProfileScore
 	drainEligible := make(map[string]bool)
@@ -439,8 +469,7 @@ func (s *Selector) selectDrain(tool string, profiles []string) (*Result, error) 
 		score := ProfileScore{Name: p}
 
 		// Cooldown is disqualifying, same as the other selectors.
-		if s.isInCooldown(tool, p, now) {
-			remaining := s.cooldownRemaining(tool, p, now)
+		if remaining, cooling := cooldowns[p]; cooling {
 			score.Score = -10000
 			score.Reasons = append(score.Reasons, Reason{
 				Text:     fmt.Sprintf("In cooldown (%s remaining)", formatDuration(remaining)),
@@ -508,6 +537,11 @@ func (s *Selector) selectDrain(tool string, profiles []string) (*Result, error) 
 
 	// Sort by score descending; break ties by name for determinism.
 	sort.Slice(scores, func(i, j int) bool {
+		_, iCooling := cooldowns[scores[i].Name]
+		_, jCooling := cooldowns[scores[j].Name]
+		if iCooling != jCooling {
+			return !iCooling
+		}
 		if scores[i].Score != scores[j].Score {
 			return scores[i].Score > scores[j].Score
 		}
@@ -517,8 +551,8 @@ func (s *Selector) selectDrain(tool string, profiles []string) (*Result, error) 
 	if len(scores) == 0 {
 		return nil, fmt.Errorf("no profiles available for %s", tool)
 	}
-	if scores[0].Score < -9000 {
-		return nil, fmt.Errorf("all profiles for %s are in cooldown", tool)
+	if _, cooling := cooldowns[scores[0].Name]; cooling {
+		return nil, fmt.Errorf("%s: %w", tool, ErrAllProfilesCooling)
 	}
 
 	selected := scores[0]
@@ -549,15 +583,13 @@ func (s *Selector) selectDrain(tool string, profiles []string) (*Result, error) 
 }
 
 // selectRandom picks a profile at random.
-func (s *Selector) selectRandom(tool string, profiles []string) (*Result, error) {
+func (s *Selector) selectRandom(tool string, profiles []string, cooldowns map[string]time.Duration) (*Result, error) {
 	// Filter out profiles in cooldown
 	var eligible []string
 	var inCooldown []ProfileScore
 
-	now := time.Now()
 	for _, p := range profiles {
-		if s.isInCooldown(tool, p, now) {
-			remaining := s.cooldownRemaining(tool, p, now)
+		if remaining, cooling := cooldowns[p]; cooling {
 			inCooldown = append(inCooldown, ProfileScore{
 				Name:    p,
 				Score:   -10000,
@@ -569,7 +601,7 @@ func (s *Selector) selectRandom(tool string, profiles []string) (*Result, error)
 	}
 
 	if len(eligible) == 0 {
-		return nil, fmt.Errorf("all profiles for %s are in cooldown", tool)
+		return nil, fmt.Errorf("%s: %w", tool, ErrAllProfilesCooling)
 	}
 
 	idx := s.rng.Intn(len(eligible))
@@ -595,7 +627,7 @@ func (s *Selector) selectRandom(tool string, profiles []string) (*Result, error)
 }
 
 // selectRoundRobin picks the next profile in sequence.
-func (s *Selector) selectRoundRobin(tool string, profiles []string, currentProfile string) (*Result, error) {
+func (s *Selector) selectRoundRobin(tool string, profiles []string, currentProfile string, cooldowns map[string]time.Duration) (*Result, error) {
 	// Sort profiles for consistent ordering
 	sorted := make([]string, len(profiles))
 	copy(sorted, profiles)
@@ -611,12 +643,10 @@ func (s *Selector) selectRoundRobin(tool string, profiles []string, currentProfi
 	}
 
 	// Filter out profiles in cooldown, find next available
-	now := time.Now()
 	var alternatives []ProfileScore
 
 	for _, p := range sorted {
-		if s.isInCooldown(tool, p, now) {
-			remaining := s.cooldownRemaining(tool, p, now)
+		if remaining, cooling := cooldowns[p]; cooling {
 			alternatives = append(alternatives, ProfileScore{
 				Name:    p,
 				Score:   -10000,
@@ -630,10 +660,10 @@ func (s *Selector) selectRoundRobin(tool string, profiles []string, currentProfi
 		nextIdx := (currentIdx + 1 + i) % len(sorted)
 		candidate := sorted[nextIdx]
 
-		if !s.isInCooldown(tool, candidate, now) {
+		if _, cooling := cooldowns[candidate]; !cooling {
 			// Add all non-cooldown profiles to alternatives
 			for j, p := range sorted {
-				if !s.isInCooldown(tool, p, now) {
+				if _, cooling := cooldowns[p]; !cooling {
 					position := (j - currentIdx + len(sorted)) % len(sorted)
 					reasons := []Reason{{Text: fmt.Sprintf("Position %d in rotation", position), Positive: true}}
 					if p == candidate {
@@ -660,20 +690,18 @@ func (s *Selector) selectRoundRobin(tool string, profiles []string, currentProfi
 		}
 	}
 
-	return nil, fmt.Errorf("all profiles for %s are in cooldown", tool)
+	return nil, fmt.Errorf("%s: %w", tool, ErrAllProfilesCooling)
 }
 
 // selectSmart uses multi-factor scoring to select the best profile.
-func (s *Selector) selectSmart(tool string, profiles []string) (*Result, error) {
-	now := time.Now()
+func (s *Selector) selectSmart(tool string, profiles []string, cooldowns map[string]time.Duration, snapshots map[string]*health.ProfileHealth) (*Result, error) {
 	var scores []ProfileScore
 
 	for _, p := range profiles {
 		score := ProfileScore{Name: p, Score: 0}
 
 		// Factor 1: Cooldown (disqualifying)
-		if s.isInCooldown(tool, p, now) {
-			remaining := s.cooldownRemaining(tool, p, now)
+		if remaining, cooling := cooldowns[p]; cooling {
 			score.Score = -10000
 			score.Reasons = append(score.Reasons, Reason{
 				Text:     fmt.Sprintf("In cooldown (%s remaining)", formatDuration(remaining)),
@@ -684,8 +712,8 @@ func (s *Selector) selectSmart(tool string, profiles []string) (*Result, error) 
 		}
 
 		// Factor 2: Health status
-		if s.healthStore != nil || s.profileHealth != nil {
-			h := s.healthFor(tool, p)
+		if snapshots != nil {
+			h := snapshots[p]
 			if h != nil {
 				status := health.CalculateStatus(h)
 				switch status {
@@ -832,6 +860,11 @@ func (s *Selector) selectSmart(tool string, profiles []string) (*Result, error) 
 
 	// Sort by score descending
 	sort.Slice(scores, func(i, j int) bool {
+		_, iCooling := cooldowns[scores[i].Name]
+		_, jCooling := cooldowns[scores[j].Name]
+		if iCooling != jCooling {
+			return !iCooling
+		}
 		return scores[i].Score > scores[j].Score
 	})
 
@@ -840,8 +873,8 @@ func (s *Selector) selectSmart(tool string, profiles []string) (*Result, error) 
 		return nil, fmt.Errorf("no profiles available for %s", tool)
 	}
 
-	if scores[0].Score < -9000 {
-		return nil, fmt.Errorf("all profiles for %s are in cooldown", tool)
+	if _, cooling := cooldowns[scores[0].Name]; cooling {
+		return nil, fmt.Errorf("%s: %w", tool, ErrAllProfilesCooling)
 	}
 
 	return &Result{
@@ -865,37 +898,6 @@ func planBonus(planType string) float64 {
 	default:
 		return 0
 	}
-}
-
-// isInCooldown checks if a profile is currently in cooldown.
-func (s *Selector) isInCooldown(tool, profile string, now time.Time) bool {
-	if s.db == nil || s.ignoreCooldown {
-		return false
-	}
-
-	ev, err := s.db.ActiveCooldown(tool, profile, now)
-	if err != nil || ev == nil {
-		return false
-	}
-	return true
-}
-
-// cooldownRemaining returns how long until cooldown expires.
-func (s *Selector) cooldownRemaining(tool, profile string, now time.Time) time.Duration {
-	if s.db == nil {
-		return 0
-	}
-
-	ev, err := s.db.ActiveCooldown(tool, profile, now)
-	if err != nil || ev == nil {
-		return 0
-	}
-
-	remaining := ev.CooldownUntil.Sub(now)
-	if remaining < 0 {
-		return 0
-	}
-	return remaining
 }
 
 // getLastActivation returns when a profile was last activated.

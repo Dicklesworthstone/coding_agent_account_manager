@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -202,7 +203,10 @@ func runPrecheckCmd(cmd *cobra.Command, args []string) error {
 	var db *caamdb.DB
 	db, err = caamdb.Open()
 	if err != nil {
-		fmt.Fprintf(cmd.OutOrStderr(), "Warning: could not open database: %v\n", err)
+		if spmCfg.Stealth.Cooldown.Enabled {
+			return fmt.Errorf("open database for cooldown enforcement: %w", err)
+		}
+		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: could not open database: %v\n", err)
 	} else {
 		defer db.Close()
 	}
@@ -270,7 +274,7 @@ func runPrecheckCmd(cmd *cobra.Command, args []string) error {
 
 	// Run rotation selection
 	selectionResult, err := selector.Select(provider, userProfiles, currentProfile)
-	if err != nil && !strings.Contains(err.Error(), "cooldown") {
+	if err != nil && !errors.Is(err, rotation.ErrAllProfilesCooling) {
 		return fmt.Errorf("rotation selection failed: %w", err)
 	}
 

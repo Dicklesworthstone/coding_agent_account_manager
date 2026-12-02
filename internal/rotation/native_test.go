@@ -12,8 +12,60 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
+	caamdb "github.com/Dicklesworthstone/coding_agent_account_manager/internal/db"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 )
+
+func TestSelectionRequiresReadableEligibilityEvidence(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "vault", "cursor", "work")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "auth.json"), []byte(`{"apiKey":"synthetic-key"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// A directory in place of the health file produces a read failure even
+	// when tests run as root. A missing health file is a normal first run.
+	unreadable := health.NewStorage(root)
+	missing := health.NewStorage(filepath.Join(root, "health.json"))
+	db, err := caamdb.OpenAt(filepath.Join(root, "caam.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, algorithm := range []Algorithm{AlgorithmSmart, AlgorithmRoundRobin, AlgorithmRandom} {
+		for _, policy := range []Policy{PolicyAvailability, PolicyDrain} {
+			t.Run(string(algorithm)+"/"+string(policy), func(t *testing.T) {
+				s := NewSelector(algorithm, unreadable, db)
+				s.SetVaultPath(filepath.Join(root, "vault"))
+				s.SetPolicy(policy)
+				s.SetIgnoreCooldown(true)
+				if result, err := s.Select("cursor", []string{"work"}, ""); result != nil || err == nil || !strings.Contains(err.Error(), "read credential health") {
+					t.Fatalf("unreadable credential health: result=%+v err=%v", result, err)
+				}
+				// An authoritative isolated snapshot is independent of that store.
+				s.SetProfileHealth(map[string]*health.ProfileHealth{"work": {}})
+				if err := s.CheckExplicit("cursor", "work"); err != nil {
+					t.Fatalf("isolated snapshot: %v", err)
+				}
+
+				s = NewSelector(algorithm, missing, db)
+				s.SetVaultPath(filepath.Join(root, "vault"))
+				s.SetPolicy(policy)
+				if err := s.CheckExplicit("cursor", "work"); err == nil || !strings.Contains(err.Error(), "read cooldown") {
+					t.Fatalf("closed cooldown database: err=%v", err)
+				}
+				s.SetIgnoreCooldown(true)
+				if err := s.CheckExplicit("cursor", "work"); err != nil {
+					t.Fatalf("explicit cooldown override with first-run health store: %v", err)
+				}
+			})
+		}
+	}
+}
 
 func TestSelectionHydratesActualVaultCredentials(t *testing.T) {
 	root := t.TempDir()

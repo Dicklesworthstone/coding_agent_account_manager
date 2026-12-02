@@ -161,6 +161,9 @@ func runActivate(cmd *cobra.Command, args []string) error {
 	if needDB {
 		db, err = getDB()
 		if err != nil {
+			if spmCfg.Stealth.Cooldown.Enabled && !force {
+				return emitJSONError(fmt.Errorf("open database for cooldown enforcement: %w", err))
+			}
 			if !jsonOutput {
 				fmt.Printf("Warning: could not open database: %v\n", err)
 			}
@@ -251,6 +254,9 @@ func runActivate(cmd *cobra.Command, args []string) error {
 			now := time.Now().UTC()
 			ev, err := db.ActiveCooldown(tool, profileName, now)
 			if err != nil {
+				if !force {
+					return emitJSONError(fmt.Errorf("read cooldown for %s/%s: %w", tool, profileName, err))
+				}
 				if !jsonOutput {
 					fmt.Printf("Warning: could not check cooldowns: %v\n", err)
 				}

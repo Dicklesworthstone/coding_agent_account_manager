@@ -113,6 +113,43 @@ func TestNext_RotatesToNextProfile(t *testing.T) {
 	}
 }
 
+func TestNextHonorsConfiguredCooldownWhenDatabaseUnavailable(t *testing.T) {
+	_, cleanup := setupNextTestEnv(t)
+	defer cleanup()
+	createTestProfiles(t, map[string]string{"a": "a", "b": "b"})
+	authPath := filepath.Join(os.Getenv("CODEX_HOME"), "auth.json")
+	current := `{"access_token":"a"}`
+	if err := os.WriteFile(authPath, []byte(current), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(config.SPMConfigPath(), []byte("version: 1\nstealth:\n  cooldown:\n    enabled: true\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(caamdb.DefaultPath(), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	c := &cobra.Command{}
+	c.Flags().Bool("force", false, "")
+	c.Flags().Bool("quiet", true, "")
+	c.Flags().String("algorithm", "round_robin", "")
+	if err := runNext(c, []string{"codex"}); err == nil || !strings.Contains(err.Error(), "cooldown enforcement") {
+		t.Fatalf("unavailable database: got %v", err)
+	}
+	if got, err := os.ReadFile(authPath); err != nil || string(got) != current {
+		t.Fatalf("changed active profile despite unknown cooldown: %q, %v", got, err)
+	}
+	if err := c.Flags().Set("force", "true"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runNext(c, []string{"codex"}); err != nil {
+		t.Fatalf("explicit cooldown override: %v", err)
+	}
+	if got, err := os.ReadFile(authPath); err != nil || string(got) != `{"access_token":"b"}` {
+		t.Fatalf("override did not activate the eligible backup: %q, %v", got, err)
+	}
+}
+
 func TestNext_SkipsCooldownProfile(t *testing.T) {
 	_, cleanup := setupNextTestEnv(t)
 	defer cleanup()

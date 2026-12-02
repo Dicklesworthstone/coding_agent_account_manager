@@ -123,6 +123,9 @@ func runNext(cmd *cobra.Command, args []string) error {
 	var db *caamdb.DB
 	db, err = caamdb.Open()
 	if err != nil {
+		if spmCfg.Stealth.Cooldown.Enabled && !force {
+			return fmt.Errorf("open database for cooldown enforcement: %w", err)
+		}
 		if !quiet {
 			fmt.Printf("Warning: could not open database: %v\n", err)
 		}
@@ -182,7 +185,11 @@ func runNext(cmd *cobra.Command, args []string) error {
 	// Check cooldown (unless force specified)
 	if !force && spmCfg.Stealth.Cooldown.Enabled && db != nil {
 		now := time.Now().UTC()
-		if ev, err := db.ActiveCooldown(tool, selection.Selected, now); err == nil && ev != nil {
+		ev, err := db.ActiveCooldown(tool, selection.Selected, now)
+		if err != nil {
+			return fmt.Errorf("recheck cooldown for %s/%s: %w", tool, selection.Selected, err)
+		}
+		if ev != nil {
 			remaining := time.Until(ev.CooldownUntil)
 			if remaining < 0 {
 				remaining = 0

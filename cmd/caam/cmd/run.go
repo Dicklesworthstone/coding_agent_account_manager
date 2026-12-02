@@ -156,18 +156,20 @@ func runWrap(cmd *cobra.Command, args []string) error {
 		vault = authfile.NewVault(authfile.DefaultVaultPath())
 	}
 
-	// Initialize database
-	db, err := getDB()
-	if err != nil {
-		// Non-fatal: cooldowns won't be recorded but execution can continue
-		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: database unavailable, cooldowns will not be recorded\n")
-		db = nil
-	}
-
 	// Load global config
 	spmCfg, err := config.LoadSPMConfig()
 	if err != nil {
 		return fmt.Errorf("load run settings: %w", err)
+	}
+
+	db, err := getDB()
+	if err != nil {
+		if spmCfg.Stealth.Cooldown.Enabled {
+			return fmt.Errorf("open database for cooldown enforcement: %w", err)
+		}
+		// With optional tracking the run still excludes locally exhausted accounts.
+		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: database unavailable, cooldowns will not be recorded\n")
+		db = nil
 	}
 
 	// CLI --policy overrides the configured rotation policy
