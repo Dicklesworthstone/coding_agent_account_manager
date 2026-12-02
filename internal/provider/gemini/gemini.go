@@ -731,10 +731,10 @@ func loadGeminiDirectory(dir string, explicitMode provider.AuthMode) (*geminiImp
 			if err != nil {
 				return nil, err
 			}
-			if _, err := parseGeminiOAuth(data); err != nil {
+			if _, err := authfile.ParseGeminiOAuth(data); err != nil {
 				return nil, fmt.Errorf("invalid %s: %w", name, err)
 			}
-			if embedded != nil && !sameGeminiGrant(embedded, data) {
+			if embedded != nil && !authfile.SameGeminiGrant(embedded, data) {
 				return nil, fmt.Errorf("settings.json and %s contain different OAuth grants", name)
 			}
 			candidates = append(candidates, &geminiImportBundle{mode: provider.AuthModeOAuth, primary: path,
@@ -828,7 +828,7 @@ func loadGeminiImport(sourcePath string) (*geminiImportBundle, error) {
 		if filepath.Base(path) == "settings.json" {
 			return loadGeminiDirectory(filepath.Dir(path), "")
 		}
-		if _, err := parseGeminiOAuth(data); err != nil {
+		if _, err := authfile.ParseGeminiOAuth(data); err != nil {
 			return nil, err
 		}
 		bundle.mode = provider.AuthModeOAuth
@@ -873,7 +873,7 @@ func loadGeminiImport(sourcePath string) (*geminiImportBundle, error) {
 	if mode != "" && mode != bundle.mode {
 		return nil, fmt.Errorf("companion settings.json selects a different auth method")
 	}
-	if embedded != nil && (bundle.mode != provider.AuthModeOAuth || !sameGeminiGrant(embedded, data)) {
+	if embedded != nil && (bundle.mode != provider.AuthModeOAuth || !authfile.SameGeminiGrant(embedded, data)) {
 		return nil, fmt.Errorf("companion settings.json contains a different OAuth grant")
 	}
 	bundle.files = append(bundle.files, geminiImportFile{settingsPath, "settings.json", settings})
@@ -888,147 +888,23 @@ func geminiJSONObject(data []byte) (map[string]json.RawMessage, error) {
 	return obj, nil
 }
 
-// An omitted optional slot is different from a present but unusable credential.
-func geminiCredentialString(obj map[string]json.RawMessage, keys ...string) (string, error) {
-	var selected string
-	for _, key := range keys {
-		raw, exists := obj[key]
-		if !exists {
-			continue
-		}
-		var value string
-		if json.Unmarshal(raw, &value) != nil || strings.TrimSpace(value) == "" {
-			return "", fmt.Errorf("%s must be a nonempty string", key)
-		}
-		if selected != "" && value != selected {
-			return "", fmt.Errorf("credential aliases contain conflicting values")
-		}
-		selected = value
-	}
-	return selected, nil
-}
-
-func parseGeminiOAuth(data []byte) (map[string]json.RawMessage, error) {
-	obj, err := geminiJSONObject(data)
-	if err != nil {
-		return nil, err
-	}
-	access, err := geminiCredentialString(obj, "access_token", "accessToken")
-	if err != nil || access == "" {
-		return nil, fmt.Errorf("OAuth access token is missing or malformed")
-	}
-	if _, err := geminiCredentialString(obj, "refresh_token", "refreshToken"); err != nil {
-		return nil, err
-	}
-	for _, key := range []string{"id_token", "idToken", "email", "user_email", "client_email", "client_id", "client_secret"} {
-		if _, err := geminiCredentialString(obj, key); err != nil {
-			return nil, err
-		}
-	}
-	for _, key := range authfile.GeminiExpiryKeys {
-		raw, exists := obj[key]
-		if !exists {
-			continue
-		}
-		if _, err := authfile.GeminiCredentialExpiry(key, raw); err != nil {
-			return nil, err
-		}
-	}
-	return obj, nil
-}
-
-func sameGeminiGrant(a, b []byte) bool {
-	left, leftErr := parseGeminiOAuth(a)
-	right, rightErr := parseGeminiOAuth(b)
-	if leftErr != nil || rightErr != nil {
-		return false
-	}
-	for _, keys := range [][]string{{"access_token", "accessToken"}, {"refresh_token", "refreshToken"}} {
-		l, _ := geminiCredentialString(left, keys...)
-		r, _ := geminiCredentialString(right, keys...)
-		if l != r {
-			return false
-		}
-	}
-	for _, keys := range [][]string{{"id_token", "idToken"}, {"email", "user_email", "client_email"}} {
-		l, lerr := geminiCredentialString(left, keys...)
-		r, rerr := geminiCredentialString(right, keys...)
-		if lerr != nil || rerr != nil || (l != "" && r != "" && l != r) {
-			return false
-		}
-	}
-	return true
-}
-
 func parseGeminiSettings(data []byte) (provider.AuthMode, []byte, error) {
-	if data == nil {
-		return "", nil, nil
-	}
-	obj, err := geminiJSONObject(data)
+	selected, err := authfile.GeminiSelectedAuthType(data)
 	if err != nil {
 		return "", nil, err
-	}
-	selected, err := geminiCredentialString(obj, "selectedAuthType")
-	if err != nil {
-		return "", nil, err
-	}
-	if raw, exists := obj["security"]; exists {
-		security, err := geminiJSONObject(raw)
-		if err != nil {
-			return "", nil, fmt.Errorf("security must be an object")
-		}
-		if raw, exists := security["auth"]; exists {
-			auth, err := geminiJSONObject(raw)
-			if err != nil {
-				return "", nil, fmt.Errorf("security.auth must be an object")
-			}
-			current, err := geminiCredentialString(auth, "selectedType")
-			if err != nil {
-				return "", nil, err
-			}
-			if selected != "" && current != "" && selected != current {
-				return "", nil, fmt.Errorf("conflicting selected auth types")
-			}
-			if current != "" {
-				selected = current
-			}
-		}
 	}
 	var mode provider.AuthMode
 	switch selected {
-	case "":
 	case "oauth-personal":
 		mode = provider.AuthModeOAuth
 	case "gemini-api-key":
 		mode = provider.AuthModeAPIKey
 	case "vertex-ai":
 		mode = provider.AuthModeVertexADC
-	default:
-		return "", nil, fmt.Errorf("unsupported Gemini selected auth type")
 	}
-	var embedded []byte
-	for _, key := range []string{"oauth", "credentials", "googleOAuth"} {
-		if raw, exists := obj[key]; exists {
-			if _, err := parseGeminiOAuth(raw); err != nil {
-				return "", nil, fmt.Errorf("%s contains incomplete OAuth credentials", key)
-			}
-			if embedded != nil && !sameGeminiGrant(embedded, raw) {
-				return "", nil, fmt.Errorf("settings contain conflicting OAuth grants")
-			}
-			embedded = raw
-		}
-	}
-	for _, key := range []string{"access_token", "accessToken", "refresh_token", "refreshToken"} {
-		if _, exists := obj[key]; exists {
-			if _, err := parseGeminiOAuth(data); err != nil {
-				return "", nil, err
-			}
-			if embedded != nil && !sameGeminiGrant(embedded, data) {
-				return "", nil, fmt.Errorf("settings contain conflicting OAuth grants")
-			}
-			embedded = data
-			break
-		}
+	embedded, err := authfile.GeminiEmbeddedOAuth(data)
+	if err != nil {
+		return "", nil, err
 	}
 	return mode, embedded, nil
 }
@@ -1101,7 +977,7 @@ func validateGeminiADC(data []byte) error {
 	if err != nil {
 		return err
 	}
-	kind, err := geminiCredentialString(obj, "type")
+	kind, err := authfile.GeminiCredentialString(obj, "type")
 	if err != nil {
 		return err
 	}
@@ -1115,13 +991,13 @@ func validateGeminiADC(data []byte) error {
 		return fmt.Errorf("unsupported or missing ADC type")
 	}
 	for _, key := range required {
-		value, err := geminiCredentialString(obj, key)
+		value, err := authfile.GeminiCredentialString(obj, key)
 		if err != nil || value == "" {
 			return fmt.Errorf("ADC requires a nonempty %s", key)
 		}
 	}
 	if kind == "service_account" {
-		key, _ := geminiCredentialString(obj, "private_key")
+		key, _ := authfile.GeminiCredentialString(obj, "private_key")
 		block, rest := pem.Decode([]byte(key))
 		if block == nil || len(bytes.TrimSpace(rest)) != 0 {
 			return fmt.Errorf("service account private_key is not a PEM private key")
@@ -1133,7 +1009,7 @@ func validateGeminiADC(data []byte) error {
 		if _, ok := parsed.(*rsa.PrivateKey); err != nil || !ok {
 			return fmt.Errorf("service account private_key is not an RSA private key")
 		}
-		uri, _ := geminiCredentialString(obj, "token_uri")
+		uri, _ := authfile.GeminiCredentialString(obj, "token_uri")
 		endpoint, err := url.Parse(uri)
 		if err != nil || endpoint.Scheme != "https" || endpoint.Hostname() == "" || endpoint.User != nil {
 			return fmt.Errorf("service account token_uri must be an HTTPS endpoint")
@@ -1249,7 +1125,7 @@ func (p *Provider) validateTokenPassive(ctx context.Context, prof *profile.Profi
 		var grant map[string]json.RawMessage
 		for _, file := range bundle.files {
 			if file.name == "oauth_creds.json" {
-				grant, _ = parseGeminiOAuth(file.data) // Already validated by the loader.
+				grant, _ = authfile.ParseGeminiOAuth(file.data) // Already validated by the loader.
 			}
 		}
 		for _, key := range authfile.GeminiExpiryKeys {
@@ -1260,7 +1136,7 @@ func (p *Provider) validateTokenPassive(ctx context.Context, prof *profile.Profi
 			result.ExpiresAt, _ = authfile.GeminiCredentialExpiry(key, raw)
 			break
 		}
-		refresh, _ := geminiCredentialString(grant, "refresh_token", "refreshToken")
+		refresh, _ := authfile.GeminiCredentialString(grant, "refresh_token", "refreshToken")
 		// The native CLI can renew a complete cached grant. Preserve expiry
 		// for health reporting without forcing that account to log in again.
 		if !result.ExpiresAt.IsZero() && !result.ExpiresAt.After(time.Now()) && refresh == "" {
@@ -1524,15 +1400,15 @@ func selectGeminiVerificationCredential(source *geminiVerificationCapture, dir s
 				break // A present current cache cannot fall back to an older login.
 			}
 		}
-		grant, parseErr := parseGeminiOAuth(data)
+		grant, parseErr := authfile.ParseGeminiOAuth(data)
 		if parseErr != nil {
 			return invalid("Gemini selected OAuth credential is missing or malformed")
 		}
-		if embedded != nil && !sameGeminiGrant(embedded, data) {
+		if embedded != nil && !authfile.SameGeminiGrant(embedded, data) {
 			return invalid("Gemini settings and selected cache contain different OAuth grants")
 		}
-		token, _ = geminiCredentialString(grant, "access_token", "accessToken")
-		refresh, _ = geminiCredentialString(grant, "refresh_token", "refreshToken")
+		token, _ = authfile.GeminiCredentialString(grant, "access_token", "accessToken")
+		refresh, _ = authfile.GeminiCredentialString(grant, "refresh_token", "refreshToken")
 		result.AccessTokenOnly, result.HasRefreshToken = true, refresh != ""
 		for _, key := range authfile.GeminiExpiryKeys {
 			if raw, present := grant[key]; present {

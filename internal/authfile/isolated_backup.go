@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -34,6 +35,14 @@ func (v *Vault) BackupIsolatedCodex(profileRoot, target string) error {
 	})
 }
 
+// BackupIsolatedGemini saves the selected file-backed method of a stopped
+// isolated Gemini profile. Vertex ADC is outside the vault's native file set.
+func (v *Vault) BackupIsolatedGemini(profileRoot, target string) error {
+	return v.backupIsolated("gemini", profileRoot, target, func(prepared *Vault, files AuthFileSet, name string) error {
+		return prepared.BackupWithOptions(files, name, BackupOptions{})
+	})
+}
+
 // Preparation is injected for deterministic failure/concurrent-write tests.
 // Production always uses BackupWithOptions: credential validation, account
 // conflict checks, metadata generation and snapshot format have one owner.
@@ -58,6 +67,8 @@ func (v *Vault) backupIsolated(tool, profileRoot, target string, prepare func(*V
 		source, err = captureIsolatedClaude(profileRoot)
 	case "codex":
 		source, err = captureIsolatedCodex(profileRoot)
+	case "gemini":
+		source, err = captureIsolatedGemini(profileRoot)
 	default:
 		return fmt.Errorf("isolated backup does not support %q", tool)
 	}
@@ -111,16 +122,18 @@ func (v *Vault) backupIsolated(tool, profileRoot, target string, prepare func(*V
 	files := AuthFileSet{Tool: tool}
 	var originalPaths []string
 	for _, file := range source.files {
-		name := filepath.Base(file.path)
+		name := file.name
 		path := filepath.Join(captureDir, name)
 		files.Files = append(files.Files, AuthFileSpec{
-			Tool: tool, Path: path, Required: tool == "codex" || name == claudeCredentialsFile,
+			Tool: tool, Path: path, Required: tool == "codex" || name == claudeCredentialsFile || (tool == "gemini" && name == "settings.json"),
 		})
-		if file.info != nil {
+		if file.data != nil {
 			if err := writeSwitchFile(path, file.data, true); err != nil {
 				return fmt.Errorf("prepare isolated %s: %w", name, err)
 			}
-			originalPaths = append(originalPaths, file.path)
+			if file.source != "" && !slices.Contains(originalPaths, file.source) {
+				originalPaths = append(originalPaths, file.source)
+			}
 		}
 	}
 	prepared := NewVault(filepath.Join(work, "vault"))
@@ -184,13 +197,21 @@ func (v *Vault) backupIsolated(tool, profileRoot, target string, prepare func(*V
 	})
 }
 
+// A projected file may use a canonical name different from its source (e.g.
+// Gemini's older OAuth cache), or be synthesized from the registered method.
+type isolatedSnapshotFile struct {
+	name   string
+	source string
+	data   []byte
+}
+
 type isolatedBackupSource struct {
 	root          string
 	configDir     string
 	dirs          []isolatedSourceDir
 	metadata      *isolatedSourceFile
-	storeConfig   *isolatedSourceFile
-	files         []*isolatedSourceFile
+	observed      []*isolatedSourceFile
+	files         []isolatedSnapshotFile
 	layouts       []*isolatedClaudeLayout
 	identityCache *isolatedSourceFile
 	binding       *identity.ClaudeIdentityBinding
@@ -236,11 +257,11 @@ func captureIsolatedCodex(profileRoot string) (*isolatedBackupSource, error) {
 		return nil, err
 	}
 	s.dirs = append(s.dirs, home)
-	s.storeConfig, err = readIsolatedSourceFile(filepath.Join(s.configDir, "config.toml"), false, codexconfig.MaxConfigBytes)
+	storeConfig, err := readIsolatedSourceFile(filepath.Join(s.configDir, "config.toml"), false, codexconfig.MaxConfigBytes)
 	if err != nil {
 		return nil, err
 	}
-	if err := codexconfig.CheckFileStoreData(s.storeConfig.data); err != nil {
+	if err := codexconfig.CheckFileStoreData(storeConfig.data); err != nil {
 		return nil, fmt.Errorf("isolated Codex credential store: %w", err)
 	}
 	auth, err := readIsolatedSourceFile(filepath.Join(s.configDir, "auth.json"), true, MaxDiscoveryFileBytes)
@@ -257,7 +278,8 @@ func captureIsolatedCodex(profileRoot string) (*isolatedBackupSource, error) {
 	if !selected.ExpiresAt.IsZero() && !selected.ExpiresAt.After(time.Now()) && !selected.HasRefresh {
 		return nil, fmt.Errorf("%w: isolated Codex access token has expired and cannot be renewed", ErrInvalidCredentials)
 	}
-	s.files = []*isolatedSourceFile{auth}
+	s.observed = []*isolatedSourceFile{storeConfig, auth}
+	s.files = []isolatedSnapshotFile{{"auth.json", auth.path, auth.data}}
 	if err := s.unchanged(); err != nil {
 		return nil, err
 	}
@@ -276,10 +298,11 @@ func captureIsolatedClaude(profileRoot string) (*isolatedBackupSource, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: capture isolated Claude source: %w", ErrInvalidCredentials, err)
 	}
-	s.configDir, s.files, s.layouts = selected.configDir, selected.files, layouts
+	s.configDir, s.layouts = selected.configDir, layouts
 	state := switchState{files: make(map[string][]byte)}
-	for _, file := range s.files {
+	for _, file := range selected.files {
 		name := filepath.Base(file.path)
+		s.files = append(s.files, isolatedSnapshotFile{name, file.path, file.data})
 		if file.info == nil {
 			if name == claudeCredentialsFile || name == claudeSettingsFile {
 				return nil, fmt.Errorf("%w: selected isolated Claude source is missing %s; finish /login first", ErrNoCredentials, name)
@@ -341,14 +364,9 @@ func (s *isolatedBackupSource) unchanged() error {
 	if err := s.metadata.unchanged(); err != nil {
 		return err
 	}
-	if s.storeConfig != nil {
-		if err := s.storeConfig.unchanged(); err != nil {
+	for _, file := range s.observed {
+		if err := file.unchanged(); err != nil {
 			return err
-		}
-		for _, file := range s.files {
-			if err := file.unchanged(); err != nil {
-				return err
-			}
 		}
 	}
 	if s.identityCache != nil {

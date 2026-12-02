@@ -969,6 +969,12 @@ the previous files. For first enrollment in a settings-only Gemini installation
 using linked files or Vertex AI application default credentials, use an isolated
 profile.
 
+To move a stopped isolated Gemini login into the vault, run
+`caam profile backup gemini work --as work-snapshot`. This saves the selected
+OAuth credential or stored Gemini API key under a new name. The active login
+stays in place until you run `caam activate gemini work-snapshot`. Vertex AI
+application default credentials remain in the isolated profile.
+
 Finish the native login normally. Claude and OpenCode use `auth login`; Gemini
 uses its interactive flow, followed by `/quit` after authentication. Ctrl+C
 cancels enrollment and does not publish a new account. A successful process exit
@@ -1028,7 +1034,7 @@ carol@gmail.com
 | `caam paths [tool]` | Show auth file locations for each tool |
 | `caam clear <tool>` | Remove auth files (logout state) |
 | `caam alias <tool> <profile> <alias>` | Create a short alias for a profile |
-| `caam rename <tool> <old> <new>` | Copy a vault profile to a new name (non-destructive). To save a stopped isolated Claude or Codex account to the vault, run `caam backup <tool> <name> --from-profile <isolated>` |
+| `caam rename <tool> <old> <new>` | Copy a vault profile to a new name (non-destructive). To save a stopped isolated Claude, Codex, or Gemini account to the vault, run `caam backup <tool> <name> --from-profile <isolated>` |
 | `caam keepalive [claude\|grok\|live-profile ...]` | Renew idle native logins in their owning homes; `--dry-run`, `--json`, `--print-systemd` |
 | `caam uninstall` | Restore originals from `_original` and remove caam data/config |
 

@@ -175,6 +175,61 @@ func TestImportedCodexAccountCanEnterVaultWithoutSwitchingLiveLogin(t *testing.T
 	}
 }
 
+func TestImportedGeminiKeyCanEnterVaultAndActivateWithoutLeakingOtherSecrets(t *testing.T) {
+	setupInitImport(t)
+	native := os.Getenv("GEMINI_HOME")
+	settings := `{"security":{"auth":{"selectedType":"gemini-api-key"}}}`
+	writeInitCredential(t, filepath.Join(native, "settings.json"), settings)
+	writeInitCredential(t, filepath.Join(native, ".env"), "GEMINI_API_KEY=synthetic-source-key\n")
+	cmd := initImportCommand(context.Background())
+	if err := cmd.ParseFlags([]string{"--provider", "gemini", "--name", "imported"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := captureStdout(t, func() error { return runInitWizard(cmd, nil) }); err != nil {
+		t.Fatal(err)
+	}
+	source := profileStore.ProfilePath("gemini", "imported")
+	sourceDir := filepath.Join(source, "home", ".gemini")
+	writeInitCredential(t, filepath.Join(sourceDir, ".env"), "GEMINI_API_KEY=synthetic-source-key\nUNRELATED_SECRET=synthetic-private-value\n")
+	writeInitCredential(t, filepath.Join(sourceDir, "oauth_creds.json"), initGeminiCredential)
+	writeInitCredential(t, filepath.Join(native, ".env"), "GEMINI_API_KEY=synthetic-live-key\nLOCAL_SETTING=keep\n")
+	liveBefore, err := captureBackupTree(native)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sourceBefore, err := captureBackupTree(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	output, stderr, err := executeProfileBackupTest(t, "gemini", "imported", "--as", "saved", "--json")
+	var result profileBackupResult
+	if err != nil || stderr != "" || json.Unmarshal([]byte(output), &result) != nil || !result.Published || !result.Success ||
+		result.SourceProfile != "imported" || result.Profile != "saved" || result.Tool != "gemini" || strings.Contains(output, "synthetic-") {
+		t.Fatalf("unexpected Gemini backup output: %s, %s, %v", output, stderr, err)
+	}
+	assertBackupTreeUnchanged(t, native, liveBefore)
+	assertBackupTreeUnchanged(t, source, sourceBefore)
+	savedEnv, err := os.ReadFile(filepath.Join(result.Path, ".env"))
+	if err != nil || !bytes.Contains(savedEnv, []byte("synthetic-source-key")) || bytes.Contains(savedEnv, []byte("synthetic-private-value")) {
+		t.Fatalf("snapshot must contain only the selected key and its routing settings: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(result.Path, "oauth_creds.json")); !os.IsNotExist(err) {
+		t.Fatalf("snapshot copied the unused OAuth login: %v", err)
+	}
+	if _, _, err := executeBackupSourceTest(t, "gemini", "saved", "--from-profile", "imported", "--json"); err == nil {
+		t.Fatal("backup replaced an existing vault account")
+	}
+	v := authfile.NewVault(authfile.DefaultVaultPath())
+	if err := v.Restore(authfile.GeminiAuthFiles(), "saved"); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(native, ".env"))
+	if err != nil || !bytes.Contains(data, []byte("GEMINI_API_KEY=synthetic-source-key")) || !bytes.Contains(data, []byte("LOCAL_SETTING=keep")) {
+		t.Fatalf("restored key or machine-local setting missing: %v", err)
+	}
+	assertBackupTreeUnchanged(t, source, sourceBefore)
+}
+
 // cacheSyntheticImportedClaudeIdentity models a historical provider check of
 // setupProfileBackupCommand's exact expired token pair. It never derives an
 // owner from the imported profile's name, settings, or credentials' label fields.

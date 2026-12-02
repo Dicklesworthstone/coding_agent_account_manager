@@ -20,8 +20,10 @@ func (s *Store) BackupToVault(vault *authfile.Vault, tool, name, target string) 
 		backup = vault.BackupIsolatedClaude
 	case "codex":
 		backup = vault.BackupIsolatedCodex
+	case "gemini":
+		backup = vault.BackupIsolatedGemini
 	default:
-		return fmt.Errorf("isolated-to-vault backup supports claude and codex")
+		return fmt.Errorf("isolated-to-vault backup supports claude, codex and gemini")
 	}
 	return s.withVaultBackupSource(tool, name, func(root string) error {
 		return backup(root, target)
