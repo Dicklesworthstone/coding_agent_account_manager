@@ -7,6 +7,7 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -40,6 +41,9 @@ func TestModelFromArgs(t *testing.T) {
 }
 
 func TestRotationAdapterEnforcesFractionOnlyAndWeeklyQuotas(t *testing.T) {
+	_, cleanup := setupNextTestEnv(t)
+	t.Cleanup(cleanup)
+	writeNativeTestCredential(t, vault.BackupPath("claude", "seat", ".credentials.json"), `{"claudeAiOauth":{"accessToken":"synthetic-seat"}}`)
 	for _, tc := range []struct {
 		name    string
 		info    *usage.UsageInfo
@@ -61,7 +65,7 @@ func TestRotationAdapterEnforcesFractionOnlyAndWeeklyQuotas(t *testing.T) {
 				if err != nil || result == nil || result.Selected != "seat" {
 					t.Fatalf("measured weekly-only quota was rejected: %+v, %v", result, err)
 				}
-			} else if err == nil || result != nil {
+			} else if err == nil || !strings.Contains(err.Error(), "measured available quota") || result != nil {
 				t.Fatalf("unusable quota became a selection: %+v, %v", result, err)
 			}
 		})

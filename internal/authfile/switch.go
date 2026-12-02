@@ -910,8 +910,10 @@ func ParseGeminiEnv(data []byte) (map[string]string, error) {
 		if strings.ContainsAny(value, "\r\n\x00") {
 			return nil, fmt.Errorf("%w: invalid Gemini dotenv value", ErrInvalidCredentials)
 		}
-		if key == "GEMINI_API_KEY" && (strings.TrimSpace(value) == "" || strings.ContainsAny(value, " \t")) {
-			return nil, fmt.Errorf("%w: Gemini API key is empty or contains whitespace", ErrInvalidCredentials)
+		// An empty assignment leaves an implicit OAuth login selected. An
+		// explicitly selected API-key login still requires a key of its own.
+		if key == "GEMINI_API_KEY" && strings.ContainsAny(value, " \t") {
+			return nil, fmt.Errorf("%w: Gemini API key contains whitespace", ErrInvalidCredentials)
 		}
 		if previous, ok := values[key]; ok && geminiAccountEnv(key) && previous != value {
 			return nil, fmt.Errorf("%w: conflicting Gemini dotenv assignments for %s", ErrInvalidCredentials, key)

@@ -340,10 +340,19 @@ func TestNext_SoleUserEligibilityAndPreservation(t *testing.T) {
 }
 
 func TestNextSelectionForcePreservesQuotaEligibility(t *testing.T) {
+	_, cleanup := setupNextTestEnv(t)
+	t.Cleanup(cleanup)
 	oldHealth := healthStore
 	healthStore = nil
 	t.Cleanup(func() { healthStore = oldHealth })
-	for _, provider := range []string{"claude", "codex", "grok", "cursor"} {
+	for _, fixture := range []struct{ provider, file, data string }{
+		{"claude", ".credentials.json", `{"claudeAiOauth":{"accessToken":"synthetic-access"}}`},
+		{"codex", "auth.json", `{"tokens":{"access_token":"synthetic-access"}}`},
+		{"grok", "auth.json", `{"key":"synthetic-key"}`},
+		{"cursor", "auth.json", `{"apiKey":"synthetic-key"}`},
+	} {
+		provider := fixture.provider
+		writeNativeTestCredential(t, vault.BackupPath(provider, "only", fixture.file), fixture.data)
 		for _, force := range []bool{false, true} {
 			for _, tc := range []struct {
 				name  string
@@ -364,7 +373,7 @@ func TestNextSelectionForcePreservesQuotaEligibility(t *testing.T) {
 						if err != nil || selected == nil || selected.Selected != "only" {
 							t.Errorf("%s/%s/%s force=%v rejected measured zero: %+v, %v", provider, policy, tc.name, force, selected, err)
 						}
-					} else if err == nil || selected != nil {
+					} else if err == nil || !strings.Contains(err.Error(), "measured available quota") || selected != nil {
 						t.Errorf("%s/%s/%s force=%v bypassed quota eligibility: %+v, %v", provider, policy, tc.name, force, selected, err)
 					}
 				}
@@ -528,10 +537,11 @@ func TestNextUsageAwareMissingCredentialsRefusesWithoutMutation(t *testing.T) {
 			if data == nil || len(data) != 0 {
 				t.Fatalf("failed quota read became an opt-out: %+v", data)
 			}
-			if err := runNext(quotaAwareNextCommand(), []string{provider}); err == nil || !strings.Contains(err.Error(), "measured available quota") {
-				t.Fatalf("unmeasured account was not refused: %v", err)
+			if err := runNext(quotaAwareNextCommand(), []string{provider}); err == nil || !strings.Contains(err.Error(), "saved credentials unavailable for only") {
+				t.Fatalf("missing native credential was not refused: %v", err)
 			}
 			requireSwitchCredential(t, live, original)
+			requireSwitchCredential(t, vault.BackupPath(provider, "only", credentialFile), `{}`)
 			if names, err := vault.List(provider); err != nil || !reflect.DeepEqual(names, []string{"only"}) {
 				t.Fatalf("refused activation changed the vault: %v, %v", names, err)
 			}
