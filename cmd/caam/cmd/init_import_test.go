@@ -92,7 +92,7 @@ func TestInitImportContinuesAfterAnotherProviderFails(t *testing.T) {
 			}
 			// A native CLI can change a credential between detection and import.
 			writeInitCredential(t, detections[0].Detection.Primary.Path, `{"access_token":null}`)
-			count, err := importDetectedAuth(context.Background(), detections, nil)
+			count, err := importDetectedAuth(context.Background(), detections, "default", nil)
 			if count != 1 || err == nil {
 				t.Fatalf("partial import = %d, %v; want one committed profile and an error", count, err)
 			}
@@ -124,7 +124,7 @@ func TestCodexOnboardingRechecksSelectedNativeLogin(t *testing.T) {
 			} else {
 				writeInitCredential(t, filepath.Join(dir, "auth.json"), `{"OPENAI_API_KEY":"another-synthetic-account"}`)
 			}
-			count, err := importDetectedAuth(context.Background(), detections, nil)
+			count, err := importDetectedAuth(context.Background(), detections, "default", nil)
 			if err == nil || count != 1 || profileStore.Exists("codex", "default") || !profileStore.Exists("gemini", "default") {
 				t.Fatalf("import after native %s changed: count=%d, err=%v", change, count, err)
 			}
@@ -144,7 +144,7 @@ func TestCodexOnboardingNonFileStoreRequiresExplicitSource(t *testing.T) {
 		t.Fatalf("detection did not explain unavailable native store: %+v", report)
 	}
 	var out bytes.Buffer
-	if err := previewInit(context.Background(), &out, agents, false, true, nil); err == nil || strings.Contains(out.String(), "attempt_import") {
+	if err := previewInit(context.Background(), &out, agents, "default", false, true, nil); err == nil || strings.Contains(out.String(), "attempt_import") {
 		t.Fatalf("preview selected inactive credential: %s, %v", out.String(), err)
 	}
 	cmd := &cobra.Command{}
@@ -175,7 +175,7 @@ func TestInitImportPersistsActualGeminiMode(t *testing.T) {
 				writeInitCredential(t, filepath.Join(os.Getenv("GEMINI_HOME"), "settings.json"), `{"security":{"auth":{"selectedType":"vertex-ai"}},"theme":"private"}`)
 				writeInitCredential(t, filepath.Join(os.Getenv("CLOUDSDK_CONFIG"), "application_default_credentials.json"), `{"type":"authorized_user","client_id":"synthetic-client","client_secret":"synthetic-secret","refresh_token":"synthetic-refresh"}`)
 			}
-			count, err := importDetectedAuth(context.Background(), detectProviderAuth(registry.All()), nil)
+			count, err := importDetectedAuth(context.Background(), detectProviderAuth(registry.All()), "default", nil)
 			if err != nil || count != 2 {
 				t.Fatalf("mixed provider import = %d, %v", count, err)
 			}
@@ -201,7 +201,7 @@ func TestInitRejectsChangedGeminiLogin(t *testing.T) {
 	setupInitImport(t)
 	detections := seedInitCredentials(t)
 	writeInitCredential(t, filepath.Join(os.Getenv("GEMINI_HOME"), "oauth_creds.json"), `{"access_token":"another-valid-account"}`)
-	count, err := importDetectedAuth(context.Background(), detections, nil)
+	count, err := importDetectedAuth(context.Background(), detections, "default", nil)
 	if err == nil || count != 1 || profileStore.Exists("gemini", "default") || !profileStore.Exists("codex", "default") {
 		t.Fatalf("import after Gemini account switch = %d, %v", count, err)
 	}
@@ -269,7 +269,7 @@ func TestGeminiForcedImportChecksSelectionAtPublication(t *testing.T) {
 func TestInitImportPreservesExistingProfilesOnRepeat(t *testing.T) {
 	setupInitImport(t)
 	detections := seedInitCredentials(t)
-	if count, err := importDetectedAuth(context.Background(), detections, nil); err != nil || count != 2 {
+	if count, err := importDetectedAuth(context.Background(), detections, "default", nil); err != nil || count != 2 {
 		t.Fatalf("first import = %d, %v", count, err)
 	}
 	snapshots := make(map[string][]byte)
@@ -292,7 +292,7 @@ func TestInitImportPreservesExistingProfilesOnRepeat(t *testing.T) {
 	for _, d := range detections {
 		writeInitCredential(t, d.Detection.Primary.Path, `{"access_token":"different-new-native-account"}`)
 	}
-	if count, err := importDetectedAuth(context.Background(), detectProviderAuth(registry.All()), nil); err != nil || count != 0 {
+	if count, err := importDetectedAuth(context.Background(), detectProviderAuth(registry.All()), "default", nil); err != nil || count != 0 {
 		t.Fatalf("repeated import = %d, %v", count, err)
 	}
 	for path, want := range snapshots {
@@ -328,7 +328,7 @@ func TestInitImportRejectsInvalidDetectionWithoutBlockingOtherProvider(t *testin
 			// Both reporting paths must also tolerate incomplete adapter results.
 			printProviderDetectionResults(detections)
 			printSetupSummaryV2(detections, 0, false)
-			if count, err := importDetectedAuth(context.Background(), detections, nil); err == nil || count != 1 {
+			if count, err := importDetectedAuth(context.Background(), detections, "default", nil); err == nil || count != 1 {
 				t.Fatalf("invalid detection handling = %d, %v", count, err)
 			}
 			if profileStore.Exists("codex", "default") || !profileStore.Exists("gemini", "default") {
@@ -370,7 +370,7 @@ func TestInitImportCancellationLeavesNoPublishedProfiles(t *testing.T) {
 			} else {
 				cancel()
 			}
-			if count, err := importDetectedAuth(ctx, detections, nil); count != 0 || !errors.Is(err, context.Canceled) {
+			if count, err := importDetectedAuth(ctx, detections, "default", nil); count != 0 || !errors.Is(err, context.Canceled) {
 				t.Fatalf("canceled import = %d, %v", count, err)
 			}
 			if profileStore.Exists("codex", "default") || profileStore.Exists("gemini", "default") {
@@ -661,5 +661,72 @@ func TestInitAutoDiscoveryRequiresSuccessfulSetup(t *testing.T) {
 	}
 	if _, err := os.Stat(config.SPMConfigPath()); !os.IsNotExist(err) {
 		t.Fatalf("failed setup enabled continuing capture: %v", err)
+	}
+}
+
+func TestSetupNamedUnattendedAccounts(t *testing.T) {
+	setupInitImport(t)
+	seedInitCredentials(t)
+	registered, _, err := rootCmd.Find([]string{"setup"})
+	if err != nil || registered != setupCmd || registered.RunE == nil || registered.Flags().Lookup("yes") == nil {
+		t.Fatalf("setup wizard unavailable: %v", err)
+	}
+	for _, sub := range []string{"distributed", "codex-store"} {
+		cmd, _, err := rootCmd.Find([]string{"setup", sub})
+		if err != nil || cmd.Name() != sub || cmd.Flags().Lookup("name") != nil {
+			t.Fatalf("setup subcommand %q has conflicting wizard flags: %v", sub, err)
+		}
+	}
+	run := func(args ...string) (string, error) {
+		t.Helper()
+		cmd := &cobra.Command{Use: registered.Use, Args: registered.Args, RunE: registered.RunE}
+		initFlags(cmd)
+		cmd.SetIn(unexpectedInitInput{t})
+		var output bytes.Buffer
+		cmd.SetOut(&output)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs(args)
+		_, err := captureStdout(t, func() error { return cmd.ExecuteContext(context.Background()) })
+		if cmd.Flags().Changed("dry-run") && !isReadOnlyDiscovery(cmd) {
+			t.Error("setup preview would run data migration")
+		}
+		return output.String(), err
+	}
+	if _, err := run("--yes", "--name", "../escape"); err == nil {
+		t.Fatal("setup accepted a profile path in place of a name")
+	}
+	path := filepath.Join(os.Getenv("CODEX_HOME"), "auth.json")
+	preview, err := run("--dry-run", "--json", "--name", "personal", "--provider", "codex")
+	var plan initPlan
+	if err != nil || json.Unmarshal([]byte(preview), &plan) != nil || len(plan.Profiles) != 1 ||
+		plan.Profiles[0].Action != "attempt_import" || plan.Profiles[0].Profile != "personal" ||
+		plan.Profiles[0].Destination != profileStore.ProfilePath("codex", "personal") {
+		t.Fatalf("incorrect named preview: %s, %v", preview, err)
+	}
+	if _, err := os.Stat(os.Getenv("CAAM_HOME")); !os.IsNotExist(err) {
+		t.Fatalf("invalid or preview setup wrote files: %v", err)
+	}
+	if _, err := run("--yes", "--provider", "codex", "--name", "personal"); err != nil {
+		t.Fatal(err)
+	}
+	workCredential := strings.ReplaceAll(initCodexCredential, "synthetic-codex", "synthetic-work")
+	writeInitCredential(t, path, workCredential)
+	for _, name := range []string{"work", "personal"} {
+		if _, err := run("--yes", "--provider", "codex", "--name", name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, want := range map[string]string{"personal": initCodexCredential, "work": workCredential} {
+		prof, err := profileStore.Load("codex", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(filepath.Join(prof.CodexHomePath(), "auth.json"))
+		if err != nil || string(got) != want {
+			t.Fatalf("incorrect credential in profile %q: %v", name, err)
+		}
+	}
+	if profileStore.Exists("codex", "default") || profileStore.Exists("gemini", "work") {
+		t.Fatal("named setup wrote an unselected profile")
 	}
 }

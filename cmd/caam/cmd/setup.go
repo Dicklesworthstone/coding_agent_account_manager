@@ -16,18 +16,29 @@ import (
 var setupCmd = &cobra.Command{
 	Use:   "setup",
 	Short: "Configure local credentials and distributed auth recovery",
-	Long: `Use 'caam setup codex-store' to preview file-based credential storage in
-the selected Codex home, apply the setting, or roll back an earlier change.
+	Long: `Run the first-time setup wizard to import native logins into isolated
+profiles. Use --yes for unattended setup, --provider to select providers, and
+--name to choose the profile name. Existing profiles are preserved.
+
+  caam setup
+  caam setup --dry-run --provider codex --name work --json
+  caam setup --yes --provider codex --name work
+
+Use 'caam setup codex-store' to preview file-based credential storage in the
+selected Codex home, apply the setting, or roll back an earlier change.
 
 The distributed system allows automatic authentication recovery across
 multiple machines. A local agent handles OAuth flows while coordinators
 on remote machines monitor for rate limits and request authentication.
 
 Use 'caam setup distributed' to automatically configure everything.`,
+	Args: cobra.NoArgs,
+	RunE: runInitWizard,
 }
 
 func init() {
 	rootCmd.AddCommand(setupCmd)
+	initFlags(setupCmd)
 	setupCmd.AddCommand(setupDistributedCmd)
 	setupCmd.AddCommand(setupCodexStoreCmd)
 	setupCodexStoreCmd.Flags().Bool("apply", false, "perform the displayed configuration change")

@@ -376,7 +376,7 @@ func TestClaudeImportAcceptsLargeNativeSettings(t *testing.T) {
 					require.NotNil(t, detections[0].Detection.Primary)
 					require.Equal(t, source, detections[0].Detection.Primary.Path)
 					output, err := captureStdout(t, func() error {
-						count, err := importDetectedAuth(context.Background(), detections, nil)
+						count, err := importDetectedAuth(context.Background(), detections, "default", nil)
 						assert.Equal(t, 1, count)
 						return err
 					})
@@ -645,7 +645,7 @@ func TestClaudeNativeImportPreservesSourceAuthority(t *testing.T) {
 				if flow == "init" {
 					name = "default"
 					_, err := captureStdout(t, func() error {
-						count, err := importDetectedAuth(context.Background(), detections, nil)
+						count, err := importDetectedAuth(context.Background(), detections, "default", nil)
 						assert.Equal(t, 1, count)
 						return err
 					})

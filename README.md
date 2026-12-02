@@ -1713,6 +1713,10 @@ caam init --quick --provider codex --provider gemini
 
 Each imported login becomes an isolated profile named `default`.
 Repeated quick imports preserve an existing profile of that name.
+`caam setup` also opens the wizard. To keep another account after signing
+in with its native CLI, run `caam setup --yes --provider codex --name work`.
+The name applies to each selected provider. Use the same provider and name
+with `--dry-run --json` to preview the destinations.
 `--quick` skips browser and shell setup. Add `--install-shell` to
 write the shell integration to the detected shell's startup file.
 

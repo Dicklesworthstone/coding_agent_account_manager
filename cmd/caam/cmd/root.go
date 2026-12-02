@@ -235,6 +235,7 @@ func shouldShowWarnings(cmd *cobra.Command) bool {
 	// Skip for commands that don't benefit from warnings
 	skipCommands := map[string]bool{
 		"init":       true, // The wizard checks only the user's selected providers
+		"setup":      true,
 		"version":    true, // Quick info command
 		"paths":      true, // Quick info command
 		"validate":   true, // Already doing token validation
@@ -273,7 +274,7 @@ func isReadOnlyDiscovery(cmd *cobra.Command) bool {
 	if cmd.Name() == "detect" {
 		return true
 	}
-	if cmd.Name() != "init" {
+	if cmd.Name() != "init" && cmd.Name() != "setup" {
 		return false
 	}
 	dryRun, _ := cmd.Flags().GetBool("dry-run")

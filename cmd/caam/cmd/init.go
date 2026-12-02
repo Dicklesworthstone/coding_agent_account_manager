@@ -41,6 +41,7 @@ Examples:
   caam init           # Interactive wizard (recommended)
   caam init --quick   # Import discovered sessions without prompts or shell edits
   caam init --quick --provider codex --provider gemini
+  caam init --yes --provider codex --name work  # Save a second account under its own name
   caam init --quick --provider codex --auto-discover  # Also capture future Codex logins when the daemon runs
   caam init --dry-run --provider codex --json  # Preview an unattended import
   caam init --quick --install-shell  # Also add shell integration without prompting
@@ -56,6 +57,8 @@ func init() {
 func initFlags(cmd *cobra.Command) {
 	cmd.Flags().Bool("quiet", false, "non-interactive mode, just create directories")
 	cmd.Flags().Bool("quick", false, "import discovered sessions without reading input or configuring the browser")
+	cmd.Flags().Bool("yes", false, "run unattended setup (alias for --quick)")
+	cmd.Flags().String("name", "default", "profile name for each selected provider's import")
 	cmd.Flags().StringSlice("provider", nil, "only discover and import these providers (repeatable or comma-separated)")
 	cmd.Flags().Bool("dry-run", false, "preview unattended imports without creating directories, profiles, or shell configuration")
 	cmd.Flags().Bool("json", false, "emit the dry-run plan as JSON")
@@ -66,6 +69,7 @@ func initFlags(cmd *cobra.Command) {
 	cmd.MarkFlagsMutuallyExclusive("quiet", "install-shell")
 	cmd.MarkFlagsMutuallyExclusive("quiet", "dry-run")
 	cmd.MarkFlagsMutuallyExclusive("quiet", "auto-discover")
+	cmd.MarkFlagsMutuallyExclusive("quiet", "name")
 }
 
 func runInitWizard(cmd *cobra.Command, args []string) error {
@@ -78,13 +82,20 @@ func runInitWizard(cmd *cobra.Command, args []string) error {
 	}
 	quiet, _ := cmd.Flags().GetBool("quiet")
 	quick, _ := cmd.Flags().GetBool("quick")
+	yes, _ := cmd.Flags().GetBool("yes")
+	quick = quick || yes
 	noShell, _ := cmd.Flags().GetBool("no-shell")
 	installShell, _ := cmd.Flags().GetBool("install-shell")
 	autoDiscover, _ := cmd.Flags().GetBool("auto-discover")
 	dryRun, _ := cmd.Flags().GetBool("dry-run")
 	asJSON, _ := cmd.Flags().GetBool("json")
 	if asJSON && !dryRun {
-		return fmt.Errorf("--json requires --dry-run for caam init")
+		return fmt.Errorf("--json requires --dry-run for caam %s", cmd.Name())
+	}
+	defaultName, _ := cmd.Flags().GetString("name")
+	defaultName = strings.TrimSpace(defaultName)
+	if err := validateAddProfileName(defaultName); err != nil {
+		return fmt.Errorf("--name: %w", err)
 	}
 	ids, _ := cmd.Flags().GetStringSlice("provider")
 	if cmd.Flags().Changed("provider") && len(ids) == 0 {
@@ -104,7 +115,7 @@ func runInitWizard(cmd *cobra.Command, args []string) error {
 	}
 	if dryRun {
 		cmd.SilenceUsage = true
-		return previewInit(ctx, cmd.OutOrStdout(), providers, installShell, asJSON, discoveryPlan)
+		return previewInit(ctx, cmd.OutOrStdout(), providers, defaultName, installShell, asJSON, discoveryPlan)
 	}
 
 	// Quiet mode: just create directories
@@ -133,7 +144,7 @@ func runInitWizard(cmd *cobra.Command, args []string) error {
 	if !quick {
 		prompts = &wizardPrompts{reader: bufio.NewReader(cmd.InOrStdin())}
 	}
-	importedCount, importErr := importDetectedAuth(ctx, providerDetections, prompts)
+	importedCount, importErr := importDetectedAuth(ctx, providerDetections, defaultName, prompts)
 	if err := ctx.Err(); err != nil {
 		return errors.Join(importErr, err)
 	}
@@ -756,7 +767,7 @@ func configureInitDiscovery(ctx context.Context, ids []string, apply bool) (*ini
 	return &initDiscoveryPlan{Path: config.SPMConfigPath(), Changed: changed, Configured: daemonDiscoveryConfiguration(next)}, nil
 }
 
-func previewInit(ctx context.Context, out io.Writer, providers []provider.Provider, installShell, asJSON bool, discoveryPlan *initDiscoveryPlan) error {
+func previewInit(ctx context.Context, out io.Writer, providers []provider.Provider, name string, installShell, asJSON bool, discoveryPlan *initDiscoveryPlan) error {
 	legacy, err := config.DataMigrationSource()
 	if err != nil {
 		return err
@@ -780,7 +791,7 @@ func previewInit(ctx context.Context, out io.Writer, providers []provider.Provid
 		detection, detectErr := prov.DetectExistingAuth()
 		d := ProviderAuthDetection{ProviderID: prov.ID(), Detection: detection, Error: detectErr}
 		loc, err := d.importSource()
-		row := initPlanRow{Provider: prov.ID(), Profile: "default", Destination: profileStore.ProfilePath(prov.ID(), "default")}
+		row := initPlanRow{Provider: prov.ID(), Profile: name, Destination: profileStore.ProfilePath(prov.ID(), name)}
 		switch {
 		case err != nil:
 			row.Action = "error"
@@ -793,7 +804,7 @@ func previewInit(ctx context.Context, out io.Writer, providers []provider.Provid
 			row.Action = "attempt_import"
 			paths := []string{row.Destination}
 			if legacy != "" {
-				paths = append(paths, filepath.Join(legacy, "profiles", prov.ID(), "default"))
+				paths = append(paths, filepath.Join(legacy, "profiles", prov.ID(), name))
 			}
 			for _, path := range paths {
 				_, statErr := os.Lstat(path)
@@ -919,7 +930,7 @@ func printProviderDetectionResults(detections []ProviderAuthDetection) {
 }
 
 // importDetectedAuth imports detected auth credentials into profiles.
-func importDetectedAuth(ctx context.Context, detections []ProviderAuthDetection, prompts *wizardPrompts) (int, error) {
+func importDetectedAuth(ctx context.Context, detections []ProviderAuthDetection, defaultName string, prompts *wizardPrompts) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -957,7 +968,6 @@ func importDetectedAuth(ctx context.Context, detections []ProviderAuthDetection,
 		}
 
 		// Check if profile already exists
-		defaultName := "default"
 		profileName := defaultName
 		if prompts != nil {
 			if !prompts.yesNo(fmt.Sprintf("  Import %s auth as a profile?", d.DisplayName), true) {
