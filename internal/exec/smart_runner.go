@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -73,6 +74,9 @@ type SmartRunner struct {
 	handoffAttempts int
 	rateLimitHit    bool
 	triedProfiles   map[string]bool
+	currentIdentity *authfile.AccountIdentity
+	triedIdentities []*authfile.AccountIdentity
+	identityError   error
 	state           HandoffState
 	loginGeneration uint64
 
@@ -208,6 +212,9 @@ func (r *SmartRunner) Run(ctx context.Context, opts RunOptions) (err error) {
 	r.handoffAttempts = 0
 	r.rateLimitHit = false
 	r.triedProfiles = make(map[string]bool)
+	r.currentIdentity = nil
+	r.triedIdentities = nil
+	r.identityError = nil
 	r.state = Running
 	r.mu.Unlock()
 
@@ -281,6 +288,12 @@ func (r *SmartRunner) Run(ctx context.Context, opts RunOptions) (err error) {
 			return fmt.Errorf("get provider env: %w", err)
 		}
 	}
+
+	// Freeze the account that this child will use before it can refresh native
+	// credentials or another command replaces the saved profile of that name.
+	// An isolated launch remains usable, but cannot hand off through the native
+	// vault: the two namespaces need not refer to the same account.
+	r.currentIdentity, r.identityError = captureHandoffIdentity(opts)
 
 	// Build command
 	bin := opts.Provider.DefaultBin()
@@ -391,6 +404,49 @@ func (r *SmartRunner) Run(ctx context.Context, opts RunOptions) (err error) {
 	return nil
 }
 
+func captureHandoffIdentity(opts RunOptions) (*authfile.AccountIdentity, error) {
+	if !opts.UseGlobalEnv {
+		return nil, fmt.Errorf("automatic vault handoff requires a native account launch; isolated profiles use separate credentials")
+	}
+	// Explicit caller overrides are honored at launch. A different home or
+	// credential would make both our native observation and vault swap apply
+	// to a different account from the child, so only handoff is disabled.
+	credentialKeys := provider.CredentialEnvironment(opts.Provider.ID(), provider.AuthModeOAuth, nil).Unset
+	pathKeys := []string{"HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "XDG_CONFIG_HOME"}
+	switch opts.Provider.ID() {
+	case "claude":
+		pathKeys = append(pathKeys, "CLAUDE_CONFIG_DIR")
+	case "codex":
+		pathKeys = append(pathKeys, "CODEX_HOME")
+	case "gemini":
+		pathKeys = append(pathKeys, "GEMINI_HOME", "GEMINI_CLI_HOME")
+	}
+	equalKey := func(a, b string) bool {
+		return a == b || runtime.GOOS == "windows" && strings.EqualFold(a, b)
+	}
+	for key, value := range opts.Env {
+		for _, credentialKey := range credentialKeys {
+			if equalKey(key, credentialKey) && value != "" {
+				return nil, fmt.Errorf("automatic vault handoff is unavailable with an explicit credential override (%s)", credentialKey)
+			}
+		}
+		for _, pathKey := range pathKeys {
+			if equalKey(key, pathKey) && value != os.Getenv(pathKey) {
+				return nil, fmt.Errorf("automatic vault handoff is unavailable with an explicit authentication path override (%s)", pathKey)
+			}
+		}
+	}
+	fileSet, ok := authfile.GetAuthFileSet(opts.Provider.ID())
+	if !ok {
+		return nil, fmt.Errorf("unknown provider file set")
+	}
+	identity, err := authfile.CaptureLiveIdentity(fileSet)
+	if err != nil {
+		return nil, fmt.Errorf("cannot observe the native account for automatic handoff: %w", err)
+	}
+	return identity, nil
+}
+
 // handleRateLimit handles the rate limit detection and handoff flow.
 func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 	r.mu.Lock()
@@ -400,8 +456,13 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 	}
 	r.state = RateLimited
 	currentProfile := r.currentProfile
+	currentIdentity := r.currentIdentity
+	identityError := r.identityError
 	r.rateLimitHit = true
 	r.triedProfiles[currentProfile] = true
+	if currentIdentity != nil {
+		r.triedIdentities = append(r.triedIdentities, currentIdentity)
+	}
 	attempt := r.handoffAttempts
 	// Bind later headers before the monitor can observe RateLimited. A
 	// previous episode may have belonged to a different account.
@@ -437,6 +498,10 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 		r.failWithManual("%v", err)
 		return
 	}
+	if identityError != nil {
+		r.failWithManual("%v", identityError)
+		return
+	}
 	if r.vault == nil || r.rotation == nil {
 		r.failWithManual("no backup selection is configured")
 		return
@@ -469,9 +534,11 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 
 	r.mu.Lock()
 	tried := maps.Clone(r.triedProfiles)
+	excluded := append([]*authfile.AccountIdentity(nil), r.triedIdentities...)
 	r.mu.Unlock()
+	switchOptions.ExcludedIdentities = excluded
 
-	nextProfile, err := r.rotation.SelectBackup(ctx, r.vault, r.loginHandler.Provider(), tried, "", r.beforeSelection)
+	nextProfile, err := r.rotation.SelectBackup(ctx, r.vault, r.loginHandler.Provider(), tried, excluded, "", r.beforeSelection)
 	if err != nil {
 		r.failWithManual("no backup available: %v", err)
 		return
@@ -491,7 +558,7 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 	}
 	// Expiry, quota, provider verdicts, and cooldowns can change during the wait.
 	// Recheck the chosen target before consuming a retry or changing live auth.
-	nextProfile, err = r.rotation.SelectBackup(ctx, r.vault, r.loginHandler.Provider(), tried, nextProfile, r.beforeSelection)
+	nextProfile, err = r.rotation.SelectBackup(ctx, r.vault, r.loginHandler.Provider(), tried, excluded, nextProfile, r.beforeSelection)
 	if err != nil {
 		r.failWithManual("selected profile is no longer launchable: %v", err)
 		return
@@ -529,14 +596,25 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 	}
 	defer func() {
 		if r.getState() == HandoffFailed && switchResult != nil && switchResult.RestoreStarted {
-			r.rollback(fileSet, switchResult)
+			r.rollback(fileSet, switchResult, currentIdentity)
 		}
 	}()
 	if err != nil {
 		r.failWithManual("auth swap failed: %v", err)
 		return
 	}
+	r.mu.Lock()
 	r.currentProfile = nextProfile
+	r.currentIdentity = switchResult.InstalledIdentity
+	if r.currentIdentity != nil {
+		// Failed login attempts must also exclude aliases after rollback.
+		r.triedIdentities = append(r.triedIdentities, r.currentIdentity)
+	}
+	r.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		r.failWithManual("context cancelled before login: %v", err)
+		return
+	}
 
 	// 5. Start a fresh login observation before injecting the command.
 	r.setState(LoggingIn)
@@ -567,11 +645,19 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 		r.failWithManual("context cancelled during login")
 		return
 	}
+	// Success and cancellation can become ready together. Cancellation must
+	// still recover the outgoing login instead of completing another handoff.
+	if err := ctx.Err(); err != nil {
+		r.failWithManual("context cancelled during login: %v", err)
+		return
+	}
 
 	// 7. Success!
 	r.setState(LoginComplete)
+	r.mu.Lock()
 	r.currentProfile = nextProfile
 	r.handoffCount++
+	r.mu.Unlock()
 
 	if r.db != nil {
 		_ = r.db.Log(caamdb.Event{
@@ -677,11 +763,14 @@ func (r *SmartRunner) waitBeforeHandoff(ctx context.Context, backoff time.Durati
 	}
 }
 
-func (r *SmartRunner) rollback(fileSet authfile.AuthFileSet, switched *authfile.SwitchResult) {
+func (r *SmartRunner) rollback(fileSet authfile.AuthFileSet, switched *authfile.SwitchResult, previousIdentity *authfile.AccountIdentity) {
 	// The saved profile name is only a recovery reference. It can have changed
 	// during login, and rereading native auth now could adopt another user's
 	// login as our own. Use the immutable recovery captured by the switch.
+	r.mu.Lock()
 	r.currentProfile = ""
+	r.currentIdentity = nil
+	r.mu.Unlock()
 	if switched == nil || switched.Recovery == nil {
 		r.failWithManual("guarded rollback is unavailable; inspect the preserved outgoing login before recovering manually")
 		return
@@ -699,7 +788,10 @@ func (r *SmartRunner) rollback(fileSet authfile.AuthFileSet, switched *authfile.
 		r.failWithManual("outgoing native authentication was restored, but its named owner is unknown; continue manually")
 		return
 	}
+	r.mu.Lock()
 	r.currentProfile = owner
+	r.currentIdentity = previousIdentity
+	r.mu.Unlock()
 	r.detector.Reset()
 	r.setState(Running)
 }

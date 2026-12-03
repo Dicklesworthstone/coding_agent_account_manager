@@ -450,6 +450,88 @@ func TestWrapperReplaysInputAndClearsAmbientCredentials(t *testing.T) {
 	assertNoRetrySpool(t)
 }
 
+func TestWrapperExcludesAliasesOfTheAttemptedCredential(t *testing.T) {
+	for _, mutation := range []string{"replaced", "removed"} {
+		for _, haveBackup := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/backup=%v", mutation, haveBackup), func(t *testing.T) {
+				names := []string{"beta", "alias"}
+				if haveBackup {
+					names = append(names, "gamma")
+				}
+				vault, cfg, livePath := newRetryFixture(t, names...)
+				cfg.MaxRetries = 5
+				writeWrapSwitchFile(t, vault.BackupPath("codex", "alias", "auth.json"), retryCredentials("beta"))
+				cfg.BeforeSelection = func(_ context.Context, candidates []string) error {
+					if !haveBackup || strings.Join(candidates, ",") != "gamma" {
+						t.Fatalf("already attempted account reached quota refresh: %v", candidates)
+					}
+					return nil
+				}
+				calls := 0
+				setRetryProcess(t, func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+					calls++
+					if calls == 1 {
+						assertWrapSwitchFile(t, livePath, retryCredentials("beta"))
+						if mutation == "removed" {
+							if err := os.Rename(filepath.Dir(vault.BackupPath("codex", "beta", "auth.json")), filepath.Join(t.TempDir(), "retained-beta")); err != nil {
+								t.Fatal(err)
+							}
+						} else {
+							writeWrapSwitchFile(t, vault.BackupPath("codex", "beta", "auth.json"), retryCredentials("replacement"))
+						}
+						return retryProcess(ctx, 42, "", "rate limit exceeded\n", "")
+					}
+					if !haveBackup || calls != 2 {
+						t.Fatal("alias consumed a retry")
+					}
+					assertWrapSwitchFile(t, livePath, retryCredentials("gamma"))
+					return retryProcess(ctx, 0, "", "", "")
+				})
+				result := NewWrapper(vault, nil, nil, cfg).Run(context.Background())
+				wantCode, wantUsed, wantRetries := 42, "beta", 0
+				if haveBackup {
+					wantCode, wantUsed, wantRetries = 0, "beta,gamma", 1
+				}
+				if result.Err != nil || result.ExitCode != wantCode || strings.Join(result.ProfilesUsed, ",") != wantUsed || result.RetryCount != wantRetries || calls != wantRetries+1 || !result.RateLimitHit {
+					t.Fatalf("unexpected alias retry result: %+v calls=%d", result, calls)
+				}
+				assertWrapSwitchFile(t, vault.BackupPath("codex", "alias", "auth.json"), retryCredentials("beta"))
+			})
+		}
+	}
+}
+
+func TestWrapperRejectsAliasIntroducedDuringRetryRecheck(t *testing.T) {
+	vault, cfg, livePath := newRetryFixture(t, "beta", "alpha", "gamma")
+	checks := 0
+	cfg.BeforeSelection = func(_ context.Context, candidates []string) error {
+		checks++
+		if checks == 2 {
+			if strings.Join(candidates, ",") != "alpha" {
+				t.Fatalf("expected preferred candidate recheck, got %v", candidates)
+			}
+			writeWrapSwitchFile(t, vault.BackupPath("codex", "alpha", "auth.json"), retryCredentials("beta"))
+		}
+		return nil
+	}
+	calls := 0
+	setRetryProcess(t, func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+		calls++
+		if calls == 1 {
+			return retryProcess(ctx, 42, "", "rate limit exceeded\n", "")
+		}
+		if calls != 2 {
+			t.Fatal("alias consumed a retry")
+		}
+		assertWrapSwitchFile(t, livePath, retryCredentials("gamma"))
+		return retryProcess(ctx, 0, "", "", "")
+	})
+	result := NewWrapper(vault, nil, nil, cfg).Run(context.Background())
+	if result.Err != nil || result.ExitCode != 0 || strings.Join(result.ProfilesUsed, ",") != "beta,gamma" || result.RetryCount != 1 || calls != 2 || checks != 3 {
+		t.Fatalf("changed preferred account entered recovery: %+v calls=%d checks=%d", result, calls, checks)
+	}
+}
+
 func TestWrapperDoesNotReplayConsumedUnbufferedInput(t *testing.T) {
 	vault, cfg, _ := newRetryFixture(t, "alpha", "beta")
 	cfg.Stdin, cfg.ReplayStdin = strings.NewReader("one prompt"), false

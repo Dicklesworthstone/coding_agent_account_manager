@@ -37,6 +37,238 @@ type SwitchOptions struct {
 	// state. It is compared to the outgoing state captured under the mutation
 	// lock, before preservation or publication. Nil keeps ordinary switching.
 	ExpectedLive *LiveAuthSnapshot
+
+	// ExcludedIdentities are immutable account observations from exhausted
+	// attempts. Check them under the mutation lock before preserving or
+	// installing credentials, including when keeping a fresher live grant.
+	ExcludedIdentities []*AccountIdentity
+}
+
+// AccountIdentity is a read-only observation used to exclude another attempt
+// of the same account. It retains digests, not credentials or account labels,
+// and is independent of a profile name or its later replacement. It does not
+// authorize credential publication or prove that a token remains usable.
+type AccountIdentity struct {
+	provider   string
+	method     string
+	scope      string
+	credential string
+	refresh    string
+	principal  string
+	subject    string
+}
+
+// SameAccount reports matching selected credentials or a known stable owner.
+// Unknown identities and email labels cannot establish an account match.
+func (a *AccountIdentity) SameAccount(b *AccountIdentity) bool {
+	if a == nil || b == nil || a.provider != b.provider || a.method != b.method || a.scope != b.scope {
+		return false
+	}
+	if a.principal != "" && b.principal != "" && a.principal != b.principal {
+		return false
+	}
+	if a.subject != "" && b.subject != "" && a.subject != b.subject {
+		return false // A leftover refresh token cannot merge known different users.
+	}
+	return a.credential != "" && a.credential == b.credential ||
+		a.refresh != "" && a.refresh == b.refresh ||
+		a.principal != "" && a.principal == b.principal
+}
+
+// String keeps account observations out of diagnostics, including fmt's
+// default rendering of a switch result or options containing these values.
+func (a *AccountIdentity) String() string { return "<account identity>" }
+
+func (a *AccountIdentity) GoString() string { return a.String() }
+
+// CaptureLiveIdentity observes the selected native credential without creating
+// mirrors, changing health, or consulting a same-named saved profile.
+func CaptureLiveIdentity(fileSet AuthFileSet) (*AccountIdentity, error) {
+	state, err := readSwitchStateLimited(fileSet, "", MaxDiscoveryFileBytes)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateSelectionState(fileSet, state); err != nil {
+		return nil, err
+	}
+	return accountIdentity(state), nil
+}
+
+// CaptureProfileIdentity reads one bounded saved credential generation. A nil
+// identity with no error means the supported login has no comparable captured
+// credential, such as a dynamic helper or a metadata-only native keychain login.
+func (v *Vault) CaptureProfileIdentity(fileSet AuthFileSet, name string) (*AccountIdentity, error) {
+	dir, err := v.safeProfileDir(fileSet.Tool, name)
+	if err != nil {
+		return nil, err
+	}
+	state, err := readSwitchStateLimited(fileSet, dir, MaxDiscoveryFileBytes)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateSelectionState(fileSet, state); err != nil {
+		return nil, err
+	}
+	return accountIdentity(state), nil
+}
+
+func accountIdentity(state switchState) *AccountIdentity {
+	if state.identityConflict || !state.hasAuth() {
+		return nil
+	}
+	a := &AccountIdentity{provider: state.provider, method: state.authMethod}
+	if state.selectedKey != "" {
+		a.credential = state.selectedKey
+		return a
+	}
+	// Canonicalize the native OAuth and key formats independently of expiry,
+	// display labels, serialization, and unrelated policy.
+	switch state.provider {
+	case "claude":
+		if state.credentialName == claudeCredentialsFile {
+			fingerprint, err := identity.ClaudeCredentialFingerprint(state.credential)
+			if err != nil {
+				return nil
+			}
+			a.method, a.credential = "oauth", fingerprint
+			if binding := state.claudeIdentity; binding != nil && binding.MatchesCredentials(state.credential) &&
+				binding.Identity.AccountID != "" && binding.Identity.OrganizationID != "" {
+				a.principal = accountIdentityDigest(binding.Identity.AccountID, binding.Identity.OrganizationID)
+			}
+			return a
+		}
+		// A helper command is not the credential it returns. Identical helper
+		// text cannot establish that two executions use the same account.
+		fields, err := discoveryObject(state.credential)
+		if err != nil {
+			return nil
+		}
+		helper, err := codexCredentialAliases(fields, true, "apiKeyHelper")
+		if err != nil || helper != "" {
+			return nil
+		}
+		if state.credentialName == "auth.json" {
+			access, accessErr := codexCredentialAliases(fields, true, "access_token", "accessToken")
+			refresh, refreshErr := codexCredentialAliases(fields, true, "refresh_token", "refreshToken")
+			key, keyErr := codexCredentialAliases(fields, true, "apiKey", "api_key")
+			if accessErr != nil || refreshErr != nil || keyErr != nil || access != "" && key != "" {
+				return nil // The selected grant is ambiguous.
+			}
+			if access != "" {
+				// Use the modern token-pair fingerprint so legacy serialization
+				// does not make an exact grant eligible for another retry.
+				canonical, _ := json.Marshal(map[string]any{"claudeAiOauth": map[string]string{"accessToken": access, "refreshToken": refresh}})
+				a.method = "oauth"
+				a.credential, _ = identity.ClaudeCredentialFingerprint(canonical)
+				return a
+			}
+			if key != "" {
+				a.method, a.credential = "api-key", accountIdentityDigest(key)
+				return a
+			}
+		}
+		// Mixed settings can select several credential or routing mechanisms.
+		// Their captured authentication material remains the conservative
+		// comparison boundary; a helper is deliberately unknown above.
+	case "codex":
+		credential, err := ParseCodexCredential(state.credential)
+		if err != nil {
+			return nil
+		}
+		a.method = credential.Mode
+		if credential.Mode == "api-key" {
+			a.credential = accountIdentityDigest(credential.APIKey)
+			return a
+		}
+		// Workspace and user jointly scope Codex ownership. An unscoped
+		// credential or a shared email cannot alias a different workspace.
+		a.scope = accountIdentityDigest(credential.AccountID)
+		if state.account.subject != "" {
+			a.subject = accountIdentityDigest(state.account.subject)
+		}
+		var root map[string]json.RawMessage
+		_ = json.Unmarshal(state.credential, &root) // ParseCodexCredential checked it.
+		entry := root
+		if raw := root["tokens"]; len(raw) != 0 && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			entry = nil
+			_ = json.Unmarshal(raw, &entry)
+		}
+		refresh, err := codexCredentialAliases(entry, false, "refresh_token", "refreshToken")
+		if err != nil {
+			return nil
+		}
+		a.credential = accountIdentityDigest(credential.AccessToken, refresh)
+		if refresh != "" {
+			a.refresh = accountIdentityDigest(refresh)
+		}
+		if credential.AccountID != "" && state.account.subject != "" {
+			a.principal = accountIdentityDigest(credential.AccountID, state.account.subject)
+		}
+		return a
+	case "gemini":
+		if state.authMethod == "vertex-ai" {
+			return nil // External ADC is not captured by this file set.
+		}
+		fields, err := discoveryObject(state.credential)
+		if err != nil {
+			return nil
+		}
+		access, accessErr := codexCredentialAliases(fields, true, "access_token", "accessToken")
+		refresh, refreshErr := codexCredentialAliases(fields, true, "refresh_token", "refreshToken")
+		if accessErr != nil || refreshErr != nil || access == "" && refresh == "" {
+			return nil
+		}
+		a.credential = accountIdentityDigest(access, refresh)
+		if state.account.subject != "" {
+			a.subject = accountIdentityDigest(state.account.subject)
+		}
+		if refresh != "" {
+			a.refresh = accountIdentityDigest(refresh)
+		}
+		return a
+	case "cursor":
+		if state.credentialName != "auth.json" {
+			return nil // Cached account labels are not a native keychain grant.
+		}
+		fields, err := discoveryObject(state.credential)
+		if err != nil {
+			return nil
+		}
+		key, keyErr := codexCredentialAliases(fields, true, "apiKey")
+		access, accessErr := codexCredentialAliases(fields, true, "accessToken")
+		if keyErr != nil || accessErr != nil {
+			return nil
+		}
+		if key != "" {
+			a.method, a.credential = "api-key", accountIdentityDigest(key)
+		} else if access != "" {
+			a.method, a.credential = "session", accountIdentityDigest(access)
+		} else {
+			return nil
+		}
+		return a
+	}
+	material, err := discoveryMaterial(state.provider, state.credentialName, state.credential)
+	if err != nil || len(material) == 0 {
+		return nil
+	}
+	a.method = state.credentialName
+	a.credential = hashBytes(material)
+	return a
+}
+
+func accountIdentityDigest(parts ...string) string {
+	data, _ := json.Marshal(parts) // Strings always have a JSON representation.
+	return hashBytes(data)
+}
+
+func checkExcludedIdentity(selected *AccountIdentity, excluded []*AccountIdentity) error {
+	for _, attempted := range excluded {
+		if attempted.SameAccount(selected) {
+			return fmt.Errorf("selected profile belongs to an account already attempted; refusing another retry")
+		}
+	}
+	return nil
 }
 
 // LiveAuthSnapshot is an opaque, read-only capture of the selected native
@@ -191,6 +423,9 @@ type SwitchResult struct {
 	RestoreStarted       bool               `json:"restore_started,omitempty"`
 	Warnings             []string           `json:"warnings,omitempty"`
 	Identity             *identity.Identity `json:"identity,omitempty"`
+	// InstalledIdentity describes the captured credential actually kept or
+	// installed by a successful switch, never a later live-store reread.
+	InstalledIdentity *AccountIdentity `json:"-"`
 	// Recovery contains credentials and must never be logged or serialized.
 	// It is present only after a requested recovery capture verifies the exact
 	// installed generation. Kept-live and partially failed switches omit it.
@@ -301,6 +536,10 @@ func (v *Vault) Switch(fileSet AuthFileSet, target string, opts SwitchOptions) (
 	if err != nil {
 		return result, fmt.Errorf("read outgoing auth: %w", err)
 	}
+	// Freeze observed native state before verification enriches the in-memory
+	// account with proof from the vault or provider. That proof need not exist
+	// in the native cache and must not look like a concurrent file mutation.
+	nativeBefore := newLiveAuthSnapshot(fileSet, live)
 	if opts.ExpectedLive != nil {
 		if err := opts.ExpectedLive.checkCaptured(fileSet, live); err != nil {
 			return result, err
@@ -342,11 +581,19 @@ func (v *Vault) Switch(fileSet AuthFileSet, target string, opts SwitchOptions) (
 		confirmed.Verified = true
 		result.Identity = &confirmed
 	}
+	incomingIdentity := accountIdentity(incoming)
+	if err := checkExcludedIdentity(incomingIdentity, opts.ExcludedIdentities); err != nil {
+		return result, err
+	}
 
 	// Keep fresher credentials and keychain state unchanged. Retain both
 	// verified generations so offline activation still recognizes freshness.
 	if live.sameAccount(incoming) && live.complete && !live.freshness.IsZero() &&
 		!incoming.freshness.IsZero() && live.freshness.After(incoming.freshness) {
+		installed := accountIdentity(live)
+		if err := checkExcludedIdentity(installed, opts.ExcludedIdentities); err != nil {
+			return result, err
+		}
 		if err := v.persistClaudeKeptIdentity(fileSet, targetDir, incoming, live); err != nil {
 			return result, err
 		}
@@ -355,6 +602,7 @@ func (v *Vault) Switch(fileSet AuthFileSet, target string, opts SwitchOptions) (
 		}
 		result.PreviousProfile = target
 		result.KeptLive = true
+		result.InstalledIdentity = installed
 		return result, nil
 	}
 
@@ -368,6 +616,10 @@ func (v *Vault) Switch(fileSet AuthFileSet, target string, opts SwitchOptions) (
 		recoveryProfile = outgoing
 	}
 	if outgoing == target && preserved {
+		installed := accountIdentity(live)
+		if err := checkExcludedIdentity(installed, opts.ExcludedIdentities); err != nil {
+			return result, err
+		}
 		if err := v.persistClaudeKeptIdentity(fileSet, targetDir, incoming, live); err != nil {
 			return result, err
 		}
@@ -375,6 +627,7 @@ func (v *Vault) Switch(fileSet AuthFileSet, target string, opts SwitchOptions) (
 			return result, err
 		}
 		result.KeptLive = true
+		result.InstalledIdentity = installed
 		return result, nil
 	}
 
@@ -477,10 +730,23 @@ func (v *Vault) Switch(fileSet AuthFileSet, target string, opts SwitchOptions) (
 			return result, fmt.Errorf("restore handoff target: %w", err)
 		}
 		result.Recovery = recovery
+	} else if fileSet.Tool == "codex" || fileSet.Tool == "grok" || fileSet.Tool == "opencode" || fileSet.Tool == "cursor" {
+		// File-backed activation also publishes the captured target. Reopening
+		// a profile here could install an excluded alias after the check and
+		// return an identity belonging to the previously observed account.
+		installed, err := switchTargetSnapshot(fileSet, live, incoming)
+		if err != nil {
+			return result, err
+		}
+		if err := publishGuardedSwitch(fileSet, newLiveAuthSnapshot(fileSet, live), installed, func() error {
+			return v.checkRecoveryProfile(fileSet, target, incoming)
+		}); err != nil {
+			return result, fmt.Errorf("restore target: %w", err)
+		}
 	} else {
 		incoming.expectedLive = opts.ExpectedLive
-		if fileSet.Tool == "gemini" && incoming.expectedLive == nil {
-			incoming.expectedLive = newLiveAuthSnapshot(fileSet, live)
+		if (fileSet.Tool == "gemini" || fileSet.Tool == "claude") && incoming.expectedLive == nil {
+			incoming.expectedLive = nativeBefore
 		}
 		if err := v.restoreWithClaudeIdentity(fileSet, target, &incoming); err != nil {
 			return result, fmt.Errorf("restore target: %w", err)
@@ -491,6 +757,7 @@ func (v *Vault) Switch(fileSet AuthFileSet, target string, opts SwitchOptions) (
 			result.Warnings = append(result.Warnings, fmt.Sprintf("rotate automatic backups: %v", err))
 		}
 	}
+	result.InstalledIdentity = incomingIdentity
 	return result, nil
 }
 
@@ -1492,9 +1759,14 @@ func (s *switchState) identify(fileSet AuthFileSet) {
 		if nested, ok := root["tokens"].(map[string]interface{}); ok {
 			entry = nested
 		}
-		s.account = switchAccount{account: jsonString(entry, "account_id")}
+		credential, err := ParseCodexCredential(s.credential)
+		if err != nil {
+			s.identityConflict = true
+			return
+		}
+		s.account = switchAccount{account: credential.AccountID}
 		for _, source := range []map[string]interface{}{root, entry} {
-			for _, name := range []string{"id_token", "idToken", "access_token", "accessToken"} {
+			for _, name := range []string{"id_token", "idToken", "access_token", "accessToken", "token"} {
 				if account, ok := switchJWTAccount(jsonString(source, name)); ok {
 					var consistent bool
 					s.account, consistent = mergeSwitchAccount(s.account, account)

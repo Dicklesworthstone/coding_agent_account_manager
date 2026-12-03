@@ -268,11 +268,13 @@ func (s *Selector) Select(tool string, profiles []string, currentProfile string)
 }
 
 // SelectBackup selects an untried account from the current vault inventory.
+// Excluded identities are observations captured when an account was attempted;
+// they remain valid if a saved profile is replaced, renamed, or removed later.
 // After backoff, pass the previously selected account as preferred. Recheck it
 // first, then measure and select the other candidates only if it disappeared
 // or became ineligible. Refresh errors and cancellation abort the operation.
 // An empty name with no error means there are no untried accounts.
-func (s *Selector) SelectBackup(ctx context.Context, vault *authfile.Vault, tool string, tried map[string]bool, preferred string, refresh func(context.Context, []string) error) (string, error) {
+func (s *Selector) SelectBackup(ctx context.Context, vault *authfile.Vault, tool string, tried map[string]bool, excluded []*authfile.AccountIdentity, preferred string, refresh func(context.Context, []string) error) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -281,6 +283,37 @@ func (s *Selector) SelectBackup(ctx context.Context, vault *authfile.Vault, tool
 		return "", fmt.Errorf("list backup profiles: %w", err)
 	}
 	candidates = slices.DeleteFunc(candidates, func(name string) bool { return tried[name] })
+	var fileSet authfile.AuthFileSet
+	if len(excluded) > 0 {
+		var ok bool
+		fileSet, ok = authfile.GetAuthFileSet(tool)
+		if !ok {
+			return "", fmt.Errorf("unknown provider file set: %s", tool)
+		}
+	}
+	var invalidCandidate error
+	withoutExcluded := func(names []string) []string {
+		if len(excluded) == 0 {
+			return names
+		}
+		return slices.DeleteFunc(names, func(name string) bool {
+			identity, err := vault.CaptureProfileIdentity(fileSet, name)
+			if err != nil {
+				if invalidCandidate == nil {
+					invalidCandidate = fmt.Errorf("inspect backup profile %s: %w", name, err)
+				}
+				return true // An unreadable or invalid credential cannot be a backup.
+			}
+			for _, attempted := range excluded {
+				if identity.SameAccount(attempted) {
+					return true
+				}
+			}
+			return false
+		})
+	}
+	// Do not spend quota requests on aliases of already attempted accounts.
+	candidates = withoutExcluded(candidates)
 	check := func(names []string) error {
 		if refresh != nil {
 			if err := refresh(ctx, names); err != nil {
@@ -293,20 +326,29 @@ func (s *Selector) SelectBackup(ctx context.Context, vault *authfile.Vault, tool
 		if err := check([]string{preferred}); err != nil {
 			return "", err
 		}
-		_, err := s.Select(tool, []string{preferred}, "")
-		if err == nil {
-			return preferred, nil
-		}
-		if len(candidates) == 1 {
-			return "", err
+		// Refresh may replace credentials. Recheck the actual selected account
+		// before accepting the preferred profile after backoff.
+		if len(withoutExcluded([]string{preferred})) > 0 {
+			_, err := s.Select(tool, []string{preferred}, "")
+			if err == nil {
+				return preferred, nil
+			}
+			if len(candidates) == 1 {
+				return "", err
+			}
 		}
 		candidates = slices.Delete(candidates, i, i+1)
 	}
+	candidates = withoutExcluded(candidates)
 	if len(candidates) == 0 {
-		return "", nil
+		return "", invalidCandidate
 	}
 	if err := check(candidates); err != nil {
 		return "", err
+	}
+	candidates = withoutExcluded(candidates)
+	if len(candidates) == 0 {
+		return "", invalidCandidate
 	}
 	selected, err := s.Select(tool, candidates, "")
 	if err != nil {

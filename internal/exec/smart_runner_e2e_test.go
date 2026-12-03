@@ -108,6 +108,8 @@ func TestSmartRunner_E2E(t *testing.T) {
 	}
 	createProfile("active")
 	createProfile("backup")
+	createProfile("a-active-alias")
+	require.NoError(t, os.WriteFile(filepath.Join(vaultDir, "gemini", "a-active-alias", "oauth_creds.json"), credential("active"), 0600))
 
 	vault := authfile.NewVault(vaultDir)
 
@@ -123,6 +125,9 @@ func TestSmartRunner_E2E(t *testing.T) {
 
 	ExecCommand = func(ctx context.Context, name string, args ...string) *exec.Cmd {
 		fmt.Println("DEBUG: ExecCommand called")
+		// Replacing the saved source after capture must not make its alias
+		// look like a fresh account when the native child hits a limit.
+		require.NoError(t, os.WriteFile(filepath.Join(vaultDir, "gemini", "active", "oauth_creds.json"), credential("replacement"), 0600))
 		cs := []string{"-test.run=^TestMockCLI_Handoff$", "--"}
 		cs = append(cs, args...)
 		cmd := exec.CommandContext(ctx, os.Args[0], cs...)
@@ -170,10 +175,11 @@ func TestSmartRunner_E2E(t *testing.T) {
 	require.NoError(t, err)
 
 	runOpts := RunOptions{
-		Profile:  prof,
-		Provider: mockProv,
-		Args:     []string{},
-		Env:      map[string]string{"GO_WANT_MOCK_CLI": "1"},
+		Profile:      prof,
+		Provider:     mockProv,
+		Args:         []string{},
+		Env:          map[string]string{"GO_WANT_MOCK_CLI": "1"},
+		UseGlobalEnv: true, // The fixture exercises a native vault handoff.
 	}
 
 	h.EndStep("Setup")

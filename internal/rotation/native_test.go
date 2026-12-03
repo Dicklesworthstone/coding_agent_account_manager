@@ -243,7 +243,7 @@ func TestBoundVaultSelectionRejectsUnavailableSnapshots(t *testing.T) {
 				if err != nil || result.Selected != "usable" {
 					t.Fatalf("invalid snapshot outranked a usable backup: %+v, %v", result, err)
 				}
-				backup, err := s.SelectBackup(context.Background(), authfile.NewVault(vaultPath), "cursor", nil, "seed", nil)
+				backup, err := s.SelectBackup(context.Background(), authfile.NewVault(vaultPath), "cursor", nil, nil, "seed", nil)
 				if err != nil || backup != "usable" {
 					t.Fatalf("backup recheck kept an unusable preferred snapshot: %q, %v", backup, err)
 				}
@@ -446,5 +446,90 @@ func TestBoundVaultExplicitHiddenProfilesAndIsolatedOverrides(t *testing.T) {
 	unbound := NewSelector(AlgorithmSmart, nil, nil)
 	if result, err := unbound.Select("cursor", []string{"unknown"}, ""); err != nil || result.Selected != "unknown" {
 		t.Fatalf("unbound pure selection lost unknown-health behavior: %+v, %v", result, err)
+	}
+}
+
+func TestBackupSelectionExcludesCapturedAccountAliases(t *testing.T) {
+	for _, algorithm := range []Algorithm{AlgorithmSmart, AlgorithmRoundRobin, AlgorithmRandom} {
+		for _, policy := range []Policy{PolicyAvailability, PolicyDrain} {
+			for _, mutation := range []string{"replaced", "removed"} {
+				t.Run(string(algorithm)+"/"+string(policy)+"/"+mutation, func(t *testing.T) {
+					root := t.TempDir()
+					vault := authfile.NewVault(filepath.Join(root, "vault"))
+					limited := `{"auth_mode":"apikey","OPENAI_API_KEY":"synthetic-limited"}`
+					limitedDir := writeSelectionProfile(t, vault.BasePath(), "codex", "limited", map[string]string{"auth.json": limited})
+					writeSelectionProfile(t, vault.BasePath(), "codex", "alias", map[string]string{"auth.json": limited})
+					writeSelectionProfile(t, vault.BasePath(), "codex", "available", map[string]string{"auth.json": `{"auth_mode":"apikey","OPENAI_API_KEY":"synthetic-available"}`})
+					writeSelectionProfile(t, vault.BasePath(), "codex", "broken", map[string]string{"auth.json": "{"})
+					captured, err := vault.CaptureProfileIdentity(authfile.CodexAuthFiles(), "limited")
+					if err != nil || captured == nil {
+						t.Fatalf("capture attempted identity: %v", err)
+					}
+					if mutation == "removed" {
+						if err := os.Rename(limitedDir, filepath.Join(root, "retained-limited")); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						writeSelectionProfile(t, vault.BasePath(), "codex", "limited", map[string]string{"auth.json": `{"auth_mode":"apikey","OPENAI_API_KEY":"synthetic-replacement"}`})
+					}
+					s := NewSelector(algorithm, nil, nil)
+					s.SetVaultPath(vault.BasePath())
+					s.SetPolicy(policy)
+					var probes [][]string
+					refresh := func(_ context.Context, names []string) error {
+						probes = append(probes, append([]string(nil), names...))
+						return nil
+					}
+					excluded := []*authfile.AccountIdentity{captured}
+					tried := map[string]bool{"limited": true}
+					selected, err := s.SelectBackup(context.Background(), vault, "codex", tried, excluded, "alias", refresh)
+					if err != nil || selected != "available" || !reflect.DeepEqual(probes, [][]string{{"available"}}) {
+						t.Fatalf("alias reached selection or quota refresh: selected=%q probes=%v err=%v", selected, probes, err)
+					}
+					tried["available"] = true
+					probes = nil
+					selected, err = s.SelectBackup(context.Background(), vault, "codex", tried, excluded, "alias", refresh)
+					if err == nil || selected != "" || len(probes) != 0 || !strings.Contains(err.Error(), "broken") {
+						t.Fatalf("invalid-only backup lost its failure: selected=%q probes=%v err=%v", selected, probes, err)
+					}
+					tried["broken"] = true
+					selected, err = s.SelectBackup(context.Background(), vault, "codex", tried, excluded, "alias", refresh)
+					if err != nil || selected != "" || len(probes) != 0 {
+						t.Fatalf("alias-only inventory consumed another attempt: selected=%q probes=%v err=%v", selected, probes, err)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestBackupSelectionRechecksIdentityAfterRefresh(t *testing.T) {
+	for _, preferred := range []string{"", "preferred"} {
+		t.Run("preferred="+preferred, func(t *testing.T) {
+			vault := authfile.NewVault(t.TempDir())
+			limited := `{"auth_mode":"apikey","OPENAI_API_KEY":"synthetic-limited"}`
+			writeSelectionProfile(t, vault.BasePath(), "codex", "limited", map[string]string{"auth.json": limited})
+			writeSelectionProfile(t, vault.BasePath(), "codex", "preferred", map[string]string{"auth.json": `{"auth_mode":"apikey","OPENAI_API_KEY":"synthetic-original"}`})
+			writeSelectionProfile(t, vault.BasePath(), "codex", "replacement", map[string]string{"auth.json": `{"auth_mode":"apikey","OPENAI_API_KEY":"synthetic-replacement"}`})
+			captured, err := vault.CaptureProfileIdentity(authfile.CodexAuthFiles(), "limited")
+			if err != nil || captured == nil {
+				t.Fatalf("capture attempted identity: %v", err)
+			}
+			s := NewSelector(AlgorithmRoundRobin, nil, nil)
+			s.SetVaultPath(vault.BasePath())
+			var probes [][]string
+			selected, err := s.SelectBackup(context.Background(), vault, "codex", map[string]bool{"limited": true}, []*authfile.AccountIdentity{captured}, preferred, func(_ context.Context, names []string) error {
+				probes = append(probes, append([]string(nil), names...))
+				writeSelectionProfile(t, vault.BasePath(), "codex", "preferred", map[string]string{"auth.json": limited})
+				return nil
+			})
+			wantProbes := [][]string{{"preferred", "replacement"}}
+			if preferred != "" {
+				wantProbes = [][]string{{"preferred"}, {"replacement"}}
+			}
+			if err != nil || selected != "replacement" || !reflect.DeepEqual(probes, wantProbes) {
+				t.Fatalf("refreshed alias was accepted: selected=%q probes=%v err=%v", selected, probes, err)
+			}
+		})
 	}
 }

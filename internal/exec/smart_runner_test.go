@@ -618,11 +618,61 @@ func newSmartRetryRunner(t *testing.T, names []string, cfg *config.WrapConfig, c
 	sr := NewSmartRunner(&Runner{}, opts)
 	sr.currentProfile = names[0]
 	var err error
+	sr.currentIdentity, err = authfile.CaptureLiveIdentity(authfile.CodexAuthFiles())
+	if err != nil || sr.currentIdentity == nil {
+		t.Fatalf("capture attempted account: %v", err)
+	}
 	sr.detector, err = ratelimit.NewDetector(ratelimit.ProviderCodex, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return sr, livePath, credentials
+}
+
+func TestSmartRunnerExcludesCapturedAccountAliases(t *testing.T) {
+	for _, failFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failed login=%v", failFirst), func(t *testing.T) {
+			sr, livePath, credentials := newSmartRetryRunner(t, []string{"alice", "a-alice-alias", "bob", "carol", "z-bob-alias"}, smartRetryPolicy(5, 0))
+			writeSmartSwitchFile(t, sr.vault.BackupPath("codex", "a-alice-alias", "auth.json"), credentials["alice"])
+			writeSmartSwitchFile(t, sr.vault.BackupPath("codex", "z-bob-alias", "auth.json"), credentials["bob"])
+			// The process identity stays frozen when its original saved profile
+			// is replaced. An alias must not become a fresh account as a result.
+			writeSmartSwitchFile(t, sr.vault.BackupPath("codex", "alice", "auth.json"), smartSwitchCredentials("replacement", time.Now()))
+			var attempts []string
+			sr.beforeSelection = func(_ context.Context, names []string) error {
+				for _, name := range names {
+					if name == "a-alice-alias" || len(attempts) > 0 && name == "z-bob-alias" {
+						t.Fatalf("attempted alias reached quota refresh: %v", names)
+					}
+				}
+				return nil
+			}
+			sr.loginHandler = &smartSwitchLoginHandler{LoginHandler: handoff.GetHandler("codex"), trigger: func() error {
+				attempts = append(attempts, sr.currentProfile)
+				if len(attempts) == 1 && failFirst {
+					return fmt.Errorf("synthetic login failure")
+				}
+				sr.loginDone <- loginResult{success: true}
+				return nil
+			}}
+			for i := 0; i < 6 && sr.getState() == Running; i++ {
+				sr.handleRateLimit(context.Background())
+				if i == 0 {
+					// Mutate after any guarded rollback has finished. A change
+					// during recovery must instead stop recovery itself.
+					writeSmartSwitchFile(t, sr.vault.BackupPath("codex", "bob", "auth.json"), smartSwitchCredentials("replacement-bob", time.Now()))
+				}
+			}
+			wantSuccesses := 2
+			if failFirst {
+				wantSuccesses = 1
+			}
+			if !reflect.DeepEqual(attempts, []string{"bob", "carol"}) || sr.handoffAttempts != 2 || sr.handoffCount != wantSuccesses || sr.currentProfile != "carol" || sr.getState() != HandoffFailed {
+				t.Fatalf("aliases caused another handoff: attempts=%v charged=%d successes=%d current=%s state=%s", attempts, sr.handoffAttempts, sr.handoffCount, sr.currentProfile, sr.getState())
+			}
+			assertSmartSwitchFile(t, livePath, credentials["carol"])
+		})
+	}
 }
 
 func TestSmartRunner_CodexRefusesUnsupportedHandoffBeforeSelection(t *testing.T) {
@@ -1046,6 +1096,90 @@ func TestSmartRunner_CancelBackoffBeforeChangingAuth(t *testing.T) {
 			assertSmartSwitchFile(t, livePath, credentials["alice"])
 			for name, want := range credentials {
 				assertSmartSwitchFile(t, sr.vault.BackupPath("codex", name, "auth.json"), want)
+			}
+		})
+	}
+}
+
+func TestSmartRunnerCancellationDuringSwapOrLoginRestoresOutgoingAccount(t *testing.T) {
+	for _, phase := range []string{"during swap", "ready success"} {
+		t.Run(phase, func(t *testing.T) {
+			sr, livePath, credentials := newSmartRetryRunner(t, []string{"alice", "bob"}, smartRetryPolicy(3, 0))
+			originalIdentity := sr.currentIdentity
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			logins := 0
+			sr.loginHandler = &smartSwitchLoginHandler{LoginHandler: handoff.GetHandler("codex"), trigger: func() error {
+				logins++
+				if phase == "during swap" {
+					return fmt.Errorf("login must not start after cancellation")
+				}
+				// Both events are ready before the completion select. Neither
+				// receive order may turn cancellation into a successful handoff.
+				sr.loginDone <- loginResult{success: true}
+				cancel()
+				return nil
+			}}
+			var interrupted <-chan bool
+			var lockResult <-chan error
+			if phase == "during swap" {
+				locked, release := make(chan struct{}), make(chan struct{})
+				lockDone, cancelDone := make(chan error, 1), make(chan bool, 1)
+				lockResult, interrupted = lockDone, cancelDone
+				go func() {
+					lockDone <- sr.vault.WithMutationLock(func() error {
+						close(locked)
+						<-release
+						return nil
+					})
+				}()
+				select {
+				case <-locked:
+				case err := <-lockDone:
+					t.Fatalf("hold mutation lock: %v", err)
+				}
+				go func() {
+					ticker := time.NewTicker(time.Millisecond)
+					defer ticker.Stop()
+					deadline := time.NewTimer(5 * time.Second)
+					defer deadline.Stop()
+					for {
+						if sr.getState() == SwappingAuth {
+							// The held lock prevents publication until after this
+							// cancellation, making the ordering deterministic.
+							cancel()
+							close(release)
+							cancelDone <- true
+							return
+						}
+						select {
+						case <-ticker.C:
+						case <-deadline.C:
+							cancel()
+							close(release)
+							cancelDone <- false
+							return
+						}
+					}
+				}()
+			}
+			sr.handleRateLimit(ctx)
+			if interrupted != nil {
+				observed, lockErr := <-interrupted, <-lockResult
+				if !observed || lockErr != nil {
+					t.Fatalf("did not interrupt a pending swap: observed=%v lock=%v", observed, lockErr)
+				}
+			}
+			wantLogins := 0
+			if phase == "ready success" {
+				wantLogins = 1
+			}
+			if logins != wantLogins || sr.handoffAttempts != 1 || sr.handoffCount != 0 || sr.currentProfile != "alice" || sr.getState() != Running || !sr.currentIdentity.SameAccount(originalIdentity) {
+				t.Fatalf("cancelled handoff advanced or lost recovery: logins=%d attempts=%d successes=%d current=%s state=%s", logins, sr.handoffAttempts, sr.handoffCount, sr.currentProfile, sr.getState())
+			}
+			assertSmartSwitchFile(t, livePath, credentials["alice"])
+			for name, data := range credentials {
+				assertSmartSwitchFile(t, sr.vault.BackupPath("codex", name, "auth.json"), data)
 			}
 		})
 	}
@@ -1829,6 +1963,128 @@ func TestSmartRunner_Run_UseGlobalEnv(t *testing.T) {
 			t.Fatalf("provider env missing from isolated run: %v", env)
 		}
 	})
+}
+
+func TestSmartRunnerRunCapturesNativeAccountBeforeChildStarts(t *testing.T) {
+	sr, livePath, credentials := newSmartRetryRunner(t, []string{"alice", "bob"}, smartRetryPolicy(3, 0))
+	attempted := sr.currentIdentity
+	// A profile name is just a label: its saved snapshot may already belong
+	// to a different account from the live login used by a native launch.
+	writeSmartSwitchFile(t, sr.vault.BackupPath("codex", "alice", "auth.json"), credentials["bob"])
+	oldExec := ExecCommand
+	ExecCommand = func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+		// Changes after the launch observation must not rewrite history.
+		writeSmartSwitchFile(t, livePath, credentials["bob"])
+		return exec.CommandContext(ctx, "sh", "-c", "true")
+	}
+	t.Cleanup(func() { ExecCommand = oldExec })
+	prof, err := profile.NewStore(t.TempDir()).Create("codex", "alice", "oauth")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sr.Run(context.Background(), RunOptions{
+		Profile: prof, Provider: &mockProvider{id: "codex", defaultBin: "codex"}, UseGlobalEnv: true,
+	}); err != nil {
+		t.Fatalf("native launch failed: %v", err)
+	}
+	if sr.identityError != nil || !sr.currentIdentity.SameAccount(attempted) {
+		t.Fatalf("native launch borrowed the saved label or observed too late: %v", sr.identityError)
+	}
+	current, err := authfile.CaptureLiveIdentity(authfile.CodexAuthFiles())
+	if err != nil || sr.currentIdentity.SameAccount(current) {
+		t.Fatalf("captured identity followed a later native login: %v", err)
+	}
+}
+
+func TestSmartRunnerRunPreventsVaultHandoffForDifferentChildCredentials(t *testing.T) {
+	for _, mode := range []string{"isolated", "explicit key", "explicit HOME", "explicit GEMINI_HOME", "explicit GEMINI_CLI_HOME"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("CAAM_HOME", filepath.Join(root, "caam"))
+			nativeHome := filepath.Join(root, "native")
+			t.Setenv("GEMINI_HOME", nativeHome)
+			nativeSettings := []byte(`{"selectedAuthType":"gemini-api-key"}`)
+			nativeKey := []byte("GEMINI_API_KEY=synthetic-native\n")
+			writeSmartSwitchFile(t, filepath.Join(nativeHome, "settings.json"), nativeSettings)
+			writeSmartSwitchFile(t, filepath.Join(nativeHome, ".env"), nativeKey)
+			vault := authfile.NewVault(filepath.Join(root, "vault"))
+			for _, name := range []string{"shared", "backup"} {
+				writeSmartSwitchFile(t, vault.BackupPath("gemini", name, "settings.json"), nativeSettings)
+				writeSmartSwitchFile(t, vault.BackupPath("gemini", name, ".env"), []byte("GEMINI_API_KEY=synthetic-"+name+"\n"))
+			}
+			prof, err := profile.NewStore(filepath.Join(root, "profiles")).Create("gemini", "shared", "oauth")
+			if err != nil {
+				t.Fatal(err)
+			}
+			prov := &mockProvider{id: "gemini", defaultBin: "gemini", envVars: map[string]string{"HOME": prof.HomePath(), "GEMINI_HOME": filepath.Join(prof.HomePath(), ".gemini")}}
+			opts := RunOptions{Profile: prof, Provider: prov, UseGlobalEnv: mode != "isolated", Env: map[string]string{}}
+			switch mode {
+			case "explicit key":
+				opts.Env["GEMINI_API_KEY"] = "synthetic-explicit"
+			case "explicit HOME", "explicit GEMINI_HOME", "explicit GEMINI_CLI_HOME":
+				opts.Env[strings.TrimPrefix(mode, "explicit ")] = filepath.Join(root, "different-home")
+			}
+			var command *exec.Cmd
+			oldExec := ExecCommand
+			ExecCommand = func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+				command = exec.CommandContext(ctx, "sh", "-c", "true")
+				return command
+			}
+			t.Cleanup(func() { ExecCommand = oldExec })
+			probes := 0
+			sr := NewSmartRunner(&Runner{}, SmartRunnerOptions{
+				Vault: vault, Rotation: rotation.NewSelector(rotation.AlgorithmRoundRobin, nil, nil), RetryConfig: smartRetryPolicy(3, 0),
+				BeforeSelection: func(context.Context, []string) error { probes++; return nil },
+			})
+			if err := sr.Run(context.Background(), opts); err != nil || command == nil {
+				t.Fatalf("independent launch must still work: %v", err)
+			}
+			for key, value := range opts.Env {
+				if !strings.Contains("\n"+strings.Join(command.Env, "\n")+"\n", "\n"+key+"="+value+"\n") {
+					t.Fatalf("launch lost caller override %s", key)
+				}
+			}
+			if sr.currentIdentity != nil || sr.identityError == nil {
+				t.Fatal("launch borrowed a same-named native or vault identity")
+			}
+			sr.handleRateLimit(context.Background())
+			if probes != 0 || sr.handoffAttempts != 0 || sr.getState() != HandoffFailed || !sr.rateLimitHit {
+				t.Fatalf("unrelated native vault entered handoff: probes=%d attempts=%d state=%s", probes, sr.handoffAttempts, sr.getState())
+			}
+			assertSmartSwitchFile(t, filepath.Join(nativeHome, "settings.json"), nativeSettings)
+			assertSmartSwitchFile(t, filepath.Join(nativeHome, ".env"), nativeKey)
+			for _, name := range []string{"shared", "backup"} {
+				assertSmartSwitchFile(t, vault.BackupPath("gemini", name, "settings.json"), nativeSettings)
+				assertSmartSwitchFile(t, vault.BackupPath("gemini", name, ".env"), []byte("GEMINI_API_KEY=synthetic-"+name+"\n"))
+			}
+		})
+	}
+}
+
+func TestCaptureHandoffIdentityHonorsClaudeConfigDirOverride(t *testing.T) {
+	root := t.TempDir()
+	nativeHome := filepath.Join(root, "native")
+	t.Setenv("CLAUDE_CONFIG_DIR", nativeHome)
+	t.Setenv("CAAM_KEYCHAIN", "0")
+	credential := []byte(`{"claudeAiOauth":{"accessToken":"synthetic-native-access","refreshToken":"synthetic-native-refresh","expiresAt":4102444800000}}`)
+	path := filepath.Join(nativeHome, ".credentials.json")
+	writeSmartSwitchFile(t, path, credential)
+	// Claude currently bypasses SmartRunner's PTY path. Test the observation
+	// boundary directly so the helper follows Claude's native path authority.
+	opts := RunOptions{
+		Provider: &mockProvider{id: "claude"}, UseGlobalEnv: true,
+		Env: map[string]string{"CLAUDE_CONFIG_DIR": nativeHome},
+	}
+	identity, err := captureHandoffIdentity(opts)
+	if err != nil || identity == nil {
+		t.Fatalf("unchanged native path must remain observable: %v", err)
+	}
+	opts.Env["CLAUDE_CONFIG_DIR"] = filepath.Join(root, "different-home")
+	identity, err = captureHandoffIdentity(opts)
+	if err == nil || identity != nil || !strings.Contains(err.Error(), "CLAUDE_CONFIG_DIR") {
+		t.Fatalf("explicit Claude home borrowed native credentials: %v", err)
+	}
+	assertSmartSwitchFile(t, path, credential)
 }
 
 func TestSmartRunnerRollbackRequiresTheInstalledGeneration(t *testing.T) {

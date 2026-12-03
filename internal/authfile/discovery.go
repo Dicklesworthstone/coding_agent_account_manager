@@ -158,6 +158,9 @@ func ParseCodexCredential(data []byte) (CodexCredential, error) {
 			return result, err
 		}
 		if accountID != "" {
+			if result.AccountID != "" && result.AccountID != accountID {
+				return result, fmt.Errorf("flat and nested account identities conflict")
+			}
 			result.AccountID = accountID
 		}
 	}
@@ -191,9 +194,24 @@ func ParseCodexCredential(data []byte) (CodexCredential, error) {
 		return result, nil
 	}
 	result.AccessToken = access
-	if result.AccountID == "" {
-		result.AccountID = identity.ChatGPTAccountID(access)
+	// An explicit workspace selector and the captured token claims must agree.
+	// In particular, a root/camelCase selector must not be paired with a user
+	// subject extracted from a token for another workspace during rotation.
+	account := switchAccount{account: result.AccountID}
+	for _, obj := range []map[string]json.RawMessage{root, entry} {
+		for _, key := range []string{"access_token", "accessToken", "token", "id_token", "idToken"} {
+			var token string
+			_ = json.Unmarshal(obj[key], &token)
+			if claims, ok := switchJWTAccount(token); ok {
+				var consistent bool
+				account, consistent = mergeSwitchAccount(account, claims)
+				if !consistent {
+					return result, fmt.Errorf("credential account identities conflict")
+				}
+			}
+		}
 	}
+	result.AccountID = account.account
 	result.HasRefresh = refresh != ""
 	for _, obj := range []map[string]json.RawMessage{root, entry} {
 		for _, key := range []string{"expires_at", "expiresAt", "expires"} {
@@ -297,6 +315,12 @@ func (v *Vault) ValidateProfileForSelection(fileSet AuthFileSet, profile string)
 	if err != nil {
 		return fmt.Errorf("%w: read saved %s authentication: %v", ErrInvalidCredentials, fileSet.Tool, err)
 	}
+	return validateSelectionState(fileSet, state)
+}
+
+// validateSelectionState checks the captured generation so callers can derive
+// an account observation without rereading a potentially replaced profile.
+func validateSelectionState(fileSet AuthFileSet, state switchState) error {
 	if state.identityConflict {
 		return fmt.Errorf("%w: saved %s authentication selection or identity conflicts", ErrInvalidCredentials, fileSet.Tool)
 	}
@@ -372,7 +396,7 @@ func (v *Vault) ValidateProfileForSelection(fileSet AuthFileSet, profile string)
 			return validateGeminiSelectionOAuth(state.files["settings.json"])
 		}
 	}
-	_, err = inspectDiscovery(fileSet, state)
+	_, err := inspectDiscovery(fileSet, state)
 	return err
 }
 

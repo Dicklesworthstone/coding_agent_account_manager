@@ -316,6 +316,7 @@ func (w *Wrapper) Run(ctx context.Context) *Result {
 	}
 	defer input.Close()
 	exhausted := make(map[string]bool)
+	excluded := append([]*authfile.AccountIdentity(nil), switchOptions.ExcludedIdentities...)
 	for {
 		if err := ctx.Err(); err != nil {
 			result.Err = err
@@ -327,7 +328,7 @@ func (w *Wrapper) Run(ctx context.Context) *Result {
 		// immediately before Switch, which validates the actual file bytes.
 		var eligibilityErr error
 		if result.RateLimitHit {
-			currentProfile, eligibilityErr = selector.SelectBackup(ctx, w.vault, w.config.Provider, exhausted, currentProfile, w.config.BeforeSelection)
+			currentProfile, eligibilityErr = selector.SelectBackup(ctx, w.vault, w.config.Provider, exhausted, excluded, currentProfile, w.config.BeforeSelection)
 			if eligibilityErr == nil && currentProfile == "" {
 				return result // The remaining accounts disappeared during backoff.
 			}
@@ -347,6 +348,7 @@ func (w *Wrapper) Run(ctx context.Context) *Result {
 		if w.config.NotifyOnSwitch {
 			fmt.Fprintf(w.config.Stderr, "Using profile '%s'...\n", currentProfile)
 		}
+		switchOptions.ExcludedIdentities = excluded
 		attempt := w.runOnce(ctx, currentProfile, input.reader, fileSet, switchOptions, detector)
 		if attempt.started {
 			if len(result.ProfilesUsed) > 0 {
@@ -364,6 +366,9 @@ func (w *Wrapper) Run(ctx context.Context) *Result {
 		}
 		result.RateLimitHit = true
 		exhausted[currentProfile] = true
+		if attempt.identity != nil {
+			excluded = append(excluded, attempt.identity)
+		}
 		hitAt := time.Now()
 		cooldown := ratelimit.RetryDelay(w.config.CooldownDuration, attempt.retryAfter, hitAt)
 		if w.db != nil && cooldown > 0 {
@@ -378,7 +383,7 @@ func (w *Wrapper) Run(ctx context.Context) *Result {
 			result.Err = fmt.Errorf("cannot safely retry consumed or untracked stdin; redirect input from a file (< file) to enable replay")
 			return result
 		}
-		backup, err := selector.SelectBackup(ctx, w.vault, w.config.Provider, exhausted, "", w.config.BeforeSelection)
+		backup, err := selector.SelectBackup(ctx, w.vault, w.config.Provider, exhausted, excluded, "", w.config.BeforeSelection)
 		if err != nil {
 			result.Err = fmt.Errorf("select unused backup profile: %w", err)
 			return result
@@ -407,6 +412,7 @@ type attemptResult struct {
 	started      bool
 	rateLimitHit bool
 	retryAfter   time.Time
+	identity     *authfile.AccountIdentity
 	err          error
 }
 
@@ -421,6 +427,7 @@ func (w *Wrapper) runOnce(ctx context.Context, profile string, stdin io.Reader, 
 		attempt.err = fmt.Errorf("activate profile %s: %w", profile, err)
 		return attempt
 	}
+	attempt.identity = result.InstalledIdentity
 	for _, warning := range result.Warnings {
 		fmt.Fprintf(w.config.Stderr, "Warning: %s\n", warning)
 	}
