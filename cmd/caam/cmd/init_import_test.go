@@ -66,6 +66,37 @@ func writeInitCredential(t *testing.T, path, data string) {
 	}
 }
 
+func checkInitFilePreservation(t *testing.T, paths ...string) func() {
+	t.Helper()
+	type snapshot struct {
+		data []byte
+		info os.FileInfo
+	}
+	saved := make(map[string]snapshot, len(paths))
+	for _, path := range paths {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		saved[path] = snapshot{data: data, info: info}
+	}
+	return func() {
+		t.Helper()
+		for path, want := range saved {
+			data, readErr := os.ReadFile(path)
+			info, statErr := os.Stat(path)
+			if readErr != nil || statErr != nil || !bytes.Equal(data, want.data) || !os.SameFile(info, want.info) ||
+				info.Mode() != want.info.Mode() || !info.ModTime().Equal(want.info.ModTime()) {
+				t.Fatalf("setup changed a preserved file %s: read=%v, stat=%v", path, readErr, statErr)
+			}
+		}
+	}
+}
+
 func seedInitCredentials(t *testing.T) []ProviderAuthDetection {
 	t.Helper()
 	writeInitCredential(t, filepath.Join(os.Getenv("CODEX_HOME"), "auth.json"), initCodexCredential)
@@ -92,7 +123,7 @@ func TestInitImportContinuesAfterAnotherProviderFails(t *testing.T) {
 			}
 			// A native CLI can change a credential between detection and import.
 			writeInitCredential(t, detections[0].Detection.Primary.Path, `{"access_token":null}`)
-			count, err := importDetectedAuth(context.Background(), detections, "default", nil)
+			count, selected, err := importDetectedAuth(context.Background(), detections, "default", nil)
 			if count != 1 || err == nil {
 				t.Fatalf("partial import = %d, %v; want one committed profile and an error", count, err)
 			}
@@ -100,6 +131,9 @@ func TestInitImportContinuesAfterAnotherProviderFails(t *testing.T) {
 				t.Fatalf("failed %s import left a partial profile: %v", failed, err)
 			}
 			other := detections[1].ProviderID
+			if len(selected) != 1 || selected[other] != "default" {
+				t.Fatalf("failed import entered shell selection: %+v", selected)
+			}
 			prof, err := profileStore.Load(other, "default")
 			if err != nil {
 				t.Fatalf("valid %s import was skipped: %v", other, err)
@@ -124,7 +158,7 @@ func TestCodexOnboardingRechecksSelectedNativeLogin(t *testing.T) {
 			} else {
 				writeInitCredential(t, filepath.Join(dir, "auth.json"), `{"OPENAI_API_KEY":"another-synthetic-account"}`)
 			}
-			count, err := importDetectedAuth(context.Background(), detections, "default", nil)
+			count, _, err := importDetectedAuth(context.Background(), detections, "default", nil)
 			if err == nil || count != 1 || profileStore.Exists("codex", "default") || !profileStore.Exists("gemini", "default") {
 				t.Fatalf("import after native %s changed: count=%d, err=%v", change, count, err)
 			}
@@ -175,7 +209,7 @@ func TestInitImportPersistsActualGeminiMode(t *testing.T) {
 				writeInitCredential(t, filepath.Join(os.Getenv("GEMINI_HOME"), "settings.json"), `{"security":{"auth":{"selectedType":"vertex-ai"}},"theme":"private"}`)
 				writeInitCredential(t, filepath.Join(os.Getenv("CLOUDSDK_CONFIG"), "application_default_credentials.json"), `{"type":"authorized_user","client_id":"synthetic-client","client_secret":"synthetic-secret","refresh_token":"synthetic-refresh"}`)
 			}
-			count, err := importDetectedAuth(context.Background(), detectProviderAuth(registry.All()), "default", nil)
+			count, _, err := importDetectedAuth(context.Background(), detectProviderAuth(registry.All()), "default", nil)
 			if err != nil || count != 2 {
 				t.Fatalf("mixed provider import = %d, %v", count, err)
 			}
@@ -201,7 +235,7 @@ func TestInitRejectsChangedGeminiLogin(t *testing.T) {
 	setupInitImport(t)
 	detections := seedInitCredentials(t)
 	writeInitCredential(t, filepath.Join(os.Getenv("GEMINI_HOME"), "oauth_creds.json"), `{"access_token":"another-valid-account"}`)
-	count, err := importDetectedAuth(context.Background(), detections, "default", nil)
+	count, _, err := importDetectedAuth(context.Background(), detections, "default", nil)
 	if err == nil || count != 1 || profileStore.Exists("gemini", "default") || !profileStore.Exists("codex", "default") {
 		t.Fatalf("import after Gemini account switch = %d, %v", count, err)
 	}
@@ -269,7 +303,8 @@ func TestGeminiForcedImportChecksSelectionAtPublication(t *testing.T) {
 func TestInitImportPreservesExistingProfilesOnRepeat(t *testing.T) {
 	setupInitImport(t)
 	detections := seedInitCredentials(t)
-	if count, err := importDetectedAuth(context.Background(), detections, "default", nil); err != nil || count != 2 {
+	if count, selected, err := importDetectedAuth(context.Background(), detections, "default", nil); err != nil || count != 2 ||
+		len(selected) != 2 || selected["codex"] != "default" || selected["gemini"] != "default" {
 		t.Fatalf("first import = %d, %v", count, err)
 	}
 	snapshots := make(map[string][]byte)
@@ -290,9 +325,14 @@ func TestInitImportPreservesExistingProfilesOnRepeat(t *testing.T) {
 		}
 	}
 	for _, d := range detections {
-		writeInitCredential(t, d.Detection.Primary.Path, `{"access_token":"different-new-native-account"}`)
+		credential := initCodexCredential
+		if d.ProviderID == "gemini" {
+			credential = initGeminiCredential
+		}
+		writeInitCredential(t, d.Detection.Primary.Path, strings.ReplaceAll(credential, "synthetic-", "different-native-"))
 	}
-	if count, err := importDetectedAuth(context.Background(), detectProviderAuth(registry.All()), "default", nil); err != nil || count != 0 {
+	if count, selected, err := importDetectedAuth(context.Background(), detectProviderAuth(registry.All()), "default", nil); err != nil || count != 0 ||
+		len(selected) != 2 || selected["codex"] != "default" || selected["gemini"] != "default" {
 		t.Fatalf("repeated import = %d, %v", count, err)
 	}
 	for path, want := range snapshots {
@@ -328,7 +368,8 @@ func TestInitImportRejectsInvalidDetectionWithoutBlockingOtherProvider(t *testin
 			// Both reporting paths must also tolerate incomplete adapter results.
 			printProviderDetectionResults(detections)
 			printSetupSummaryV2(detections, 0, false)
-			if count, err := importDetectedAuth(context.Background(), detections, "default", nil); err == nil || count != 1 {
+			if count, selected, err := importDetectedAuth(context.Background(), detections, "default", nil); err == nil || count != 1 ||
+				len(selected) != 1 || selected["gemini"] != "default" {
 				t.Fatalf("invalid detection handling = %d, %v", count, err)
 			}
 			if profileStore.Exists("codex", "default") || !profileStore.Exists("gemini", "default") {
@@ -370,7 +411,7 @@ func TestInitImportCancellationLeavesNoPublishedProfiles(t *testing.T) {
 			} else {
 				cancel()
 			}
-			if count, err := importDetectedAuth(ctx, detections, "default", nil); count != 0 || !errors.Is(err, context.Canceled) {
+			if count, selected, err := importDetectedAuth(ctx, detections, "default", nil); count != 0 || len(selected) != 0 || !errors.Is(err, context.Canceled) {
 				t.Fatalf("canceled import = %d, %v", count, err)
 			}
 			if profileStore.Exists("codex", "default") || profileStore.Exists("gemini", "default") {
@@ -442,17 +483,201 @@ func TestInitQuickImportsOnlySelectedLoginWithoutPrompts(t *testing.T) {
 	if _, err := os.Stat(rcFile); !os.IsNotExist(err) {
 		t.Fatalf("default quick run edited startup file: %v", err)
 	}
+	prof, err := profileStore.Load("codex", "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prof.Description = "existing account notes"
+	prof.Tags = []string{"work"}
+	if err := prof.Save(); err != nil {
+		t.Fatal(err)
+	}
+	nativeAuth := filepath.Join(os.Getenv("CODEX_HOME"), "auth.json")
+	writeInitCredential(t, nativeAuth, strings.ReplaceAll(initCodexCredential, "synthetic-codex", "different-native"))
+	checkProfiles := checkInitFilePreservation(t, prof.MetaPath(), filepath.Join(prof.CodexHomePath(), "auth.json"), nativeAuth)
+	const startupPrefix = "# existing shell settings\nexport KEEP_ME=yes\n"
+	writeInitCredential(t, rcFile, startupPrefix)
 	if err := cmd.Flags().Set("install-shell", "true"); err != nil {
 		t.Fatal(err)
 	}
+	const selectedLine = `eval "$(caam shell init --profile codex/default)"`
+	wantStartup := startupPrefix + "\n# caam shell integration\n" + selectedLine + "\n"
+	var checkStartup func()
 	for i := 0; i < 2; i++ {
-		if _, err := captureStdout(t, func() error { return runInitWizard(cmd, nil) }); err != nil {
+		output, err := captureStdout(t, func() error { return runInitWizard(cmd, nil) })
+		if err != nil {
 			t.Fatal(err)
 		}
+		checkProfiles()
+		startup, err := os.ReadFile(rcFile)
+		if err != nil || string(startup) != wantStartup {
+			t.Fatalf("setup did not install exactly the selected Codex mapping: %q, %v", startup, err)
+		}
+		if !strings.Contains(output, "Configured selected isolated profiles") || strings.Contains(output, "Created codex/default") {
+			t.Fatalf("repeat setup did not report the preserved account and mapping: %s", output)
+		}
+		if checkStartup != nil {
+			checkStartup()
+		}
+		checkStartup = checkInitFilePreservation(t, rcFile)
 	}
-	startup, err := os.ReadFile(rcFile)
-	if err != nil || strings.Count(string(startup), getShellInitLine("bash")) != 1 {
-		t.Fatalf("explicit shell configuration was not idempotent: %q, %v", startup, err)
+}
+
+func TestInitShellIntegrationUsesDistinctInteractiveProfiles(t *testing.T) {
+	setupInitImport(t)
+	seedInitCredentials(t)
+	t.Setenv("SHELL", "/bin/bash")
+	cmd := initImportCommand(context.Background())
+	if err := cmd.ParseFlags([]string{"--quick=false", "--install-shell"}); err != nil {
+		t.Fatal(err)
+	}
+	// The final answer declines browser configuration when a browser exists.
+	cmd.SetIn(strings.NewReader("y\nwork-team\ny\npersonal+research\nn\n"))
+	output, err := captureStdout(t, func() error { return runInitWizard(cmd, nil) })
+	if err != nil {
+		t.Fatalf("interactive setup failed: %s, %v", output, err)
+	}
+	for tool, name := range map[string]string{"codex": "work-team", "gemini": "personal+research"} {
+		if _, check, err := profileStore.LoadRegistration(tool, name); err != nil || check() != nil {
+			t.Fatalf("interactive profile %s/%s was not registered: %v", tool, name, err)
+		}
+		if profileStore.Exists(tool, "default") {
+			t.Fatalf("setup ignored the selected name for %s", tool)
+		}
+	}
+	startup, err := os.ReadFile(getShellRCFile("bash"))
+	const wantLine = `eval "$(caam shell init --profile codex/work-team --profile gemini/personal+research)"`
+	if err != nil || string(startup) != "\n# caam shell integration\n"+wantLine+"\n" {
+		t.Fatalf("shell mapping lost interactive selections: %q, %v", startup, err)
+	}
+}
+
+type rejectedInitImportProvider struct{ provider.Provider }
+
+func (p rejectedInitImportProvider) ValidateToken(context.Context, *profile.Profile, bool) (*provider.ValidationResult, error) {
+	return nil, errors.New("synthetic import validation failure")
+}
+
+func TestInitShellIntegrationRequiresAnAcceptedProfile(t *testing.T) {
+	for _, reason := range []string{"declined", "failed import", "no login", "malformed existing", "invalid interactive name"} {
+		t.Run(reason, func(t *testing.T) {
+			setupInitImport(t)
+			t.Setenv("SHELL", "/bin/bash")
+			nativeAuth := filepath.Join(os.Getenv("CODEX_HOME"), "auth.json")
+			rcFile := getShellRCFile("bash")
+			writeInitCredential(t, rcFile, "# unrelated startup configuration\nexport KEEP_ME=yes\n")
+			preserved := []string{rcFile}
+			if reason != "no login" {
+				writeInitCredential(t, nativeAuth, initCodexCredential)
+				preserved = append(preserved, nativeAuth)
+			}
+			if reason == "failed import" {
+				registry.Register(rejectedInitImportProvider{codex.New()})
+			}
+			if reason == "malformed existing" {
+				metadata := filepath.Join(profileStore.ProfilePath("codex", "default"), "profile.json")
+				writeInitCredential(t, metadata, "{not valid profile metadata")
+				preserved = append(preserved, metadata)
+			}
+			checkPreserved := checkInitFilePreservation(t, preserved...)
+			cmd := initImportCommand(context.Background())
+			if err := cmd.ParseFlags([]string{"--provider", "codex", "--install-shell"}); err != nil {
+				t.Fatal(err)
+			}
+			cmd.SetIn(unexpectedInitInput{t})
+			if reason == "declined" || reason == "invalid interactive name" {
+				if err := cmd.Flags().Set("quick", "false"); err != nil {
+					t.Fatal(err)
+				}
+				answers := "n\nn\n"
+				if reason == "invalid interactive name" {
+					answers = "y\n_work\nn\n"
+				}
+				cmd.SetIn(strings.NewReader(answers))
+			}
+			output, err := captureStdout(t, func() error { return runInitWizard(cmd, nil) })
+			if err == nil || !strings.Contains(err.Error(), "no selected isolated profiles") {
+				t.Fatalf("unusable selection was mapped into the shell: %s, %v", output, err)
+			}
+			if strings.Contains(output, "Configured selected isolated profiles") {
+				t.Fatal("setup reported a mapping for an unavailable account")
+			}
+			checkPreserved()
+			if reason != "malformed existing" && profileStore.Exists("codex", "default") {
+				t.Fatal("setup published an unaccepted account")
+			}
+			if profileStore.Exists("codex", "_work") {
+				t.Fatal("interactive setup published a name its shell wrapper rejects")
+			}
+			if reason == "no login" {
+				if _, err := os.Lstat(nativeAuth); !os.IsNotExist(err) {
+					t.Fatalf("setup manufactured native authentication: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestInitShellIntegrationPreservesOlderOrCustomStartup(t *testing.T) {
+	for _, line := range []string{
+		`eval "$(caam shell init)"`,
+		`eval "$(caam shell init --tools codex --posix)"`,
+		`eval "$(caam shell init --profile codex/another-account)"`,
+	} {
+		t.Run(line, func(t *testing.T) {
+			setupInitImport(t)
+			t.Setenv("SHELL", "/bin/bash")
+			writeInitCredential(t, filepath.Join(os.Getenv("CODEX_HOME"), "auth.json"), initCodexCredential)
+			rcFile := getShellRCFile("bash")
+			writeInitCredential(t, rcFile, "# custom startup\n"+line+"\nexport KEEP_ME=yes\n")
+			checkStartup := checkInitFilePreservation(t, rcFile)
+			cmd := initImportCommand(context.Background())
+			cmd.SetIn(unexpectedInitInput{t})
+			if err := cmd.ParseFlags([]string{"--provider", "codex", "--install-shell"}); err != nil {
+				t.Fatal(err)
+			}
+			output, err := captureStdout(t, func() error { return runInitWizard(cmd, nil) })
+			if err != nil || !profileStore.Exists("codex", "default") {
+				t.Fatalf("setup failed to import the selected account: %s, %v", output, err)
+			}
+			checkStartup()
+			if !strings.Contains(output, "Kept existing shell integration") ||
+				!strings.Contains(output, `eval "$(caam shell init --profile codex/default)"`) ||
+				strings.Contains(output, "Configured selected isolated profiles") {
+				t.Fatalf("setup misrepresented the preserved shell configuration: %s", output)
+			}
+		})
+	}
+}
+
+func TestInitPreviewDoesNotMapMalformedRegistration(t *testing.T) {
+	setupInitImport(t)
+	t.Setenv("SHELL", "/bin/bash")
+	nativeAuth := filepath.Join(os.Getenv("CODEX_HOME"), "auth.json")
+	writeInitCredential(t, nativeAuth, initCodexCredential)
+	metadata := filepath.Join(profileStore.ProfilePath("codex", "default"), "profile.json")
+	writeInitCredential(t, metadata, "{not valid profile metadata")
+	checkPreserved := checkInitFilePreservation(t, nativeAuth, metadata)
+	cmd := initImportCommand(context.Background())
+	cmd.SetIn(unexpectedInitInput{t})
+	var output bytes.Buffer
+	cmd.SetOut(&output)
+	if err := cmd.ParseFlags([]string{"--provider", "codex", "--dry-run", "--json", "--install-shell"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runInitWizard(cmd, nil); err == nil {
+		t.Fatal("preview accepted a registration that execution cannot load")
+	}
+	var plan initPlan
+	if err := json.Unmarshal(output.Bytes(), &plan); err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Profiles) != 1 || plan.Profiles[0].Action != "error" || plan.ShellInit != "" {
+		t.Fatalf("preview mapped an invalid registration: %+v", plan)
+	}
+	checkPreserved()
+	if _, err := os.Stat(getShellRCFile("bash")); !os.IsNotExist(err) {
+		t.Fatalf("preview created a startup file: %v", err)
 	}
 }
 
@@ -509,7 +734,12 @@ func TestInitPreviewShowsLegacyAndNewProfilesWithoutWrites(t *testing.T) {
 	seedInitCredentials(t)
 	t.Setenv("SHELL", "/bin/fish")
 	legacy := filepath.Join(os.Getenv("XDG_DATA_HOME"), "caam")
-	writeInitCredential(t, filepath.Join(legacy, "profiles", "codex", "default", "profile.json"), "{}")
+	legacyProfile := filepath.Join(legacy, "profiles", "codex", "default")
+	registration, err := json.Marshal(profile.Profile{Provider: "codex", Name: "default", BasePath: legacyProfile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeInitCredential(t, filepath.Join(legacyProfile, "profile.json"), string(registration))
 	cmd := initImportCommand(context.Background())
 	cmd.SetIn(unexpectedInitInput{t})
 	var output bytes.Buffer
@@ -524,7 +754,8 @@ func TestInitPreviewShowsLegacyAndNewProfilesWithoutWrites(t *testing.T) {
 	if err := json.Unmarshal(output.Bytes(), &plan); err != nil {
 		t.Fatal(err)
 	}
-	if plan.SchemaVersion != 1 || plan.MigrateFrom != legacy || plan.ShellRC != getShellRCFile("fish") || len(plan.Profiles) != 2 {
+	if plan.SchemaVersion != 1 || plan.MigrateFrom != legacy || plan.ShellRC != getShellRCFile("fish") || len(plan.Profiles) != 2 ||
+		plan.ShellInit != "caam shell init --fish --profile codex/default --profile gemini/default | source" {
 		t.Fatalf("incomplete plan: %+v", plan)
 	}
 	if plan.Profiles[0].Provider != "codex" || plan.Profiles[0].Action != "keep_existing" ||

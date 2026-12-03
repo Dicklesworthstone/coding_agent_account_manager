@@ -33,7 +33,7 @@ you through first-time setup.
 The wizard will:
   1. Discover credentials for the selected providers (all by default)
   2. Import each selected login into an isolated profile
-  3. Optionally set up shell integration
+  3. Optionally wrap the selected isolated profiles in your shell
 
 This transforms a 10-minute manual setup into a 2-minute guided experience.
 
@@ -147,7 +147,7 @@ func runInitWizard(cmd *cobra.Command, args []string) error {
 	if !quick {
 		prompts = &wizardPrompts{reader: bufio.NewReader(cmd.InOrStdin())}
 	}
-	importedCount, importErr := importDetectedAuth(ctx, providerDetections, defaultName, prompts)
+	importedCount, selectedProfiles, importErr := importDetectedAuth(ctx, providerDetections, defaultName, prompts)
 	if err := ctx.Err(); err != nil {
 		return errors.Join(importErr, err)
 	}
@@ -165,7 +165,7 @@ func runInitWizard(cmd *cobra.Command, args []string) error {
 
 	// Phase 6: Shell integration (optional)
 	if installShell || (!quick && !noShell && prompts.yesNo("Set up shell integration for seamless usage?", true)) {
-		if err := setupShellIntegration(prompts, installShell); err != nil {
+		if err := setupShellIntegration(prompts, installShell, selectedProfiles); err != nil {
 			return errors.Join(importErr, err)
 		}
 	}
@@ -254,15 +254,18 @@ func getAuthFileSetForTool(tool string) *authfile.AuthFileSet {
 	return &set
 }
 
-func setupShellIntegration(prompts *wizardPrompts, install bool) error {
+func setupShellIntegration(prompts *wizardPrompts, install bool, profiles map[string]string) error {
+	if len(profiles) == 0 {
+		return fmt.Errorf("no selected isolated profiles are available for shell integration; import a login or use 'caam shell init' for existing vault accounts")
+	}
 	fmt.Println()
 	fmt.Println("------------------------------------------------------------")
 	fmt.Println("  STEP 2: Shell Integration")
 	fmt.Println("------------------------------------------------------------")
 	fmt.Println()
-	fmt.Println("  Shell integration creates wrapper functions so that running")
-	fmt.Println("  'claude', 'codex', or 'gemini' automatically uses caam's")
-	fmt.Println("  rate limit handling and profile switching.")
+	fmt.Println("  Shell integration runs each selected isolated profile when")
+	fmt.Println("  you invoke its native CLI. Each wrapper keeps that profile's")
+	fmt.Println("  environment and session lock; it does not rotate vault accounts.")
 	fmt.Println()
 
 	// Detect shell
@@ -273,7 +276,7 @@ func setupShellIntegration(prompts *wizardPrompts, install bool) error {
 	fmt.Printf("  Detected shell: %s\n", shell)
 
 	// Get the init command
-	initLine := getShellInitLine(shell)
+	initLine := getShellInitLine(shell, profiles)
 	rcFile := getShellRCFile(shell)
 
 	fmt.Println()
@@ -285,10 +288,16 @@ func setupShellIntegration(prompts *wizardPrompts, install bool) error {
 		return fmt.Errorf("could not locate startup file for %s", shell)
 	}
 	if install || prompts.yesNo(fmt.Sprintf("  Add to %s now?", rcFile), true) {
-		if err := appendToShellRC(rcFile, initLine); err != nil {
+		configured, err := appendToShellRC(rcFile, initLine)
+		if err != nil {
 			return fmt.Errorf("configure shell startup file %s: %w", rcFile, err)
 		}
-		fmt.Printf("  [OK] Configured %s\n", rcFile)
+		if !configured {
+			fmt.Printf("  [--] Kept existing shell integration in %s.\n", rcFile)
+			fmt.Println("  To use these isolated profiles, replace its initialization command with the line above.")
+			return nil
+		}
+		fmt.Printf("  [OK] Configured selected isolated profiles in %s\n", rcFile)
 		fmt.Println()
 		fmt.Println("  Run this to activate now:")
 		fmt.Printf("    source %s\n", rcFile)
@@ -313,13 +322,25 @@ func detectCurrentShell() string {
 	return ""
 }
 
-func getShellInitLine(shell string) string {
-	switch shell {
-	case "fish":
-		return "caam shell init --fish | source"
-	default:
-		return `eval "$(caam shell init)"`
+func getShellInitLine(shell string, profiles map[string]string) string {
+	command := "caam shell init"
+	quote := shellQuote
+	if shell == "fish" {
+		command += " --fish"
+		quote = fishQuote
 	}
+	providers := make([]string, 0, len(profiles))
+	for id := range profiles {
+		providers = append(providers, id)
+	}
+	slices.Sort(providers)
+	for _, id := range providers {
+		command += " --profile " + quote(id+"/"+profiles[id])
+	}
+	if shell == "fish" {
+		return command + " | source"
+	}
+	return `eval "$(` + command + `)"`
 }
 
 func getShellRCFile(shell string) string {
@@ -352,30 +373,34 @@ func getShellRCFile(shell string) string {
 	}
 }
 
-func appendToShellRC(rcFile, line string) error {
+func appendToShellRC(rcFile, line string) (bool, error) {
 	// Check if line already exists
 	content, err := os.ReadFile(rcFile)
 	if err != nil && !os.IsNotExist(err) {
-		return err
+		return false, err
 	}
-	if err == nil && strings.Contains(string(content), "caam shell init") {
-		// Already configured
-		return nil
+	for _, existing := range strings.Split(string(content), "\n") {
+		existing = strings.TrimSpace(existing)
+		if !strings.HasPrefix(existing, "#") && strings.Contains(existing, "caam shell init") {
+			// Preserve customized or older integration, but do not claim it
+			// installs this setup's selected isolated profiles.
+			return existing == line, nil
+		}
 	}
 
 	if err := os.MkdirAll(filepath.Dir(rcFile), 0700); err != nil {
-		return err
+		return false, err
 	}
 	// Append to file
 	f, err := os.OpenFile(rcFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer f.Close()
 
 	// Add a newline and comment before the init line
 	_, err = f.WriteString(fmt.Sprintf("\n# caam shell integration\n%s\n", line))
-	return err
+	return err == nil, err
 }
 
 func setupBrowserConfiguration(prompts *wizardPrompts) bool {
@@ -561,7 +586,7 @@ func printSetupSummaryV2(detections []ProviderAuthDetection, savedCount int, bro
 	fmt.Println()
 
 	fmt.Println("  Quick commands:")
-	fmt.Println("    caam ls          - List all profiles")
+	fmt.Println("    caam profile ls  - List isolated profiles")
 	fmt.Println("    caam status      - Show current status")
 	fmt.Println("    caam exec <tool> <profile> -- [args...]  - Run the tool with its isolated profile")
 	fmt.Println()
@@ -739,6 +764,7 @@ type initPlan struct {
 	DataDirectory string             `json:"data_directory"`
 	MigrateFrom   string             `json:"migrate_from,omitempty"`
 	ShellRC       string             `json:"shell_startup_file,omitempty"`
+	ShellInit     string             `json:"shell_init,omitempty"`
 	Profiles      []initPlanRow      `json:"profiles"`
 	AutoDiscovery *initDiscoveryPlan `json:"auto_discovery,omitempty"`
 }
@@ -787,6 +813,7 @@ func previewInit(ctx context.Context, out io.Writer, providers []provider.Provid
 		}
 	}
 	var failures []error
+	shellProfiles := make(map[string]string)
 	for _, prov := range providers {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -812,7 +839,17 @@ func previewInit(ctx context.Context, out io.Writer, providers []provider.Provid
 			for _, path := range paths {
 				_, statErr := os.Lstat(path)
 				if statErr == nil {
-					row.Action = "keep_existing"
+					store := profile.NewStore(filepath.Dir(filepath.Dir(path)))
+					_, check, loadErr := store.LoadRegistration(prov.ID(), name)
+					if loadErr == nil {
+						loadErr = check()
+					}
+					if loadErr != nil {
+						row.Action, row.Error = "error", loadErr.Error()
+						failures = append(failures, loadErr)
+					} else {
+						row.Action = "keep_existing"
+					}
 					break
 				}
 				if !os.IsNotExist(statErr) {
@@ -823,6 +860,16 @@ func previewInit(ctx context.Context, out io.Writer, providers []provider.Provid
 			}
 		}
 		plan.Profiles = append(plan.Profiles, row)
+		if row.Action == "attempt_import" || row.Action == "keep_existing" {
+			shellProfiles[prov.ID()] = name
+		}
+	}
+	if installShell {
+		if len(shellProfiles) == 0 {
+			failures = append(failures, fmt.Errorf("no selected isolated profiles are available for shell integration"))
+		} else {
+			plan.ShellInit = getShellInitLine(detectCurrentShell(), shellProfiles)
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -847,6 +894,9 @@ func previewInit(ctx context.Context, out io.Writer, providers []provider.Provid
 		}
 		if plan.ShellRC != "" {
 			fmt.Fprintf(&report, "Configure shell integration in %s\n", plan.ShellRC)
+			if plan.ShellInit != "" {
+				fmt.Fprintf(&report, "  %s\n", plan.ShellInit)
+			}
 		}
 		if plan.AutoDiscovery != nil {
 			if plan.AutoDiscovery.Changed {
@@ -933,12 +983,12 @@ func printProviderDetectionResults(detections []ProviderAuthDetection) {
 }
 
 // importDetectedAuth imports detected auth credentials into profiles.
-func importDetectedAuth(ctx context.Context, detections []ProviderAuthDetection, defaultName string, prompts *wizardPrompts) (int, error) {
+func importDetectedAuth(ctx context.Context, detections []ProviderAuthDetection, defaultName string, prompts *wizardPrompts) (int, map[string]string, error) {
 	if err := ctx.Err(); err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	if registry == nil || profileStore == nil {
-		return 0, fmt.Errorf("provider registry or profile store is unavailable")
+		return 0, nil, fmt.Errorf("provider registry or profile store is unavailable")
 	}
 	fmt.Println("------------------------------------------------------------")
 	fmt.Println("  IMPORT: Create Profiles from Detected Auth")
@@ -949,11 +999,12 @@ func importDetectedAuth(ctx context.Context, detections []ProviderAuthDetection,
 	fmt.Println()
 
 	importedCount := 0
+	selectedProfiles := make(map[string]string)
 	var failures []error
 
 	for _, d := range detections {
 		if err := ctx.Err(); err != nil {
-			return importedCount, errors.Join(append(failures, err)...)
+			return importedCount, selectedProfiles, errors.Join(append(failures, err)...)
 		}
 		loc, err := d.importSource()
 		if err != nil {
@@ -988,8 +1039,21 @@ func importDetectedAuth(ctx context.Context, detections []ProviderAuthDetection,
 			}
 		}
 
+		if err := validateAddProfileName(profileName); err != nil {
+			failures = append(failures, fmt.Errorf("invalid %s profile name: %w", d.ProviderID, err))
+			continue
+		}
 		if profileStore.Exists(d.ProviderID, profileName) {
+			_, check, loadErr := profileStore.LoadRegistration(d.ProviderID, profileName)
+			if loadErr == nil {
+				loadErr = check()
+			}
+			if loadErr != nil {
+				failures = append(failures, fmt.Errorf("inspect existing %s/%s: %w", d.ProviderID, profileName, loadErr))
+				continue
+			}
 			fmt.Printf("  [--] %s: profile '%s' already exists, skipping\n", d.DisplayName, profileName)
+			selectedProfiles[d.ProviderID] = profileName
 			continue
 		}
 		fmt.Printf("  Importing %s auth as '%s'...\n", d.DisplayName, profileName)
@@ -1001,11 +1065,12 @@ func importDetectedAuth(ctx context.Context, detections []ProviderAuthDetection,
 		}
 
 		fmt.Printf("  [OK] Created %s/%s\n", d.ProviderID, profileName)
+		selectedProfiles[d.ProviderID] = profileName
 		importedCount++
 	}
 
 	fmt.Println()
-	return importedCount, errors.Join(failures...)
+	return importedCount, selectedProfiles, errors.Join(failures...)
 }
 
 // shortenHomePath replaces home directory with ~.

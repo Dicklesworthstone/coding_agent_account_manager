@@ -16,17 +16,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/config"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/claude"
+	cursorprovider "github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/cursor"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/gemini"
 	"github.com/spf13/cobra"
 )
 
 func TestGenerateBashInit(t *testing.T) {
 	caamPath := "/usr/local/bin/caam"
-	tools := []string{"claude", "codex", "gemini"}
+	tools := []shellBinding{{Provider: "claude", Command: "claude"}, {Provider: "codex", Command: "codex"}, {Provider: "gemini", Command: "gemini"}}
 
 	output := generateBashInit(caamPath, tools, false)
 
@@ -57,7 +59,7 @@ func TestGenerateBashInit(t *testing.T) {
 
 func TestGenerateBashInit_NoWrap(t *testing.T) {
 	caamPath := "/usr/local/bin/caam"
-	tools := []string{"claude", "codex", "gemini"}
+	tools := []shellBinding{{Provider: "claude", Command: "claude"}, {Provider: "codex", Command: "codex"}, {Provider: "gemini", Command: "gemini"}}
 
 	output := generateBashInit(caamPath, tools, true)
 
@@ -74,7 +76,7 @@ func TestGenerateBashInit_NoWrap(t *testing.T) {
 
 func TestGenerateBashInit_CustomTools(t *testing.T) {
 	caamPath := "/usr/local/bin/caam"
-	tools := []string{"claude"} // Only claude
+	tools := []shellBinding{{Provider: "claude", Command: "claude"}}
 
 	output := generateBashInit(caamPath, tools, false)
 
@@ -91,7 +93,7 @@ func TestGenerateBashInit_CustomTools(t *testing.T) {
 
 func TestGenerateFishInit(t *testing.T) {
 	caamPath := "/usr/local/bin/caam"
-	tools := []string{"claude", "codex", "gemini"}
+	tools := []shellBinding{{Provider: "claude", Command: "claude"}, {Provider: "codex", Command: "codex"}, {Provider: "gemini", Command: "gemini"}}
 
 	output := generateFishInit(caamPath, tools, false)
 
@@ -114,7 +116,7 @@ func TestGenerateFishInit(t *testing.T) {
 
 func TestGenerateFishInit_NoWrap(t *testing.T) {
 	caamPath := "/usr/local/bin/caam"
-	tools := []string{"claude"}
+	tools := []shellBinding{{Provider: "claude", Command: "claude"}}
 
 	output := generateFishInit(caamPath, tools, true)
 
@@ -213,6 +215,173 @@ func TestShellInitOutput(t *testing.T) {
 
 	// We can't easily test runShellInit directly since it writes to stdout,
 	// but we can test the generators
+}
+
+func TestShellInitProfileBindings(t *testing.T) {
+	setupInitImport(t)
+	registry.Register(cursorprovider.New())
+	bindings, err := shellBindings("codex,gemini", []string{"cursor/work", "codex/-personal"})
+	if err != nil || !reflect.DeepEqual(bindings, []shellBinding{
+		{Provider: "cursor", Command: "cursor-agent", Profile: "work"},
+		{Provider: "codex", Command: "codex", Profile: "-personal"},
+	}) {
+		t.Fatalf("isolated bindings = %+v, %v", bindings, err)
+	}
+	for _, profiles := range [][]string{
+		{"codex"}, {"codex/"}, {"codex/../other"}, {"codex/_private"},
+		{"unknown/work"}, {"codex/work", "codex/personal"},
+	} {
+		if got, err := shellBindings("", profiles); err == nil || got != nil {
+			t.Fatalf("invalid mapping accepted: %q => %+v, %v", profiles, got, err)
+		}
+	}
+	bindings, err = shellBindings("codex,gemini,codex", nil)
+	if err != nil || !reflect.DeepEqual(bindings, []shellBinding{
+		{Provider: "codex", Command: "codex"}, {Provider: "gemini", Command: "gemini"},
+	}) {
+		t.Fatalf("default vault bindings changed: %+v, %v", bindings, err)
+	}
+}
+
+func shellInitRootProcess(t *testing.T, args ...string) ([]byte, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	argv := append([]string{"-test.run=^TestEnvRootProcessHelper$", "--", "shell", "init"}, args...)
+	child := exec.CommandContext(ctx, os.Args[0], argv...)
+	child.Env = append(os.Environ(), "CAAM_TEST_ENV_ROOT=1")
+	return child.CombinedOutput()
+}
+
+func TestShellInitMapsOnlySelectedCommands(t *testing.T) {
+	setupInitImport(t)
+	t.Setenv("SHELL", "/bin/fish")
+	output, err := shellInitRootProcess(t, "--bash", "--profile", "codex/-work", "--profile", "cursor/personal")
+	if err != nil || !bytes.Contains(output, []byte("codex()")) ||
+		!bytes.Contains(output, []byte("cursor-agent()")) ||
+		!bytes.Contains(output, []byte("exec -- codex -work")) ||
+		!bytes.Contains(output, []byte("exec -- cursor personal")) ||
+		bytes.Contains(output, []byte("gemini()")) || bytes.Contains(output, []byte("claude()")) ||
+		bytes.Contains(output, []byte("\ncursor()")) || bytes.Contains(output, []byte("function codex")) {
+		t.Fatalf("explicit bash mappings were not selected: %s, %v", output, err)
+	}
+	output, err = shellInitRootProcess(t, "--fish", "--profile", "gemini/work")
+	if err != nil || !bytes.Contains(output, []byte("function gemini")) ||
+		!bytes.Contains(output, []byte("exec -- gemini work $argv")) || bytes.Contains(output, []byte("function codex")) {
+		t.Fatalf("fish isolated mapping = %s, %v", output, err)
+	}
+	for _, args := range [][]string{
+		{"--profile", "codex/work", "--tools", "codex"},
+		{"--profile", "codex/work", "--no-wrap"},
+		{"--profile", "codex/work", "--profile", "codex/other"},
+		{"--profile", "codex/_private"},
+	} {
+		output, err := shellInitRootProcess(t, args...)
+		if err == nil || bytes.Contains(output, []byte("# caam shell integration")) {
+			t.Fatalf("invalid mapping emitted shell code: %q: %s, %v", args, output, err)
+		}
+	}
+}
+
+// Exercise a fresh setup through the generated function, the real Cobra root,
+// the isolated runner and a real native child. No vault account is present.
+func TestShellMappedWrapperExecutesImportedAccount(t *testing.T) {
+	for _, shell := range []string{"bash", "fish"} {
+		t.Run(shell, func(t *testing.T) {
+			if runtime.GOOS == "windows" {
+				t.Skip("wrapper fixture uses a POSIX native child")
+			}
+			shellBin, err := exec.LookPath(shell)
+			if err != nil {
+				t.Skipf("%s is not installed", shell)
+			}
+			root := setupInitImport(t)
+			t.Setenv("SHELL", shellBin)
+			t.Setenv("BASH_ENV", "")
+			t.Setenv("ENV", "")
+			writeInitCredential(t, filepath.Join(os.Getenv("CODEX_HOME"), "auth.json"), initCodexCredential)
+			setup := initImportCommand(context.Background())
+			if err := setup.ParseFlags([]string{"--provider", "codex", "--name=-work", "--install-shell"}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := captureStdout(t, func() error { return runInitWizard(setup, nil) }); err != nil {
+				t.Fatal(err)
+			}
+			prof, err := profileStore.Load("codex", "-work")
+			if err != nil {
+				t.Fatal(err)
+			}
+			accounts, err := authfile.NewVault(authfile.DefaultVaultPath()).List("codex")
+			if err != nil || len(accounts) != 0 {
+				t.Fatalf("setup unexpectedly needs a vault account: %v, %v", accounts, err)
+			}
+			bin := filepath.Join(root, "bin with spaces 'literal'")
+			if err := os.MkdirAll(bin, 0700); err != nil {
+				t.Fatal(err)
+			}
+			caamPath := filepath.Join(bin, "caam")
+			self, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			launcher := "#!/bin/sh\nexec " + shellQuote(self) + " -test.run=^TestEnvRootProcessHelper$ -- \"$@\"\n"
+			if err := os.WriteFile(caamPath, []byte(launcher), 0700); err != nil {
+				t.Fatal(err)
+			}
+			native := `#!/bin/sh
+set -eu
+test -f "$CODEX_HOME/../.lock" || exit 91
+test -z "${OPENAI_API_KEY-}${OPENAI_BASE_URL-}" || exit 92
+cat "$CODEX_HOME/auth.json" > "$CAAM_SHELL_NATIVE_AUTH"
+printf '%s\000' "$CODEX_HOME" "$HOME" "$@" > "$CAAM_SHELL_NATIVE_ARGS"
+exit "$CAAM_SHELL_NATIVE_STATUS"
+`
+			if err := os.WriteFile(filepath.Join(bin, "codex"), []byte(native), 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("CAAM_TEST_ENV_ROOT", "1")
+			t.Setenv("CAAM_SHELL_NATIVE_AUTH", filepath.Join(root, "observed-auth"))
+			t.Setenv("CAAM_SHELL_NATIVE_ARGS", filepath.Join(root, "observed-args"))
+			t.Setenv("OPENAI_API_KEY", "synthetic-unselected-key")
+			t.Setenv("OPENAI_BASE_URL", "https://unselected.invalid")
+			bindings, err := shellBindings("", []string{"codex/-work"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			script := generateBashInit(caamPath, bindings, false) + "\ncodex \"$@\"\n"
+			if shell == "fish" {
+				script = generateFishInit(caamPath, bindings, false) + "\ncodex $argv\n"
+			}
+			args := []string{"", "--no-lock", "--profile", "another account", "$(printf wrong)", "quote'\"", "line\nnext"}
+			for _, status := range []string{"0", "37"} {
+				t.Setenv("CAAM_SHELL_NATIVE_STATUS", status)
+				argv := []string{"--noprofile", "--norc", "-c", script, "caam-test"}
+				if shell == "fish" {
+					argv = []string{"-c", script, "--"}
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				child := exec.CommandContext(ctx, shellBin, append(argv, args...)...)
+				output, err := child.CombinedOutput()
+				cancel()
+				if status == "0" && err != nil || status == "37" && (child.ProcessState == nil || child.ProcessState.ExitCode() != 37) {
+					t.Fatalf("native exit %s was lost: %s, %v", status, output, err)
+				}
+				data, err := os.ReadFile(os.Getenv("CAAM_SHELL_NATIVE_AUTH"))
+				if err != nil || string(data) != initCodexCredential {
+					t.Fatalf("wrapper did not select imported auth: %v", err)
+				}
+				data, err = os.ReadFile(os.Getenv("CAAM_SHELL_NATIVE_ARGS"))
+				want := strings.Join(append([]string{prof.CodexHomePath(), prof.HomePath()}, args...), "\x00") + "\x00"
+				if err != nil || string(data) != want {
+					t.Fatalf("wrapper changed account, arguments, or empty values: %q, %v", data, err)
+				}
+				if _, err := os.Lstat(prof.LockPath()); !os.IsNotExist(err) {
+					t.Fatalf("finished wrapper retained its session lock: %v", err)
+				}
+			}
+		})
+	}
 }
 
 func TestShellQuote(t *testing.T) {
@@ -334,7 +503,7 @@ func TestFishQuote(t *testing.T) {
 func TestGenerateBashInit_PathWithSpaces(t *testing.T) {
 	// This tests that paths with special characters are properly quoted
 	caamPath := "/path with spaces/caam"
-	tools := []string{"claude"}
+	tools := []shellBinding{{Provider: "claude", Command: "claude"}}
 
 	output := generateBashInit(caamPath, tools, false)
 
@@ -347,7 +516,7 @@ func TestGenerateBashInit_PathWithSpaces(t *testing.T) {
 func TestGenerateFishInit_PathWithSpaces(t *testing.T) {
 	// This tests that paths with special characters are properly quoted
 	caamPath := "/path with spaces/caam"
-	tools := []string{"claude"}
+	tools := []shellBinding{{Provider: "claude", Command: "claude"}}
 
 	output := generateFishInit(caamPath, tools, false)
 

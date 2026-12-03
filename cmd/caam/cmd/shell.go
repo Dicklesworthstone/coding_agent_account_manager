@@ -36,17 +36,26 @@ Add this to your shell's rc file:
   # For fish (~/.config/fish/config.fish):
   caam shell init --fish | source
 
-This creates wrapper functions for claude, codex, and gemini that:
+By default this creates wrappers for saved vault accounts that:
 - Automatically use the best available profile
 - Handle rate limits transparently
 - Record usage for analytics
+
+To use the isolated profiles created by 'caam setup' or 'caam auth import':
+  eval "$(caam shell init --profile codex/work --profile gemini/personal)"
+
+Each --profile provider/name creates only that provider's native command
+wrapper and runs the named isolated profile through 'caam exec'. These wrappers
+keep that account's environment and session lock; they do not rotate vault
+accounts. --profile cannot be combined with --tools or --no-wrap.
 
 After setup, just use the tools normally:
   claude "explain this code"
   codex "write tests"
   gemini "summarize this file"
 
-Rate limits are handled automatically!`,
+Vault wrappers handle rate limits automatically. Isolated wrappers keep the
+explicitly selected account.`,
 	RunE: runShellInit,
 }
 
@@ -57,6 +66,10 @@ func init() {
 	shellInitCmd.Flags().Bool("posix", false, "output POSIX shell syntax")
 	shellInitCmd.Flags().Bool("no-wrap", false, "disable tool wrapping (only completions)")
 	shellInitCmd.Flags().String("tools", "claude,codex,gemini", "comma-separated list of tools to wrap")
+	shellInitCmd.Flags().StringArray("profile", nil, "wrap an isolated provider/name instead of vault accounts (repeatable)")
+	shellInitCmd.MarkFlagsMutuallyExclusive("profile", "tools")
+	shellInitCmd.MarkFlagsMutuallyExclusive("profile", "no-wrap")
+	shellInitCmd.MarkFlagsMutuallyExclusive("fish", "bash", "zsh", "posix")
 
 	shellCmd.AddCommand(shellInitCmd)
 	rootCmd.AddCommand(shellCmd)
@@ -64,23 +77,28 @@ func init() {
 
 func runShellInit(cmd *cobra.Command, args []string) error {
 	fish, _ := cmd.Flags().GetBool("fish")
+	bash, _ := cmd.Flags().GetBool("bash")
+	zsh, _ := cmd.Flags().GetBool("zsh")
 	posix, _ := cmd.Flags().GetBool("posix")
 	noWrap, _ := cmd.Flags().GetBool("no-wrap")
 	toolsStr, _ := cmd.Flags().GetString("tools")
-
-	// Parse tools list
-	var tools []string
-	for _, t := range strings.Split(toolsStr, ",") {
-		t = strings.TrimSpace(t)
-		if t != "" {
-			tools = append(tools, t)
-		}
+	profiles, _ := cmd.Flags().GetStringArray("profile")
+	if len(profiles) != 0 && (cmd.Flags().Changed("tools") || noWrap) {
+		return fmt.Errorf("--profile cannot be combined with --tools or --no-wrap")
+	}
+	bindings, err := shellBindings(toolsStr, profiles)
+	if err != nil {
+		return err
 	}
 
 	// Detect shell if not specified
 	shell := detectShell()
 	if fish {
 		shell = "fish"
+	} else if bash {
+		shell = "bash"
+	} else if zsh {
+		shell = "zsh"
 	} else if posix {
 		shell = "sh"
 	}
@@ -95,13 +113,71 @@ func runShellInit(cmd *cobra.Command, args []string) error {
 	var output string
 	switch shell {
 	case "fish":
-		output = generateFishInit(caamPath, tools, noWrap)
+		output = generateFishInit(caamPath, bindings, noWrap)
 	default:
-		output = generateBashInit(caamPath, tools, noWrap)
+		output = generateBashInit(caamPath, bindings, noWrap)
 	}
 
-	fmt.Print(output)
-	return nil
+	_, err = fmt.Fprint(cmd.OutOrStdout(), output)
+	return err
+}
+
+// A binding names the native command and its CAAM credential namespace.
+// An empty Profile retains the vault-driven run wrapper.
+type shellBinding struct {
+	Provider string
+	Command  string
+	Profile  string
+}
+
+func shellBindings(tools string, profiles []string) ([]shellBinding, error) {
+	if registry == nil {
+		return nil, fmt.Errorf("provider registry is unavailable")
+	}
+	selections := strings.Split(tools, ",")
+	if len(profiles) != 0 {
+		selections = profiles
+	}
+	seen := make(map[string]bool)
+	commands := make(map[string]bool)
+	var bindings []shellBinding
+	for _, selection := range selections {
+		tool, name := strings.TrimSpace(selection), ""
+		if len(profiles) != 0 {
+			var found bool
+			tool, name, found = strings.Cut(tool, "/")
+			if !found || validateAddProfileName(name) != nil {
+				return nil, fmt.Errorf("--profile requires a valid provider/name")
+			}
+		}
+		if tool == "" && len(profiles) == 0 {
+			continue
+		}
+		prov, ok := registry.Get(tool)
+		if !ok {
+			return nil, fmt.Errorf("unknown shell provider %q", tool)
+		}
+		if seen[tool] {
+			if len(profiles) != 0 {
+				return nil, fmt.Errorf("only one isolated profile can be wrapped for %s", tool)
+			}
+			continue
+		}
+		command := filepath.Base(prov.DefaultBin())
+		for i, c := range command {
+			valid := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' ||
+				(i > 0 && ((c >= '0' && c <= '9') || c == '-'))
+			if !valid {
+				return nil, fmt.Errorf("provider %s has an unsupported shell command name", tool)
+			}
+		}
+		if command == "" || command == "." || commands[command] {
+			return nil, fmt.Errorf("provider %s has an ambiguous shell command name", tool)
+		}
+		seen[tool], commands[command] = true, true
+		bindings = append(bindings, shellBinding{Provider: tool, Command: command, Profile: name})
+	}
+	return bindings, nil
 }
 
 func detectShell() string {
@@ -170,7 +246,7 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
 }
 
-func generateBashInit(caamPath string, tools []string, noWrap bool) string {
+func generateBashInit(caamPath string, bindings []shellBinding, noWrap bool) string {
 	var sb strings.Builder
 
 	sb.WriteString("# caam shell integration\n")
@@ -182,13 +258,21 @@ func generateBashInit(caamPath string, tools []string, noWrap bool) string {
 
 	// Tool wrapper functions
 	if !noWrap {
-		for _, tool := range tools {
-			sb.WriteString(fmt.Sprintf(`# %s wrapper with automatic rate limit handling
+		for _, binding := range bindings {
+			command := fmt.Sprintf("%s run %s --", quotedPath, shellQuote(binding.Provider))
+			description := "automatic rate limit handling"
+			if binding.Profile != "" {
+				// The separator precedes positional arguments because a valid
+				// profile name can start with a hyphen.
+				command = fmt.Sprintf("%s exec -- %s %s", quotedPath, shellQuote(binding.Provider), shellQuote(binding.Profile))
+				description = "isolated profile " + binding.Provider + "/" + binding.Profile
+			}
+			fmt.Fprintf(&sb, `# %s wrapper with %s
 %s() {
-  %s run %s -- "$@"
+  %s "$@"
 }
 
-`, tool, tool, quotedPath, tool))
+`, binding.Command, description, binding.Command, command)
 		}
 	}
 
@@ -250,7 +334,7 @@ func fishQuote(s string) string {
 	return "'" + strings.NewReplacer("\\", "\\\\", "'", "\\'").Replace(s) + "'"
 }
 
-func generateFishInit(caamPath string, tools []string, noWrap bool) string {
+func generateFishInit(caamPath string, bindings []shellBinding, noWrap bool) string {
 	var sb strings.Builder
 
 	sb.WriteString("# caam shell integration for fish\n")
@@ -262,13 +346,19 @@ func generateFishInit(caamPath string, tools []string, noWrap bool) string {
 
 	// Tool wrapper functions
 	if !noWrap {
-		for _, tool := range tools {
-			sb.WriteString(fmt.Sprintf(`# %s wrapper with automatic rate limit handling
+		for _, binding := range bindings {
+			command := fmt.Sprintf("%s run %s --", quotedPath, fishQuote(binding.Provider))
+			description := "automatic rate limit handling"
+			if binding.Profile != "" {
+				command = fmt.Sprintf("%s exec -- %s %s", quotedPath, fishQuote(binding.Provider), fishQuote(binding.Profile))
+				description = "isolated profile " + binding.Provider + "/" + binding.Profile
+			}
+			fmt.Fprintf(&sb, `# %s wrapper with %s
 function %s
-  %s run %s -- $argv
+  %s $argv
 end
 
-`, tool, tool, quotedPath, tool))
+`, binding.Command, description, binding.Command, command)
 		}
 	}
 

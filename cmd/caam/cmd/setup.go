@@ -19,6 +19,9 @@ var setupCmd = &cobra.Command{
 	Long: `Run the first-time setup wizard to import native logins into isolated
 profiles. Use --yes for unattended setup, --provider to select providers, and
 --name to choose the profile name. Existing profiles are preserved.
+With --install-shell, the selected isolated profiles are used by their native
+shell commands. These fixed-account wrappers use 'caam exec'; they do not
+require vault backups or automatically rotate accounts.
 
   caam setup
   caam setup --dry-run --provider codex --name work --json

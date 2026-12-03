@@ -1775,7 +1775,27 @@ in with its native CLI, run `caam setup --yes --provider codex --name work`.
 The name applies to each selected provider. Use the same provider and name
 with `--dry-run --json` to preview the destinations.
 `--quick` skips browser and shell setup. Add `--install-shell` to
-write the shell integration to the detected shell's startup file.
+write the selected isolated accounts to the detected shell's startup file.
+For example, `caam setup --quick --provider codex --name work --install-shell`
+installs a `codex` wrapper that runs the imported `codex/work` account through
+`caam exec`. It leaves other providers' commands alone. Repeated setup keeps
+valid existing profiles, and preserves an older or customized shell integration
+while showing the exact replacement command to use.
+
+You can also select isolated accounts explicitly:
+
+```bash
+eval "$(caam shell init --profile codex/work --profile gemini/personal)"
+# Fish:
+caam shell init --fish --profile codex/work --profile gemini/personal | source
+```
+
+Each `--profile provider/name` wraps that provider's native CLI with the named
+isolated account, preserving its environment and session lock. These mappings
+keep the selected account and do not rotate vault accounts. Ordinary
+`caam shell init` retains automatic vault selection through `caam run`.
+Use `caam profile ls` to list the isolated accounts. Include `--install-shell`
+with `--dry-run --json` to inspect the exact proposed `shell_init` command.
 
 To capture future native logins as well, use
 `caam init --quick --provider codex --provider gemini --auto-discover`.
