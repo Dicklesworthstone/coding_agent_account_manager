@@ -306,7 +306,9 @@ func hydrateVaultHealth(root, provider, name string, stored *ProfileHealth) *Pro
 	case "agy":
 		candidates = []string{"antigravity-oauth-token"}
 	case "claude":
-		candidates = []string{".credentials.json", ".claude.json", "auth.json", filepath.Join("claude-code", "auth.json")}
+		// ParseClaudeExpiry bounds and validates the selected source itself.
+		// An unused legacy file must not erase a valid primary's health.
+		candidates = nil
 	case "gemini":
 		// ParseGeminiExpiry validates the selected source itself. An unused
 		// cache must not invalidate an explicitly selected API key.
@@ -354,18 +356,7 @@ func hydrateVaultHealth(root, provider, name string, stored *ProfileHealth) *Pro
 	case "agy":
 		info, err = ParseAgyExpiry(filepath.Join(dir, "antigravity-oauth-token"))
 	case "claude":
-		// A present primary credential is authoritative. Do not revive an
-		// older login from an optional state file when the primary is bad.
-		primary := filepath.Join(dir, ".credentials.json")
-		if _, statErr := os.Stat(primary); statErr == nil {
-			info, err = parseClaudeCredentialsFile(primary)
-			if info != nil {
-				info.Renewable = info.HasRefreshToken
-				info.SelfRefreshing = info.HasRefreshToken
-			}
-		} else {
-			info, err = ParseClaudeExpiry(dir)
-		}
+		info, err = ParseClaudeExpiry(dir)
 	case "codex":
 		info, err = ParseCodexExpiry(filepath.Join(dir, "auth.json"))
 	case "cursor":

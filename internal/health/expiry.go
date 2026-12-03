@@ -189,9 +189,25 @@ func ParseClaudeCredentialExpiry(path string, data []byte) (*ExpiryInfo, error) 
 	if json.Unmarshal(data, &root) != nil || root == nil {
 		return nil, fmt.Errorf("invalid selected Claude credential document")
 	}
+	name := filepath.Base(path)
+	if name == "auth.json" || name == ".claude.json" {
+		// A key/session credential cannot inherit an OAuth deadline left in
+		// the same document. Ambiguous mixed modes also have no proven TTL.
+		for _, key := range []string{"apiKey", "api_key", "primaryApiKey", "sessionKey", "apiKeyHelper"} {
+			if raw, present := root[key]; present {
+				var value string
+				if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, &value) != nil {
+					return nil, fmt.Errorf("invalid selected Claude credential metadata")
+				}
+				if strings.TrimSpace(value) != "" {
+					return nil, ErrNoExpiry
+				}
+			}
+		}
+	}
 	var info *ExpiryInfo
 	var err error
-	switch filepath.Base(path) {
+	switch name {
 	case ".credentials.json":
 		if ok, shapeErr := authfile.ClaudeCredentialMaterial(data, ".credentials.json"); shapeErr != nil || !ok {
 			return nil, fmt.Errorf("invalid selected Claude OAuth credentials")
@@ -203,7 +219,11 @@ func ParseClaudeCredentialExpiry(path string, data []byte) (*ExpiryInfo, error) 
 	case ".claude.json":
 		raw, exists := root["oauthToken"]
 		if !exists {
-			return nil, ErrNoExpiry
+			// Older saved profiles stored the OAuth grant at the document
+			// root. Preserve that layout without taking expiry metadata from
+			// a sibling grant or from settings-only documents.
+			info, err = parseSavedClaudeOAuth(data)
+			break
 		}
 		var token string
 		if json.Unmarshal(raw, &token) == nil {
@@ -235,6 +255,30 @@ func ParseClaudeCredentialExpiry(path string, data []byte) (*ExpiryInfo, error) 
 // Metadata belongs only to this grant: an auth.json root cannot inherit nested
 // claudeAiOauth metadata, and an oauthToken object cannot inherit its parent's.
 func parseSavedClaudeOAuth(grant []byte) (*ExpiryInfo, error) {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(grant, &fields) != nil || fields == nil {
+		return nil, fmt.Errorf("invalid selected Claude OAuth grant")
+	}
+	// JSON null otherwise decodes silently into an empty Go string. A
+	// malformed access or renewal field is not evidence of a usable grant.
+	for _, keys := range [][]string{{"access_token", "accessToken"}, {"refresh_token", "refreshToken"}} {
+		var selected string
+		for _, key := range keys {
+			if raw, present := fields[key]; present {
+				var value string
+				if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, &value) != nil {
+					return nil, fmt.Errorf("invalid selected Claude OAuth grant")
+				}
+				value = strings.TrimSpace(value)
+				if selected != "" && value != "" && selected != value {
+					return nil, fmt.Errorf("conflicting selected Claude OAuth aliases")
+				}
+				if value != "" {
+					selected = value
+				}
+			}
+		}
+	}
 	var oauth oauthJSON
 	if json.Unmarshal(grant, &oauth) != nil {
 		return nil, fmt.Errorf("invalid selected Claude OAuth grant")
@@ -375,47 +419,47 @@ func parseClaudeExpiryFiles(authDir string) (*ExpiryInfo, error) {
 		return ParseLiveExpiry(authfile.ClaudeAuthFiles())
 	}
 
-	// Vault/profile probing - check for credentials file in vault
-	credentialsPath := filepath.Join(authDir, ".credentials.json")
-	info, err := parseClaudeCredentialsFile(credentialsPath)
-	if err == nil {
-		info.Source = credentialsPath
-		return info, nil
-	}
-
-	// Fallback to legacy vault structure
-	claudeJsonPath := filepath.Join(authDir, ".claude.json")
-	info, err = parseOAuthFile(claudeJsonPath)
-	if err == nil {
-		info.Source = claudeJsonPath
-		return info, nil
-	}
-
-	flatAuthPath := filepath.Join(authDir, "auth.json")
-	info, err = parseOAuthFile(flatAuthPath)
-	if err == nil {
-		info.Source = flatAuthPath
-		return info, nil
-	}
-
-	nestedAuthPath := filepath.Join(authDir, "claude-code", "auth.json")
-	info, err = parseOAuthFile(nestedAuthPath)
-	if err == nil {
-		info.Source = nestedAuthPath
-		return info, nil
-	}
-
-	if _, statErr := os.Stat(credentialsPath); os.IsNotExist(statErr) {
-		if _, statErr2 := os.Stat(claudeJsonPath); os.IsNotExist(statErr2) {
-			if _, statErr3 := os.Stat(flatAuthPath); os.IsNotExist(statErr3) {
-				if _, statErr4 := os.Stat(nestedAuthPath); os.IsNotExist(statErr4) {
-					return nil, ErrNoAuthFile
-				}
+	// Saved profiles have their own authority. A present primary owns the
+	// result even when it is empty, malformed, or has no expiry; a stale
+	// sibling must never lend it another account's deadline or refresh grant.
+	// The nested layout is supported only when no flat credential is selected.
+	found := false
+	for _, relative := range []string{".credentials.json", "auth.json", "settings.json", ".claude.json", "config.json", filepath.Join("claude-code", "auth.json")} {
+		path := filepath.Join(authDir, relative)
+		if _, err := os.Lstat(path); os.IsNotExist(err) {
+			continue
+		} else if err != nil {
+			return nil, err
+		}
+		found = true
+		name := filepath.Base(path)
+		data, err := readBoundedAuthFile(path, authfile.CredentialFileSizeLimit("claude", name))
+		if err != nil {
+			return nil, err
+		}
+		if name == ".credentials.json" || name == "auth.json" {
+			return ParseClaudeCredentialExpiry(path, data)
+		}
+		if name == ".claude.json" {
+			info, err := ParseClaudeCredentialExpiry(path, data)
+			if !errors.Is(err, ErrNoExpiry) {
+				return info, err
 			}
 		}
+		hasAuth, err := authfile.ClaudeCredentialMaterial(data, name)
+		if err != nil {
+			return nil, fmt.Errorf("invalid selected Claude %s: %w", name, err)
+		}
+		if hasAuth {
+			// Settings helpers and API/session keys carry no bound OAuth TTL.
+			// Passive inspection must neither run a helper nor read live auth.
+			return nil, ErrNoExpiry
+		}
 	}
-
-	return nil, ErrNoExpiry
+	if found {
+		return nil, ErrNoExpiry
+	}
+	return nil, ErrNoAuthFile
 }
 
 // claudeCredentialsJSON represents the Claude Code credentials file structure.
@@ -810,7 +854,7 @@ func ParseAgyExpiry(path string) (*ExpiryInfo, error) {
 		}
 		path = filepath.Join(geminiHome, "antigravity-cli", "antigravity-oauth-token")
 	}
-	data, err := readBoundedAuthFile(path)
+	data, err := readBoundedAuthFile(path, authfile.MaxDiscoveryFileBytes)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, ErrNoAuthFile
@@ -936,7 +980,7 @@ func ParseGeminiExpiry(authDir string) (*ExpiryInfo, error) {
 	// The selected method owns health. Old OAuth caches commonly remain after
 	// switching to an API key or Vertex and must not supply that method's TTL.
 	settingsPath := filepath.Join(authDir, "settings.json")
-	settings, settingsErr := readBoundedAuthFile(settingsPath)
+	settings, settingsErr := readBoundedAuthFile(settingsPath, authfile.MaxDiscoveryFileBytes)
 	if settingsErr != nil && !os.IsNotExist(settingsErr) {
 		return nil, settingsErr
 	}
@@ -947,7 +991,7 @@ func ParseGeminiExpiry(authDir string) (*ExpiryInfo, error) {
 	switch selected {
 	case "gemini-api-key":
 		path := filepath.Join(authDir, ".env")
-		data, err := readBoundedAuthFile(path)
+		data, err := readBoundedAuthFile(path, authfile.MaxDiscoveryFileBytes)
 		if err != nil {
 			return nil, fmt.Errorf("%w: selected Gemini API key: %v", authfile.ErrInvalidCredentials, err)
 		}
@@ -1048,7 +1092,7 @@ func GeminiAuthMethod(authDir string, settings []byte) (string, error) {
 
 func readGeminiDotenv(authDir string) ([]byte, error) {
 	path := filepath.Join(authDir, ".env")
-	dotenv, err := readBoundedAuthFile(path)
+	dotenv, err := readBoundedAuthFile(path, authfile.MaxDiscoveryFileBytes)
 	if os.IsNotExist(err) {
 		// A dangling link is a configured source, not proof of an empty home.
 		if _, linkErr := os.Lstat(path); os.IsNotExist(linkErr) {
@@ -1132,13 +1176,13 @@ func geminiCLIRenews(data []byte, info *ExpiryInfo) bool {
 }
 
 // readBoundedAuthFile reads a regular credential or settings file within the
-// native credential size limit.
-func readBoundedAuthFile(path string) ([]byte, error) {
+// native size limit for that artifact.
+func readBoundedAuthFile(path string, limit int64) ([]byte, error) {
 	fi, err := os.Stat(path)
 	if err != nil {
 		return nil, err
 	}
-	if !fi.Mode().IsRegular() || fi.Size() > authfile.MaxDiscoveryFileBytes {
+	if !fi.Mode().IsRegular() || fi.Size() > limit {
 		return nil, fmt.Errorf("%w: credential source must be a bounded regular file", authfile.ErrInvalidCredentials)
 	}
 	f, err := os.Open(path)
@@ -1146,11 +1190,11 @@ func readBoundedAuthFile(path string) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, authfile.MaxDiscoveryFileBytes+1))
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
 		return nil, err
 	}
-	if int64(len(data)) > authfile.MaxDiscoveryFileBytes {
+	if int64(len(data)) > limit {
 		return nil, fmt.Errorf("%w: credential source is too large", authfile.ErrInvalidCredentials)
 	}
 	return data, nil
@@ -1275,7 +1319,7 @@ type adcJSON struct {
 // parseADCFile reads Google ADC credentials.
 // ADC files don't contain expiry - they contain refresh tokens.
 func parseADCFile(path string) (*ExpiryInfo, error) {
-	data, err := readBoundedAuthFile(path)
+	data, err := readBoundedAuthFile(path, authfile.MaxDiscoveryFileBytes)
 	if err != nil {
 		return nil, err
 	}
