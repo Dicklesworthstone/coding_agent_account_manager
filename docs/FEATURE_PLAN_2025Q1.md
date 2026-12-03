@@ -509,6 +509,12 @@ Unenrolled API-key profiles retain ambient enrollment inputs, while explicit
 caller overrides keep their final priority. Environment exports and isolated
 shell launches apply the same policy without rewriting the saved or native login.
 
+Interactive vault execution also keeps vault and isolated account namespaces
+independent. `caam run` uses an in-memory vault identity without loading,
+locking, registering, or saving a same-named isolated profile. Both basic and
+PTY execution retain normal locking and resume metadata for isolated launches;
+vault session accounting and handoff remain attached to the vault account.
+
 Shallow `--print-env` exports the complete policy as quoted unset/export
 commands or a JSON set/unset object. Export validates existing Claude settings
 and state without repairing or refreshing them, and skips startup migration

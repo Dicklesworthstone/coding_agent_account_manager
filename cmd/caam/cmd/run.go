@@ -334,29 +334,12 @@ func runWrap(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	// Load profile object
-	if profileStore == nil {
-		profileStore = profile.NewStore(profile.DefaultStorePath())
-	}
-	prof, err := profileStore.Load(tool, activeProfileName)
-	if err != nil {
-		// If profile object doesn't exist (only in vault), create a transient one.
-		// We need a proper BasePath for locking to work correctly - otherwise
-		// the lock file ends up in the current directory which causes issues
-		// when multiple runs use the same profile.
-		var basePath string
-		if profileStore != nil {
-			basePath = profileStore.ProfilePath(tool, activeProfileName)
-		} else {
-			// Fallback: use default store path
-			basePath = filepath.Join(profile.DefaultStorePath(), tool, activeProfileName)
-		}
-		prof = &profile.Profile{
-			Name:     activeProfileName,
-			Provider: tool,
-			AuthMode: "oauth", // Assumption
-			BasePath: basePath,
-		}
+	// Vault accounts and isolated profiles have independent namespaces. This
+	// identity is only for vault rotation and session tracking; loading or saving
+	// an isolated profile here would mutate a potentially different account.
+	prof := &profile.Profile{
+		Name:     activeProfileName,
+		Provider: tool,
 	}
 
 	// Set CLI overrides

@@ -998,6 +998,121 @@ test "$GEMINI_API_KEY" = unrelated-synthetic`
 	}
 }
 
+func TestRunGlobalEnvironmentDoesNotOwnIsolatedProfile(t *testing.T) {
+	for _, smart := range []bool{false, true} {
+		t.Run(map[bool]string{false: "basic", true: "smart"}[smart], func(t *testing.T) {
+			for _, state := range []string{"missing", "existing", "locked", "command fails"} {
+				t.Run(state, func(t *testing.T) {
+					store := profile.NewStore(t.TempDir())
+					prof := &profile.Profile{Name: "work", Provider: "codex", BasePath: store.ProfilePath("codex", "work")}
+					var paths []string
+					if state != "missing" {
+						var err error
+						prof, err = store.Create("codex", "work", "api-key")
+						if err != nil {
+							t.Fatal(err)
+						}
+						prof.AccountLabel = "separate-isolated-account"
+						prof.LastUsedAt = time.Unix(1000, 0).UTC()
+						prof.LastSessionID = "isolated-session"
+						prof.LastSessionTS = prof.LastUsedAt
+						if err := prof.Save(); err != nil {
+							t.Fatal(err)
+						}
+						authPath := filepath.Join(prof.CodexHomePath(), "auth.json")
+						if err := os.WriteFile(authPath, []byte(`{"OPENAI_API_KEY":"synthetic-isolated-key"}`), 0600); err != nil {
+							t.Fatal(err)
+						}
+						paths = []string{prof.MetaPath(), authPath}
+						if state == "locked" {
+							if err := prof.LockWithCleanup(); err != nil {
+								t.Fatal(err)
+							}
+							t.Cleanup(func() { _ = prof.Unlock() })
+							paths = append(paths, prof.LockPath())
+						}
+					}
+					before, err := json.Marshal(prof)
+					if err != nil {
+						t.Fatal(err)
+					}
+					contents := make(map[string]string)
+					stats := make(map[string]os.FileInfo)
+					for _, path := range paths {
+						data, err := os.ReadFile(path)
+						if err != nil {
+							t.Fatal(err)
+						}
+						contents[path] = string(data)
+						stats[path], err = os.Stat(path)
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
+					marker := filepath.Join(t.TempDir(), "native-child")
+					script := `printf 'launched' > "$CAAM_TEST_GLOBAL_CHILD"
+printf '%s\n' 'To continue this session, run codex resume 12345678-1234-1234-1234-123456789abc'`
+					if state == "command fails" {
+						script += "\nexit 23"
+					}
+					prov := &mockProvider{id: "codex", defaultBin: "sh", envErr: errors.New("isolated environment must not be read")}
+					runner := NewRunner(provider.NewRegistry())
+					run := runner.Run
+					if smart {
+						run = NewSmartRunner(runner, SmartRunnerOptions{}).Run
+					}
+					// Leave NoLock false: a global run must not acquire, reload, or
+					// release the same-named isolated account's lock.
+					err = run(context.Background(), RunOptions{
+						Profile: prof, Provider: prov, UseGlobalEnv: true,
+						Args: []string{"-c", script}, Env: map[string]string{"CAAM_TEST_GLOBAL_CHILD": marker},
+					})
+					if state == "command fails" {
+						var exitErr *ExitCodeError
+						if !errors.As(err, &exitErr) || exitErr.Code != 23 {
+							t.Fatalf("global child exit changed: %v", err)
+						}
+					} else if err != nil {
+						t.Fatal(err)
+					}
+					if data, err := os.ReadFile(marker); err != nil || string(data) != "launched" {
+						t.Fatalf("global child did not run: %q, %v", data, err)
+					}
+					after, err := json.Marshal(prof)
+					if err != nil || string(before) != string(after) {
+						t.Fatalf("global run changed isolated metadata in memory: %s, %v", after, err)
+					}
+					for _, path := range paths {
+						data, err := os.ReadFile(path)
+						if err != nil || string(data) != contents[path] {
+							t.Fatalf("global run changed isolated file %s: %v", path, err)
+						}
+						info, err := os.Stat(path)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if !os.SameFile(stats[path], info) || stats[path].Mode() != info.Mode() || !stats[path].ModTime().Equal(info.ModTime()) {
+							t.Fatalf("global run replaced or touched isolated file %s", path)
+						}
+					}
+					if state == "missing" {
+						if _, err := os.Lstat(prof.BasePath); !os.IsNotExist(err) {
+							t.Fatalf("global run created an isolated profile directory: %v", err)
+						}
+						profiles, err := store.List("codex")
+						if err != nil || len(profiles) != 0 {
+							t.Fatalf("global run registered an isolated profile: %v, %v", profiles, err)
+						}
+						if _, err := store.Create("codex", "work", "oauth"); err != nil {
+							t.Fatalf("global run blocked later isolated enrollment: %v", err)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestRun_ProfileMetadataUpdated(t *testing.T) {
 	tmpDir := t.TempDir()
 	prof := &profile.Profile{
@@ -1039,42 +1154,42 @@ func TestRun_ProfileMetadataUpdated(t *testing.T) {
 }
 
 func TestRun_CodexSessionCapture(t *testing.T) {
-	tmpDir := t.TempDir()
-	prof := &profile.Profile{
-		Name:     "test",
-		Provider: "codex",
-		BasePath: tmpDir,
-	}
-
-	// Ensure profile directory exists
-	if err := os.MkdirAll(prof.BasePath, 0700); err != nil {
-		t.Fatalf("Failed to create profile dir: %v", err)
-	}
-
-	// Simulate codex output with session ID
-	mock := &mockProvider{
-		id:         "codex", // Must be "codex" to trigger session capture
-		defaultBin: "echo",
-		envVars:    map[string]string{},
-	}
-
-	registry := provider.NewRegistry()
-	runner := NewRunner(registry)
-
-	err := runner.Run(context.Background(), RunOptions{
-		Profile:  prof,
-		Provider: mock,
-		Args:     []string{"To continue this session, run codex resume 12345678-1234-1234-1234-123456789abc"},
-		NoLock:   true,
-	})
-
-	if err != nil {
-		t.Fatalf("Run() error = %v", err)
-	}
-
-	// Session ID should have been captured
-	if prof.LastSessionID != "12345678-1234-1234-1234-123456789abc" {
-		t.Errorf("LastSessionID = %q, want %q", prof.LastSessionID, "12345678-1234-1234-1234-123456789abc")
+	for _, smart := range []bool{false, true} {
+		t.Run(map[bool]string{false: "basic", true: "smart"}[smart], func(t *testing.T) {
+			store := profile.NewStore(t.TempDir())
+			prof, err := store.Create("codex", "test", "oauth")
+			if err != nil {
+				t.Fatal(err)
+			}
+			mock := &mockProvider{id: "codex", defaultBin: "echo", envVars: map[string]string{}}
+			runner := NewRunner(provider.NewRegistry())
+			run := runner.Run
+			if smart {
+				run = NewSmartRunner(runner, SmartRunnerOptions{}).Run
+			}
+			beforeRun := time.Now()
+			if err := run(context.Background(), RunOptions{
+				Profile: prof, Provider: mock,
+				Args: []string{"To continue this session, run codex resume 12345678-1234-1234-1234-123456789abc"},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			saved, err := store.Load("codex", "test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, current := range []*profile.Profile{prof, saved} {
+				if current.LastSessionID != "12345678-1234-1234-1234-123456789abc" {
+					t.Errorf("LastSessionID = %q, want captured isolated session", current.LastSessionID)
+				}
+				if current.LastUsedAt.Before(beforeRun) || current.LastSessionTS.Before(beforeRun) {
+					t.Error("isolated run did not persist its use and session timestamps")
+				}
+				if current.IsLocked() {
+					t.Error("isolated run retained its profile lock")
+				}
+			}
+		})
 	}
 }
 

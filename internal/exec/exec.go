@@ -45,7 +45,7 @@ type RunOptions struct {
 	// WorkDir is the working directory.
 	WorkDir string
 
-	// NoLock disables profile locking.
+	// NoLock disables isolated profile locking.
 	NoLock bool
 
 	// Env are explicit caller overrides, applied after the selected profile's
@@ -63,7 +63,8 @@ type RunOptions struct {
 
 	// UseGlobalEnv disables directory isolation (HOME, etc.), forcing the tool
 	// to use the global user environment. This is required for vault-based
-	// auth file swapping (caam run).
+	// auth file swapping (caam run). Profile supplies only the vault account
+	// identity: no isolated profile is locked, reloaded, or saved.
 	UseGlobalEnv bool
 }
 
@@ -121,8 +122,8 @@ func (d *ttyErrorDetector) tripped() bool {
 
 // Run executes the AI CLI tool with profile isolation.
 func (r *Runner) Run(ctx context.Context, opts RunOptions) error {
-	// Lock profile if not disabled
-	if !opts.NoLock {
+	// Only isolated launches own a registered profile and its lock.
+	if !opts.UseGlobalEnv && !opts.NoLock {
 		// Use LockWithCleanup to handle stale locks from dead processes
 		if err := opts.Profile.LockWithCleanup(); err != nil {
 			return fmt.Errorf("lock profile: %w", err)
@@ -325,21 +326,23 @@ func (r *Runner) Run(ctx context.Context, opts RunOptions) error {
 		stderrObserver.Flush()
 	}
 
-	now := time.Now()
-	opts.Profile.LastUsedAt = now
-	if capture != nil {
-		if sessionID := capture.ID(); sessionID != "" {
-			opts.Profile.LastSessionID = sessionID
-			opts.Profile.LastSessionTS = now.UTC()
+	if !opts.UseGlobalEnv {
+		now := time.Now()
+		opts.Profile.LastUsedAt = now
+		if capture != nil {
+			if sessionID := capture.ID(); sessionID != "" {
+				opts.Profile.LastSessionID = sessionID
+				opts.Profile.LastSessionTS = now.UTC()
+			}
 		}
-	}
-	if err := opts.Profile.Save(); err != nil {
-		// Don't hide the original process exit code, but do surface metadata issues
-		// when the command otherwise succeeded.
-		if runErr == nil {
-			return fmt.Errorf("save profile metadata: %w", err)
+		if err := opts.Profile.Save(); err != nil {
+			// Don't hide the original process exit code, but do surface metadata issues
+			// when the command otherwise succeeded.
+			if runErr == nil {
+				return fmt.Errorf("save profile metadata: %w", err)
+			}
+			fmt.Fprintf(os.Stderr, "Warning: failed to save profile metadata: %v\n", err)
 		}
-		fmt.Fprintf(os.Stderr, "Warning: failed to save profile metadata: %v\n", err)
 	}
 
 	if runErr != nil {

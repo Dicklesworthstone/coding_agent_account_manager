@@ -2339,6 +2339,11 @@ selects an eligible alternative, waits for the configured backoff, and launches
 the same command again. Accounts exhausted during the run are not reused, even
 when the cooldown database is unavailable.
 
+Interactive `caam run` also uses the native account selected from the vault.
+Its account name is independent of the isolated-profile registry: running it
+does not create an isolated profile or lock or overwrite a same-named one.
+Use `caam exec` for an isolated profile's environment and saved resume state.
+
 ```bash
 # Native headless forms work from terminals and scripts
 caam run claude -- -p "explain this code"

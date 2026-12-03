@@ -254,8 +254,8 @@ func (r *SmartRunner) Run(ctx context.Context, opts RunOptions) (err error) {
 		}
 	}()
 
-	// Lock profile
-	if !opts.NoLock {
+	// Vault account names do not identify isolated profiles or their locks.
+	if !opts.UseGlobalEnv && !opts.NoLock {
 		if err := opts.Profile.LockWithCleanup(); err != nil {
 			return fmt.Errorf("lock profile: %w", err)
 		}
@@ -366,17 +366,19 @@ func (r *SmartRunner) Run(ctx context.Context, opts RunOptions) (err error) {
 	// before any further (cooked-mode) output such as warnings below.
 	restoreTerminal()
 
-	// Update profile metadata
-	now := time.Now()
-	opts.Profile.LastUsedAt = now
-	if capture != nil {
-		if sessionID := capture.ID(); sessionID != "" {
-			opts.Profile.LastSessionID = sessionID
-			opts.Profile.LastSessionTS = now.UTC()
+	// Only isolated launches own this profile's saved session metadata.
+	if !opts.UseGlobalEnv {
+		now := time.Now()
+		opts.Profile.LastUsedAt = now
+		if capture != nil {
+			if sessionID := capture.ID(); sessionID != "" {
+				opts.Profile.LastSessionID = sessionID
+				opts.Profile.LastSessionTS = now.UTC()
+			}
 		}
-	}
-	if saveErr := opts.Profile.Save(); saveErr != nil {
-		fmt.Fprintf(os.Stderr, "Warning: failed to save profile metadata: %v\n", saveErr)
+		if saveErr := opts.Profile.Save(); saveErr != nil {
+			fmt.Fprintf(os.Stderr, "Warning: failed to save profile metadata: %v\n", saveErr)
+		}
 	}
 
 	if waitErr != nil {

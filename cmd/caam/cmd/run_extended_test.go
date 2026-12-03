@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -152,6 +153,71 @@ func setupInteractiveRun(t *testing.T, native provider.Provider) (*cobra.Command
 	cmd.SetOut(io.Discard)
 	cmd.SetErr(io.Discard)
 	return cmd, prov, marker
+}
+
+func TestInteractiveRunKeepsIsolatedProfilesSeparate(t *testing.T) {
+	for _, state := range []string{"missing", "locked account", "uninitialized store"} {
+		t.Run(state, func(t *testing.T) {
+			paths := setupCursorHealthVault(t)
+			cmd, prov, marker := setupInteractiveRun(t, cursor.New())
+			data := cursorHealthCredential(t, time.Now().Add(time.Hour), false)
+			require.NoError(t, os.MkdirAll(filepath.Dir(paths.AuthFile), 0700))
+			require.NoError(t, os.WriteFile(paths.AuthFile, data, 0600))
+			require.NoError(t, vault.Backup(authfile.CursorAuthFiles(), "active"))
+
+			store := profileStore
+			var isolated *profile.Profile
+			var before map[string]string
+			stats := make(map[string]os.FileInfo)
+			if state == "locked account" {
+				var err error
+				isolated, err = store.Create("cursor", "active", "api-key")
+				require.NoError(t, err)
+				isolated.AccountLabel = "different-isolated-account"
+				isolated.LastUsedAt = time.Unix(1000, 0).UTC()
+				require.NoError(t, isolated.Save())
+				isolatedEnv, err := prov.Env(context.Background(), isolated)
+				require.NoError(t, err)
+				isolatedAuth := authfile.ResolveCursorPaths(isolated.HomePath(), runtime.GOOS, func(key string) string { return isolatedEnv[key] }).AuthFile
+				require.NoError(t, os.MkdirAll(filepath.Dir(isolatedAuth), 0700))
+				require.NoError(t, os.WriteFile(isolatedAuth, []byte(`{"apiKey":"synthetic-isolated-key"}`), 0600))
+				require.NoError(t, isolated.LockWithCleanup())
+				t.Cleanup(func() { _ = isolated.Unlock() })
+				before = snapshotKeepaliveCLIFiles(t, isolated.BasePath)
+				for _, path := range []string{isolated.MetaPath(), isolatedAuth, isolated.LockPath()} {
+					stats[path], err = os.Stat(path)
+					require.NoError(t, err)
+				}
+			} else if state == "uninitialized store" {
+				profileStore = nil
+			}
+
+			cmd.SetArgs([]string{"cursor", "--quiet", "--", "-test.run=^TestHelperProcess_InteractiveRun$"})
+			require.NoError(t, cmd.Execute())
+			require.Equal(t, 1, prov.commandCalls)
+			require.FileExists(t, marker, "vault account did not reach the native child")
+			if isolated != nil {
+				require.Equal(t, before, snapshotKeepaliveCLIFiles(t, isolated.BasePath), "vault launch changed the isolated account")
+				for path, original := range stats {
+					current, err := os.Stat(path)
+					require.NoError(t, err)
+					require.True(t, os.SameFile(original, current), "vault launch replaced %s", path)
+					require.Equal(t, original.Mode(), current.Mode())
+					require.Equal(t, original.ModTime(), current.ModTime())
+				}
+			} else {
+				require.NoDirExists(t, store.ProfilePath("cursor", "active"), "vault launch created a phantom isolated profile")
+				profiles, err := store.List("cursor")
+				require.NoError(t, err)
+				require.Empty(t, profiles)
+				_, err = store.Create("cursor", "active", "oauth")
+				require.NoError(t, err, "vault launch blocked later isolated enrollment")
+			}
+			if state == "uninitialized store" {
+				require.Nil(t, profileStore, "vault launch consulted the isolated registry")
+			}
+		})
+	}
 }
 
 func TestInteractiveRunChecksActiveCursorCredential(t *testing.T) {
