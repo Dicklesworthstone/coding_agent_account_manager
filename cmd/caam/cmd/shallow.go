@@ -1041,6 +1041,9 @@ func runShallowSpawn(cmd *cobra.Command, args []string) (runErr error) {
 	// This guard is mandatory even with --no-sync-config.
 	if shallow.NormalizeProvider(provider) == "claude" {
 		if err := mgr.RepairClaudeKeychainBoundary(name); err != nil {
+			// A refusal of the profile's layout, not a usage error: print the
+			// recovery guidance alone, as the --print-env path does (#138).
+			cmd.SilenceUsage = true
 			return fmt.Errorf("prepare isolated Claude Keychain boundary for %q: %w", name, err)
 		}
 	}
