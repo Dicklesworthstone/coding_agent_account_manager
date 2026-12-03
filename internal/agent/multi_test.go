@@ -493,7 +493,7 @@ func (p *scriptedPane) GetText(ctx context.Context, paneID int, startLine int) (
 	defer p.mu.Unlock()
 	switch {
 	case len(p.codes) > 0:
-		return "Logged in as a@example.com", nil
+		return "Logged in as a@example.com\n────\n❯ \n────\n? for shortcuts\n", nil
 	case p.loggedIn:
 		return "Browse to https://claude.ai/oauth/authorize?code=true&state=abc\nPaste code here if prompted >", nil
 	default:
@@ -1138,7 +1138,7 @@ printf 'Paste code here if prompted > '
 read -r code; printf '%s' "$code" > "$out/code"
 echo "Login successful. Press Enter to continue"
 read -r ignored
-printf '> '
+printf '────\n❯ \n────\n? for shortcuts\n\033[3A\r\033[2C'
 read -r prompt; printf '%s' "$prompt" > "$out/prompt"
 sleep 60
 `

@@ -119,7 +119,8 @@ User has 7+ Claude Max accounts and runs multiple Claude Code sessions on a remo
     ↓
 11. auth-coordinator injects code + "\n" into pane (once, even if redelivered)
     ↓
-12. auth-coordinator detects login success → injects resume prompt
+12. auth-coordinator detects login success, waits for a verified empty native
+    prompt, and submits the resume prompt without clearing the input line
     "proceed. Reread AGENTS.md so it's still fresh in your mind. Use ultrathink.\n"
     ↓
 13. Session resumes automatically
@@ -355,8 +356,8 @@ scrollback the most recent one decides the state.
 | `SelectMethod` | `Select login method:` | press `1` alone (the menu acts on the digit; an Enter would reach the code prompt that follows); if the menu stays with option 1 highlighted (`OptionOne`), press Enter |
 | `OAuthURL` | `https://claude.ai/oauth/authorize?…` (the newest one) | publish auth request |
 | `PastePrompt` | `Paste code here if prompted` | wait for the code |
-| `LoginSuccess` | `Logged in as`, `Login successful`, `Successfully authenticated/logged in`, `Welcome back` | resume |
-| `PressEnter` | `Press Enter to continue` | while resuming, send one Enter first: text typed on that screen is dropped |
+| `LoginSuccess` | `Logged in as`, `Login successful`, `Successfully authenticated/logged in`, `Welcome back` | observe success; resume only when the current native input frame is empty |
+| `PressEnter` | `Press Enter to continue` | while resuming, dismiss a current post-login confirmation screen once, then inspect the next rendered screen |
 | `RateLimitMenu` | `What do you want to do?` / `Stop and wait for limit to reset` near the bottom of the pane | close the menu with Esc before typing `/login` |
 | `Busy` | `esc to interrupt` (Claude Code's working spinner) near the bottom of the pane | not a limit: a banner in a working session is text it printed, so nothing is typed |
 | `LoginFailed` | `Login failed`, `Authentication error`, `Invalid code`, `expired`, `Error signing` | retry `/login` within the budget, then fail |
@@ -373,9 +374,10 @@ usage. So `/login` is typed as separate keys (`coordinator.LoginKeys`):
    message. Ctrl+Y brings back what was cleared.
 3. `/login` and Enter.
 
-`caam wezterm recover`, `caam wezterm login-all claude`, and the `caam run`
-handoff type the same keys. The resume prompt after a login also goes into a
-prompt line emptied with Ctrl+E Ctrl+U.
+Explicit `caam wezterm login-all claude` and the `caam run` handoff use this
+key sequence. Automatic local recovery checks the current Claude menu or input
+before each action and preserves existing drafts. Post-login resume uses the
+separate empty-input checks below and sends no line-clearing keys.
 
 #### Guarded code delivery
 
@@ -396,6 +398,34 @@ start recovery again.
 ANSI styling and wrapped OAuth URLs remain supported. The check uses the most
 recent terminal observation; reading a pane and sending input are separate
 operations and cannot exclude simultaneous human input between them.
+
+#### Guarded resume
+
+Login-success text is status evidence, not permission to type into a pane.
+Before dismissing a post-login confirmation or submitting the resume prompt,
+recovery reads the current screen again. Resume submission requires an empty
+native Claude input frame, followed only by recognized native footer text when
+present. Local recovery first identifies a Claude pane; after its header scrolls
+away, an empty native frame with an exact recognized native footer can still
+authorize resume. A bare frame or generic confirmation screen requires live
+Claude evidence. Bare shell prompts, historical success messages, menus, and
+nonempty drafts—including `continue`
+or box characters—do not authorize submission. Normal/visual editor modes and
+unrecognized custom status lines require manual continuation.
+
+Text-only captures can leave restored conversation history indistinguishable
+from a multiline draft. Earlier prompt markers or numbered choices after the
+last visible login confirmation therefore require manual continuation. This
+also applies before standalone local recovery types `/login`; the coordinator's
+initial login key sequence is unchanged.
+
+Blank or partial redraws get a bounded wait. A changed input surface or a
+resume prompt that remains unavailable ends that attempt without clearing the
+line or retrying `/login`. The resume text is sent in one write, with a final
+Enter added when a custom `--resume-prompt` has no terminator. A failed write
+does not report the recovery as complete; local `--auto` recovery returns a
+failure status if any pane action fails. As with code delivery, a pane read
+and a write cannot exclude simultaneous human input between them.
 
 #### HTTP API
 

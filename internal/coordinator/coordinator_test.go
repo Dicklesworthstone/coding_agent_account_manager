@@ -743,7 +743,7 @@ func TestE2ERateLimitToAuthComplete(t *testing.T) {
 	}
 
 	// Phase 5: Login success
-	client.output = "Logged in as user@example.com"
+	client.output = "Logged in as user@example.com\n" + resumeTestPrompt
 	coord.pollPanes(ctx)
 
 	if tracker.GetState() != StateResuming {
@@ -1643,7 +1643,7 @@ func TestReceiveAuthResponseReplayAfterCompletion(t *testing.T) {
 	}
 	coord.processPaneState(ctx, client.panes[0]) // -> CODE_RECEIVED
 	coord.processPaneState(ctx, client.panes[0]) // inject -> AWAITING_CONFIRM
-	client.output = "Logged in as a@example.com"
+	client.output = "Logged in as a@example.com\n" + resumeTestPrompt
 	coord.processPaneState(ctx, client.panes[0]) // -> RESUMING
 	coord.processPaneState(ctx, client.panes[0]) // resume -> IDLE
 	if tracker.GetState() != StateIdle {
@@ -2021,7 +2021,7 @@ func TestResumeDismissesPostLoginScreenBeforePrompting(t *testing.T) {
 	// Text typed on this screen would be swallowed; it needs an Enter first.
 	client.output = "\x1b[32mLogin successful.\x1b[0m Press Enter to continue…"
 	coord.pollPanes(ctx)
-	coord.pollPanes(ctx) // settling: nothing more is typed
+	coord.pollPanes(ctx) // still on the confirmation screen: nothing more is typed
 	if got := client.sentText(); len(got) != 1 || got[0] != "\n" {
 		t.Fatalf("sent %q, want a single Enter to dismiss the screen", got)
 	}
@@ -2030,14 +2030,180 @@ func TestResumeDismissesPostLoginScreenBeforePrompting(t *testing.T) {
 	}
 
 	// Back at the prompt (the dismissed screen may linger in scrollback).
-	tracker.SetCooldown("continue", 0)
-	client.output = "Login successful. Press Enter to continue…\n\n> "
+	client.output = "Login successful. Press Enter to continue…\n\n" + resumeTestPrompt
 	coord.pollPanes(ctx)
-	if got, want := client.sentText(), []string{"\n", KeyEndOfLine, KeyKillLine, "proceed\n"}; !slices.Equal(got, want) {
-		t.Fatalf("sent %q, want Enter then the resume prompt in an emptied line %q", got, want)
+	if got, want := client.sentText(), []string{"\n", "proceed\n"}; !slices.Equal(got, want) {
+		t.Fatalf("sent %q, want Enter then one submitted prompt %q", got, want)
 	}
 	if tracker.GetState() != StateIdle {
 		t.Fatalf("state = %v, want idle after resuming", tracker.GetState())
+	}
+}
+
+type resumeGuardPane struct {
+	*fakePaneClient
+	read      func() (string, error)
+	sendErr   error
+	attempts  []string
+	readCount int
+}
+
+func (p *resumeGuardPane) GetText(_ context.Context, _ int, _ int) (string, error) {
+	p.readCount++
+	return p.read()
+}
+
+func (p *resumeGuardPane) SendText(ctx context.Context, paneID int, text string, noPaste bool) error {
+	p.attempts = append(p.attempts, text)
+	if p.sendErr != nil {
+		return p.sendErr
+	}
+	return p.fakePaneClient.SendText(ctx, paneID, text, noPaste)
+}
+
+func TestResumeGuardRechecksBeforeWritingAndRetiresChangedInput(t *testing.T) {
+	for _, screen := range []string{
+		"Welcome back\nuser@host:~$ ",
+		"Claude Code\nLogged in as account@example.com\nuser@host:~$ ",
+		"Login successful. Press Enter to continue…\nuser@host:~$ ",
+		"────\n❯ preserve my draft\n────\n",
+		"────\n❯ continue\n────\n",
+		"────\n❯ │\n────\n",
+		"────\n❯ ┃\n────\n",
+		"────\n❯ ║\n────\n",
+		"────\n❯ preserve this draft\n────\n> \n────\n? for shortcuts\n",
+		"Logged in as account@example.com\nThinking (esc to interrupt)\n" + resumeTestPrompt,
+		"Select login method:\n❯ 1. Claude account with subscription",
+	} {
+		t.Run(screen, func(t *testing.T) {
+			coord, tracker, base := newAwaitingCodeCoordinator(t)
+			accepted := AuthResponse{RequestID: "req-1", Code: "CODE", Account: "account@example.com"}
+			if err := coord.ReceiveAuthResponse(accepted); err != nil {
+				t.Fatal(err)
+			}
+			tracker.SetState(StateResuming)
+			client := &resumeGuardPane{fakePaneClient: base, read: func() (string, error) { return screen, nil }}
+			coord.paneClient = client
+			completed := false
+			coord.OnAuthComplete = func(int, string) { completed = true }
+
+			// The monitor saw a ready frame, but the live reread sees a
+			// different owner or a user's draft before any write.
+			coord.handleResumingState(context.Background(), tracker, resumeTestPrompt)
+			if client.readCount != 1 || len(client.attempts) != 0 || completed {
+				t.Fatalf("read=%d writes=%q completed=%v", client.readCount, client.attempts, completed)
+			}
+			if !tracker.HasGivenUp() || tracker.GetState() != StateIdle || coord.closed["req-1"].Status != RequestExpired {
+				t.Fatalf("changed input did not retire the attempt: state=%v gave_up=%v", tracker.GetState(), tracker.HasGivenUp())
+			}
+			if err := coord.ReceiveAuthResponse(accepted); err != nil {
+				t.Fatalf("accepted response replay: %v", err)
+			}
+			coord.pollPanes(context.Background())
+			coord.pollPanes(context.Background())
+			if len(client.attempts) != 0 || !tracker.HasGivenUp() || completed {
+				t.Fatal("retired attempt was revived or injected a retry into changed input")
+			}
+		})
+	}
+}
+
+func TestResumeGuardWaitsForRedrawAndBoundsMissingPrompt(t *testing.T) {
+	for _, screen := range []string{"", "Logged in as account@example.com", "────\n❯ "} {
+		t.Run(screen, func(t *testing.T) {
+			coord, tracker, base := newAwaitingCodeCoordinator(t)
+			tracker.SetState(StateResuming)
+			client := &resumeGuardPane{fakePaneClient: base, read: func() (string, error) { return screen, nil }}
+			coord.paneClient = client
+			coord.handleResumingState(context.Background(), tracker, screen)
+			if tracker.GetState() != StateResuming || tracker.HasGivenUp() || len(client.attempts) != 0 {
+				t.Fatal("incomplete redraw must wait without typing")
+			}
+			tracker.StateEntered = time.Now().Add(-coord.config.StateTimeout - time.Second)
+			coord.handleResumingState(context.Background(), tracker, screen)
+			if !tracker.HasGivenUp() || tracker.GetState() != StateIdle || len(client.attempts) != 0 || coord.closed["req-1"].Status != RequestExpired {
+				t.Fatal("missing prompt must expire without login retries or keystrokes")
+			}
+		})
+	}
+}
+
+func TestResumeGuardRetriesFailedContinueButDoesNotRepeatSuccessfulEnter(t *testing.T) {
+	base := &fakePaneClient{panes: []Pane{{PaneID: 1}}, output: "Login successful.\nPress Enter to continue…"}
+	client := &resumeGuardPane{fakePaneClient: base, read: func() (string, error) { return base.output, nil }, sendErr: errors.New("native send failed")}
+	coord := New(DefaultConfig())
+	coord.paneClient = client
+	tracker := NewPaneTracker(1)
+	tracker.SetState(StateResuming)
+	ctx := context.Background()
+
+	coord.handleResumingState(ctx, tracker, base.output)
+	if tracker.HasSentContinue() || tracker.GetState() != StateResuming || len(base.sentText()) != 0 {
+		t.Fatal("failed Enter was marked successful")
+	}
+	client.sendErr = nil
+	coord.handleResumingState(ctx, tracker, base.output)
+	coord.handleResumingState(ctx, tracker, base.output)
+	if !tracker.HasSentContinue() || !slices.Equal(base.sentText(), []string{"\n"}) {
+		t.Fatalf("continue sends = %q, want one successful Enter", base.sentText())
+	}
+	base.output = "Login successful. Press Enter to continue…\n" + resumeTestPrompt
+	coord.handleResumingState(ctx, tracker, base.output)
+	if got, want := base.sentText(), []string{"\n", coord.config.ResumePrompt}; !slices.Equal(got, want) || tracker.GetState() != StateIdle {
+		t.Fatalf("resume writes = %q state=%v, want %q and IDLE", got, tracker.GetState(), want)
+	}
+}
+
+func TestResumeGuardSubmissionAndWriteFailure(t *testing.T) {
+	for _, tc := range []struct{ prompt, want string }{
+		{"proceed", "proceed\n"},
+		{"first line\nsecond line", "first line\nsecond line\n"},
+		{"proceed\n", "proceed\n"},
+		{"proceed\r", "proceed\r"},
+		{"proceed\r\n", "proceed\r\n"},
+		{"proceed\n\n", "proceed\n\n"},
+	} {
+		t.Run(fmt.Sprintf("%q", tc.prompt), func(t *testing.T) {
+			coord, tracker, base := newAwaitingCodeCoordinator(t)
+			coord.config.ResumePrompt = tc.prompt
+			tracker.SetState(StateResuming)
+			client := &resumeGuardPane{fakePaneClient: base, read: func() (string, error) { return resumeTestPrompt, nil }, sendErr: errors.New("native send failed")}
+			coord.paneClient = client
+			completed := 0
+			coord.OnAuthComplete = func(int, string) { completed++ }
+			coord.handleResumingState(context.Background(), tracker, resumeTestPrompt)
+			if completed != 0 || tracker.GetState() != StateResuming || coord.requests["req-1"] == nil || len(base.sentText()) != 0 {
+				t.Fatal("write failure completed the request")
+			}
+			client.sendErr = nil
+			coord.handleResumingState(context.Background(), tracker, resumeTestPrompt)
+			if got := base.sentText(); !slices.Equal(got, []string{tc.want}) || completed != 1 || coord.closed["req-1"].Status != RequestCompleted {
+				t.Fatalf("writes=%q completed=%d, want one submitted %q", got, completed, tc.want)
+			}
+		})
+	}
+}
+
+func TestResumeGuardReadErrorAndCancellationSendNothing(t *testing.T) {
+	for _, cancelRead := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cancel=%v", cancelRead), func(t *testing.T) {
+			coord, tracker, base := newAwaitingCodeCoordinator(t)
+			tracker.SetState(StateResuming)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			client := &resumeGuardPane{fakePaneClient: base, read: func() (string, error) {
+				if cancelRead {
+					cancel()
+					return resumeTestPrompt, nil
+				}
+				return "", errors.New("pane read failed")
+			}}
+			coord.paneClient = client
+			coord.handleResumingState(ctx, tracker, resumeTestPrompt)
+			if len(client.attempts) != 0 || tracker.GetState() != StateResuming || coord.requests["req-1"] == nil {
+				t.Fatal("failed/canceled verification wrote to the pane or completed the request")
+			}
+		})
 	}
 }
 

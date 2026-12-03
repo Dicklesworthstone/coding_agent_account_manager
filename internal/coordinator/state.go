@@ -233,6 +233,14 @@ func (t *PaneTracker) MarkContinueSent() (alreadySent bool) {
 	return alreadySent
 }
 
+// HasSentContinue reports whether Enter successfully dismissed the post-login
+// screen this cycle. A failed send must remain retryable.
+func (t *PaneTracker) HasSentContinue() bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.ContinueSent
+}
+
 // Thread-safe accessors for tracker fields
 
 // GetOAuthURL returns the OAuth URL.
@@ -456,6 +464,144 @@ var Patterns = struct {
 // This ensures patterns like "Logged in as" match even when wrapped in color codes.
 func StripANSI(s string) string {
 	return ansi.Strip(s)
+}
+
+// ResumeScreenState describes the current input surface, separately from the
+// broad status detection that can recognize messages retained in scrollback.
+type ResumeScreenState int
+
+const (
+	ResumeScreenUnknown ResumeScreenState = iota
+	ResumeScreenContinue
+	ResumeScreenReady
+	ResumeScreenChanged
+)
+
+var (
+	resumeSuccessLine      = regexp.MustCompile(`(?i)^(?:login successful|successfully (?:authenticated|logged in)|logged in as \S+|welcome back)[.!]?$`)
+	resumeContinueLine     = regexp.MustCompile(`(?i)^press enter to continue(?:\.{1,3}|…)?$`)
+	nativePermissionFooter = regexp.MustCompile(`^(?:⏸ (?:manual|plan) mode on|⏵⏵ (?:accept edits|auto mode|don't ask|bypass permissions) on)(?: \(shift\+tab to cycle\))?$`)
+	nativeChoiceLine       = regexp.MustCompile(`^(?:[❯>]\s*)?[1-9]\.\s+`)
+)
+
+func nativePromptFooter(line string) bool {
+	switch line {
+	case "? for shortcuts", "hold space to speak", "-- INSERT --":
+		return true
+	default:
+		return nativePermissionFooter.MatchString(line)
+	}
+}
+
+func nativePromptRule(line string) bool {
+	line = strings.Trim(line, "╭╮╰╯┌┐└┘┏┓┗┛╔╗╚╝")
+	if len([]rune(line)) < 3 {
+		return false
+	}
+	return strings.Trim(line, "─━═▔") == ""
+}
+
+func resumeScreenLines(output string) []string {
+	var lines []string
+	for _, line := range strings.Split(StripANSI(output), "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+func resumeConfirmationLine(line string) bool {
+	pos := Patterns.PressEnter.FindStringIndex(line)
+	return pos != nil && resumeContinueLine.MatchString(line[pos[0]:]) &&
+		resumeSuccessLine.MatchString(strings.TrimSpace(line[:pos[0]]))
+}
+
+// inspectClaudePrompt recognizes only a current empty native input frame, with
+// known native footers below it. Unknown status-line text, shell prompts, and
+// overlays are not skipped. Every nonempty draft is left untouched.
+func inspectClaudePrompt(output string) ResumeScreenState {
+	lines := resumeScreenLines(output)
+	end := len(lines)
+	for end > 0 && nativePromptFooter(lines[end-1]) {
+		end--
+	}
+	if end < 3 || !nativePromptRule(lines[end-1]) || !nativePromptRule(lines[end-3]) {
+		return ResumeScreenUnknown
+	}
+	input := lines[end-2]
+	if strings.HasPrefix(input, "❯") {
+		input = strings.TrimPrefix(input, "❯")
+	} else if strings.HasPrefix(input, ">") {
+		input = strings.TrimPrefix(input, ">")
+	} else {
+		return ResumeScreenChanged
+	}
+	if strings.TrimSpace(input) != "" {
+		return ResumeScreenChanged
+	}
+	// A pending permission/menu or a working spinner can coexist with an
+	// empty composer. A draft can also contain ruler/prompt-looking lines;
+	// never treat such a nested suffix as a new empty input. The latest exact
+	// login confirmation separates these current lines from older history.
+	for i := end - 4; i >= 0; i-- {
+		if Patterns.Busy.MatchString(lines[i]) || Patterns.RateLimitMenu.MatchString(lines[i]) ||
+			Patterns.SelectMethod.MatchString(lines[i]) || nativeChoiceLine.MatchString(lines[i]) ||
+			strings.HasPrefix(lines[i], "❯") || strings.HasPrefix(lines[i], ">") {
+			return ResumeScreenChanged
+		}
+		if resumeSuccessLine.MatchString(lines[i]) || resumeConfirmationLine(lines[i]) {
+			break
+		}
+	}
+	return ResumeScreenReady
+}
+
+// EmptyClaudePromptWithFooter requires the native empty frame plus a recognized
+// Claude hint or permission badge. This can recheck a previously matched pane
+// after its header scrolls away; a generic Vim indicator alone is insufficient.
+func EmptyClaudePromptWithFooter(output string) bool {
+	if inspectClaudePrompt(output) != ResumeScreenReady {
+		return false
+	}
+	lines := resumeScreenLines(output)
+	for i := len(lines) - 1; i >= 0 && nativePromptFooter(lines[i]); i-- {
+		if lines[i] != "-- INSERT --" {
+			return true
+		}
+	}
+	return false
+}
+
+// InspectResumeScreen permits input only on a current post-login continuation
+// screen or an empty native Claude prompt. A bare > or ❯ can be a shell prompt,
+// and a login-success message alone says nothing about who now owns input.
+func InspectResumeScreen(output string) ResumeScreenState {
+	if frame := inspectClaudePrompt(output); frame != ResumeScreenUnknown {
+		return frame
+	}
+
+	lines := resumeScreenLines(output)
+	end := len(lines)
+	// Box borders may surround the native login confirmation, but later work
+	// or a prompt must not be discarded to find a historical Press Enter.
+	for end > 0 && nativePromptRule(lines[end-1]) {
+		end--
+	}
+	if end == 0 {
+		return ResumeScreenUnknown
+	}
+	last := lines[end-1]
+	if resumeConfirmationLine(last) || (resumeContinueLine.MatchString(last) && end > 1 && resumeSuccessLine.MatchString(lines[end-2])) {
+		return ResumeScreenContinue
+	}
+	// Blank or partial redraws get a bounded wait. Any other surface, including
+	// a draft, shell command, menu, or unrecognized footer, stays untouched.
+	if last == ">" || last == "❯" || resumeSuccessLine.MatchString(last) {
+		return ResumeScreenUnknown
+	}
+	return ResumeScreenChanged
 }
 
 // stateDetectors map output patterns to pane states. Order breaks ties

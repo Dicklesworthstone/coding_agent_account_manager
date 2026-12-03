@@ -761,20 +761,25 @@ func (c *Coordinator) codePromptReady(tracker *PaneTracker, output string) bool 
 // lock, so a concurrently delivered response cannot revive the old attempt.
 // A later rate-limit episode starts a fresh retry budget and clears GaveUp.
 func (c *Coordinator) retireInterruptedAuth(tracker *PaneTracker) {
+	c.retireInterruptedRecovery(tracker, "native login prompt changed before code delivery")
+}
+
+func (c *Coordinator) retireInterruptedRecovery(tracker *PaneTracker, reason string) {
 	c.mu.Lock()
 	requestID := tracker.GetRequestID()
 	c.closeRequestLocked(requestID, RequestExpired)
 	tracker.Reset()
 	tracker.SetGaveUp(true)
-	tracker.SetErrorMessage("native login prompt changed; automatic recovery stopped")
+	tracker.SetErrorMessage(reason + "; automatic recovery stopped")
 	c.mu.Unlock()
 
-	c.logger.Warn("native login changed; leaving pane for manual recovery",
+	c.logger.Warn("native input unavailable; leaving pane for manual recovery",
 		"pane_id", tracker.PaneID,
 		"request_id", requestID,
+		"reason", reason,
 		"action", "auth_request_interrupted")
 	if c.OnAuthFailed != nil {
-		c.OnAuthFailed(tracker.PaneID, fmt.Errorf("native login prompt changed before code delivery"))
+		c.OnAuthFailed(tracker.PaneID, errors.New(reason))
 	}
 }
 
@@ -1300,15 +1305,40 @@ func (c *Coordinator) handleAwaitingConfirmState(ctx context.Context, tracker *P
 	}
 }
 
-// continueSettle is how long the session gets to return to its prompt after
-// the post-login screen is dismissed.
-const continueSettle = 2 * time.Second
-
 func (c *Coordinator) handleResumingState(ctx context.Context, tracker *PaneTracker, output string) {
-	// Claude Code confirms a login with "Login successful. Press Enter to
-	// continue"; text typed on that screen is dropped (its newline only
-	// dismisses it), so dismiss it first, once per cycle.
-	if Patterns.PressEnter.MatchString(StripANSI(output)) && !tracker.MarkContinueSent() {
+	if ctx.Err() != nil {
+		return
+	}
+	if tracker.TimeSinceStateChange() > c.config.StateTimeout {
+		c.retireInterruptedRecovery(tracker, "native prompt unavailable after login")
+		return
+	}
+	// Completion text is a status observation, not proof that the pane still
+	// accepts native input. Re-read immediately before either possible write.
+	screen := InspectResumeScreen(output)
+	if screen == ResumeScreenContinue || screen == ResumeScreenReady {
+		current, err := c.paneClient.GetText(ctx, tracker.PaneID, -c.config.OutputLines)
+		if err != nil {
+			c.logger.Warn("cannot verify resume input", "pane_id", tracker.PaneID, "error", err)
+			screen = ResumeScreenUnknown
+		} else {
+			screen = InspectResumeScreen(current)
+		}
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if screen == ResumeScreenChanged {
+		c.retireInterruptedRecovery(tracker, "native input changed after login")
+		return
+	}
+	if screen == ResumeScreenUnknown || (screen == ResumeScreenContinue && tracker.HasSentContinue()) {
+		return
+	}
+	// Dismiss only the current confirmation screen, once successfully sent.
+	// Read the next rendered frame on a later poll; elapsed time never proves
+	// that the native prompt has returned.
+	if screen == ResumeScreenContinue {
 		if err := c.paneClient.SendText(ctx, tracker.PaneID, "\n", true); err != nil {
 			c.logger.Error("injection failed",
 				"pane_id", tracker.PaneID,
@@ -1318,15 +1348,12 @@ func (c *Coordinator) handleResumingState(ctx context.Context, tracker *PaneTrac
 				"action", "inject_failed")
 			return
 		}
-		tracker.SetCooldown("continue", continueSettle)
+		tracker.MarkContinueSent()
 		c.logger.Info("dismissed post-login screen",
 			"pane_id", tracker.PaneID,
 			"state", StateResuming.String(),
 			"request_id", tracker.GetRequestID(),
 			"action", "inject_continue")
-		return
-	}
-	if tracker.IsOnCooldown("continue") {
 		return
 	}
 
@@ -1349,8 +1376,13 @@ func (c *Coordinator) handleResumingState(ctx context.Context, tracker *PaneTrac
 		"account", tracker.GetUsedAccount(),
 		"action", "inject_resume")
 
-	time.Sleep(500 * time.Millisecond)
-	if err := sendKeys(ctx, c.paneClient, tracker.PaneID, PromptKeys(c.config.ResumePrompt)); err != nil {
+	// The frame is empty: no line-clearing keys are needed, and they could
+	// erase input if the user types between observing the pane and this write.
+	prompt := c.config.ResumePrompt
+	if !strings.HasSuffix(prompt, "\n") && !strings.HasSuffix(prompt, "\r") {
+		prompt += "\n"
+	}
+	if err := c.paneClient.SendText(ctx, tracker.PaneID, prompt, true); err != nil {
 		c.logger.Error("injection failed",
 			"pane_id", tracker.PaneID,
 			"state", StateResuming.String(),

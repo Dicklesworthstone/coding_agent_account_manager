@@ -483,24 +483,37 @@ func TestDetectRecoverStateUsesMostRecentMessage(t *testing.T) {
 }
 
 func TestAutoRecoverClosesUsageLimitMenuBeforeLogin(t *testing.T) {
-	savedList, savedGet, savedSend, savedGap := weztermListPanesFunc, weztermGetTextFunc, weztermSendTextFunc, weztermKeyGap
+	savedList, savedGet := weztermListPanesFunc, weztermGetTextFunc
+	savedScreen, savedSend, savedPoll := weztermLoginScreen, weztermLoginSend, recoverScreenPoll
 	defer func() {
-		weztermListPanesFunc, weztermGetTextFunc, weztermSendTextFunc, weztermKeyGap = savedList, savedGet, savedSend, savedGap
+		weztermListPanesFunc, weztermGetTextFunc = savedList, savedGet
+		weztermLoginScreen, weztermLoginSend, recoverScreenPoll = savedScreen, savedSend, savedPoll
 	}()
-	weztermKeyGap = 0
+	recoverScreenPoll = time.Millisecond
 
 	weztermListPanesFunc = func() ([]weztermPane, error) {
 		return []weztermPane{{ID: 1, Title: "claude"}, {ID: 2, Title: "claude"}}, nil
 	}
+	sent := map[int][]string{}
 	weztermGetTextFunc = func(paneID int) (string, error) {
-		if paneID == 1 {
+		if paneID == 1 && len(sent[1]) == 0 {
 			return "  ⎿  You've hit your limit · resets 3pm (America/New_York)\n\n" +
 				"   What do you want to do?\n\n   ❯ 1. Switch to usage credits\n     2. Stop and wait for limit to reset\n\n   Esc to cancel\n", nil
 		}
-		return "  ⎿  You've hit your limit · resets 3pm (America/New_York)\n\n❯ continue\n", nil
+		return "  ⎿  You've hit your limit · resets 3pm (America/New_York)\n\n────\n❯ \n────\n? for shortcuts\n", nil
 	}
-	sent := map[int][]string{}
-	weztermSendTextFunc = func(paneID int, text string) error {
+	weztermLoginScreen = func(_ context.Context, paneID int) (string, error) {
+		if paneID == 1 {
+			if len(sent[1]) == 0 {
+				// The current viewport has scrolled past the limit banner,
+				// but the native menu is still the active input surface.
+				return "Claude Code\nWhat do you want to do?\n❯ 1. Switch to usage credits\n2. Stop and wait for limit to reset\nEsc to cancel\n", nil
+			}
+			return recoverTestPrompt, nil
+		}
+		return weztermGetTextFunc(paneID)
+	}
+	weztermLoginSend = func(_ context.Context, paneID int, text string) error {
 		sent[paneID] = append(sent[paneID], text)
 		return nil
 	}
@@ -517,7 +530,7 @@ func TestAutoRecoverClosesUsageLimitMenuBeforeLogin(t *testing.T) {
 		t.Fatalf("runAutoRecover: %v\n%s", err, buf.String())
 	}
 
-	login := []string{coordinator.KeyEndOfLine, coordinator.KeyKillLine, "/login\n"}
+	login := []string{"/login\n"}
 	if got, want := sent[1], append([]string{coordinator.KeyEscape}, login...); strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Errorf("pane showing the usage-limit menu got %q, want %q", got, want)
 	}
@@ -527,26 +540,26 @@ func TestAutoRecoverClosesUsageLimitMenuBeforeLogin(t *testing.T) {
 }
 
 func TestAutoRecoverDismissesPostLoginScreenBeforeResumePrompt(t *testing.T) {
-	savedList, savedGet, savedSend, savedSettle := weztermListPanesFunc, weztermGetTextFunc, weztermSendTextFunc, recoverContinueSettle
+	savedList, savedGet := weztermListPanesFunc, weztermGetTextFunc
+	savedScreen, savedSend, savedPoll := weztermLoginScreen, weztermLoginSend, recoverScreenPoll
 	defer func() {
-		weztermListPanesFunc, weztermGetTextFunc, weztermSendTextFunc, recoverContinueSettle = savedList, savedGet, savedSend, savedSettle
+		weztermListPanesFunc, weztermGetTextFunc = savedList, savedGet
+		weztermLoginScreen, weztermLoginSend, recoverScreenPoll = savedScreen, savedSend, savedPoll
 	}()
-	recoverContinueSettle = 0
-	savedGap := weztermKeyGap
-	weztermKeyGap = 0
-	defer func() { weztermKeyGap = savedGap }()
+	recoverScreenPoll = time.Millisecond
 
 	weztermListPanesFunc = func() ([]weztermPane, error) {
 		return []weztermPane{{ID: 1, Title: "claude"}, {ID: 2, Title: "claude"}}, nil
 	}
-	weztermGetTextFunc = func(paneID int) (string, error) {
-		if paneID == 1 {
-			return "Login successful. Press Enter to continue…", nil
-		}
-		return "Logged in as b@example.com", nil
-	}
 	sent := map[int][]string{}
-	weztermSendTextFunc = func(paneID int, text string) error {
+	weztermGetTextFunc = func(paneID int) (string, error) {
+		if paneID == 1 && len(sent[1]) == 0 {
+			return "Claude Code\nLogin successful. Press Enter to continue…", nil
+		}
+		return "Claude Code\nLogged in as b@example.com\n────\n❯ \n────\n? for shortcuts\n", nil
+	}
+	weztermLoginScreen = func(_ context.Context, paneID int) (string, error) { return weztermGetTextFunc(paneID) }
+	weztermLoginSend = func(_ context.Context, paneID int, text string) error {
 		sent[paneID] = append(sent[paneID], text)
 		return nil
 	}
@@ -563,12 +576,277 @@ func TestAutoRecoverDismissesPostLoginScreenBeforeResumePrompt(t *testing.T) {
 		t.Fatalf("runAutoRecover: %v\n%s", err, buf.String())
 	}
 
-	// The prompt goes into an emptied prompt line.
-	prompt := coordinator.PromptKeys("proceed\n")
+	// The empty prompt needs one submitted write, with no line-clearing keys.
+	prompt := []string{"proceed\n"}
 	if got, want := sent[1], append([]string{"\n"}, prompt...); strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Errorf("pane on the post-login screen got %q, want Enter then the prompt %q", got, want)
 	}
 	if got := sent[2]; strings.Join(got, "|") != strings.Join(prompt, "|") {
 		t.Errorf("pane at its prompt got %q, want just the prompt %q", got, prompt)
 	}
+}
+
+const recoverTestPrompt = "────\n❯ \n────\n? for shortcuts\n"
+
+func saveRecoverHooks(t *testing.T) {
+	t.Helper()
+	list, get := weztermListPanesFunc, weztermGetTextFunc
+	screen, send := weztermLoginScreen, weztermLoginSend
+	timeout, poll := recoverScreenTimeout, recoverScreenPoll
+	t.Cleanup(func() {
+		weztermListPanesFunc, weztermGetTextFunc = list, get
+		weztermLoginScreen, weztermLoginSend = screen, send
+		recoverScreenTimeout, recoverScreenPoll = timeout, poll
+	})
+	recoverScreenTimeout = time.Second
+	recoverScreenPoll = time.Millisecond
+}
+
+func TestRecoverScanDoesNotActOnUnrelatedSuccessText(t *testing.T) {
+	saveRecoverHooks(t)
+	screens := map[int]string{
+		1: "Welcome back\nuser@host:~$ ",
+		2: "Logged in as user@example.com\n$ ",
+		3: "request failed: 429 resource_exhausted\n$ ",
+		4: "Codex\nLogged in as user@example.com\n> ",
+		5: "Gemini\nWelcome back\n> ",
+		6: "Claude Code\nLogin successful. Press Enter to continue…\nuser@host:~$ ",
+		7: "Claude Code\nLogged in as user@example.com\n" + recoverTestPrompt,
+	}
+	weztermListPanesFunc = func() ([]weztermPane, error) {
+		var panes []weztermPane
+		for id := 1; id <= len(screens); id++ {
+			panes = append(panes, weztermPane{ID: id, Title: "claude"}) // A stale title is not evidence.
+		}
+		return panes, nil
+	}
+	weztermGetTextFunc = func(id int) (string, error) { return screens[id], nil }
+	weztermLoginScreen = func(_ context.Context, id int) (string, error) { return screens[id], nil }
+	sent := map[int][]string{}
+	weztermLoginSend = func(_ context.Context, id int, text string) error {
+		sent[id] = append(sent[id], text)
+		return nil
+	}
+	states, err := scanRecoverStates(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(states) != 2 || states[0].Pane.ID != 6 || states[1].Pane.ID != 7 {
+		t.Fatalf("recovery discovery admitted unrelated panes: %+v", states)
+	}
+	buf := &bytes.Buffer{}
+	cmd := &cobra.Command{}
+	cmd.SetOut(buf)
+	cmd.SetErr(buf)
+	if err := runAutoRecover(cmd, states, true, "proceed", nil); err == nil {
+		t.Fatal("changed pane must make the batch exit unsuccessfully")
+	}
+	if len(sent) != 1 || len(sent[7]) != 1 || sent[7][0] != "proceed\n" || !strings.Contains(buf.String(), "1 succeeded, 1 failed") {
+		t.Fatalf("writes=%v output=%s", sent, buf.String())
+	}
+}
+
+func TestRecoverActionsRecheckCurrentInput(t *testing.T) {
+	const banner = "You've hit your limit · resets 3pm\n"
+	const menu = "Select login method:\n❯ 1. Claude account with subscription\n  2. Anthropic Console account"
+	for _, tc := range []struct {
+		name   string
+		state  RecoverState
+		screen string
+	}{
+		{"limit history in shell", RecoverRateLimited, banner + "user@host:~$ "},
+		{"usage menu history in shell", RecoverRateLimited, banner + "What do you want to do?\n❯ 1. Switch to usage credits\n2. Stop and wait for limit to reset\nEsc to cancel\n$ "},
+		{"login draft", RecoverRateLimited, banner + "────\n❯ keep this command\n────\n"},
+		{"continue draft", RecoverRateLimited, banner + "────\n❯ continue\n────\n"},
+		{"method menu history in shell", RecoverAwaitingSelect, menu + "\nuser@host:~$ "},
+		{"method menu changed to code", RecoverAwaitingSelect, "Claude Code\nPaste code here if prompted >"},
+		{"resume draft", RecoverResuming, "Claude Code\n────\n❯ continue\n────\n"},
+		{"old continue in shell", RecoverResuming, "Claude Code\nLogin successful. Press Enter to continue…\n$ "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			saveRecoverHooks(t)
+			weztermLoginScreen = func(ctx context.Context, _ int) (string, error) {
+				if _, ok := ctx.Deadline(); !ok {
+					t.Fatal("native read has no deadline")
+				}
+				return tc.screen, nil
+			}
+			weztermLoginSend = func(context.Context, int, string) error {
+				t.Fatal("changed input received keystrokes")
+				return nil
+			}
+			buf := &bytes.Buffer{}
+			cmd := &cobra.Command{}
+			cmd.SetOut(buf)
+			cmd.SetErr(buf)
+			cached := &RecoverPaneState{Pane: weztermPane{ID: 1}, State: tc.state, matchedClaude: true}
+			if err := runAutoRecover(cmd, []*RecoverPaneState{cached}, true, "proceed", nil); err == nil || !strings.Contains(buf.String(), "0 succeeded, 1 failed") {
+				t.Fatalf("error=%v output=%s", err, buf.String())
+			}
+		})
+	}
+}
+
+func TestRecoverSelectionUsesCurrentSubscriptionOption(t *testing.T) {
+	saveRecoverHooks(t)
+	weztermLoginScreen = func(context.Context, int) (string, error) {
+		return "Select login method:\n❯ 1. Anthropic Console account · API usage billing\n  2. Claude account with subscription · Pro, Max\nEsc to cancel\n", nil
+	}
+	var sent []string
+	weztermLoginSend = func(_ context.Context, _ int, text string) error { sent = append(sent, text); return nil }
+	if err := sendRecoverSelection(context.Background(), &RecoverPaneState{Pane: weztermPane{ID: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(sent) != 1 || sent[0] != "2" {
+		t.Fatalf("selection=%q, want current subscription digit alone", sent)
+	}
+}
+
+func TestRecoverResumeRecognizesNativeFooterAfterHeaderScrollsAway(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		screen  string
+		matched bool
+		wantOK  bool
+	}{
+		{"matched native footer", recoverTestPrompt, true, true},
+		{"matched permission footer", "────\n❯ \n────\n⏸ plan mode on\n", true, true},
+		{"unmatched footer", recoverTestPrompt, false, false},
+		{"retained match with bare frame", "────\n❯ \n────\n", true, false},
+		{"Vim indicator is insufficient", "────\n❯ \n────\n-- INSERT --\n", true, false},
+		{"retained match with generic continue", "Login successful. Press Enter to continue…", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			saveRecoverHooks(t)
+			weztermLoginScreen = func(context.Context, int) (string, error) { return tc.screen, nil }
+			var sent []string
+			weztermLoginSend = func(_ context.Context, _ int, text string) error { sent = append(sent, text); return nil }
+			state := &RecoverPaneState{Pane: weztermPane{ID: 1}, MatchReason: "tool_marker", matchedClaude: tc.matched}
+			err := sendResumePrompt(context.Background(), state, "proceed")
+			if (err == nil) != tc.wantOK {
+				t.Fatalf("error=%v, want success=%v", err, tc.wantOK)
+			}
+			if tc.wantOK {
+				if len(sent) != 1 || sent[0] != "proceed\n" {
+					t.Fatalf("writes=%q, want one submitted prompt", sent)
+				}
+			} else if len(sent) != 0 {
+				t.Fatalf("unverified input received %q", sent)
+			}
+		})
+	}
+}
+
+func TestRecoverResumeContinuesOnlyAfterCurrentFrame(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		next string
+	}{
+		{"shell after Enter", "Claude Code\nuser@host:~$ "},
+		{"draft after Enter", "Claude Code\n────\n❯ leave this alone\n────\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			saveRecoverHooks(t)
+			var sent []string
+			weztermLoginScreen = func(context.Context, int) (string, error) {
+				if len(sent) == 0 {
+					return "Claude Code\nLogin successful.\nPress Enter to continue…", nil
+				}
+				return tc.next, nil
+			}
+			weztermLoginSend = func(_ context.Context, _ int, text string) error { sent = append(sent, text); return nil }
+			if err := sendResumePrompt(context.Background(), &RecoverPaneState{Pane: weztermPane{ID: 1}}, "proceed"); err == nil {
+				t.Fatal("changed post-login input was accepted")
+			}
+			if len(sent) != 1 || sent[0] != "\n" {
+				t.Fatalf("writes after input changed=%q, want only initial Enter", sent)
+			}
+		})
+	}
+
+	t.Run("failed Enter remains retryable", func(t *testing.T) {
+		saveRecoverHooks(t)
+		var sent []string
+		fail := true
+		weztermLoginScreen = func(context.Context, int) (string, error) {
+			if len(sent) == 0 {
+				return "Claude Code\nLogin successful. Press Enter to continue…", nil
+			}
+			return "Claude Code\n" + recoverTestPrompt, nil
+		}
+		weztermLoginSend = func(_ context.Context, _ int, text string) error {
+			if fail {
+				return errors.New("native send failed")
+			}
+			sent = append(sent, text)
+			return nil
+		}
+		state := &RecoverPaneState{Pane: weztermPane{ID: 1}}
+		if err := sendResumePrompt(context.Background(), state, "proceed"); err == nil || state.ContinueSent {
+			t.Fatal("failed Enter was marked successful")
+		}
+		fail = false
+		if err := sendResumePrompt(context.Background(), state, "proceed"); err != nil {
+			t.Fatal(err)
+		}
+		if len(sent) != 2 || sent[0] != "\n" || sent[1] != "proceed\n" {
+			t.Fatalf("writes=%q, want one Enter and one submitted prompt", sent)
+		}
+	})
+}
+
+func TestRecoverResumeWaitsWithoutRepeatedEnterAndHonorsCancellation(t *testing.T) {
+	saveRecoverHooks(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	reads := 0
+	weztermLoginScreen = func(context.Context, int) (string, error) {
+		reads++
+		if reads == 3 {
+			cancel()
+		}
+		return "Claude Code\nLogin successful. Press Enter to continue…", nil
+	}
+	var sent []string
+	weztermLoginSend = func(_ context.Context, _ int, text string) error { sent = append(sent, text); return nil }
+	cmd := &cobra.Command{}
+	cmd.SetContext(ctx)
+	buf := &bytes.Buffer{}
+	cmd.SetOut(buf)
+	cmd.SetErr(buf)
+	state := &RecoverPaneState{Pane: weztermPane{ID: 1}, State: RecoverResuming}
+	if err := runAutoRecover(cmd, []*RecoverPaneState{state}, true, "proceed", nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("error=%v, want cancellation", err)
+	}
+	if len(sent) != 1 || sent[0] != "\n" || !state.ContinueSent || !strings.Contains(buf.String(), "0 succeeded, 1 failed") {
+		t.Fatalf("writes=%q output=%s", sent, buf.String())
+	}
+}
+
+func TestRecoverNativeReadsAreBoundedAndFailedWritesFailBatch(t *testing.T) {
+	t.Run("bounded read", func(t *testing.T) {
+		saveRecoverHooks(t)
+		recoverScreenTimeout = 10 * time.Millisecond
+		weztermLoginScreen = func(ctx context.Context, _ int) (string, error) {
+			<-ctx.Done()
+			return "", ctx.Err()
+		}
+		weztermLoginSend = func(context.Context, int, string) error { t.Fatal("canceled read sent input"); return nil }
+		if err := sendResumePrompt(context.Background(), &RecoverPaneState{Pane: weztermPane{ID: 1}}, "proceed"); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("error=%v, want deadline", err)
+		}
+	})
+	t.Run("failed write", func(t *testing.T) {
+		saveRecoverHooks(t)
+		weztermLoginScreen = func(context.Context, int) (string, error) { return "Claude Code\n" + recoverTestPrompt, nil }
+		weztermLoginSend = func(context.Context, int, string) error { return errors.New("native send failed") }
+		buf := &bytes.Buffer{}
+		cmd := &cobra.Command{}
+		cmd.SetOut(buf)
+		cmd.SetErr(buf)
+		state := &RecoverPaneState{Pane: weztermPane{ID: 1}, State: RecoverResuming}
+		if err := runAutoRecover(cmd, []*RecoverPaneState{state}, true, "proceed", nil); err == nil || !strings.Contains(buf.String(), "0 succeeded, 1 failed") {
+			t.Fatalf("error=%v output=%s", err, buf.String())
+		}
+	})
 }

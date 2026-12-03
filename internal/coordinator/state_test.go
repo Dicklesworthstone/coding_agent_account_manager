@@ -53,6 +53,58 @@ func TestStripANSI(t *testing.T) {
 	}
 }
 
+const resumeTestPrompt = "────\n❯ \n────\n? for shortcuts\n"
+
+func TestInspectResumeScreenRequiresCurrentEmptyNativeInput(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		screen string
+		want   ResumeScreenState
+	}{
+		{"empty native prompt", "Claude Code\nLogged in as account@example.com\n" + resumeTestPrompt, ResumeScreenReady},
+		{"ASCII prompt glyph", "────\n> \n────\n", ResumeScreenReady},
+		{"ANSI frame", "\x1b[36m────\x1b[0m\n\x1b[1m❯\x1b[0m \n────\n", ResumeScreenReady},
+		{"voice hint", "────\n❯ \n────\nhold space to speak\n", ResumeScreenReady},
+		{"insert mode", resumeTestPrompt + "-- INSERT --\n", ResumeScreenReady},
+		{"permission badge", "────\n❯ \n────\n⏵⏵ bypass permissions on (shift+tab to cycle)\n", ResumeScreenReady},
+		{"old menu before success", "Select login method:\n❯ 1. Claude account with subscription\nLogin successful.\n" + resumeTestPrompt, ResumeScreenReady},
+		{"historical continue", "Login successful. Press Enter to continue…\n" + resumeTestPrompt, ResumeScreenReady},
+		{"current continue", "Claude Code\n\x1b[32mLogin successful.\x1b[0m Press Enter to continue…\n", ResumeScreenContinue},
+		{"split continue", "Claude Code\nLogin successful.\n\nPress Enter to continue...\n", ResumeScreenContinue},
+		{"welcome shell", "Welcome back\nuser@host:~$ ", ResumeScreenChanged},
+		{"old Claude session then shell", "Claude Code\nLogged in as account@example.com\nuser@host:~$ ", ResumeScreenChanged},
+		{"old continue then shell", "Claude Code\nLogin successful. Press Enter to continue…\n$ ", ResumeScreenChanged},
+		{"old frame then shell", resumeTestPrompt + "user@host:~$ ", ResumeScreenChanged},
+		{"draft", "────\n❯ do not overwrite this\n────\n", ResumeScreenChanged},
+		{"continue draft", "────\n❯ continue\n────\n", ResumeScreenChanged},
+		{"greater-than draft", "────\n❯ >\n────\n", ResumeScreenChanged},
+		{"thin box draft", "────\n❯ │\n────\n", ResumeScreenChanged},
+		{"heavy box draft", "────\n❯ ┃\n────\n", ResumeScreenChanged},
+		{"double box draft", "────\n❯ ║\n────\n", ResumeScreenChanged},
+		{"multiline draft", "────\n❯ first line\nsecond line\n────\n", ResumeScreenChanged},
+		{"draft containing a frame", "────\n❯ preserve this draft\n────\n> \n────\n? for shortcuts\n", ResumeScreenChanged},
+		{"long draft containing a frame", "────\n❯ preserve this draft\n" + strings.Repeat("draft continuation\n", 20) + "────\n> \n────\n? for shortcuts\n", ResumeScreenChanged},
+		{"busy", "Logged in as account@example.com\nThinking… (esc to interrupt)\n" + resumeTestPrompt, ResumeScreenChanged},
+		{"busy with success words", "Welcome back (esc to interrupt)\n" + resumeTestPrompt, ResumeScreenChanged},
+		{"permission overlay", "Do you want to allow this command?\n❯ 1. Yes\n  2. No\n" + resumeTestPrompt, ResumeScreenChanged},
+		{"normal mode", resumeTestPrompt + "-- NORMAL --\n", ResumeScreenChanged},
+		{"visual mode", resumeTestPrompt + "-- VISUAL --\n", ResumeScreenChanged},
+		{"unknown status line", "────\n❯ \n────\nmy custom status row\n? for shortcuts\n", ResumeScreenChanged},
+		{"unknown badge suffix", "────\n❯ \n────\n⏵⏵ bypass permissions on unexpected text\n", ResumeScreenChanged},
+		{"continue without success", "Claude Code\nPress Enter to continue\n", ResumeScreenChanged},
+		{"blank redraw", " \n\x1b[0m\n", ResumeScreenUnknown},
+		{"partial frame", "Claude Code\n────\n❯ \n", ResumeScreenUnknown},
+		{"bare shell glyph", "Logged in as account@example.com\n> ", ResumeScreenUnknown},
+		{"success without input", "Logged in as account@example.com", ResumeScreenUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := InspectResumeScreen(tc.screen); got != tc.want {
+				t.Fatalf("InspectResumeScreen(%q) = %v, want %v", tc.screen, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestDetectStateWithANSI(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -433,7 +485,7 @@ func TestCoordinator_AuthPendingProcessesWithoutOutputChange(t *testing.T) {
 func TestCoordinator_ResumeCooldownPreventsDoubleInjection(t *testing.T) {
 	client := &fakePaneClient{
 		panes:  []Pane{{PaneID: 1}},
-		output: "Logged in as user@example.com", // Login success output
+		output: "Logged in as user@example.com\n" + resumeTestPrompt,
 	}
 
 	cfg := DefaultConfig()
@@ -451,8 +503,8 @@ func TestCoordinator_ResumeCooldownPreventsDoubleInjection(t *testing.T) {
 	// First call should inject resume prompt
 	coord.handleResumingState(ctx, tracker, client.output)
 	sentBefore := client.sentText()
-	// The resume prompt goes into an emptied prompt line.
-	if want := PromptKeys(cfg.ResumePrompt); !slices.Equal(sentBefore, want) {
+	// A proven-empty native input needs only the submitted prompt.
+	if want := []string{cfg.ResumePrompt}; !slices.Equal(sentBefore, want) {
 		t.Fatalf("sent %q after first call, want %q", sentBefore, want)
 	}
 
