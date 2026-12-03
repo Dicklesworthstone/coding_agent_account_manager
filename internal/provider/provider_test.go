@@ -42,8 +42,9 @@ func TestCredentialEnvironmentSelectsProviderAccount(t *testing.T) {
 	}{
 		{"claude", AuthModeOAuth, []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "CLAUDE_CODE_USE_BEDROCK", "ANTHROPIC_PROFILE"}, []string{"OPENAI_API_KEY", "ANTHROPIC_MODEL", "HTTPS_PROXY"}},
 		{"claude", AuthModeAPIKey, []string{"CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "CLAUDE_CODE_USE_VERTEX"}, []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"}},
-		{"codex", AuthModeDeviceCode, []string{"OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"}, []string{"ANTHROPIC_API_KEY", "GEMINI_API_KEY"}},
-		{"codex", AuthModeAPIKey, nil, []string{"OPENAI_API_KEY", "OPENAI_BASE_URL"}},
+		{"codex", AuthModeOAuth, []string{"OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", "CODEX_ACCESS_TOKEN", "OPENAI_FEDERATION_RULE_ID", "OPENAI_IDENTITY_TOKEN_FILE", "OPENAI_WORKLOAD_IDENTITY_CONTEXT"}, []string{"ANTHROPIC_API_KEY", "GEMINI_API_KEY", "HTTPS_PROXY"}},
+		{"codex", AuthModeDeviceCode, []string{"OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", "CODEX_ACCESS_TOKEN", "OPENAI_FEDERATION_RULE_ID", "OPENAI_IDENTITY_TOKEN_FILE", "OPENAI_WORKLOAD_IDENTITY_CONTEXT"}, []string{"ANTHROPIC_API_KEY", "GEMINI_API_KEY"}},
+		{"codex", AuthModeAPIKey, []string{"CODEX_ACCESS_TOKEN", "OPENAI_FEDERATION_RULE_ID", "OPENAI_IDENTITY_TOKEN_FILE", "OPENAI_WORKLOAD_IDENTITY_CONTEXT"}, []string{"OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"}},
 		{"gemini", AuthModeOAuth, []string{"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA"}, []string{"ANTHROPIC_API_KEY", "GOOGLE_CLOUD_PROJECT"}},
 		{"agy", AuthModeOAuth, []string{"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA"}, []string{"ANTHROPIC_API_KEY", "GOOGLE_CLOUD_PROJECT", "GEMINI_HOME"}},
 		{"gemini", AuthModeAPIKey, []string{"GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA"}, []string{"GEMINI_API_KEY", "GOOGLE_API_KEY"}},
@@ -101,6 +102,44 @@ func TestClaudeSavedKeyEnvironmentRemovesInheritedRoutes(t *testing.T) {
 				t.Fatal("explicit caller inputs lost their final priority")
 			}
 		})
+	}
+}
+
+func TestCodexCredentialEnvironmentExplicitOverrides(t *testing.T) {
+	keys := []string{"CODEX_ACCESS_TOKEN", "OPENAI_FEDERATION_RULE_ID", "OPENAI_IDENTITY_TOKEN_FILE", "OPENAI_WORKLOAD_IDENTITY_CONTEXT"}
+	for _, goos := range []string{"linux", "darwin", "windows"} {
+		for _, mode := range []AuthMode{AuthModeOAuth, AuthModeDeviceCode, AuthModeAPIKey} {
+			t.Run(goos+"/"+string(mode), func(t *testing.T) {
+				inherited := []string{"CODEX_HOME=/ambient", "GEMINI_API_KEY=unrelated", "HTTPS_PROXY=http://local-proxy"}
+				explicit := map[string]string{}
+				for _, key := range keys {
+					inherited = append(inherited, key+"=ambient")
+					if goos == "windows" {
+						// Native Windows lookup is case-insensitive, including
+						// aliases whose inherited values happen to be empty.
+						key = strings.ToLower(key)
+						inherited = append(inherited, key+"=")
+					}
+					explicit[key] = "caller-selected"
+				}
+				changes := credentialEnvironmentForOS("codex", mode, map[string]string{"CODEX_HOME": "/selected"}, goos)
+				got := environmentTestMap(mergeEnvironmentForOS(inherited, changes, nil, goos))
+				for _, key := range keys {
+					if _, present := got[key]; present {
+						t.Errorf("inherited %s survived the selected profile", key)
+					}
+				}
+				if got["CODEX_HOME"] != "/selected" || got["GEMINI_API_KEY"] != "unrelated" || got["HTTPS_PROXY"] != "http://local-proxy" {
+					t.Fatal("selected directory or unrelated environment was changed")
+				}
+				got = environmentTestMap(mergeEnvironmentForOS(inherited, changes, explicit, goos))
+				for _, key := range keys {
+					if got[key] != "caller-selected" {
+						t.Errorf("explicit %s lost its final priority", key)
+					}
+				}
+			})
+		}
 	}
 }
 

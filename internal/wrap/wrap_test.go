@@ -351,7 +351,7 @@ func TestWrapRetryProcess(t *testing.T) {
 		os.Exit(97)
 	}
 	if os.Getenv("CAAM_WRAP_RETRY_CHECK_ENV") == "1" {
-		for _, key := range []string{"OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"} {
+		for _, key := range []string{"OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", "CODEX_ACCESS_TOKEN", "OPENAI_FEDERATION_RULE_ID", "OPENAI_IDENTITY_TOKEN_FILE", "OPENAI_WORKLOAD_IDENTITY_CONTEXT"} {
 			if _, present := os.LookupEnv(key); present {
 				fmt.Fprintln(os.Stderr, "ambient credential override survived")
 				os.Exit(98)
@@ -427,6 +427,10 @@ func TestWrapperReplaysInputAndClearsAmbientCredentials(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "ambient-synthetic")
 	t.Setenv("CODEX_API_KEY", "ambient-synthetic")
 	t.Setenv("OPENAI_BASE_URL", "https://example.invalid")
+	t.Setenv("CODEX_ACCESS_TOKEN", "synthetic-ambient-token")
+	t.Setenv("OPENAI_FEDERATION_RULE_ID", "synthetic-ambient-rule")
+	t.Setenv("OPENAI_IDENTITY_TOKEN_FILE", filepath.Join(t.TempDir(), "missing-identity-token"))
+	t.Setenv("OPENAI_WORKLOAD_IDENTITY_CONTEXT", `{"task_id":"ambient-task"}`)
 	t.Setenv("GEMINI_API_KEY", "unrelated-synthetic")
 	calls := 0
 	setRetryProcess(t, func(ctx context.Context, _ string, _ ...string) *exec.Cmd {

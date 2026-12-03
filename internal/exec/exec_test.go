@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	osexec "os/exec"
 	"path/filepath"
@@ -833,6 +834,11 @@ func TestRunReloadsImportedAuthModeAfterLock(t *testing.T) {
 			t.Setenv("OPENAI_API_KEY", "synthetic-ambient-key")
 			t.Setenv("CODEX_API_KEY", "synthetic-ambient-key")
 			t.Setenv("OPENAI_BASE_URL", "https://synthetic.invalid")
+			t.Setenv("CODEX_ACCESS_TOKEN", "synthetic-ambient-token")
+			t.Setenv("OPENAI_FEDERATION_RULE_ID", "synthetic-ambient-rule")
+			t.Setenv("OPENAI_IDENTITY_TOKEN_FILE", filepath.Join(t.TempDir(), "missing-identity-token"))
+			t.Setenv("OPENAI_WORKLOAD_IDENTITY_CONTEXT", `{"task_id":"ambient-task"}`)
+			t.Setenv("GEMINI_API_KEY", "unrelated-synthetic")
 			capture := filepath.Join(t.TempDir(), "native-account")
 			prov := &preparingProvider{
 				mockProvider: mockProvider{id: "codex", defaultBin: "sh", envVars: map[string]string{"CODEX_HOME": stale.CodexHomePath()}},
@@ -844,6 +850,8 @@ func TestRunReloadsImportedAuthModeAfterLock(t *testing.T) {
 				},
 			}
 			script := `test -z "$OPENAI_API_KEY$CODEX_API_KEY$OPENAI_BASE_URL" || exit 8
+test -z "${CODEX_ACCESS_TOKEN+present}${OPENAI_FEDERATION_RULE_ID+present}${OPENAI_IDENTITY_TOKEN_FILE+present}${OPENAI_WORKLOAD_IDENTITY_CONTEXT+present}" || exit 9
+test "$GEMINI_API_KEY" = unrelated-synthetic || exit 10
 cat "$CODEX_HOME/auth.json" > "$CAAM_TEST_ACCOUNT_CAPTURE"`
 			runner := NewRunner(provider.NewRegistry())
 			run := runner.Run
@@ -865,6 +873,9 @@ cat "$CODEX_HOME/auth.json" > "$CAAM_TEST_ACCOUNT_CAPTURE"`
 			}
 			if current.AccountLabel != "" || len(current.Tags) != 0 || current.Metadata["previous-setting"] != "" {
 				t.Fatalf("run resurrected deleted profile metadata: %+v", current)
+			}
+			if os.Getenv("CODEX_ACCESS_TOKEN") != "synthetic-ambient-token" {
+				t.Fatal("launch mutated the parent credential environment")
 			}
 		})
 	}
@@ -919,6 +930,10 @@ func TestRunPreservesLockedTransientAuthMode(t *testing.T) {
 	for _, smart := range []bool{false, true} {
 		t.Run(map[bool]string{false: "basic", true: "smart"}[smart], func(t *testing.T) {
 			t.Setenv("OPENAI_API_KEY", "synthetic-explicit-api-mode")
+			t.Setenv("CODEX_ACCESS_TOKEN", "synthetic-ambient-token")
+			t.Setenv("OPENAI_FEDERATION_RULE_ID", "synthetic-ambient-rule")
+			t.Setenv("OPENAI_IDENTITY_TOKEN_FILE", filepath.Join(t.TempDir(), "missing-identity-token"))
+			t.Setenv("OPENAI_WORKLOAD_IDENTITY_CONTEXT", `{"task_id":"ambient-task"}`)
 			transient := &profile.Profile{Name: "ephemeral", Provider: "codex", AuthMode: "api-key", BasePath: t.TempDir()}
 			prov := &mockProvider{id: "codex", defaultBin: "sh"}
 			runner := NewRunner(provider.NewRegistry())
@@ -927,7 +942,8 @@ func TestRunPreservesLockedTransientAuthMode(t *testing.T) {
 				run = NewSmartRunner(runner, SmartRunnerOptions{}).Run
 			}
 			if err := run(context.Background(), RunOptions{
-				Profile: transient, Provider: prov, Args: []string{"-c", `test "$OPENAI_API_KEY" = synthetic-explicit-api-mode`},
+				Profile: transient, Provider: prov, Args: []string{"-c", `test "$OPENAI_API_KEY" = synthetic-explicit-api-mode || exit 8
+test -z "${CODEX_ACCESS_TOKEN+present}${OPENAI_FEDERATION_RULE_ID+present}${OPENAI_IDENTITY_TOKEN_FILE+present}${OPENAI_WORKLOAD_IDENTITY_CONTEXT+present}"`},
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -935,6 +951,50 @@ func TestRunPreservesLockedTransientAuthMode(t *testing.T) {
 				t.Fatal("transient profile configuration or lock lifecycle changed")
 			}
 		})
+	}
+}
+
+func TestRunCodexExplicitCredentialEnvironment(t *testing.T) {
+	for _, smart := range []bool{false, true} {
+		for _, global := range []bool{false, true} {
+			t.Run(fmt.Sprintf("smart=%v/global=%v", smart, global), func(t *testing.T) {
+				prof := &profile.Profile{Name: "selected", Provider: "codex", AuthMode: "oauth", BasePath: t.TempDir()}
+				explicit := map[string]string{
+					"CODEX_ACCESS_TOKEN":               "synthetic-explicit-token",
+					"OPENAI_FEDERATION_RULE_ID":        "synthetic-explicit-rule",
+					"OPENAI_IDENTITY_TOKEN_FILE":       filepath.Join(t.TempDir(), "explicit-identity-token"),
+					"OPENAI_WORKLOAD_IDENTITY_CONTEXT": `{"task_id":"explicit-task"}`,
+				}
+				for key := range explicit {
+					t.Setenv(key, "synthetic-ambient")
+				}
+				t.Setenv("GEMINI_API_KEY", "unrelated-synthetic")
+				prov := &mockProvider{id: "codex", defaultBin: "sh"}
+				runner := NewRunner(provider.NewRegistry())
+				run := runner.Run
+				if smart {
+					run = NewSmartRunner(runner, SmartRunnerOptions{}).Run
+				}
+				// Positional arguments carry the expectations independently of
+				// the child's environment and avoid shell quoting of file paths.
+				script := `test "$CODEX_ACCESS_TOKEN" = "$1" &&
+test "$OPENAI_FEDERATION_RULE_ID" = "$2" &&
+test "$OPENAI_IDENTITY_TOKEN_FILE" = "$3" &&
+test "$OPENAI_WORKLOAD_IDENTITY_CONTEXT" = "$4" &&
+test "$GEMINI_API_KEY" = unrelated-synthetic`
+				if err := run(context.Background(), RunOptions{
+					Profile: prof, Provider: prov, Env: explicit, NoLock: true, UseGlobalEnv: global,
+					Args: []string{"-c", script, "credential-check", explicit["CODEX_ACCESS_TOKEN"], explicit["OPENAI_FEDERATION_RULE_ID"], explicit["OPENAI_IDENTITY_TOKEN_FILE"], explicit["OPENAI_WORKLOAD_IDENTITY_CONTEXT"]},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				for key := range explicit {
+					if os.Getenv(key) != "synthetic-ambient" {
+						t.Errorf("launch mutated parent %s", key)
+					}
+				}
+			})
+		}
 	}
 }
 

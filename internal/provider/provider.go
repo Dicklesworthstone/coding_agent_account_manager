@@ -102,6 +102,11 @@ func credentialEnvironmentForOS(providerID string, mode AuthMode, set map[string
 			unset = append(unset, "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS")
 		}
 	case "codex":
+		// A selected profile must not inherit an access token or workload
+		// identity from another account. Clear workload audit context too;
+		// explicit caller overrides are still applied by MergeEnvironment.
+		unset = append(unset, "CODEX_ACCESS_TOKEN", "OPENAI_FEDERATION_RULE_ID",
+			"OPENAI_IDENTITY_TOKEN_FILE", "OPENAI_WORKLOAD_IDENTITY_CONTEXT")
 		if !apiKey {
 			unset = append(unset, "OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL")
 		}
