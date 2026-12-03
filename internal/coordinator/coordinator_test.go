@@ -1258,6 +1258,145 @@ func newAwaitingCodeCoordinator(t *testing.T) (*Coordinator, *PaneTracker, *fake
 	return coord, tracker, client
 }
 
+func TestQueuedAuthClaimsWaitForBrowserAndEnforceOwnership(t *testing.T) {
+	coord, tracker, client := newAwaitingCodeCoordinator(t)
+	coord.config.AuthTimeout = time.Second
+	coord.config.AuthToken = "claim-api-token"
+	// Time in the queue is not browser time, even after the old timeout.
+	tracker.StateEntered = time.Now().Add(-time.Hour)
+	coord.requests["req-1"].CreatedAt = tracker.StateEntered
+	coord.pollPanes(context.Background())
+	if tracker.GetState() != StateAuthPending || !coord.requests["req-1"].ClaimedAt.IsZero() {
+		t.Fatal("unclaimed browser work expired")
+	}
+	api := NewAPIServer(coord, "", 0, nil)
+	for _, endpoint := range []struct{ method, path string }{{"GET", "/auth/queue"}, {"POST", "/auth/claim"}} {
+		w := httptest.NewRecorder()
+		api.server.Handler.ServeHTTP(w, httptest.NewRequest(endpoint.method, endpoint.path, nil))
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated %s: status=%d", endpoint.path, w.Code)
+		}
+	}
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/auth/queue", nil)
+	req.Header.Set("Authorization", "Bearer claim-api-token")
+	api.server.Handler.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || w.Header().Get("X-Caam-Auth-Claim") != "1" || !coord.requests["req-1"].ClaimedAt.IsZero() {
+		t.Fatalf("queue mutated claim or omitted capability: status=%d", w.Code)
+	}
+
+	// Two agents have listed the same work. Exactly one may open its browser.
+	var wg sync.WaitGroup
+	results := make(chan string, 2)
+	for _, owner := range []string{"first-agent", "second-agent"} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			remaining, err := coord.ClaimAuthRequest(context.Background(), "req-1", codePromptTestURL, owner)
+			if err == nil {
+				if remaining <= 0 || remaining > coord.config.AuthTimeout {
+					t.Errorf("claim duration = %s", remaining)
+				}
+				results <- owner
+			} else if !errors.Is(err, ErrAuthClaimConflict) {
+				t.Errorf("competing claim: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	close(results)
+	var owners []string
+	for owner := range results {
+		owners = append(owners, owner)
+	}
+	if len(owners) != 1 {
+		t.Fatalf("claim owners = %v, want exactly one", owners)
+	}
+	owner := owners[0]
+	firstClaim := coord.requests["req-1"].ClaimedAt
+	if _, err := coord.ClaimAuthRequest(context.Background(), "req-1", codePromptTestURL, owner); err != nil ||
+		!coord.requests["req-1"].ClaimedAt.Equal(firstClaim) {
+		t.Fatalf("claim replay changed its deadline: %v", err)
+	}
+	if len(coord.GetQueuedRequests()) != 0 || len(coord.ClaimPendingRequests()) != 0 {
+		t.Fatal("leased work was offered to another new or legacy agent")
+	}
+	for _, wrongOwner := range []string{"", "unrelated-owner"} {
+		if err := coord.ReceiveAuthResponse(AuthResponse{RequestID: "req-1", Code: "CODE", ClaimID: wrongOwner}); !errors.Is(err, ErrAuthClaimConflict) {
+			t.Fatalf("completion without ownership: %v", err)
+		}
+	}
+	response := AuthResponse{RequestID: "req-1", Code: "CLAIMED-CODE", ClaimID: owner}
+	if err := coord.ReceiveAuthResponse(response); err != nil {
+		t.Fatal(err)
+	}
+	// A lost completion acknowledgement can still be replayed after expiry.
+	coord.requests["req-1"].ClaimedAt = time.Now().Add(-time.Hour)
+	if err := coord.ReceiveAuthResponse(response); err != nil {
+		t.Fatalf("accepted completion was not replayable: %v", err)
+	}
+	coord.pollPanes(context.Background())
+	coord.pollPanes(context.Background())
+	if got := client.sentText(); len(got) != 1 || got[0] != "CLAIMED-CODE\n" {
+		t.Fatalf("claimed code injection = %q, want exactly once", got)
+	}
+}
+
+func TestQueuedAuthClaimRejectsChangedChallengesAndExpiredAttempts(t *testing.T) {
+	for _, screen := range []string{
+		"Browse to https://claude.ai/oauth/authorize?state=replacement\nPaste code here if prompted >",
+		"Login cancelled\n❯ ",
+		"Browse to " + codePromptTestURL + "\nPaste code here if prompted >manual-input",
+	} {
+		t.Run(screen, func(t *testing.T) {
+			coord, _, client := newAwaitingCodeCoordinator(t)
+			if len(coord.GetQueuedRequests()) != 1 {
+				t.Fatal("request missing before native change")
+			}
+			client.output = screen // native screen changed before the monitor polled
+			if _, err := coord.ClaimAuthRequest(context.Background(), "req-1", codePromptTestURL, "claim-owner"); !errors.Is(err, ErrAuthRequestClosed) {
+				t.Fatalf("changed native screen was claimable: %v", err)
+			}
+			if !coord.requests["req-1"].ClaimedAt.IsZero() || len(client.sentText()) != 0 {
+				t.Fatal("rejected native challenge changed the pane or started a lease")
+			}
+		})
+	}
+	coord, tracker, _ := newAwaitingCodeCoordinator(t)
+	tracker.SetRequestID("replacement-episode")
+	if _, err := coord.ClaimAuthRequest(context.Background(), "req-1", codePromptTestURL, "owner"); !errors.Is(err, ErrAuthRequestClosed) {
+		t.Fatalf("superseded episode was claimable: %v", err)
+	}
+	tracker.SetRequestID("req-1")
+	if _, err := coord.ClaimAuthRequest(context.Background(), "req-1", codePromptTestURL, "owner"); err != nil {
+		t.Fatal(err)
+	}
+	coord.requests["req-1"].ClaimedAt = time.Now().Add(-coord.config.AuthTimeout - time.Second)
+	if _, err := coord.ClaimAuthRequest(context.Background(), "req-1", codePromptTestURL, "owner"); !errors.Is(err, ErrAuthRequestClosed) {
+		t.Fatalf("expired claim was renewed: %v", err)
+	}
+	if err := coord.ReceiveAuthResponse(AuthResponse{RequestID: "req-1", Code: "TOO-LATE", ClaimID: "owner"}); !errors.Is(err, ErrAuthRequestClosed) {
+		t.Fatalf("expired claim delivered before the next monitor poll: %v", err)
+	}
+	if tracker.GetReceivedCode() != "" {
+		t.Fatal("expired claim left a code for injection")
+	}
+}
+
+func TestLegacyPendingKeepsItsExistingClaimContract(t *testing.T) {
+	coord, _, _ := newAwaitingCodeCoordinator(t)
+	listed := coord.ClaimPendingRequests()
+	if len(listed) != 1 || listed[0].ClaimedAt.IsZero() || len(coord.GetQueuedRequests()) != 0 {
+		t.Fatal("legacy fetch must claim its work and remove it from the new queue")
+	}
+	if _, err := coord.ClaimAuthRequest(context.Background(), "req-1", codePromptTestURL, "new-agent"); !errors.Is(err, ErrAuthClaimConflict) {
+		t.Fatalf("new agent took legacy work: %v", err)
+	}
+	if err := coord.ReceiveAuthResponse(AuthResponse{RequestID: "req-1", Code: "LEGACY-CODE"}); err != nil {
+		t.Fatalf("legacy completion no longer accepted: %v", err)
+	}
+}
+
 func TestDelayedAuthCodeNeverTargetsChangedInput(t *testing.T) {
 	oldPrompt := "Browse to " + codePromptTestURL + "\nPaste code here if prompted >"
 	cases := []struct {

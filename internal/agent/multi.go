@@ -428,7 +428,7 @@ type MultiAgent struct {
 	inflight   sync.WaitGroup
 
 	// oauthMu serializes browser flows (see runOAuth).
-	oauthMu sync.Mutex
+	oauthMu oauthSlot
 
 	// Callbacks
 	OnAuthStart    func(coordinator, url, account string)
@@ -642,12 +642,8 @@ func (a *MultiAgent) checkCoordinator(ctx context.Context, coord *CoordinatorEnd
 	coord.SetHealth(true, "")
 
 	for _, p := range pending {
-		if err := organizationSelectionError(p); err != nil {
-			if deliveryErr := deliverCompletion(ctx, coord.httpClient(), coord.URL, coord.Token,
-				failureCompletion(p.ID, err), a.delivery, a.logger); deliveryErr != nil {
-				a.logger.Warn("could not deliver organization selection refusal", "request_id", p.ID, "error", deliveryErr)
-			}
-			continue
+		if ctx.Err() != nil {
+			return
 		}
 		// Avoid processing same request multiple times
 		a.procMu.Lock()
@@ -658,19 +654,17 @@ func (a *MultiAgent) checkCoordinator(ctx context.Context, coord *CoordinatorEnd
 		a.processing[p.ID] = true
 		a.procMu.Unlock()
 
-		a.noteLimit(coord, p)
-
 		// Process in goroutine to not block other coordinators
 		a.inflight.Add(1)
-		go func(requestID, authURL string) {
+		go func(p pendingRequest) {
 			defer a.inflight.Done()
-			a.processAuthRequest(ctx, coord, requestID, authURL)
+			a.processAuthRequest(ctx, coord, p)
 
 			// Mark as no longer processing after completion
 			a.procMu.Lock()
-			delete(a.processing, requestID)
+			delete(a.processing, p.ID)
 			a.procMu.Unlock()
-		}(p.ID, p.URL)
+		}(p)
 	}
 }
 
@@ -694,16 +688,35 @@ func (a *MultiAgent) noteLimit(coord *CoordinatorEndpoint, p pendingRequest) {
 // processAuthRequest completes one auth request from a coordinator and
 // delivers the result. Success callbacks and usage records happen only after
 // the coordinator acknowledges the code.
-func (a *MultiAgent) processAuthRequest(ctx context.Context, coord *CoordinatorEndpoint, requestID, authURL string) {
+func (a *MultiAgent) processAuthRequest(ctx context.Context, coord *CoordinatorEndpoint, pending pendingRequest) {
+	requestID, authURL := pending.ID, pending.URL
 	a.logger.Info("processing auth request",
 		"coordinator", coord.Name,
 		"request_id", requestID)
 
-	account, code, usedAccount, err := a.runOAuth(ctx, authURL, "", func(account string) {
-		if a.OnAuthStart != nil {
-			a.OnAuthStart(coord.Name, authURL, account)
+	flowCtx, cancel, claimID, err := beginClaimedOAuth(ctx, &a.oauthMu, coord.httpClient(), coord.URL, coord.Token, requestID, authURL, a.delivery)
+	if err != nil {
+		a.logger.Warn("auth request not claimed; browser not started", "coordinator", coord.Name, "request_id", requestID, "error", err)
+		if a.OnAuthFailed != nil {
+			a.OnAuthFailed(coord.Name, "", err)
 		}
-	})
+		return
+	}
+	defer cancel()
+	var account, code, usedAccount string
+	err = organizationSelectionError(pending)
+	if err == nil {
+		a.noteLimit(coord, pending)
+		account, code, usedAccount, err = a.completeOAuth(flowCtx, authURL, "", func(account string) {
+			if a.OnAuthStart != nil {
+				a.OnAuthStart(coord.Name, authURL, account)
+			}
+		})
+	}
+	a.oauthMu.release()
+	if flowCtx.Err() != nil {
+		err = flowCtx.Err()
+	}
 	if err != nil {
 		a.logger.Error("OAuth failed",
 			"coordinator", coord.Name,
@@ -712,12 +725,16 @@ func (a *MultiAgent) processAuthRequest(ctx context.Context, coord *CoordinatorE
 		a.recordUsage(account, "failed")
 
 		// Report the failure so the pane stops waiting for a code.
-		if derr := deliverCompletion(ctx, coord.httpClient(), coord.URL, coord.Token,
-			failureCompletion(requestID, err), a.delivery, a.logger.With("coordinator", coord.Name)); derr != nil {
-			a.logger.Warn("failed to report OAuth failure",
-				"coordinator", coord.Name,
-				"request_id", requestID,
-				"error", derr)
+		if flowCtx.Err() == nil {
+			response := failureCompletion(requestID, err)
+			response.ClaimID = claimID
+			if derr := deliverCompletion(flowCtx, coord.httpClient(), coord.URL, coord.Token,
+				response, a.delivery, a.logger.With("coordinator", coord.Name)); derr != nil {
+				a.logger.Warn("failed to report OAuth failure",
+					"coordinator", coord.Name,
+					"request_id", requestID,
+					"error", derr)
+			}
 		}
 
 		if a.OnAuthFailed != nil {
@@ -731,8 +748,8 @@ func (a *MultiAgent) processAuthRequest(ctx context.Context, coord *CoordinatorE
 		"request_id", requestID,
 		"account", usedAccount)
 
-	if err := deliverCompletion(ctx, coord.httpClient(), coord.URL, coord.Token,
-		completion{RequestID: requestID, Code: code, Account: usedAccount}, a.delivery, a.logger.With("coordinator", coord.Name)); err != nil {
+	if err := deliverCompletion(flowCtx, coord.httpClient(), coord.URL, coord.Token,
+		completion{RequestID: requestID, Code: code, Account: usedAccount, ClaimID: claimID}, a.delivery, a.logger.With("coordinator", coord.Name)); err != nil {
 		a.logger.Error("auth code not delivered",
 			"coordinator", coord.Name,
 			"request_id", requestID,
@@ -757,9 +774,15 @@ func (a *MultiAgent) processAuthRequest(ctx context.Context, coord *CoordinatorE
 // account the previous flow just used so concurrent rate limits spread
 // across accounts.
 func (a *MultiAgent) runOAuth(ctx context.Context, authURL, requested string, onStart func(account string)) (account, code, usedAccount string, err error) {
-	a.oauthMu.Lock()
-	defer a.oauthMu.Unlock()
+	if err := a.oauthMu.acquire(ctx); err != nil {
+		return "", "", "", err
+	}
+	defer a.oauthMu.release()
+	return a.completeOAuth(ctx, authURL, requested, onStart)
+}
 
+// completeOAuth requires the shared browser slot to be held.
+func (a *MultiAgent) completeOAuth(ctx context.Context, authURL, requested string, onStart func(account string)) (account, code, usedAccount string, err error) {
 	account = requested
 	accounts := []string{requested}
 	if account == "" {

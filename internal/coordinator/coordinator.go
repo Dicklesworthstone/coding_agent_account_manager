@@ -59,8 +59,9 @@ type Config struct {
 	// PollInterval is how often to check pane output.
 	PollInterval time.Duration
 
-	// AuthTimeout is how long an agent has to answer a request once it has
-	// fetched it. Requests no agent has fetched yet wait without a limit.
+	// AuthTimeout bounds a claimed browser attempt. Queued requests wait
+	// without a limit until a browser is available. Legacy agents start the
+	// timeout by fetching /auth/pending.
 	AuthTimeout time.Duration
 
 	// StateTimeout is how long to wait in intermediate states before timing out.
@@ -275,6 +276,10 @@ var (
 	// ErrAuthResponseConflict means the request already accepted a different
 	// response; accepted codes are never overwritten.
 	ErrAuthResponseConflict = errors.New("auth request already accepted a different response")
+	// ErrInvalidAuthClaim means a claim omitted its request, challenge, or owner.
+	ErrInvalidAuthClaim = errors.New("auth claim requires a request, challenge, and claim ID")
+	// ErrAuthClaimConflict means another agent already owns the browser attempt.
+	ErrAuthClaimConflict = errors.New("auth request is already claimed")
 )
 
 // AuthRequest represents an authentication request issued for a pane.
@@ -284,8 +289,8 @@ type AuthRequest struct {
 	URL       string    `json:"url"`
 	CreatedAt time.Time `json:"created_at"`
 	Status    string    `json:"status"` // pending, accepted, completed, failed, expired
-	// ClaimedAt is when an agent first fetched the request. AuthTimeout runs
-	// from here: until an agent is around, the request simply waits.
+	// ClaimedAt starts AuthTimeout when a browser claims this request (or a
+	// legacy agent fetches it). Unclaimed work can wait without expiring.
 	ClaimedAt time.Time `json:"claimed_at,omitzero"`
 	// LimitedAccount identifies the account verified for this pane when it
 	// hit its limit. Account fields are omitted when pane ownership is unknown.
@@ -299,6 +304,7 @@ type AuthRequest struct {
 	// response is the first valid response accepted for this request.
 	response *AuthResponse
 	closedAt time.Time
+	claimID  string // opaque owner of a just-in-time claim; never published in listings
 }
 
 // AuthResponse contains the result from the local agent.
@@ -306,6 +312,7 @@ type AuthResponse struct {
 	RequestID string `json:"request_id"`
 	Code      string `json:"code"`
 	Account   string `json:"account"`
+	ClaimID   string `json:"claim_id,omitempty"` // required for a just-in-time claim
 	Error     string `json:"error,omitempty"`
 	// RetryAfter, with an Error, is when the agent will have an account
 	// again: it declined because every account it may use is at its usage
@@ -1418,6 +1425,16 @@ func (c *Coordinator) ReceiveAuthResponse(resp AuthResponse) error {
 		c.mu.Unlock()
 		return c.replayResult(req, resp)
 	}
+	if req.claimID != resp.ClaimID {
+		c.mu.Unlock()
+		return ErrAuthClaimConflict
+	}
+	// A claimed browser attempt cannot deliver after its lease, even if the
+	// pane monitor has not polled yet. Accepted responses still replay above.
+	if req.claimID != "" && !time.Now().Before(req.ClaimedAt.Add(c.config.AuthTimeout)) {
+		c.mu.Unlock()
+		return ErrAuthRequestClosed
+	}
 
 	tracker := c.trackers[req.PaneID]
 	if tracker == nil || tracker.GetRequestID() != resp.RequestID || tracker.GetState() != StateAuthPending {
@@ -1505,8 +1522,8 @@ func (c *Coordinator) GetPendingRequests() []*AuthRequest {
 	return c.pendingSnapshotsLocked()
 }
 
-// ClaimPendingRequests returns the pending requests for an agent to work on
-// and records when each was first claimed, which starts its AuthTimeout.
+// ClaimPendingRequests retains the legacy bulk-claim contract. New agents use
+// GetQueuedRequests and ClaimAuthRequest so browser queues do not spend leases.
 func (c *Coordinator) ClaimPendingRequests() []*AuthRequest {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1516,7 +1533,100 @@ func (c *Coordinator) ClaimPendingRequests() []*AuthRequest {
 			req.ClaimedAt = now
 		}
 	}
-	return c.pendingSnapshotsLocked()
+	pending := c.pendingSnapshotsLocked()
+	legacy := pending[:0]
+	for _, req := range pending {
+		if req.claimID == "" {
+			legacy = append(legacy, req)
+		}
+	}
+	return legacy
+}
+
+// GetQueuedRequests lists work without starting any timeout. Leased work is
+// omitted: another agent already owns it, including legacy bulk claims.
+func (c *Coordinator) GetQueuedRequests() []*AuthRequest {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	pending := c.pendingSnapshotsLocked()
+	queued := pending[:0]
+	for _, req := range pending {
+		if req.ClaimedAt.IsZero() {
+			queued = append(queued, req)
+		}
+	}
+	return queued
+}
+
+// ClaimAuthRequest starts one nonrenewable browser attempt after an agent has
+// acquired its browser slot. Repeating the same claim is idempotent; a competing
+// agent or a superseded native challenge cannot acquire it. The remaining time
+// is relative so machines do not need synchronized wall clocks.
+func (c *Coordinator) ClaimAuthRequest(ctx context.Context, requestID, requestURL, claimID string) (time.Duration, error) {
+	if strings.TrimSpace(requestID) == "" || requestURL == "" || strings.TrimSpace(claimID) == "" || len(claimID) > 128 {
+		return 0, ErrInvalidAuthClaim
+	}
+	c.mu.RLock()
+	req, err := c.claimableRequestLocked(requestID, requestURL, claimID)
+	paneID := 0
+	if err == nil {
+		paneID = req.PaneID
+	}
+	c.mu.RUnlock()
+	if err != nil {
+		return 0, err
+	}
+
+	// Check the live screen too: a user may have replaced the challenge since
+	// it was listed, before the monitor's next poll. Do no terminal I/O under
+	// the coordinator lock, then recheck the request before publishing a lease.
+	output, err := c.paneClient.GetText(ctx, paneID, -c.config.OutputLines)
+	if err != nil {
+		return 0, errors.New("cannot verify native login challenge")
+	}
+	if activeCodePromptURL(output) != requestURL {
+		return 0, fmt.Errorf("%w: native login challenge changed", ErrAuthRequestClosed)
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	req, err = c.claimableRequestLocked(requestID, requestURL, claimID)
+	if err != nil {
+		return 0, err
+	}
+	if req.ClaimedAt.IsZero() {
+		req.ClaimedAt = time.Now()
+		req.claimID = claimID
+	}
+	return time.Until(req.ClaimedAt.Add(c.config.AuthTimeout)), nil
+}
+
+// claimableRequestLocked requires c.mu and performs no I/O or mutation.
+func (c *Coordinator) claimableRequestLocked(requestID, requestURL, claimID string) (*AuthRequest, error) {
+	req := c.requests[requestID]
+	if req == nil {
+		if c.closed[requestID] != nil {
+			return nil, ErrAuthRequestClosed
+		}
+		return nil, ErrUnknownAuthRequest
+	}
+	tracker := c.trackers[req.PaneID]
+	if req.Status != RequestPending || req.response != nil || tracker == nil ||
+		tracker.GetRequestID() != requestID || tracker.GetState() != StateAuthPending ||
+		req.URL != requestURL || tracker.GetOAuthURL() != requestURL {
+		return nil, ErrAuthRequestClosed
+	}
+	if !req.ClaimedAt.IsZero() {
+		if !time.Now().Before(req.ClaimedAt.Add(c.config.AuthTimeout)) {
+			return nil, ErrAuthRequestClosed
+		}
+		if req.claimID != claimID {
+			return nil, ErrAuthClaimConflict
+		}
+	}
+	return req, nil
 }
 
 // requestClaimedAt returns when an agent first claimed the request (zero if

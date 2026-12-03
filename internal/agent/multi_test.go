@@ -168,14 +168,26 @@ func TestMultiAgentPollCoordinators(t *testing.T) {
 
 	// Create test coordinators
 	ts1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/auth/queue" {
+			t.Errorf("unexpected coordinator request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		requestCount.Add(1)
+		w.Header().Set("X-Caam-Auth-Claim", "1")
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode([]interface{}{})
 	}))
 	defer ts1.Close()
 
 	ts2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/auth/queue" {
+			t.Errorf("unexpected coordinator request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		requestCount.Add(1)
+		w.Header().Set("X-Caam-Auth-Claim", "1")
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode([]interface{}{})
 	}))
@@ -212,6 +224,12 @@ func TestMultiAgentPollCoordinators(t *testing.T) {
 func TestMultiAgentUnhealthyCoordinator(t *testing.T) {
 	// One healthy, one unreachable
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/auth/queue" {
+			t.Errorf("unexpected coordinator request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("X-Caam-Auth-Claim", "1")
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode([]interface{}{})
 	}))
@@ -403,8 +421,9 @@ func TestMultiAgentCheckCoordinatorDeduplication(t *testing.T) {
 	var pollCount atomic.Int32
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/auth/pending" {
+		if r.URL.Path == "/auth/queue" {
 			pollCount.Add(1)
+			w.Header().Set("X-Caam-Auth-Claim", "1")
 			w.Header().Set("Content-Type", "application/json")
 			// Return same request ID every time
 			json.NewEncoder(w).Encode([]map[string]interface{}{
@@ -603,7 +622,7 @@ func TestDroppedAcknowledgementIsRedeliveredAndInjectedOnce(t *testing.T) {
 		failed.Add(1)
 	}
 
-	ma.processAuthRequest(ctx, endpoint, pending[0].ID, pending[0].URL)
+	ma.processAuthRequest(ctx, endpoint, pending[0])
 
 	if completes.Load() < 2 {
 		t.Fatalf("completion attempts = %d; the dropped acknowledgement must be redelivered", completes.Load())
@@ -782,6 +801,7 @@ func TestSSHTunnelReachesLoopbackCoordinatorAndReconnects(t *testing.T) {
 			return
 		}
 		polls.Add(1)
+		w.Header().Set("X-Caam-Auth-Claim", "1")
 		json.NewEncoder(w).Encode([]pendingRequest{})
 	}))
 	defer backend.Close()
@@ -906,6 +926,9 @@ func (f *trackingOAuth) CompleteOAuth(ctx context.Context, oauthURL string, acco
 
 func TestConcurrentRequestsSerializeBrowserAndSpreadAccounts(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if acceptTestClaim(t, w, r) {
+			return
+		}
 		w.Write([]byte(`{"status":"accepted"}`))
 	}))
 	defer srv.Close()
@@ -927,7 +950,7 @@ func TestConcurrentRequestsSerializeBrowserAndSpreadAccounts(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			ma.processAuthRequest(context.Background(), endpoint, fmt.Sprintf("req-%d", i), "https://claude.ai/oauth/authorize?x")
+			ma.processAuthRequest(context.Background(), endpoint, pendingRequest{ID: fmt.Sprintf("req-%d", i), URL: "https://claude.ai/oauth/authorize?x"})
 		}(i)
 	}
 	wg.Wait()
@@ -1036,7 +1059,7 @@ func TestInfoLogsNeverContainCodesOrOAuthQueries(t *testing.T) {
 	ma := NewMulti(mcfg)
 	ma.delivery = fastDelivery
 	ma.oauth = &fakeOAuth{code: "CODE-SECRET-9f8e7d", account: "a@example.com"}
-	ma.processAuthRequest(ctx, endpoint, pending[0].ID, pending[0].URL)
+	ma.processAuthRequest(ctx, endpoint, pending[0])
 
 	deadline = time.Now().Add(5 * time.Second)
 	for len(pane.injectedCodes()) == 0 && time.Now().Before(deadline) {
@@ -1071,6 +1094,7 @@ func TestHungCoordinatorDoesNotStarveOthers(t *testing.T) {
 	defer close(release)
 	fast := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fastPolls.Add(1)
+		w.Header().Set("X-Caam-Auth-Claim", "1")
 		json.NewEncoder(w).Encode([]pendingRequest{})
 	}))
 	defer fast.Close()
@@ -1303,7 +1327,7 @@ func TestDeclineWhenEveryAccountIsLimitedLeavesThePane(t *testing.T) {
 	var declined error
 	ma.OnAuthFailed = func(c, account string, err error) { declined = err }
 
-	ma.processAuthRequest(ctx, endpoint, pending[0].ID, pending[0].URL)
+	ma.processAuthRequest(ctx, endpoint, pending[0])
 
 	if oauth.calls.Load() != 0 {
 		t.Fatal("Chrome was opened although every account is at its limit")

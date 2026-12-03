@@ -49,8 +49,8 @@ User has 7+ Claude Max accounts and runs multiple Claude Code sessions on a remo
 │  └──────────────────────┘              │                        │
 └────────────────────────────────────────│────────────────────────┘
                                          ↑
-                SSH connection opened    │  (agent polls /auth/pending,
-                by the local agent       │   posts /auth/complete)
+                SSH connection opened    │  (agent polls /auth/queue,
+                by the local agent       │   claims, posts /auth/complete)
                                          │
 ┌─────────────────────────────────────────────────────────────────┐
 │                      LOCAL (Mac Mini)                            │
@@ -91,7 +91,7 @@ User has 7+ Claude Max accounts and runs multiple Claude Code sessions on a remo
 5. auth-coordinator extracts OAuth URL from pane output
    ↓
 6. auth-coordinator publishes a pending request; the local auth-agent picks it
-   up from GET /auth/pending over its SSH connection
+   up from GET /auth/queue over its SSH connection without starting a timeout
    {
      "id": "uuid",
      "pane_id": 123,
@@ -99,15 +99,20 @@ User has 7+ Claude Max accounts and runs multiple Claude Code sessions on a remo
      "created_at": "2026-01-12T15:30:00Z"
    }
    ↓
-7. auth-agent opens URL in chromedp-controlled Chrome
+7. auth-agent waits for its shared browser, then POSTs /auth/claim with the
+   request ID, exact URL and a unique claim ID. The coordinator rechecks the
+   native login prompt and starts a nonrenewable timeout for that attempt.
+   The agent opens the URL in chromedp-controlled Chrome only after acceptance.
    ↓
 8. auth-agent selects Google account (Least Recently Used)
    ↓
 9. auth-agent extracts challenge code from page
    ↓
-10. auth-agent POSTs /auth/complete and retries until acknowledged
+10. auth-agent POSTs /auth/complete and retries until acknowledged, for up to
+    90 seconds and within the remaining claim deadline and caller cancellation
     {
       "request_id": "uuid",
+      "claim_id": "attempt-uuid",
       "code": "XXXX-XXXX",
       "account": "alice@gmail.com"
     }
@@ -276,8 +281,10 @@ any host failed or was rolled back.
   request gets `404`; a response with neither (or both) `code` and `error` gets
   `400`.
 - The agent retries transport errors, `5xx`, `408`, and `429` with exponential
-  backoff for up to 90 seconds, treats every other status as final, and reports
-  success (and records account usage) only after a `2xx` acknowledgement.
+  backoff for up to 90 seconds, bounded by the remaining claim deadline and
+  caller cancellation. It treats every other status as final and reports
+  success (and records account usage) only after a `2xx` acknowledgement. The
+  server's replay window does not extend the current agent's retry deadline.
 
 #### Responsibilities
 
@@ -314,7 +321,7 @@ any host failed or was rolled back.
                     ┌──────────────────┐
                     │ AUTH_PENDING     │──────┐
                     └────────┬─────────┘      │
-                             │ receive code   │ timeout (5m after an agent fetches it)
+                             │ receive code   │ timeout (5m after browser claim)
                              ↓                │
                     ┌──────────────────┐      │
                     │ CODE_RECEIVED    │      │
@@ -396,33 +403,60 @@ operations and cannot exclude simultaneous human input between them.
 GET /health                      (no token required)
   Response: { "status": "ok", "backend": "wezterm", ... }
 
-GET /auth/pending                (agents only: fetching claims each request)
+GET /auth/queue                  (read-only list of unclaimed browser work)
+  Header: X-Caam-Auth-Claim: 1
   Response: [{ "id": "uuid", "pane_id": 123, "url": "...", "created_at": "...",
-               "claimed_at": "...", "status": "pending",
+               "status": "pending",
                "limited_account": "alice@gmail.com",           (when known)
                "limit_reset": "3pm (America/New_York)" }]
 
+POST /auth/claim                 (after acquiring the shared browser)
+  Request: { "request_id": "uuid", "url": "exact queued URL", "claim_id": "attempt-uuid" }
+  Response: 200 { "request_id": "uuid", "claim_id": "attempt-uuid", "valid_for_ms": 300000 }
+            400 invalid body, 401 bad token, 404 unknown request,
+            409 another owner, 410 changed/closed/expired request
+  Retrying the same claim ID returns the remaining time; it never extends it.
+
+GET /auth/pending                (legacy agents only; fetching bulk-claims work)
+  Response: same request array, excluding claims owned by current agents
+
 POST /auth/complete              (alias: /auth/submit)
-  Request: { "request_id": "uuid", "code": "XXXX-XXXX", "account": "alice@gmail.com" }
-       or: { "request_id": "uuid", "error": "why the browser flow failed" }
-       or: { "request_id": "uuid", "error": "...", "retry_after": "2026-10-07T19:00:00Z" }
+  Request: { "request_id": "uuid", "claim_id": "attempt-uuid", "code": "XXXX-XXXX", "account": "alice@gmail.com" }
+       or: { "request_id": "uuid", "claim_id": "attempt-uuid", "error": "why the browser flow failed" }
+       or: { "request_id": "uuid", "claim_id": "attempt-uuid", "error": "...", "retry_after": "2026-10-07T19:00:00Z" }
            (declined: every account is at its limit; the pane is left until then)
   Response: 200 { "status": "accepted", "request_id": "uuid" }   (also for identical redelivery)
             400 invalid body, 401 bad token, 404 unknown request,
-            409 different response already accepted, 410 request closed
+            409 different accepted response or missing/wrong claim owner,
+            410 request closed or claim expired
 
 GET /status
   Response: {
+    "running": true,
+    "version": "...",
+    "backend": "wezterm",
+    "pane_count": 3,
     "panes": [
-      { "id": 123, "state": "IDLE", "last_check": "..." },
-      { "id": 456, "state": "AUTH_PENDING", "request_id": "uuid",
+      { "pane_id": 123, "state": "IDLE", "state_entered": "..." },
+      { "pane_id": 456, "state": "AUTH_PENDING", "request_id": "uuid",
         "limited_account": "alice@gmail.com", "limit_reset": "3pm (America/New_York)" },
-      { "id": 789, "state": "IDLE", "hold_until": "2026-10-07T19:00:00Z" }   (no account free until then)
+      { "pane_id": 789, "state": "IDLE", "hold_until": "2026-10-07T19:00:00Z" }   (no account free until then)
     ],
-    "pending_auths": 2,
-    "completed_today": 15
+    "pending_auths": 2
   }
 ```
+
+Queued requests do not consume `auth_timeout` while another pane uses the
+browser. An agent can cancel while waiting without claiming that request.
+Once claimed, browser work and completion delivery must finish within the
+remaining timeout; a late code is discarded. An identical response already
+accepted by the coordinator can still be acknowledged after the deadline,
+without injecting it twice. Legacy bulk claims use their original completion
+format without `claim_id`.
+
+Current agents require the queue/claim capability. Upgrade older coordinators
+with `caam update --remotes`; an unsupported coordinator produces an explicit
+upgrade error and is never polled through the mutating legacy endpoint.
 
 #### Code Location
 
@@ -778,7 +812,7 @@ installs passes it) and by `caam auth-coordinator status`.
 | `bind` | `127.0.0.1` | Listen host. A non-loopback bind is refused unless `auth_token` is set. |
 | `port` | `7890` | Listen port. |
 | `poll_interval` | `500ms` | How often panes are scanned. |
-| `auth_timeout` | `5m` | How long an agent has to answer a request after it first fetches it (`claimed_at`). Requests no agent has fetched wait without a limit, so panes recover when a sleeping agent machine wakes up. |
+| `auth_timeout` | `5m` | How long a claimed browser attempt has to finish (`claimed_at`). Listing queued work starts no timer: panes wait while the browser handles other requests or the agent machine sleeps. Legacy agents start the timer when they fetch `/auth/pending`. |
 | `state_timeout` | `30s` | How long a pane may sit in a transitional state. |
 | `resume_prompt` | see above | Text injected after a successful login. |
 | `resume_cooldown` | `10s` | Wait after login success before injecting the resume prompt. |

@@ -75,6 +75,8 @@ func NewAPIServer(coordinator *Coordinator, bind string, port int, logger *slog.
 	mux.HandleFunc("GET /health", api.handleHealth)
 	mux.HandleFunc("GET /status", api.authMiddleware(api.handleStatus))
 	mux.HandleFunc("GET /auth/pending", api.authMiddleware(api.handleGetPending))
+	mux.HandleFunc("GET /auth/queue", api.authMiddleware(api.handleGetQueue))
+	mux.HandleFunc("POST /auth/claim", api.authMiddleware(api.handleClaim))
 	mux.HandleFunc("POST /auth/complete", api.authMiddleware(api.handleComplete))
 	mux.HandleFunc("POST /auth/submit", api.authMiddleware(api.handleComplete)) // alias
 	mux.HandleFunc("GET /panes", api.authMiddleware(api.handleListPanes))
@@ -242,7 +244,7 @@ func (a *APIServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(resp)
 }
 
-// handleGetPending serves agents: fetching a request claims it, which
+// handleGetPending serves legacy agents: fetching a request claims it, which
 // starts its AuthTimeout.
 func (a *APIServer) handleGetPending(w http.ResponseWriter, r *http.Request) {
 	pending := a.coordinator.ClaimPendingRequests()
@@ -251,11 +253,44 @@ func (a *APIServer) handleGetPending(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(pending)
 }
 
+// The separate queue endpoint makes capability negotiation non-mutating even
+// against an older coordinator, whose legacy /auth/pending claims the batch.
+func (a *APIServer) handleGetQueue(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-Caam-Auth-Claim", "1")
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(a.coordinator.GetQueuedRequests())
+}
+
+func (a *APIServer) handleClaim(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-Caam-Auth-Claim", "1")
+	var req struct {
+		RequestID string `json:"request_id"`
+		URL       string `json:"url"`
+		ClaimID   string `json:"claim_id"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxCompleteBody)).Decode(&req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid claim body")
+		return
+	}
+	remaining, err := a.coordinator.ClaimAuthRequest(r.Context(), req.RequestID, req.URL, req.ClaimID)
+	if err != nil {
+		writeAPIError(w, completeErrorStatus(err), err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(struct {
+		RequestID  string `json:"request_id"`
+		ClaimID    string `json:"claim_id"`
+		ValidForMS int64  `json:"valid_for_ms"`
+	}{req.RequestID, req.ClaimID, remaining.Milliseconds()})
+}
+
 // CompleteRequest is the request body for /auth/complete.
 type CompleteRequest struct {
 	RequestID  string    `json:"request_id"`
 	Code       string    `json:"code"`
 	Account    string    `json:"account"`
+	ClaimID    string    `json:"claim_id,omitempty"`
 	Error      string    `json:"error,omitempty"`
 	RetryAfter time.Time `json:"retry_after,omitzero"`
 }
@@ -303,9 +338,9 @@ func (a *APIServer) handleComplete(w http.ResponseWriter, r *http.Request) {
 // only transport failures and 5xx; every status here is final.
 func completeErrorStatus(err error) int {
 	switch {
-	case errors.Is(err, ErrInvalidAuthResponse):
+	case errors.Is(err, ErrInvalidAuthResponse), errors.Is(err, ErrInvalidAuthClaim):
 		return http.StatusBadRequest
-	case errors.Is(err, ErrAuthResponseConflict):
+	case errors.Is(err, ErrAuthResponseConflict), errors.Is(err, ErrAuthClaimConflict):
 		return http.StatusConflict
 	case errors.Is(err, ErrAuthRequestClosed):
 		return http.StatusGone
