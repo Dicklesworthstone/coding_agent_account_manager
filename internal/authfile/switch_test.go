@@ -168,9 +168,9 @@ func TestAccountIdentityUsesBoundClaudeAccountAndOrganization(t *testing.T) {
 func TestCodexAccountIdentityRejectsConflictingWorkspaceClaims(t *testing.T) {
 	token := discoveryJWT(t, map[string]interface{}{"sub": "user", "https://api.openai.com/auth": map[string]interface{}{"chatgpt_account_id": "workspace-a"}})
 	for _, auth := range []string{
-		fmt.Sprintf(`{"account_id":"workspace-b","tokens":{"access_token":%q}}`, token),
+		fmt.Sprintf(`{"account_id":"workspace-b","access_token":%q}`, token),
 		fmt.Sprintf(`{"tokens":{"accountId":"workspace-b","accessToken":%q}}`, token),
-		`{"account_id":"workspace-a","tokens":{"account_id":"workspace-b","access_token":"opaque"}}`,
+		`{"tokens":{"account_id":"workspace-a","accountId":"workspace-b","access_token":"opaque"}}`,
 	} {
 		v, fs, _ := discoveryFixture(t, "codex", map[string]string{"auth.json": auth})
 		writeSwitchProfile(t, v, "codex", "candidate", map[string]string{"auth.json": auth})
@@ -179,6 +179,37 @@ func TestCodexAccountIdentityRejectsConflictingWorkspaceClaims(t *testing.T) {
 		}
 		if _, err := v.CaptureProfileIdentity(fs, "candidate"); err == nil {
 			t.Fatal("conflicting saved scope accepted")
+		}
+	}
+}
+
+func TestAccountIdentityUsesSelectedNestedCodexIdentity(t *testing.T) {
+	selected := discoveryJWT(t, map[string]interface{}{"sub": "selected-user", "https://api.openai.com/auth": map[string]interface{}{"chatgpt_account_id": "selected-workspace"}})
+	stale := discoveryJWT(t, map[string]interface{}{"sub": "stale-user", "https://api.openai.com/auth": map[string]interface{}{"chatgpt_account_id": "stale-workspace"}})
+	clean := fmt.Sprintf(`{"access_token":%q,"refresh_token":"synthetic-selected-refresh","account_id":"selected-workspace"}`, selected)
+	for _, rootFields := range []string{
+		fmt.Sprintf(`"account_id":"stale-workspace","id_token":%q`, stale),
+		`"account_id":null,"accountId":"stale-workspace","id_token":{"unused":true}`,
+	} {
+		v, fs, _ := discoveryFixture(t, "codex", map[string]string{"auth.json": clean})
+		// The selected token claims own the scope even without an account_id
+		// mirror inside tokens. A root selector cannot lend it another scope.
+		nested := fmt.Sprintf(`{%s,"tokens":{"access_token":%q,"refresh_token":"synthetic-selected-refresh"}}`, rootFields, selected)
+		writeSwitchProfile(t, v, "codex", "alias", map[string]string{"auth.json": nested})
+		first, err := CaptureLiveIdentity(fs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		alias, err := v.CaptureProfileIdentity(fs, "alias")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !first.SameAccount(alias) {
+			t.Fatal("unused root identity hid an exhausted selected-account alias")
+		}
+		parsed, err := ParseCodexCredential([]byte(nested))
+		if err != nil || parsed.AccountID != "selected-workspace" {
+			t.Fatalf("selected scope = %q, %v", parsed.AccountID, err)
 		}
 	}
 }
@@ -1443,13 +1474,24 @@ func switchRecoveryFixture(t *testing.T, tool string) (*Vault, AuthFileSet, stri
 }
 
 func TestSwitchRecoveryRestoresExactNativeState(t *testing.T) {
+	var missing *SwitchRecovery
+	if missing.PreviousIdentity() != nil || (&SwitchRecovery{}).PreviousIdentity() != nil {
+		t.Fatal("empty recovery reported an account identity")
+	}
 	for _, tool := range []string{"codex", "gemini"} {
 		for _, mode := range []string{"smart", "always", "never"} {
 			t.Run(tool+"/"+mode, func(t *testing.T) {
 				v, fs, liveDir, prior, target := switchRecoveryFixture(t, tool)
+				previousIdentity, err := CaptureLiveIdentity(fs)
+				if err != nil || previousIdentity == nil {
+					t.Fatalf("capture outgoing identity: %v", err)
+				}
 				result, err := v.Switch(fs, "target", SwitchOptions{BackupMode: mode, CaptureRecovery: true})
 				if err != nil || result.Recovery == nil || !result.RestoreStarted {
 					t.Fatalf("switch did not prepare recovery: %v", err)
+				}
+				if !result.Recovery.PreviousIdentity().SameAccount(previousIdentity) || result.Recovery.PreviousIdentity().SameAccount(result.InstalledIdentity) {
+					t.Fatal("recovery identity followed the installed login instead of the captured predecessor")
 				}
 				for name, want := range target {
 					if got := readFixtureFile(t, filepath.Join(liveDir, name)); got != want {

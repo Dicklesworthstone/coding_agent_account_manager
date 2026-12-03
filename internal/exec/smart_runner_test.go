@@ -449,7 +449,7 @@ func TestSmartRunnerHandoffPreservesActualCredentialOwner(t *testing.T) {
 			livePath := filepath.Join(codexHome, "auth.json")
 			writeSmartSwitchFile(t, alicePath, alice)
 			writeSmartSwitchFile(t, bobPath, bob)
-			writeSmartSwitchFile(t, livePath, live)
+			writeSmartSwitchFile(t, livePath, alice)
 
 			notifier := &mockNotifier{}
 			sr := NewSmartRunner(&Runner{}, SmartRunnerOptions{
@@ -460,6 +460,11 @@ func TestSmartRunnerHandoffPreservesActualCredentialOwner(t *testing.T) {
 			})
 			sr.currentProfile = "alice"
 			var err error
+			sr.currentIdentity, err = authfile.CaptureLiveIdentity(authfile.CodexAuthFiles())
+			if err != nil || sr.currentIdentity == nil {
+				t.Fatalf("capture process account before native changes: %v", err)
+			}
+			writeSmartSwitchFile(t, livePath, live)
 			sr.detector, err = ratelimit.NewDetector(ratelimit.ProviderCodex, nil)
 			if err != nil {
 				t.Fatal(err)
@@ -539,6 +544,54 @@ func TestSmartRunnerHandoffPreservesActualCredentialOwner(t *testing.T) {
 				assertSmartSwitchFile(t, vault.BackupPath("codex", sr.previousProfile, "auth.json"), live)
 			}
 		})
+	}
+}
+
+func TestSmartRunnerRollbackDoesNotAdoptIndependentNamedAccount(t *testing.T) {
+	cfg := smartRetryPolicy(3, 0)
+	cfg.CooldownDuration = config.Duration(time.Minute)
+	sr, livePath, credentials := newSmartRetryRunner(t, []string{"alice", "bob", "carol"}, cfg)
+	db, err := caamdb.OpenAt(filepath.Join(t.TempDir(), "caam.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	sr.db = db
+	sr.authPool = authpool.NewAuthPool()
+	for _, name := range []string{"alice", "bob", "carol"} {
+		sr.authPool.AddProfile("codex", name)
+	}
+	// The running process captured alice. A separate native login then
+	// selects another *saved* account, so CurrentProfile can resolve carol.
+	writeSmartSwitchFile(t, livePath, credentials["carol"])
+	logins := 0
+	sr.loginHandler = &smartSwitchLoginHandler{LoginHandler: handoff.GetHandler("codex"), trigger: func() error {
+		logins++
+		assertSmartSwitchFile(t, livePath, credentials["bob"])
+		return fmt.Errorf("synthetic login failure")
+	}}
+	sr.handleRateLimit(context.Background())
+	if logins != 1 || sr.handoffAttempts != 1 || sr.handoffCount != 0 || sr.getState() != HandoffFailed || sr.currentProfile != "" || sr.currentIdentity != nil {
+		t.Fatalf("rollback adopted an unrelated native account: logins=%d attempts=%d successes=%d state=%s profile=%q", logins, sr.handoffAttempts, sr.handoffCount, sr.getState(), sr.currentProfile)
+	}
+	assertSmartSwitchFile(t, livePath, credentials["carol"])
+	if cooldown, err := db.ActiveCooldown("codex", "alice", time.Now()); err != nil || cooldown == nil {
+		t.Fatalf("original process lost its cooldown: %+v %v", cooldown, err)
+	}
+	alerts := len(sr.notifier.(*mockNotifier).alerts)
+	sr.handleRateLimit(context.Background())
+	if logins != 1 || sr.handoffAttempts != 1 || len(sr.notifier.(*mockNotifier).alerts) != alerts || sr.getState() != HandoffFailed {
+		t.Fatal("another detector callback resumed the unrelated account")
+	}
+	if cooldown, err := db.ActiveCooldown("codex", "carol", time.Now()); err != nil || cooldown != nil {
+		t.Fatalf("process cooldown was attributed to independent carol: %+v %v", cooldown, err)
+	}
+	if sr.authPool.GetProfile("codex", "carol").IsInCooldown() {
+		t.Fatal("independent carol was cooled down in the in-memory pool")
+	}
+	assertSmartSwitchFile(t, livePath, credentials["carol"])
+	for name, data := range credentials {
+		assertSmartSwitchFile(t, sr.vault.BackupPath("codex", name, "auth.json"), data)
 	}
 }
 

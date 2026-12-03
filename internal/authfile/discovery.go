@@ -149,20 +149,14 @@ func ParseCodexCredential(data []byte) (CodexCredential, error) {
 			return result, fmt.Errorf("flat and nested credentials conflict")
 		}
 	}
-	for _, obj := range []map[string]json.RawMessage{root, entry} {
-		if _, err := codexCredentialAliases(obj, true, "id_token", "idToken"); err != nil {
-			return result, err
-		}
-		accountID, err := codexCredentialAliases(obj, true, "account_id", "accountId")
-		if err != nil {
-			return result, err
-		}
-		if accountID != "" {
-			if result.AccountID != "" && result.AccountID != accountID {
-				return result, fmt.Errorf("flat and nested account identities conflict")
-			}
-			result.AccountID = accountID
-		}
+	// Native nested credentials own their identity. Root identity fields can
+	// be stale mirrors from a previous login and do not select its workspace.
+	if _, err := codexCredentialAliases(entry, true, "id_token", "idToken"); err != nil {
+		return result, err
+	}
+	result.AccountID, err = codexCredentialAliases(entry, true, "account_id", "accountId")
+	if err != nil {
+		return result, err
 	}
 	switch strings.ToLower(authMode) {
 	case "apikey", "api-key":
@@ -194,20 +188,17 @@ func ParseCodexCredential(data []byte) (CodexCredential, error) {
 		return result, nil
 	}
 	result.AccessToken = access
-	// An explicit workspace selector and the captured token claims must agree.
-	// In particular, a root/camelCase selector must not be paired with a user
-	// subject extracted from a token for another workspace during rotation.
+	// Explicit workspace identifiers and token claims within the selected
+	// grant must agree; never combine them with an ignored sibling's subject.
 	account := switchAccount{account: result.AccountID}
-	for _, obj := range []map[string]json.RawMessage{root, entry} {
-		for _, key := range []string{"access_token", "accessToken", "token", "id_token", "idToken"} {
-			var token string
-			_ = json.Unmarshal(obj[key], &token)
-			if claims, ok := switchJWTAccount(token); ok {
-				var consistent bool
-				account, consistent = mergeSwitchAccount(account, claims)
-				if !consistent {
-					return result, fmt.Errorf("credential account identities conflict")
-				}
+	for _, key := range []string{"access_token", "accessToken", "token", "id_token", "idToken"} {
+		var token string
+		_ = json.Unmarshal(entry[key], &token)
+		if claims, ok := switchJWTAccount(token); ok {
+			var consistent bool
+			account, consistent = mergeSwitchAccount(account, claims)
+			if !consistent {
+				return result, fmt.Errorf("credential account identities conflict")
 			}
 		}
 	}

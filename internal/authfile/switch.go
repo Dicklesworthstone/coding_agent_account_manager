@@ -443,6 +443,16 @@ type SwitchRecovery struct {
 	profiles  map[string]switchState
 }
 
+// PreviousIdentity identifies the captured outgoing native account without
+// reading live files or saved profile names. The observation contains only
+// digests; nil means that the recovery has no comparable account identity.
+func (recovery *SwitchRecovery) PreviousIdentity() *AccountIdentity {
+	if recovery == nil || recovery.previous == nil {
+		return nil
+	}
+	return accountIdentity(recovery.previous.state)
+}
+
 // Serialize switches performed by different Vault instances in the same
 // process (notably concurrent API requests). Native CLI writes are additionally
 // checked against the captured bytes immediately before preservation/restore.
@@ -1765,15 +1775,13 @@ func (s *switchState) identify(fileSet AuthFileSet) {
 			return
 		}
 		s.account = switchAccount{account: credential.AccountID}
-		for _, source := range []map[string]interface{}{root, entry} {
-			for _, name := range []string{"id_token", "idToken", "access_token", "accessToken", "token"} {
-				if account, ok := switchJWTAccount(jsonString(source, name)); ok {
-					var consistent bool
-					s.account, consistent = mergeSwitchAccount(s.account, account)
-					if !consistent {
-						s.identityConflict = true
-						return
-					}
+		for _, name := range []string{"id_token", "idToken", "access_token", "accessToken", "token"} {
+			if account, ok := switchJWTAccount(jsonString(entry, name)); ok {
+				var consistent bool
+				s.account, consistent = mergeSwitchAccount(s.account, account)
+				if !consistent {
+					s.identityConflict = true
+					return
 				}
 			}
 		}

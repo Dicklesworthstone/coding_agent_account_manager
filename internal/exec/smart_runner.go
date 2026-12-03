@@ -780,6 +780,13 @@ func (r *SmartRunner) rollback(fileSet authfile.AuthFileSet, switched *authfile.
 		r.failWithManual("rollback stopped to preserve changed authentication: %v", err)
 		return
 	}
+	// An independent native login may have replaced the process's account
+	// before handoff began. Preserve that outgoing generation, but do not
+	// attribute the still-running process or its next cooldown to its owner.
+	if !previousIdentity.SameAccount(switched.Recovery.PreviousIdentity()) {
+		r.failWithManual("outgoing native authentication was restored, but its account could not be matched to the running session; continue manually")
+		return
+	}
 	// Recovery directories are never routable account identities. Resolve the
 	// restored files against the current vault rather than assigning an
 	// _backup_ directory to the running session or its next cooldown.
