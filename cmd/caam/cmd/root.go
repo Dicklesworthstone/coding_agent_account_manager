@@ -2564,58 +2564,64 @@ Examples:
 			return fmt.Errorf("unknown provider: %s", tool)
 		}
 
-		prof, err := profileStore.Load(tool, name)
-		if err != nil {
-			// A missing profile is not a syntax error; the usage block
-			// would bury the explanation.
-			cmd.SilenceUsage = true
-			return isolatedProfileLoadError(tool, name, err)
+		ctx := cmd.Context()
+		if ctx == nil {
+			ctx = context.Background()
 		}
-
-		// Repair a profile registered without its provider home before handing
-		// off to the tool: otherwise the tool aborts on the missing directory
-		// ("CODEX_HOME points to ..., but that path does not exist") and
-		// `caam profile add` refuses the name, leaving no way forward
-		// (issue #104). This only creates empty directories; existing
-		// credentials are never touched.
-		if err := prof.EnsureLayout(); err != nil {
-			return fmt.Errorf("prepare profile layout: %w", err)
-		}
-
-		ctx := context.Background()
-
-		// Remember the generation this login is about to replace so the
-		// post-login check can point at every caam layer still holding it
-		// (issue #76): a fresh login typically rotates the refresh token,
-		// which revokes the copies the vault and shallow runtimes still serve.
-		profileAuthPath, trackLayers := loginProfileAuthPath(tool, prof)
-		var prevAuth []byte
-		if trackLayers {
-			prevAuth, _ = os.ReadFile(profileAuthPath)
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 
 		deviceCode, _ := cmd.Flags().GetBool("device-code")
+		var deviceCodeProv provider.DeviceCodeProvider
 		if deviceCode {
-			deviceCodeProv, ok := prov.(provider.DeviceCodeProvider)
+			deviceCodeProv, ok = prov.(provider.DeviceCodeProvider)
 			if !ok || !deviceCodeProv.SupportsDeviceCode() {
 				return fmt.Errorf("%s does not support --device-code", tool)
 			}
-			if err := deviceCodeProv.LoginWithDeviceCode(ctx, prof); err != nil {
-				return fmt.Errorf("device-code login failed: %w", err)
-			}
-		} else {
-			if err := prov.Login(ctx, prof); err != nil {
-				return fmt.Errorf("login failed: %w", err)
-			}
 		}
 
-		fmt.Printf("\nLogin complete for %s/%s\n", tool, name)
-
-		if trackLayers {
-			if freshAuth, err := os.ReadFile(profileAuthPath); err == nil {
-				stale := findStaleLoginLayers(prevAuth, freshAuth, collectLoginLayerCandidates(tool, name, vault, nil))
-				printStaleLoginLayers(cmd.ErrOrStderr(), tool, name, prof, profileAuthPath, stale)
+		err := profileStore.WithLockedProfile(ctx, tool, name, func(prof *profile.Profile) error {
+			// Repair a registered profile's missing home only after ownership
+			// is secured, before handing it to the native login command.
+			if err := prof.EnsureLayout(); err != nil {
+				return fmt.Errorf("prepare profile layout: %w", err)
 			}
+
+			// A fresh login can rotate the refresh token; remember the
+			// replaced generation to identify stale vault and shallow copies.
+			profileAuthPath, trackLayers := loginProfileAuthPath(tool, prof)
+			var prevAuth []byte
+			if trackLayers {
+				prevAuth, _ = os.ReadFile(profileAuthPath)
+			}
+
+			// Native providers join their CommandContext child before returning,
+			// so cancellation cannot release either lock while it is still alive.
+			if deviceCode {
+				if err := deviceCodeProv.LoginWithDeviceCode(ctx, prof); err != nil {
+					return fmt.Errorf("device-code login failed: %w", err)
+				}
+			} else if err := prov.Login(ctx, prof); err != nil {
+				return fmt.Errorf("login failed: %w", err)
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+
+			fmt.Fprintf(cmd.OutOrStdout(), "\nLogin complete for %s/%s\n", tool, name)
+
+			if trackLayers {
+				if freshAuth, err := os.ReadFile(profileAuthPath); err == nil {
+					stale := findStaleLoginLayers(prevAuth, freshAuth, collectLoginLayerCandidates(tool, name, vault, nil))
+					printStaleLoginLayers(cmd.ErrOrStderr(), tool, name, prof, profileAuthPath, stale)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			cmd.SilenceUsage = true
+			return isolatedProfileLoadError(tool, name, err)
 		}
 		return nil
 	},

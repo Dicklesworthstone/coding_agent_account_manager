@@ -2,15 +2,301 @@ package cmd
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/codex"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/shallow"
+	"github.com/spf13/cobra"
 )
+
+func setupIsolatedLoginTest(t *testing.T, mode string) (*profile.Profile, string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("native login fixture uses a POSIX shell")
+	}
+	root := t.TempDir()
+	oldStore, oldRegistry, oldVault := profileStore, registry, vault
+	t.Cleanup(func() { profileStore, registry, vault = oldStore, oldRegistry, oldVault })
+	profileStore = profile.NewStore(filepath.Join(root, "profiles"))
+	registry = provider.NewRegistry()
+	registry.Register(codex.New())
+	vault = authfile.NewVault(filepath.Join(root, "vault"))
+	home := filepath.Join(root, "home")
+	if err := os.MkdirAll(home, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("CAAM_HOME", filepath.Join(root, "caam"))
+	t.Setenv("CAAM_SHALLOW_HOMES_DIR", filepath.Join(root, "shallow"))
+	t.Setenv("CODEX_HOME", "")
+	prof, err := profileStore.Create("codex", "work", "oauth")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeLayerFile(t, filepath.Join(prof.CodexHomePath(), "auth.json"), []byte(`{"tokens":{"access_token":"synthetic-old"}}`))
+	bin := filepath.Join(root, "bin")
+	if err := os.MkdirAll(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// The sleep replaces the shell, so CommandContext owns and joins the
+	// same real native PID whose marker the parent observes.
+	script := `#!/bin/sh
+set -eu
+locked=no
+if [ -f "$CODEX_HOME/../.lock" ]; then locked=yes; fi
+printf '%s\n' "$$" "$locked" "$@" > "$CAAM_LOGIN_TEST_MARKER"
+printf 'ready' > "$CAAM_LOGIN_TEST_MARKER.ready"
+case "$CAAM_LOGIN_TEST_MODE" in
+success) printf '%s' '{"tokens":{"access_token":"synthetic-new"}}' > "$CODEX_HOME/auth.json" ;;
+failure) exit 23 ;;
+wait) exec sleep 10 ;;
+*) exit 99 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "codex"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(root, "native-login")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("CAAM_LOGIN_TEST_MARKER", marker)
+	t.Setenv("CAAM_LOGIN_TEST_MODE", mode)
+	return prof, marker
+}
+
+func isolatedLoginTestCommand(ctx context.Context, args ...string) (*cobra.Command, *bytes.Buffer) {
+	output := new(bytes.Buffer)
+	cmd := &cobra.Command{Use: loginCmd.Use, Args: loginCmd.Args, RunE: loginCmd.RunE, SilenceErrors: true}
+	cmd.Flags().Bool("device-code", false, "")
+	cmd.SetContext(ctx)
+	cmd.SetOut(output)
+	cmd.SetErr(output)
+	cmd.SetArgs(append([]string{"codex", "work"}, args...))
+	return cmd, output
+}
+
+func readNativeLoginMarker(t *testing.T, marker string) (int, []string) {
+	t.Helper()
+	data, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) < 3 {
+		t.Fatalf("incomplete native marker: %q", data)
+	}
+	pid, err := strconv.Atoi(lines[0])
+	if err != nil || pid <= 0 {
+		t.Fatalf("invalid native PID: %q", lines[0])
+	}
+	if lines[1] != "yes" {
+		t.Error("native login ran without the account's session lock")
+	}
+	return pid, lines[2:]
+}
+
+func TestIsolatedLoginOwnsNativeProcess(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode string
+		flags      []string
+		wantArgs   []string
+	}{
+		{name: "oauth", mode: "success", wantArgs: []string{"login"}},
+		{name: "device code", mode: "success", flags: []string{"--device-code"}, wantArgs: []string{"login", "--device-auth"}},
+		{name: "native failure", mode: "failure", wantArgs: []string{"login"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prof, marker := setupIsolatedLoginTest(t, tc.mode)
+			metadata, err := os.ReadFile(prof.MetaPath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd, output := isolatedLoginTestCommand(context.Background(), tc.flags...)
+			err = cmd.Execute()
+			if tc.mode == "failure" {
+				var exitErr *exec.ExitError
+				if !errors.As(err, &exitErr) || exitErr.ExitCode() != 23 {
+					t.Fatalf("native failure was lost: %v", err)
+				}
+				if strings.Contains(output.String(), "Login complete") {
+					t.Fatal("failed login reported success")
+				}
+			} else if err != nil {
+				t.Fatalf("login failed: %v", err)
+			} else {
+				data, err := os.ReadFile(filepath.Join(prof.CodexHomePath(), "auth.json"))
+				if err != nil || string(data) != `{"tokens":{"access_token":"synthetic-new"}}` {
+					t.Fatalf("native login did not update the isolated credential: %s, %v", data, err)
+				}
+				if !strings.Contains(output.String(), "Login complete for codex/work") {
+					t.Fatalf("successful login not reported: %s", output.String())
+				}
+			}
+			pid, args := readNativeLoginMarker(t, marker)
+			if !reflect.DeepEqual(args, tc.wantArgs) {
+				t.Fatalf("native arguments = %q, want %q", args, tc.wantArgs)
+			}
+			if profile.IsProcessAlive(pid) {
+				t.Fatal("native child was not joined")
+			}
+			current, err := os.ReadFile(prof.MetaPath())
+			if err != nil || !bytes.Equal(metadata, current) {
+				t.Fatalf("native login changed registration metadata: %v", err)
+			}
+			if err := prof.LockWithCleanup(); err != nil {
+				t.Fatalf("login retained session or mutation lock: %v", err)
+			}
+			if err := prof.Unlock(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestIsolatedLoginRejectsBeforeRepairOrNativeLaunch(t *testing.T) {
+	for _, reason := range []string{"live session", "canceled context"} {
+		t.Run(reason, func(t *testing.T) {
+			prof, marker := setupIsolatedLoginTest(t, "success")
+			savedHome := filepath.Join(t.TempDir(), "saved-codex-home")
+			if err := os.Rename(prof.CodexHomePath(), savedHome); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var lockInfo os.FileInfo
+			var lockData []byte
+			if reason == "live session" {
+				if err := prof.Lock(); err != nil {
+					t.Fatal(err)
+				}
+				var err error
+				lockInfo, err = os.Lstat(prof.LockPath())
+				if err != nil {
+					t.Fatal(err)
+				}
+				lockData, err = os.ReadFile(prof.LockPath())
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				cancel()
+			}
+			cmd, _ := isolatedLoginTestCommand(ctx)
+			err := cmd.Execute()
+			if err == nil {
+				t.Fatal("login accepted an unavailable account")
+			}
+			if reason == "canceled context" && !errors.Is(err, context.Canceled) {
+				t.Fatalf("lost caller cancellation: %v", err)
+			}
+			if _, err := os.Lstat(prof.CodexHomePath()); !os.IsNotExist(err) {
+				t.Fatalf("rejected login repaired provider layout: %v", err)
+			}
+			if _, err := os.Lstat(marker); !os.IsNotExist(err) {
+				t.Fatalf("rejected login launched a native child: %v", err)
+			}
+			if lockInfo != nil {
+				current, err := os.Lstat(prof.LockPath())
+				if err != nil || !os.SameFile(lockInfo, current) {
+					t.Fatalf("active session's lock was replaced: %v", err)
+				}
+				data, err := os.ReadFile(prof.LockPath())
+				if err != nil || !bytes.Equal(data, lockData) {
+					t.Fatalf("active session's lock was modified: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestIsolatedLoginCancellationJoinsNativeChild(t *testing.T) {
+	prof, marker := setupIsolatedLoginTest(t, "wait")
+	ctx, cancel := context.WithCancel(context.Background())
+	cmd, output := isolatedLoginTestCommand(ctx)
+	done := make(chan error, 1)
+	joined := make(chan struct{})
+	go func() {
+		err := cmd.Execute()
+		close(joined)
+		done <- err
+	}()
+	var pid int
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-joined:
+			return
+		default:
+		}
+		if pid > 0 {
+			if process, err := os.FindProcess(pid); err == nil {
+				_ = process.Kill()
+			}
+		}
+		select {
+		case <-joined:
+		case <-time.After(5 * time.Second):
+			t.Error("native login did not stop during cleanup")
+		}
+	})
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if _, err := os.Stat(marker + ".ready"); err == nil {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("login returned before native launch: %v", err)
+		case <-deadline.C:
+			t.Fatal("native login did not start")
+		case <-tick.C:
+		}
+	}
+	pid, _ = readNativeLoginMarker(t, marker)
+	if !prof.IsLocked() {
+		t.Error("account became unlocked while native login was running")
+	}
+	if err := profileStore.Delete("codex", "work"); err == nil {
+		t.Error("account could be deleted while native login was running")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("native cancellation lost caller error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("native login ignored command cancellation")
+	}
+	if profile.IsProcessAlive(pid) {
+		t.Fatal("login released ownership before joining its canceled child")
+	}
+	if strings.Contains(output.String(), "Login complete") {
+		t.Fatal("canceled login reported success")
+	}
+	if err := prof.LockWithCleanup(); err != nil {
+		t.Fatalf("canceled login retained session or mutation lock: %v", err)
+	}
+	if err := prof.Unlock(); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func writeLayerFile(t *testing.T, path string, data []byte) {
 	t.Helper()

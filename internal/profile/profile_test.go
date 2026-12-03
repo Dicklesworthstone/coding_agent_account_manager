@@ -795,6 +795,192 @@ func TestStoreCreatedProfileLockRoundTrip(t *testing.T) {
 	}
 }
 
+func TestStoreWithLockedProfileOwnsAccountUntilReturn(t *testing.T) {
+	for _, outcome := range []string{"success", "failure", "cancellation"} {
+		t.Run(outcome, func(t *testing.T) {
+			store := NewStore(t.TempDir())
+			prof := seedImportProfile(t, store, "work")
+			before := snapshotImportProfile(t, prof.BasePath)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			nativeErr := errors.New("native login failed")
+			called := false
+			err := store.WithLockedProfile(ctx, "codex", "work", func(locked *Profile) error {
+				called = true
+				if locked.BasePath != prof.BasePath || locked.AuthMode != "api-key" || locked.BrowserCommand != "configured-browser" {
+					t.Fatalf("operation received wrong registration: %+v", locked)
+				}
+				info, err := locked.GetLockInfo()
+				if err != nil || info == nil || info.PID != os.Getpid() {
+					t.Fatalf("operation does not own its session lock: %+v, %v", info, err)
+				}
+				if err := locked.LockWithCleanup(); err == nil {
+					t.Fatal("a runner acquired the account during login")
+				}
+				prepared := false
+				if _, err := store.Import(context.Background(), "codex", "work", "oauth", true, func(*Profile) error {
+					prepared = true
+					return nil
+				}); err == nil || prepared {
+					t.Fatal("forced import started while login owned the account")
+				}
+				if err := store.Delete("codex", "work"); err == nil {
+					t.Fatal("account deleted while login owned it")
+				}
+				if _, err := store.Clone("codex", "work", "copy", CloneOptions{WithAuth: true}); err == nil {
+					t.Fatal("credentials cloned during native login")
+				}
+				if _, err := store.Create("codex", "other", "oauth"); err != nil {
+					t.Fatalf("unrelated account was blocked: %v", err)
+				}
+				switch outcome {
+				case "cancellation":
+					cancel()
+					return nativeErr
+				case "failure":
+					return nativeErr
+				default:
+					return nil
+				}
+			})
+			if !called {
+				t.Fatalf("operation was not reached: %v", err)
+			}
+			if outcome == "success" && err != nil {
+				t.Fatalf("successful operation: %v", err)
+			}
+			if outcome != "success" && !errors.Is(err, nativeErr) {
+				t.Fatalf("lost native failure: %v", err)
+			}
+			if outcome == "cancellation" && !errors.Is(err, context.Canceled) {
+				t.Fatalf("lost cancellation: %v", err)
+			}
+			if after := snapshotImportProfile(t, prof.BasePath); !reflect.DeepEqual(after, before) {
+				t.Fatal("login ownership changed unrelated profile data or left a lock")
+			}
+			if err := prof.LockWithCleanup(); err != nil {
+				t.Fatalf("session or mutation lock was not released: %v", err)
+			}
+			if err := prof.Unlock(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestStoreWithLockedProfileRejectsBeforeMutation(t *testing.T) {
+	for _, reason := range []string{"missing", "canceled", "invalid registration", "live session"} {
+		t.Run(reason, func(t *testing.T) {
+			root := t.TempDir()
+			store := NewStore(filepath.Join(root, "profiles"))
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if reason != "missing" {
+				prof := seedImportProfile(t, store, "work")
+				switch reason {
+				case "canceled":
+					cancel()
+				case "invalid registration":
+					metadataPath := prof.MetaPath()
+					prof.BasePath = filepath.Join(root, "another-account")
+					data, err := json.Marshal(prof)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(metadataPath, data, 0600); err != nil {
+						t.Fatal(err)
+					}
+				case "live session":
+					if err := prof.Lock(); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			before := snapshotImportProfile(t, root)
+			called := false
+			err := store.WithLockedProfile(ctx, "codex", "work", func(*Profile) error {
+				called = true
+				return nil
+			})
+			if err == nil || called {
+				t.Fatalf("unsafe login reached operation: called=%v, err=%v", called, err)
+			}
+			if reason == "missing" && !errors.Is(err, ErrNotFound) {
+				t.Fatalf("missing account error = %v", err)
+			}
+			if reason == "canceled" && !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled operation error = %v", err)
+			}
+			if after := snapshotImportProfile(t, root); !reflect.DeepEqual(after, before) {
+				t.Fatal("rejected login modified the filesystem")
+			}
+		})
+	}
+}
+
+func TestStoreWithLockedProfileRecoversStaleSession(t *testing.T) {
+	store := NewStore(t.TempDir())
+	prof := seedImportProfile(t, store, "work")
+	if err := os.WriteFile(prof.LockPath(), []byte(`{"pid":99999999,"locked_at":"2025-01-01T00:00:00Z"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WithLockedProfile(context.Background(), "codex", "work", func(locked *Profile) error {
+		info, err := locked.GetLockInfo()
+		if err != nil || info == nil || info.PID != os.Getpid() {
+			t.Fatalf("stale session was not replaced by owned lock: %+v, %v", info, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if prof.IsLocked() {
+		t.Fatal("recovered session remained locked")
+	}
+}
+
+func TestStoreWithLockedProfilePreservesReplacementLock(t *testing.T) {
+	store := NewStore(t.TempDir())
+	prof := seedImportProfile(t, store, "work")
+	replacement := []byte(fmt.Sprintf(`{"pid":%d,"locked_at":"2025-01-01T00:00:00Z"}`, os.Getpid()))
+	var replacementInfo os.FileInfo
+	if err := store.WithLockedProfile(context.Background(), "codex", "work", func(locked *Profile) error {
+		if err := os.Rename(locked.LockPath(), filepath.Join(t.TempDir(), "original.lock")); err != nil {
+			return err
+		}
+		if err := os.WriteFile(locked.LockPath(), replacement, 0600); err != nil {
+			return err
+		}
+		var err error
+		replacementInfo, err = os.Lstat(locked.LockPath())
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	current, err := os.Lstat(prof.LockPath())
+	if err != nil || !os.SameFile(replacementInfo, current) {
+		t.Fatalf("cleanup removed or replaced another owner's lock: %v", err)
+	}
+	data, err := os.ReadFile(prof.LockPath())
+	if err != nil || !bytes.Equal(data, replacement) {
+		t.Fatalf("replacement lock contents changed: %v", err)
+	}
+	unlock, err := store.lockMutation("codex", "work")
+	if err != nil {
+		t.Fatalf("mutation lock was retained: %v", err)
+	}
+	unlock()
+}
+
+func TestRegisteredLockDoesNotRecreateMissingProfile(t *testing.T) {
+	prof := &Profile{Name: "missing", BasePath: filepath.Join(t.TempDir(), "missing")}
+	if _, err := prof.createLockFile(false); err == nil {
+		t.Fatal("locked a missing account directory")
+	}
+	if _, err := os.Lstat(prof.BasePath); !os.IsNotExist(err) {
+		t.Fatalf("lock acquisition recreated the missing account: %v", err)
+	}
+}
+
 func TestStoreDelete(t *testing.T) {
 	tmpDir := t.TempDir()
 	store := NewStore(tmpDir)

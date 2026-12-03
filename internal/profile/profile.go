@@ -443,13 +443,20 @@ func (p *Profile) lockWithMutation(cleanStale bool) error {
 // lockFile is used when the caller already owns the store mutation lock, or
 // when locking a private staging directory outside the registered layout.
 func (p *Profile) lockFile() error {
+	_, err := p.createLockFile(true)
+	return err
+}
+
+// Registered-account operations must not recreate a deleted profile directory.
+// Return the opened lock's identity so cleanup cannot remove a replacement.
+func (p *Profile) createLockFile(createParent bool) (os.FileInfo, error) {
 	lockPath := p.LockPath()
 
 	// Ensure the parent directory exists (for transient profiles that may not
 	// have been formally created via Profile.Save())
-	if p.BasePath != "" {
+	if createParent && p.BasePath != "" {
 		if err := os.MkdirAll(p.BasePath, 0700); err != nil {
-			return fmt.Errorf("create profile dir for lock: %w", err)
+			return nil, fmt.Errorf("create profile dir for lock: %w", err)
 		}
 	}
 
@@ -457,27 +464,31 @@ func (p *Profile) lockFile() error {
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		if os.IsExist(err) {
-			return fmt.Errorf("profile %s is already locked", p.Name)
+			return nil, fmt.Errorf("profile %s is already locked", p.Name)
 		}
-		return fmt.Errorf("create lock file: %w", err)
+		return nil, fmt.Errorf("create lock file: %w", err)
 	}
 	defer f.Close()
+	owned, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("inspect created lock: %w", err)
+	}
 
 	// Write lock file with PID
 	content := fmt.Sprintf(`{"pid": %d, "locked_at": %q}`, os.Getpid(), time.Now().Format(time.RFC3339))
 	if _, err := f.WriteString(content); err != nil {
 		// Clean up on failure
-		os.Remove(lockPath)
-		return fmt.Errorf("write lock file: %w", err)
+		unlockImportedProfile(p, owned)
+		return nil, fmt.Errorf("write lock file: %w", err)
 	}
 
 	// Sync to disk to ensure durability before releasing file
 	if err := f.Sync(); err != nil {
-		os.Remove(lockPath)
-		return fmt.Errorf("sync lock file: %w", err)
+		unlockImportedProfile(p, owned)
+		return nil, fmt.Errorf("sync lock file: %w", err)
 	}
 
-	return nil
+	return owned, nil
 }
 
 // Unlock removes the lock file.
@@ -1034,6 +1045,71 @@ func (s *Store) LoadRegistration(provider, name string) (*Profile, func() error,
 	}
 	profile.BasePath = profilePath
 	return &profile, check, nil
+}
+
+// WithLockedProfile owns a registered account for an operation that can change
+// its credentials, such as native login. Both the session lock and the named
+// mutation lock remain held until use returns; use must join any native child
+// before returning and must not call another Store mutation for this account.
+func (s *Store) WithLockedProfile(ctx context.Context, provider, name string, use func(*Profile) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// Reject missing or invalid registrations before creating any lock paths.
+	selected, _, err := s.LoadRegistration(provider, name)
+	if err != nil {
+		return err
+	}
+	provider, name = selected.Provider, selected.Name
+	unlock, err := s.lockMutation(provider, name)
+	if err != nil {
+		return fmt.Errorf("hold profile for login: %w", err)
+	}
+	defer unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// A replacement may have completed between preflight and acquisition.
+	// Load the registration again while all Store mutations are excluded.
+	selected, checkRegistration, err := s.LoadRegistration(provider, name)
+	if err != nil {
+		return err
+	}
+	if _, err := selected.CleanStaleLock(); err != nil {
+		return fmt.Errorf("check profile lock: %w", err)
+	}
+	if err := checkRegistration(); err != nil {
+		return err
+	}
+	owned, err := selected.createLockFile(false)
+	if err != nil {
+		return fmt.Errorf("lock profile: %w", err)
+	}
+	defer unlockImportedProfile(selected, owned)
+	if err := checkRegistration(); err != nil {
+		return err
+	}
+
+	// Pass the current, store-bound registration to the caller, never the
+	// unchecked metadata or identity loaded before ownership was acquired.
+	locked, checkLocked, err := s.LoadRegistration(provider, name)
+	if err != nil {
+		return err
+	}
+	currentLock, err := os.Lstat(selected.LockPath())
+	if err != nil || !os.SameFile(owned, currentLock) {
+		return fmt.Errorf("profile lock changed before login")
+	}
+	locked.LoadIdentity()
+	if err := checkLocked(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return errors.Join(use(locked), ctx.Err())
 }
 
 // ErrNotFound is returned (wrapped) by Store.Load when no isolated profile
