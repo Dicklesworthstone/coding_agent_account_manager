@@ -40,6 +40,11 @@ type claudeUsageResponse struct {
 	Opus         *claudeWindow `json:"opus"`
 	SevenDayOpus *claudeWindow `json:"seven_day_opus"`
 
+	// This optional block is decoded independently so schema drift in reset
+	// inventory cannot discard measured quota. It never leaves normalization;
+	// only its display-safe projection is exposed through UsageInfo.
+	ResetCredits json.RawMessage `json:"cedar_ember"`
+
 	// Limits is the current shape: one entry per rate limit window, including
 	// the per-model ("weekly_scoped") allowances that have no top-level field
 	// of their own — a Fable or Opus quota an account can exhaust while its
@@ -287,22 +292,18 @@ func (f *ClaudeFetcher) Fetch(ctx context.Context, accessToken string) (*UsageIn
 		return nil, fmt.Errorf("access token is empty")
 	}
 
-	url := ClaudeUsageURL
-	if f.baseURL != "" {
-		url = f.baseURL
+	resp, err := f.fetchUsage(ctx, accessToken, true)
+	if err == nil && claudeResetQueryRejected(resp.StatusCode) {
+		// Reset inventory is an optional read-only extension. Some servers
+		// reject its query with 403 while allowing ordinary usage. Retry only
+		// once, using the same credential and honest CAAM client identity.
+		// Explicit 401 rejection, throttling, transport errors and server
+		// errors are not feature negotiation and must not trigger retries.
+		resp.Body.Close()
+		if err = ctx.Err(); err == nil {
+			resp, err = f.fetchUsage(ctx, accessToken, false)
+		}
 	}
-
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		return nil, fmt.Errorf("create request: %w", err)
-	}
-
-	req.Header.Set("Authorization", "Bearer "+accessToken)
-	req.Header.Set("anthropic-beta", ClaudeAPIBeta)
-	req.Header.Set("User-Agent", ClaudeUserAgent)
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := f.client.Do(req)
 	if err != nil {
 		return &UsageInfo{
 			Provider:  "claude",
@@ -322,9 +323,11 @@ func (f *ClaudeFetcher) Fetch(ctx context.Context, accessToken string) (*UsageIn
 	case http.StatusOK:
 		// Success - parse response
 	case http.StatusUnauthorized, http.StatusForbidden:
+		info.HTTPStatus = resp.StatusCode
 		info.Error = ErrorUnauthorized
 		return info, fmt.Errorf("unauthorized: status %d", resp.StatusCode)
 	default:
+		info.HTTPStatus = resp.StatusCode
 		info.Error = fmt.Sprintf("API error: status %d", resp.StatusCode)
 		return info, fmt.Errorf("API error: status %d", resp.StatusCode)
 	}
@@ -342,12 +345,55 @@ func (f *ClaudeFetcher) Fetch(ctx context.Context, accessToken string) (*UsageIn
 	return info, nil
 }
 
+func (f *ClaudeFetcher) fetchUsage(ctx context.Context, accessToken string, resetCredits bool) (*http.Response, error) {
+	url := ClaudeUsageURL
+	if f.baseURL != "" {
+		url = f.baseURL
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, fmt.Errorf("create request: %w", err)
+	}
+	query := req.URL.Query()
+	if resetCredits {
+		query.Set("cedar_ember", "1")
+	} else {
+		query.Del("cedar_ember")
+	}
+	req.URL.RawQuery = query.Encode()
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	req.Header.Set("anthropic-beta", ClaudeAPIBeta)
+	req.Header.Set("User-Agent", ClaudeUserAgent)
+	req.Header.Set("Accept", "application/json")
+	// The standard Go client does not cache responses on disk. Also tell
+	// intermediary caches not to store the response's redemption handles.
+	req.Header.Set("Cache-Control", "no-store")
+	return f.client.Do(req)
+}
+
+func claudeResetQueryRejected(status int) bool {
+	switch status {
+	case http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound, http.StatusUnprocessableEntity:
+		return true
+	default:
+		return false
+	}
+}
+
 // apply normalizes live responses and cached quota documents identically.
 // Inapplicable windows are absent from UsageInfo; measured zero stays zero,
 // including when no reset is known. Plan names never determine applicability.
 // rollAt is only set for cached reads, to resolve overlapping model windows
 // after projecting their recorded resets. Live measurements never roll here.
 func (usage claudeUsageResponse) apply(info *UsageInfo, rollAt time.Time) error {
+	resetAt := rollAt
+	if resetAt.IsZero() {
+		resetAt = info.FetchedAt
+	}
+	if resetAt.IsZero() {
+		resetAt = time.Now()
+	}
+	info.ResetCredits = parseClaudeResetCredits(usage.ResetCredits, resetAt)
 	// Convert to UsageInfo.
 	//
 	// The Claude OAuth usage API reports `utilization` as a percent on a 0-100
@@ -414,6 +460,108 @@ func legacyOpusWindow(w *claudeWindow) *UsageWindow {
 		ResetsAt:    parseISO8601(w.ResetsAt),
 		Label:       "Opus",
 		// Opus limits are typically daily/weekly but window duration is variable
+	}
+}
+
+// parseClaudeResetCredits deliberately never decodes grant IDs, next_grant_id,
+// promotional labels or event_props. Those are not needed to describe saved
+// resets and may contain redemption handles. Bad optional data leaves ordinary
+// usage intact. A malformed grant is skipped without hiding valid siblings.
+func parseClaudeResetCredits(data json.RawMessage, now time.Time) *ResetCreditInfo {
+	// A native settings document can be much larger than an API response.
+	// Bound its optional inventory independently without losing quota windows.
+	if len(data) == 0 || len(data) > maxUsageResponseBytes {
+		return nil
+	}
+	var block struct {
+		Eligible         *bool             `json:"eligible"`
+		IneligibleReason string            `json:"ineligible_reason"`
+		Grants           []json.RawMessage `json:"grants"`
+	}
+	if json.Unmarshal(data, &block) != nil || block.Eligible == nil {
+		return nil
+	}
+	info := &ResetCreditInfo{
+		Eligible:         *block.Eligible,
+		IneligibleReason: block.IneligibleReason,
+		ByKind:           make(map[string]int),
+		Grants:           make([]ResetCreditGrant, 0),
+	}
+	if !info.Eligible {
+		return info
+	}
+	if block.Grants == nil {
+		// An absent or null list is unknown, not evidence of zero resets.
+		return nil
+	}
+	// No expansion per reset is needed; memory remains proportional to the
+	// bounded response's grant records, even for a large reported count.
+	const maxCount = int(^uint(0) >> 1)
+	for _, raw := range block.Grants {
+		var grant struct {
+			ResetsLeft      *int     `json:"resets_left"`
+			ResetsTotal     *int     `json:"resets_total"`
+			StartsAt        *string  `json:"starts_at"`
+			EndsAt          *string  `json:"ends_at"`
+			Paused          *bool    `json:"paused"`
+			Clears          []string `json:"clears"`
+			UsableNow       *bool    `json:"usable_now"`
+			GivesBackWeekly *bool    `json:"gives_back_weekly"`
+		}
+		if json.Unmarshal(raw, &grant) != nil || grant.ResetsLeft == nil || *grant.ResetsLeft <= 0 ||
+			grant.Paused == nil || *grant.Paused || (grant.ResetsTotal != nil && *grant.ResetsTotal < *grant.ResetsLeft) {
+			continue
+		}
+		var startsAt, endsAt time.Time
+		if grant.StartsAt != nil {
+			startsAt = parseISO8601(*grant.StartsAt)
+			if startsAt.IsZero() || startsAt.After(now) {
+				continue
+			}
+		}
+		if grant.EndsAt != nil {
+			endsAt = parseISO8601(*grant.EndsAt)
+			if endsAt.IsZero() || !endsAt.After(now) || (!startsAt.IsZero() && !endsAt.After(startsAt)) {
+				continue
+			}
+		}
+		if *grant.ResetsLeft > maxCount-info.AvailableCount {
+			// Do not overflow an aggregate or invent a saturated count.
+			return nil
+		}
+		kind := claudeResetCreditKind(grant.Clears)
+		info.AvailableCount += *grant.ResetsLeft
+		info.ByKind[kind] += *grant.ResetsLeft
+		info.Grants = append(info.Grants, ResetCreditGrant{
+			Kind:            kind,
+			ResetsLeft:      *grant.ResetsLeft,
+			EndsAt:          endsAt,
+			UsableNow:       grant.UsableNow,
+			GivesBackWeekly: grant.GivesBackWeekly,
+		})
+	}
+	return info
+}
+
+func claudeResetCreditKind(clears []string) string {
+	full, scoped := false, false
+	for _, window := range clears {
+		switch window {
+		case "seven_day":
+			full = true
+		case "seven_day_overage_included":
+			scoped = true
+		}
+	}
+	switch {
+	case full:
+		return ResetCreditFull
+	case scoped:
+		return ResetCreditFable
+	case len(clears) == 1 && clears[0] == "five_hour":
+		return ResetCreditSession
+	default:
+		return ResetCreditOther
 	}
 }
 

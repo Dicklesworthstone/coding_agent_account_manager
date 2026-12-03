@@ -3,12 +3,15 @@ package usage
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1166,6 +1169,258 @@ func TestUsageInfo_DepletionWarningLevel(t *testing.T) {
 			result := tc.info.DepletionWarningLevel()
 			if result != tc.expected {
 				t.Errorf("DepletionWarningLevel() = %d, expected %d", result, tc.expected)
+			}
+		})
+	}
+}
+
+// Issue #144: reset grants are an optional read-only inventory, not usable
+// quota or bearer handles. The provider may label model-scoped grants "full";
+// only their clears list establishes which allowance they can replenish.
+const claudeResetCreditsFixture = `{
+  "eligible": true, "next_grant_id": "private-next-handle", "event_props": {"secret": "private-event"},
+  "grants": [
+    {"id":"private-full-handle","label":"private-promotion","type":"scoped",
+     "resets_left":2,"resets_total":2,"starts_at":"2020-01-01T00:00:00Z","ends_at":"2099-01-01T00:00:00Z",
+     "paused":false,"usable_now":true,"gives_back_weekly":false,"clears":["five_hour","seven_day","seven_day_overage_included"]},
+    {"id":"private-fable-handle","type":"full","resets_left":3,"resets_total":3,
+     "ends_at":"2099-02-01T00:00:00Z","paused":false,"usable_now":false,"gives_back_weekly":true,
+     "clears":["five_hour","seven_day_overage_included"]},
+    {"resets_left":1,"ends_at":"2099-03-01T00:00:00Z","paused":false,"clears":["five_hour"]},
+    {"resets_left":4,"ends_at":"2099-04-01T00:00:00Z","paused":false,"clears":["future_window"]},
+    {"resets_left":20,"paused":true},
+    {"resets_left":20,"paused":false,"ends_at":"2020-01-01T00:00:00Z"},
+    {"resets_left":20,"paused":false,"starts_at":"2099-01-01T00:00:00Z"},
+    {"resets_left":0,"paused":false}
+  ]
+}`
+
+func claudeResetCreditsPayload(block string) string {
+	return `{"five_hour":{"utilization":100},"seven_day":{"utilization":100},"cedar_ember":` + block + `}`
+}
+
+func assertClaudeResetCreditsFixture(t *testing.T, info *UsageInfo) {
+	t.Helper()
+	if info == nil {
+		t.Fatal("reset inventory lost its usage response")
+	}
+	credits := info.ResetCredits
+	if credits == nil || !credits.Eligible || credits.AvailableCount != 10 || len(credits.Grants) != 4 {
+		t.Fatalf("reset inventory = %+v, want 10 resets in four active grants", credits)
+	}
+	wantKinds := map[string]int{"full": 2, "fable": 3, "session": 1, "other": 4}
+	if !reflect.DeepEqual(credits.ByKind, wantKinds) {
+		t.Errorf("ByKind = %v, want %v (classification must use clears)", credits.ByKind, wantKinds)
+	}
+	if credits.Grants[0].UsableNow == nil || !*credits.Grants[0].UsableNow ||
+		credits.Grants[0].GivesBackWeekly == nil || *credits.Grants[0].GivesBackWeekly ||
+		credits.Grants[1].UsableNow == nil || *credits.Grants[1].UsableNow ||
+		credits.Grants[1].GivesBackWeekly == nil || !*credits.Grants[1].GivesBackWeekly {
+		t.Errorf("grant flags lost explicit true/false: %+v", credits.Grants)
+	}
+	if credits.Grants[2].UsableNow != nil || credits.Grants[2].GivesBackWeekly != nil {
+		t.Errorf("missing flags became known booleans: %+v", credits.Grants[2])
+	}
+	if !credits.Grants[0].EndsAt.Equal(time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Errorf("grant expiry lost: %+v", credits.Grants[0])
+	}
+	encoded, err := json.Marshal(info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"private-", "next_grant_id", "event_props", "cedar_ember", `"id"`, `"label"`, `"type"`} {
+		if strings.Contains(string(encoded), forbidden) {
+			t.Errorf("display JSON retained a non-display reset field %q", forbidden)
+		}
+	}
+}
+
+func TestClaudeResetCreditsFetchIsReadOnlyAndDoesNotCreateHeadroom(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodGet || req.URL.Path != "/usage" || req.URL.Query().Get("cedar_ember") != "1" ||
+			req.URL.Query().Get("view") != "summary" {
+			t.Errorf("unexpected inventory request: %s %s", req.Method, req.URL)
+		}
+		if req.Header.Get("Authorization") != "Bearer synthetic-reset-token" ||
+			req.Header.Get("anthropic-beta") != ClaudeAPIBeta || req.Header.Get("User-Agent") != ClaudeUserAgent ||
+			req.Header.Get("Cache-Control") != "no-store" {
+			t.Error("inventory request changed authentication, client identity or no-store policy")
+		}
+		_, _ = io.WriteString(w, claudeResetCreditsPayload(claudeResetCreditsFixture))
+	}))
+	defer server.Close()
+	fetcher := NewClaudeFetcher()
+	fetcher.baseURL = server.URL + "/usage?view=summary"
+	info, err := fetcher.Fetch(context.Background(), "synthetic-reset-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertClaudeResetCreditsFixture(t, info)
+	if !info.NumericQuotaKnown() || !info.IsNearLimit(0.8) || info.PrimaryWindow.UsedPercent != 100 || info.SecondaryWindow.UsedPercent != 100 {
+		t.Fatalf("reset inventory changed the exhausted quota: %+v", info)
+	}
+	withoutCredits := *info
+	withoutCredits.ResetCredits = nil
+	if info.AvailabilityScore() != withoutCredits.AvailabilityScore() {
+		t.Error("unredeemed resets changed the account's availability score")
+	}
+}
+
+func TestClaudeResetCreditsMalformedOptionalDataPreservesQuota(t *testing.T) {
+	for name, block := range map[string]string{
+		"null":              `null`,
+		"empty":             `{}`,
+		"string":            `"private-invalid-block"`,
+		"array":             `[]`,
+		"wrong eligibility": `{"eligible":"yes","grants":[]}`,
+		"missing grants":    `{"eligible":true}`,
+		"null grants":       `{"eligible":true,"grants":null}`,
+		"wrong grant list":  `{"eligible":true,"grants":"private-invalid-list"}`,
+		"invalid reason":    `{"eligible":false,"ineligible_reason":{},"grants":[]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			info, err := fetchClaudeFixtureResult(t, claudeResetCreditsPayload(block))
+			if err != nil || info == nil || info.ResetCredits != nil || !info.NumericQuotaKnown() || info.PrimaryWindow.UsedPercent != 100 {
+				t.Fatalf("bad optional inventory discarded normal quota: info=%+v err=%v", info, err)
+			}
+		})
+	}
+	for _, reason := range []string{"surface", "cli_version"} {
+		info := fetchFixture(t, claudeResetCreditsPayload(`{"eligible":false,"ineligible_reason":"`+reason+`","grants":[]}`))
+		if info.ResetCredits == nil || info.ResetCredits.Eligible || info.ResetCredits.IneligibleReason != reason ||
+			info.ResetCredits.AvailableCount != 0 || len(info.ResetCredits.Grants) != 0 {
+			t.Fatalf("ineligible inventory must retain its explanation: %+v", info.ResetCredits)
+		}
+	}
+	empty := fetchFixture(t, claudeResetCreditsPayload(`{"eligible":true,"grants":[]}`))
+	if empty.ResetCredits == nil || empty.ResetCredits.AvailableCount != 0 || empty.ResetCredits.ByKind == nil || empty.ResetCredits.Grants == nil {
+		t.Fatalf("explicit empty inventory must remain distinguishable from unknown: %+v", empty.ResetCredits)
+	}
+}
+
+func TestClaudeResetCreditsRejectMalformedOrUnavailableGrants(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	for name, grant := range map[string]string{
+		"null":                   `null`,
+		"empty":                  `{}`,
+		"missing count":          `{"paused":false}`,
+		"null count":             `{"resets_left":null,"paused":false}`,
+		"negative count":         `{"resets_left":-1,"paused":false}`,
+		"exhausted":              `{"resets_left":0,"paused":false}`,
+		"fractional count":       `{"resets_left":1.5,"paused":false}`,
+		"string count":           `{"resets_left":"1","paused":false}`,
+		"overflowing count":      `{"resets_left":18446744073709551616,"paused":false}`,
+		"contradictory total":    `{"resets_left":2,"resets_total":1,"paused":false}`,
+		"malformed total":        `{"resets_left":1,"resets_total":"2","paused":false}`,
+		"paused":                 `{"resets_left":1,"paused":true}`,
+		"unknown pause state":    `{"resets_left":1}`,
+		"null pause state":       `{"resets_left":1,"paused":null}`,
+		"invalid pause state":    `{"resets_left":1,"paused":"false"}`,
+		"expired":                `{"resets_left":1,"paused":false,"ends_at":"2020-01-01T00:00:00Z"}`,
+		"expiry boundary":        `{"resets_left":1,"paused":false,"ends_at":"2026-12-02T12:00:00Z"}`,
+		"future start":           `{"resets_left":1,"paused":false,"starts_at":"2026-12-02T12:00:01Z"}`,
+		"invalid start":          `{"resets_left":1,"paused":false,"starts_at":"private-invalid-start"}`,
+		"invalid expiry":         `{"resets_left":1,"paused":false,"ends_at":"private-invalid-expiry"}`,
+		"empty expiry":           `{"resets_left":1,"paused":false,"ends_at":""}`,
+		"invalid type of expiry": `{"resets_left":1,"paused":false,"ends_at":1}`,
+		"invalid windows":        `{"resets_left":1,"paused":false,"clears":"seven_day"}`,
+		"invalid optional flag":  `{"resets_left":1,"paused":false,"usable_now":"yes"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			// A malformed sibling must not hide this valid one or create a
+			// phantom reset. IDs and arbitrary optional fields stay ignored.
+			block := `{"eligible":true,"grants":[` + grant + `,{"resets_left":2,"paused":false,"clears":["five_hour"]}]}`
+			credits := parseClaudeResetCredits([]byte(block), now)
+			if credits == nil || credits.AvailableCount != 2 || len(credits.Grants) != 1 || credits.ByKind["session"] != 2 {
+				t.Fatalf("malformed grant changed valid sibling: %+v", credits)
+			}
+		})
+	}
+	for _, bounds := range []string{``, `,"starts_at":null,"ends_at":null`, `,"starts_at":"2026-12-02T12:00:00Z"`} {
+		credits := parseClaudeResetCredits([]byte(`{"eligible":true,"grants":[{"resets_left":1,"paused":false`+bounds+`}]}`), now)
+		if credits == nil || credits.AvailableCount != 1 || !credits.Grants[0].EndsAt.IsZero() || credits.ByKind["other"] != 1 {
+			t.Fatalf("open bounds or exact start lost valid reset: %+v", credits)
+		}
+		encoded, err := json.Marshal(credits)
+		if err != nil || strings.Contains(string(encoded), "0001-") || strings.Contains(string(encoded), `"ends_at"`) {
+			t.Fatalf("open expiry must not become a fabricated timestamp: %s %v", encoded, err)
+		}
+	}
+	maxCount := int(^uint(0) >> 1)
+	block := fmt.Sprintf(`{"eligible":true,"grants":[{"resets_left":%d,"paused":false},{"resets_left":1,"paused":false}]}`, maxCount)
+	if credits := parseClaudeResetCredits([]byte(block), now); credits != nil {
+		t.Fatalf("aggregate count overflow must be unknown, not wrapped or saturated: %+v", credits)
+	}
+}
+
+func TestClaudeResetCreditsFallbackIsBoundedAndPreservesFinalStatus(t *testing.T) {
+	for _, tc := range []struct {
+		first, final, requests int
+	}{
+		{400, 200, 2}, {403, 200, 2}, {404, 200, 2}, {422, 200, 2},
+		{401, 200, 1}, {429, 200, 1}, {500, 200, 1},
+		{400, 400, 2}, {400, 401, 2}, {403, 403, 2}, {400, 429, 2}, {400, 500, 2},
+	} {
+		t.Run(fmt.Sprintf("%d_then_%d", tc.first, tc.final), func(t *testing.T) {
+			requests := 0
+			fetcher := NewClaudeFetcher()
+			fetcher.baseURL = "https://fixture.invalid/usage?view=summary"
+			fetcher.client = &http.Client{Transport: nativeQuotaTransport(func(req *http.Request) (*http.Response, error) {
+				requests++
+				status := tc.first
+				wantQuery := "1"
+				if requests == 2 {
+					status, wantQuery = tc.final, ""
+				}
+				if req.Method != http.MethodGet || req.URL.Query().Get("cedar_ember") != wantQuery ||
+					req.URL.Query().Get("view") != "summary" || req.Header.Get("Authorization") != "Bearer synthetic-fallback-token" ||
+					req.Header.Get("User-Agent") != ClaudeUserAgent || req.Header.Get("Cache-Control") != "no-store" {
+					t.Error("fallback changed request identity, unrelated parameters or read-only semantics")
+				}
+				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(`{"five_hour":{"utilization":23}}`))}, nil
+			})}
+			info, err := fetcher.Fetch(context.Background(), "synthetic-fallback-token")
+			if requests != tc.requests {
+				t.Fatalf("performed %d requests, want %d", requests, tc.requests)
+			}
+			status := tc.first
+			if tc.requests == 2 {
+				status = tc.final
+			}
+			if status == 200 {
+				if err != nil || info == nil || info.PrimaryWindow == nil || info.PrimaryWindow.UsedPercent != 23 || info.ResetCredits != nil {
+					t.Fatalf("fallback lost ordinary quota: %+v %v", info, err)
+				}
+			} else if err == nil || info == nil || info.HTTPStatus != status || info.Error == "" || info.NumericQuotaKnown() {
+				t.Fatalf("fallback lost final failure status %d: %+v %v", status, info, err)
+			}
+		})
+	}
+}
+
+func TestClaudeResetCreditsCancellationAndTransportErrorsDoNotRetry(t *testing.T) {
+	for _, cancelAfterResponse := range []bool{false, true} {
+		t.Run(fmt.Sprint(cancelAfterResponse), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			requests := 0
+			transportErr := errors.New("synthetic transport failure")
+			fetcher := NewClaudeFetcher()
+			fetcher.client = &http.Client{Transport: nativeQuotaTransport(func(req *http.Request) (*http.Response, error) {
+				requests++
+				if !cancelAfterResponse {
+					return nil, transportErr
+				}
+				cancel()
+				return &http.Response{StatusCode: http.StatusBadRequest, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+			})}
+			_, err := fetcher.Fetch(ctx, "synthetic-token")
+			wantErr := transportErr
+			if cancelAfterResponse {
+				wantErr = context.Canceled
+			}
+			if requests != 1 || !errors.Is(err, wantErr) {
+				t.Fatalf("unexpected retry or lost cancellation/transport error: requests=%d err=%v", requests, err)
 			}
 		})
 	}

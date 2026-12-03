@@ -118,6 +118,12 @@ type UsageInfo struct {
 	// Credits contains credit balance info (Codex only).
 	Credits *CreditInfo `json:"credits,omitempty"`
 
+	// ResetCredits is Claude's display-only inventory of unused limit resets.
+	// These are not measured capacity: no reset is redeemed, and their
+	// presence never changes quota eligibility, headroom or rotation scores.
+	// Nil means that this response did not supply a readable inventory.
+	ResetCredits *ResetCreditInfo `json:"reset_credits,omitempty"`
+
 	// AccountID is the provider's own identifier for the account these
 	// figures belong to, when the source reports one.
 	AccountID string `json:"account_id,omitempty"`
@@ -257,6 +263,38 @@ type CreditInfo struct {
 	Unlimited  bool     `json:"unlimited"`
 	Balance    *float64 `json:"balance,omitempty"`
 }
+
+// ResetCreditInfo contains only display-safe fields from a Claude reset
+// inventory. Redemption handles and event properties are never retained.
+// AvailableCount sums remaining resets in active, unpaused, unexpired grants;
+// a grant may still require a provider-specific condition before it is usable.
+type ResetCreditInfo struct {
+	Eligible         bool               `json:"eligible"`
+	IneligibleReason string             `json:"ineligible_reason,omitempty"`
+	AvailableCount   int                `json:"available_count"`
+	ByKind           map[string]int     `json:"by_kind"`
+	Grants           []ResetCreditGrant `json:"grants"`
+}
+
+// ResetCreditGrant describes one active grant without its redemption handle.
+// Optional booleans preserve the difference between false and not reported;
+// an omitted expiry is an open bound, represented by a zero EndsAt.
+type ResetCreditGrant struct {
+	Kind            string    `json:"kind"`
+	ResetsLeft      int       `json:"resets_left"`
+	EndsAt          time.Time `json:"ends_at,omitzero"`
+	UsableNow       *bool     `json:"usable_now,omitempty"`
+	GivesBackWeekly *bool     `json:"gives_back_weekly,omitempty"`
+}
+
+// Reset-credit kinds are derived from the quota windows a grant clears, not
+// its promotional label or its provider type (which may call scoped resets full).
+const (
+	ResetCreditFull    = "full"
+	ResetCreditFable   = "fable"
+	ResetCreditSession = "session"
+	ResetCreditOther   = "other"
+)
 
 // Fetcher defines the interface for fetching usage data.
 type Fetcher interface {

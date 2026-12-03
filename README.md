@@ -1267,6 +1267,32 @@ flag, and `fetched_at` set to the snapshot's own timestamp rather than the time
 caam read it. Only Claude keeps such a cache; `--cached` on another provider is
 an error rather than an empty table.
 
+#### Claude reset-credit inventory
+
+`caam limits claude` also reports banked limit resets when Claude supplies an
+inventory. The table groups remaining resets by the windows they clear:
+`full`, `fable`, `session`, or `other`, with the next reported expiry for each
+kind. It distinguishes saved resets from those the provider reports usable
+now. Expired, future, paused, depleted, and malformed grants are omitted.
+
+`--cached` reads the same inventory from that account's saved usage snapshot.
+The **AS OF** column retains the original timestamp, and readiness is labeled
+"usable at snapshot" because it can change without a new cache write. Grant
+expiry is checked at read time. A cache explicitly associated with another
+account supplies no reset inventory.
+
+JSON exposes the normalized inventory under `usage.reset_credits`, including
+`available_count`, `by_kind`, and each grant's reported expiry and optional
+`usable_now`/`gives_back_weekly` flags. An absent or unreadable inventory is
+omitted; a reported empty inventory has a zero count. An ineligible response
+includes its reason. Redemption handles and provider event data are excluded.
+
+CAAM requests the optional inventory with its own client identity. If the
+server rejects the optional query, it retries ordinary usage once. Provider
+eligibility restrictions still apply. Reading this inventory never redeems a
+reset or increases measured headroom: `--best`, ranking, precheck, and automatic
+rotation continue to use the account's actual quota.
+
 #### Picking a seat for new work: `caam limits --rank`
 
 `--best` answers *"which seat is idlest"*. That is the right question when you

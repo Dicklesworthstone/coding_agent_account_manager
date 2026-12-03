@@ -154,6 +154,113 @@ func TestReadCachedClaudeUsage(t *testing.T) {
 	}
 }
 
+func TestCachedClaudeResetCreditsMatchLiveNormalization(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	body := cachedClaudeCompatibilityDocument(claudeResetCreditsPayload(claudeResetCreditsFixture))
+	info, err := ParseCachedClaudeUsage(body, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertClaudeResetCreditsFixture(t, info)
+	assertCachedClaudeCompatibilityMetadata(t, info)
+	if !info.IsNearLimit(0.8) || info.PrimaryWindow.UsedPercent != 100 || info.SecondaryWindow.UsedPercent != 100 {
+		t.Fatalf("cached unredeemed resets changed exhausted quota: %+v", info)
+	}
+}
+
+func TestCachedClaudeResetCreditsUsesReadTimeWithoutChangingNativeFile(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	block := `{"eligible":true,"grants":[
+	  {"resets_left":2,"paused":false,"ends_at":"2026-12-02T12:00:01Z","clears":["seven_day"]},
+	  {"resets_left":3,"paused":false,"ends_at":"2026-12-02T12:00:00Z","clears":["seven_day_overage_included"]},
+	  {"resets_left":4,"paused":false,"starts_at":"2026-12-02T12:00:01Z"},
+	  {"resets_left":1,"paused":false,"starts_at":"2026-12-02T12:00:00Z","clears":["five_hour"]}]}`
+	body := cachedClaudeCompatibilityDocument(claudeResetCreditsPayload(block))
+	path := filepath.Join(t.TempDir(), ".claude.json")
+	if err := os.WriteFile(path, body, 0600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := ReadCachedClaudeUsage(path, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertCachedClaudeCompatibilityMetadata(t, info)
+	credits := info.ResetCredits
+	if credits == nil || credits.AvailableCount != 3 || len(credits.Grants) != 2 || credits.ByKind["full"] != 2 || credits.ByKind["session"] != 1 {
+		t.Fatalf("inventory used the stale snapshot time instead of current bounds: %+v", credits)
+	}
+	if _, exists := credits.ByKind["fable"]; exists {
+		t.Error("a reset that expired after the snapshot was still advertised")
+	}
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	contents, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(before, after) || before.Mode() != after.Mode() || !before.ModTime().Equal(after.ModTime()) || string(contents) != string(body) {
+		t.Fatal("reading cached reset inventory modified the native settings document")
+	}
+}
+
+func TestCachedClaudeResetCreditsCannotAuthorizeUnmeasuredOrRolledQuota(t *testing.T) {
+	for name, quota := range map[string]string{
+		"reset inventory only": ``,
+		"rolled session":       `"five_hour":{"utilization":100,"resets_at":"2020-01-01T00:00:00Z"},`,
+		"unknown measured cap": `"limits":[{"kind":"future_limit","percent":100}],`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			body := cachedClaudeCompatibilityDocument(`{` + quota + `"cedar_ember":` + claudeResetCreditsFixture + `}`)
+			info, err := ParseCachedClaudeUsage(body, time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC))
+			if err == nil || info == nil || info.ResetCredits == nil || info.ResetCredits.AvailableCount != 10 ||
+				info.QuotaStatus != QuotaDegraded || info.NumericQuotaKnown() || info.AvailabilityScore() != 0 {
+				t.Fatalf("reset inventory became measured capacity: info=%+v err=%v", info, err)
+			}
+			assertCachedClaudeCompatibilityMetadata(t, info)
+		})
+	}
+}
+
+func TestCachedClaudeResetCreditsSuppressKnownAccountMismatch(t *testing.T) {
+	for name, quota := range map[string]string{
+		"measured quota":       `"five_hour":{"utilization":12},`,
+		"reset inventory only": ``,
+		"unknown measured cap": `"limits":[{"kind":"future_limit","percent":100}],`,
+		"rolled session":       `"five_hour":{"utilization":100,"resets_at":"2020-01-01T00:00:00Z"},`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			body := `{"oauthAccount":{"accountUuid":"current-account"},"cachedUsageUtilization":{
+			  "fetchedAtMs":1792580400000,"accountUuid":"other-account","utilization":{` + quota +
+				`"cedar_ember":` + claudeResetCreditsFixture + `}}}`
+			info, err := ParseCachedClaudeUsage([]byte(body), time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC))
+			if err == nil || info == nil || info.ResetCredits != nil || info.NumericQuotaKnown() {
+				t.Fatalf("mismatched account's reset grants were attributed to this login: info=%+v err=%v", info, err)
+			}
+			if name == "measured quota" && !errors.Is(err, errCachedAccountMismatch) {
+				t.Errorf("lost explicit account-mismatch error: %v", err)
+			}
+		})
+	}
+}
+
+func TestCachedClaudeResetCreditsBoundOptionalDecodeAndPreserveQuota(t *testing.T) {
+	// Cached settings can exceed the API response size cap. An oversized
+	// optional inventory must not erase otherwise readable measured windows.
+	block := `{"eligible":true,"grants":[],"ignored":"` + strings.Repeat("x", maxUsageResponseBytes) + `"}`
+	body := cachedClaudeCompatibilityDocument(claudeResetCreditsPayload(block))
+	info, err := ParseCachedClaudeUsage(body, time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC))
+	if err != nil || info == nil || info.ResetCredits != nil || !info.NumericQuotaKnown() ||
+		info.PrimaryWindow.UsedPercent != 100 || info.SecondaryWindow.UsedPercent != 100 {
+		t.Fatalf("oversized optional inventory affected normal quota: info=%+v err=%v", info, err)
+	}
+}
+
 // TestCacheAgeUnknownWithoutTimestamp: a snapshot with no fetchedAtMs has an
 // unknown age; reporting "0s ago" would be a fabrication.
 func TestCacheAgeUnknownWithoutTimestamp(t *testing.T) {

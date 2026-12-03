@@ -58,6 +58,13 @@ weekly windows. The SCOPED column shows the per-model allowance closest to its
 cap; --model narrows scores and eligibility to the allowance for one model, so
 an account out of Fable capacity is still offered for Sonnet work.
 
+When Claude reports banked limit resets, the table also shows reset-credit
+counts by kind and their next expiry. JSON includes usage.reset_credits with
+display-safe grant details. This inventory is read-only: caam never redeems a
+reset, and unspent reset credits do not change quota scores or account eligibility.
+If the provider declines reset inventory, its reason is shown while ordinary
+usage remains available. --cached reads the same inventory from the saved snapshot.
+
 Credential namespaces (--source)
 --------------------------------
 One profile name can exist in three unrelated stores: the "vault" (the
@@ -519,6 +526,77 @@ func cursorTeamPoolNotes(results []usage.ProfileUsage) []string {
 	return notes
 }
 
+// claudeResetCreditNotes keeps optional reset inventory separate from measured
+// headroom. A banked reset still requires an operator to redeem it, and a grant
+// can be available in the inventory without being usable at this moment.
+func claudeResetCreditNotes(results []usage.ProfileUsage) []string {
+	var notes []string
+	for _, row := range results {
+		if row.Provider != "claude" || row.Usage == nil || row.Usage.ResetCredits == nil {
+			continue
+		}
+		credits := row.Usage.ResetCredits
+		prefix := fmt.Sprintf("claude/%s: ", row.ProfileName)
+		readiness := "usable now"
+		if row.Usage.Source == usage.SourceCache {
+			readiness = "usable at snapshot"
+		}
+		if !credits.Eligible {
+			note := "not eligible"
+			if credits.IneligibleReason != "" {
+				// Provider text is untrusted terminal content. Quote it so
+				// control characters cannot rewrite the surrounding output.
+				note += fmt.Sprintf(" (%q)", credits.IneligibleReason)
+			}
+			notes = append(notes, prefix+note)
+			continue
+		}
+		if credits.AvailableCount == 0 {
+			notes = append(notes, prefix+"none available")
+			continue
+		}
+
+		var parts []string
+		for _, kind := range []string{usage.ResetCreditFull, usage.ResetCreditFable, usage.ResetCreditSession, usage.ResetCreditOther} {
+			count := credits.ByKind[kind]
+			if count <= 0 {
+				continue
+			}
+			var expiry time.Time
+			usable, unknown := 0, 0
+			for _, grant := range credits.Grants {
+				if grant.Kind != kind {
+					continue
+				}
+				if !grant.EndsAt.IsZero() && (expiry.IsZero() || grant.EndsAt.Before(expiry)) {
+					expiry = grant.EndsAt
+				}
+				if grant.UsableNow == nil {
+					unknown += grant.ResetsLeft
+				} else if *grant.UsableNow {
+					usable += grant.ResetsLeft
+				}
+			}
+			part := fmt.Sprintf("%d %s", count, kind)
+			var details []string
+			if !expiry.IsZero() {
+				details = append(details, "next expiry "+expiry.UTC().Format("2006-01-02 15:04 UTC"))
+			}
+			if unknown == 0 {
+				details = append(details, fmt.Sprintf("%d %s", usable, readiness))
+			} else if usable > 0 {
+				details = append(details, fmt.Sprintf("at least %d %s", usable, readiness))
+			}
+			if len(details) > 0 {
+				part += " (" + strings.Join(details, "; ") + ")"
+			}
+			parts = append(parts, part)
+		}
+		notes = append(notes, prefix+strings.Join(parts, ", "))
+	}
+	return notes
+}
+
 func getVaultDir() string {
 	return authfile.DefaultVaultPath()
 }
@@ -635,6 +713,13 @@ func renderLimits(w io.Writer, format string, results []usage.ProfileUsage, mode
 		}
 
 		tw.Flush()
+		if notes := claudeResetCreditNotes(results); len(notes) > 0 {
+			fmt.Fprintln(w)
+			fmt.Fprintln(w, "Claude reset credits (reported inventory; redemption is manual)")
+			for _, note := range notes {
+				fmt.Fprintln(w, note)
+			}
+		}
 		if notes := cursorTeamPoolNotes(results); len(notes) > 0 {
 			fmt.Fprintln(w)
 			for _, note := range notes {

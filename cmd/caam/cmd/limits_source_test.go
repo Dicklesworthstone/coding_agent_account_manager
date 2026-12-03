@@ -194,13 +194,35 @@ func TestLimitsCachedNamespacesDoNotFetchOrScan(t *testing.T) {
 			if ns == "" {
 				ns = credNamespaceVault
 			}
+			fetchedAtMs := time.Now().Add(-time.Hour).UnixMilli()
+			captured := make(map[string]string)
 			for i := 0; i < 13; i++ {
 				name := fmt.Sprintf("seat-%02d", i)
 				limitsSourceCredentialPath(t, f, "claude", ns, name)
 				path := f.lookup.claudeJSONPath(ns, "claude", name)
-				cache := fmt.Sprintf(`{"cachedUsageUtilization":{"fetchedAtMs":%d,"accountUuid":%q,"utilization":%s}}`,
-					time.Now().UnixMilli(), name, subscriptionQuotaResponse("claude", i*5))
-				writeQuotaSelectionFile(t, path, cache)
+				var quota map[string]any
+				if err := json.Unmarshal([]byte(subscriptionQuotaResponse("claude", i*5)), &quota); err != nil {
+					t.Fatal(err)
+				}
+				quota["cedar_ember"] = map[string]any{
+					"eligible": true, "next_grant_id": "synthetic-redemption-handle",
+					"event_props": map[string]any{"private": "synthetic-event-data"},
+					"grants": []any{map[string]any{
+						"id": "synthetic-redemption-handle", "type": "full",
+						"resets_left": i + 1, "paused": false, "usable_now": true,
+						"gives_back_weekly": true, "starts_at": "2020-01-01T00:00:00Z",
+						"ends_at": "2099-01-01T00:00:00Z",
+						"clears":  []string{"five_hour", "seven_day_overage_included"},
+					}},
+				}
+				cache, err := json.Marshal(map[string]any{"cachedUsageUtilization": map[string]any{
+					"fetchedAtMs": fetchedAtMs, "accountUuid": name, "utilization": quota,
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeQuotaSelectionFile(t, path, string(cache))
+				captured[path] = string(cache)
 			}
 			var requests atomic.Int32
 			http.DefaultTransport = quotaTestTransport(func(req *http.Request) (*http.Response, error) {
@@ -227,6 +249,24 @@ func TestLimitsCachedNamespacesDoNotFetchOrScan(t *testing.T) {
 			for i, row := range rows {
 				if row.ProfileName != fmt.Sprintf("seat-%02d", i) || row.Usage == nil || row.Usage.Error != "" || row.Usage.Source != usage.SourceCache || row.Usage.SecondaryWindow == nil || row.Usage.SecondaryWindow.UsedPercent != i*5 || row.Usage.BurnRate != nil {
 					t.Fatalf("cached profile required credentials or lost its snapshot: %+v", row)
+				}
+				credits := row.Usage.ResetCredits
+				if credits == nil || !credits.Eligible || credits.AvailableCount != i+1 ||
+					credits.ByKind[usage.ResetCreditFable] != i+1 || len(credits.Grants) != 1 ||
+					credits.Grants[0].Kind != usage.ResetCreditFable ||
+					!row.Usage.FetchedAt.Equal(time.UnixMilli(fetchedAtMs)) {
+					t.Fatalf("cached reset inventory lost scope, count or original age: %+v", row.Usage)
+				}
+			}
+			for _, private := range []string{"synthetic-redemption-handle", "next_grant_id", "event_props", "synthetic-event-data"} {
+				if strings.Contains(output.String(), private) {
+					t.Fatalf("cached limits exposed private provider data %q", private)
+				}
+			}
+			for path, before := range captured {
+				after, err := os.ReadFile(path)
+				if err != nil || string(after) != before {
+					t.Fatalf("cached reset inspection changed source %s: %v", path, err)
 				}
 			}
 		})
@@ -997,6 +1037,110 @@ func TestRenderLimitsCachedTable(t *testing.T) {
 	}
 	if strings.Contains(b.String(), "AS OF") {
 		t.Errorf("live table grew an AS OF column:\n%s", b.String())
+	}
+}
+
+func TestRenderLimitsResetCredits(t *testing.T) {
+	usable, held := true, false
+	expiry := time.Date(2099, 12, 10, 15, 30, 0, 0, time.UTC)
+	credits := &usage.ResetCreditInfo{
+		Eligible: true, AvailableCount: 5,
+		ByKind: map[string]int{"full": 2, "fable": 2, "session": 1},
+		Grants: []usage.ResetCreditGrant{
+			{Kind: "full", ResetsLeft: 1, EndsAt: expiry.Add(24 * time.Hour), UsableNow: &held},
+			{Kind: "full", ResetsLeft: 1, EndsAt: expiry, UsableNow: &usable, GivesBackWeekly: &usable},
+			{Kind: "fable", ResetsLeft: 1, EndsAt: expiry.Add(48 * time.Hour), UsableNow: &usable},
+			{Kind: "fable", ResetsLeft: 1}, // The provider did not report readiness or expiry.
+			{Kind: "session", ResetsLeft: 1, UsableNow: &held},
+		},
+	}
+	for _, source := range []string{usage.SourceAPI, usage.SourceCache} {
+		t.Run(source, func(t *testing.T) {
+			rows := []usage.ProfileUsage{{Provider: "claude", ProfileName: "work", Usage: &usage.UsageInfo{
+				Provider: "claude", Source: source, FetchedAt: time.Now().Add(-time.Hour),
+				PrimaryWindow: &usage.UsageWindow{UsedPercent: 100, Utilization: 1},
+				ResetCredits:  credits,
+			}}}
+			var output strings.Builder
+			if err := renderLimits(&output, "table", rows, ""); err != nil {
+				t.Fatal(err)
+			}
+			readiness := "usable now"
+			if source == usage.SourceCache {
+				readiness = "usable at snapshot"
+			}
+			for _, want := range []string{
+				"Claude reset credits", "redemption is manual", "claude/work:",
+				"2 full (next expiry 2099-12-10 15:30 UTC; 1 " + readiness + ")",
+				"2 fable (next expiry 2099-12-12 15:30 UTC; at least 1 " + readiness + ")",
+				"1 session (0 " + readiness + ")", "100%",
+			} {
+				if !strings.Contains(output.String(), want) {
+					t.Errorf("table missing %q:\n%s", want, output.String())
+				}
+			}
+			if strings.Contains(output.String(), "AS OF") != (source == usage.SourceCache) {
+				t.Errorf("reset inventory changed cache provenance:\n%s", output.String())
+			}
+
+			output.Reset()
+			if err := renderLimits(&output, "json", rows, ""); err != nil {
+				t.Fatal(err)
+			}
+			var decoded []usage.ProfileUsage
+			if err := json.Unmarshal([]byte(output.String()), &decoded); err != nil {
+				t.Fatal(err)
+			}
+			if len(decoded) != 1 || decoded[0].Usage.ResetCredits == nil ||
+				decoded[0].Usage.ResetCredits.AvailableCount != 5 ||
+				decoded[0].Usage.ResetCredits.ByKind["fable"] != 2 ||
+				len(decoded[0].Usage.ResetCredits.Grants) != 5 {
+				t.Fatalf("JSON lost display-safe credit inventory: %s", output.String())
+			}
+			if decoded[0].Usage.ResetCredits.Grants[3].UsableNow != nil {
+				t.Fatalf("missing grant readiness became a boolean: %s", output.String())
+			}
+
+			// A stocked reset inventory does not make an exhausted account
+			// usable until a user actually redeems a reset at the provider.
+			output.Reset()
+			if err := renderBestProfile(&output, "json", rows, 0.8, ""); err != nil {
+				t.Fatal(err)
+			}
+			if strings.TrimSpace(output.String()) != "null" {
+				t.Fatalf("unredeemed reset credits became usable headroom: %s", output.String())
+			}
+			if got := toRotationUsageInfo("work", rows[0].Usage, ""); got.PrimaryPercent != 100 {
+				t.Fatalf("rotation adapter consumed reset credits: %+v", got)
+			}
+		})
+	}
+}
+
+func TestResetCreditNotesDistinguishMissingEmptyAndIneligible(t *testing.T) {
+	rows := []usage.ProfileUsage{
+		{Provider: "claude", ProfileName: "unknown", Usage: &usage.UsageInfo{}},
+		{Provider: "claude", ProfileName: "empty", Usage: &usage.UsageInfo{
+			ResetCredits: &usage.ResetCreditInfo{Eligible: true},
+		}},
+		{Provider: "claude", ProfileName: "declined", Usage: &usage.UsageInfo{
+			ResetCredits: &usage.ResetCreditInfo{IneligibleReason: "cli_version\n\x1b[2J"},
+		}},
+		{Provider: "codex", ProfileName: "unrelated", Usage: &usage.UsageInfo{
+			ResetCredits: &usage.ResetCreditInfo{Eligible: true},
+		}},
+	}
+	notes := claudeResetCreditNotes(rows)
+	if len(notes) != 2 || notes[0] != "claude/empty: none available" ||
+		notes[1] != `claude/declined: not eligible ("cli_version\n\x1b[2J")` {
+		t.Fatalf("optional inventory lost semantics or emitted terminal controls: %q", notes)
+	}
+	var output strings.Builder
+	if err := renderLimits(&output, "table", rows[:1], ""); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(output.String(), "reset credits") || strings.Contains(output.String(), "none available") {
+		t.Fatalf("missing inventory was presented as zero credits: %s", output.String())
 	}
 }
 
