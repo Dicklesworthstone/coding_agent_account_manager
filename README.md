@@ -2051,6 +2051,14 @@ successful and the account stays eligible in the daemon and auth pool.
 These checks coordinate CAAM refreshes and detect intervening native writes;
 they do not lock arbitrary native CLI writers out of the filesystem.
 
+Gemini renewal saves a returned refresh token or ID token together with the
+new access token, while preserving optional tokens that Google omits or
+returns as null. Existing token aliases stay synchronized, and all captured
+matching copies receive the same expiry deadline. Malformed responses and
+inconsistent account subjects leave the saved login unchanged. Complete
+refresh-only ADC grants are supported, and rejection evidence follows the
+flat refresh grant that was actually exchanged.
+
 The default daemon also refreshes an already-expired access token when its
 credential is renewable. Sessions requiring a new login and credentials
 renewed by their own CLI remain outside CAAM's refresh path.

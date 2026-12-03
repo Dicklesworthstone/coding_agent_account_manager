@@ -146,7 +146,7 @@ func RefreshProfile(ctx context.Context, provider, profile string, vault *authfi
 
 	// Both provider verdicts and response merging use these exact request
 	// bytes. A later login at the same pathname is never their subject.
-	fingerprint := health.CodexCredentialFingerprint(source.data)
+	fingerprint := refreshCredentialFingerprint(provider, source.data)
 	build, err := exchangeRefresh(ctx, provider, source.data)
 	if changed := source.unchanged(); changed != nil {
 		return changed
@@ -188,7 +188,7 @@ func RefreshProfile(ctx context.Context, provider, profile string, vault *authfi
 	if err := source.publish(updated); err != nil {
 		return err
 	}
-	recordProviderVerdict(store, provider, profile, true, "", health.CodexCredentialFingerprint(updated))
+	recordProviderVerdict(store, provider, profile, true, "", refreshCredentialFingerprint(provider, updated))
 	var skipped []string
 	for _, delivery := range deliveries {
 		// Keep destination-local metadata and settings rather than restoring
@@ -225,6 +225,19 @@ func recordProviderVerdict(store *health.Storage, provider, profile string, acce
 		Reason:      reason,
 		Fingerprint: fingerprint,
 	})
+}
+
+// Gemini renews the flat ADC grant. An unrelated nested tokens object must
+// not fingerprint its request or attach a verdict to another credential.
+func refreshCredentialFingerprint(provider string, data []byte) string {
+	if provider == "gemini" {
+		adc, err := parseADC(data)
+		if err != nil {
+			return ""
+		}
+		data, _ = json.Marshal(map[string]string{"refresh_token": adc.RefreshToken})
+	}
+	return health.CodexCredentialFingerprint(data)
 }
 
 func refreshClaude(ctx context.Context, vaultPath string) error {
@@ -290,7 +303,8 @@ func exchangeRefresh(ctx context.Context, provider string, data []byte) (func([]
 		return nil, err
 	}
 	response, err := RefreshGeminiToken(ctx, adc.ClientID, adc.ClientSecret, adc.RefreshToken)
-	return func(before []byte) ([]byte, error) { return updatedGeminiAuth(before, response, true) }, err
+	refreshedAt := time.Now().UTC()
+	return func(before []byte) ([]byte, error) { return updatedGeminiAuth(before, response, true, refreshedAt) }, err
 }
 
 // Codex's nested store is authoritative when present. A leftover flat token

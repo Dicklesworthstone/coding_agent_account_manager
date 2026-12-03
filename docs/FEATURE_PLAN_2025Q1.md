@@ -482,6 +482,15 @@ value, supported token aliases stay consistent, and an unexpected account or
 subject in a returned ID token stops publication. Rejection evidence remains
 bound to the selected renewal grant, including alias-based credentials.
 
+Gemini renewal also publishes the complete returned token generation and
+updates existing native/camelCase aliases together. Optional tokens omitted
+or returned as null retain their captured values; all matching deliveries
+share one expiry deadline. Source preflight and successor validation preserve
+refresh-only ADC support without publishing malformed retained metadata.
+Malformed responses and inconsistent identity subjects leave credentials and
+provider verdicts unchanged. Health evidence binds to the selected flat ADC
+grant, even when unrelated nested tokens remain in the document.
+
 Switch ownership, discovery and Codex restore also honor the selected native
 authentication method. API-key profiles use the selected key as their identity;
 unused OAuth tokens and timestamps cannot skip activation or authorize an

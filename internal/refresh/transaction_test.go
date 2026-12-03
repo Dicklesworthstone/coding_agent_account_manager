@@ -738,6 +738,432 @@ func TestRefreshGeminiAllowsUnrelatedSettingsChange(t *testing.T) {
 	}
 }
 
+func geminiRefreshTestJWT(payload string) string {
+	return "eyJhbGciOiJub25lIn0." + base64.RawURLEncoding.EncodeToString([]byte(payload)) + ".SYNTHETIC"
+}
+
+type geminiRefreshFile struct {
+	data []byte
+	info os.FileInfo
+}
+
+func captureGeminiRefreshFiles(t *testing.T, f transactionFixture) map[string]geminiRefreshFile {
+	t.Helper()
+	files := make(map[string]geminiRefreshFile)
+	for _, path := range []string{f.source, f.live, f.home} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[path] = geminiRefreshFile{data: data, info: info}
+	}
+	return files
+}
+
+func requireGeminiRefreshFilesUnchanged(t *testing.T, before map[string]geminiRefreshFile) {
+	t.Helper()
+	for path, want := range before {
+		got, readErr := os.ReadFile(path)
+		info, statErr := os.Stat(path)
+		if readErr != nil || statErr != nil || !bytes.Equal(got, want.data) || !os.SameFile(info, want.info) ||
+			info.Mode() != want.info.Mode() || !info.ModTime().Equal(want.info.ModTime()) {
+			t.Fatal("rejected refresh modified a captured credential or its metadata")
+		}
+	}
+}
+
+func TestGeminiRefreshPublishesCompleteGeneration(t *testing.T) {
+	oldID := geminiRefreshTestJWT(`{"sub":"synthetic-user","email":"before@example.invalid"}`)
+	newID := geminiRefreshTestJWT(`{"sub":"synthetic-user","email":"after@example.invalid"}`)
+	for _, response := range []string{"returned", "omitted", "null", "live replacement"} {
+		t.Run(response, func(t *testing.T) {
+			f := newTransactionFixture(t, "gemini")
+			for label, path := range map[string]string{"vault": f.source, "live": f.live, "isolated": f.home} {
+				var auth map[string]any
+				if err := json.Unmarshal(f.original, &auth); err != nil {
+					t.Fatal(err)
+				}
+				auth["accessToken"], auth["refreshToken"] = auth["access_token"], auth["refresh_token"]
+				auth["id_token"], auth["idToken"] = oldID, oldID
+				auth["expiry_date"], auth["expires_in"], auth["expiresIn"] = time.Now().Add(time.Minute).UnixMilli(), 60, 60
+				auth["scope"], auth["token_type"], auth["tokenType"], auth["local_note"] = "old-scope", "Bearer", "Bearer", label
+				data, err := json.Marshal(auth)
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeTransactionFile(t, path, data)
+			}
+			before := captureGeminiRefreshFiles(t, f)
+			replacement := bytes.ReplaceAll(before[f.live].data, []byte("SYNTHETIC-OLD"), []byte("SYNTHETIC-OTHER"))
+			transactionServer(t, "gemini", func(w http.ResponseWriter, r *http.Request) {
+				if err := r.ParseForm(); err != nil || r.Form.Get("refresh_token") != "SYNTHETIC-OLD-REFRESH" {
+					t.Error("request did not use the captured flat Gemini refresh token")
+				}
+				if response == "live replacement" {
+					if err := os.WriteFile(f.live, replacement, 0600); err != nil {
+						t.Errorf("replace synthetic live login: %v", err)
+					}
+				}
+				body := map[string]any{"access_token": "SYNTHETIC-NEW-ACCESS", "expires_in": 3600, "scope": "new-scope", "token_type": "Bearer"}
+				switch response {
+				case "returned", "live replacement":
+					body["refresh_token"], body["id_token"] = "SYNTHETIC-NEW-REFRESH", newID
+				case "null":
+					body["refresh_token"], body["id_token"] = nil, nil
+				}
+				_ = json.NewEncoder(w).Encode(body)
+			})
+			err := RefreshProfile(context.Background(), "gemini", "work", f.vault, f.health, WithProfileStore(f.profiles))
+			if (response == "live replacement" && !IsDeliveryIncomplete(err)) || (response != "live replacement" && err != nil) {
+				t.Fatalf("refresh result = %v", err)
+			}
+			wantRefresh, wantID := "SYNTHETIC-OLD-REFRESH", oldID
+			if response == "returned" || response == "live replacement" {
+				wantRefresh, wantID = "SYNTHETIC-NEW-REFRESH", newID
+			}
+			var deadline time.Time
+			for label, path := range map[string]string{"vault": f.source, "live": f.live, "isolated": f.home} {
+				data, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if response == "live replacement" && path == f.live {
+					if !bytes.Equal(data, replacement) {
+						t.Fatal("returned ID or refresh token overwrote a newer live account")
+					}
+					continue
+				}
+				var auth map[string]any
+				if err := json.Unmarshal(data, &auth); err != nil {
+					t.Fatal(err)
+				}
+				for key, want := range map[string]string{
+					"access_token": "SYNTHETIC-NEW-ACCESS", "accessToken": "SYNTHETIC-NEW-ACCESS",
+					"refresh_token": wantRefresh, "refreshToken": wantRefresh, "id_token": wantID, "idToken": wantID,
+					"scope": "new-scope", "token_type": "Bearer", "tokenType": "Bearer", "local_note": label,
+				} {
+					if auth[key] != want {
+						t.Errorf("%s did not preserve the complete generation or local metadata field %s", label, key)
+					}
+				}
+				for _, key := range []string{"expires_at", "expires_in", "expiresIn"} {
+					if _, present := auth[key]; present {
+						t.Errorf("%s retained obsolete expiry field %s", label, key)
+					}
+				}
+				info, err := health.ParseGeminiExpiry(filepath.Dir(path))
+				if err != nil || time.Until(info.ExpiresAt) < 59*time.Minute {
+					t.Fatalf("%s renewal health = %+v, %v", label, info, err)
+				}
+				if deadline.IsZero() {
+					deadline = info.ExpiresAt
+				} else if !deadline.Equal(info.ExpiresAt) {
+					t.Fatal("one response acquired different expiry timestamps during delivery")
+				}
+				if err := authfile.ValidateCredentialData("gemini", "oauth_creds.json", data); err != nil {
+					t.Fatalf("%s became invalid after successful renewal: %v", label, err)
+				}
+			}
+			if err := f.vault.ValidateProfileForSelection(authfile.GeminiAuthFiles(), "work"); err != nil {
+				t.Fatalf("renewed account is not selectable: %v", err)
+			}
+		})
+	}
+}
+
+func TestGeminiRefreshOnlyADCKeepsOptionalIdentity(t *testing.T) {
+	oldID := geminiRefreshTestJWT(`{"sub":"synthetic-user","email":"before@example.invalid"}`)
+	newID := geminiRefreshTestJWT(`{"sub":"synthetic-user","email":"after@example.invalid"}`)
+	for _, savedID := range []string{"absent", "blank", "present"} {
+		for _, returned := range []string{"omitted", "null", "present"} {
+			t.Run(savedID+"/"+returned, func(t *testing.T) {
+				f := newTransactionFixture(t, "gemini")
+				auth := map[string]any{"client_id": "SYNTHETIC-ID", "client_secret": "SYNTHETIC-SECRET", "refresh_token": "SYNTHETIC-OLD-REFRESH"}
+				if savedID == "blank" {
+					auth["id_token"], auth["idToken"], auth["email"], auth["account_id"] = "", "", "", ""
+				} else if savedID == "present" {
+					auth["id_token"], auth["idToken"] = oldID, oldID
+				}
+				data, err := json.Marshal(auth)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, path := range []string{f.source, f.live, f.home} {
+					writeTransactionFile(t, path, data)
+				}
+				transactionServer(t, "gemini", func(w http.ResponseWriter, r *http.Request) {
+					if err := r.ParseForm(); err != nil || r.Form.Get("refresh_token") != "SYNTHETIC-OLD-REFRESH" {
+						t.Error("refresh-only ADC did not send its captured renewal token")
+					}
+					body := map[string]any{"access_token": "SYNTHETIC-FIRST-ACCESS", "expires_in": 3600}
+					if returned == "present" {
+						body["id_token"], body["refresh_token"] = newID, "SYNTHETIC-NEW-REFRESH"
+					} else if returned == "null" {
+						body["id_token"], body["refresh_token"] = nil, nil
+					}
+					_ = json.NewEncoder(w).Encode(body)
+				})
+				if err := RefreshProfile(context.Background(), "gemini", "work", f.vault, f.health, WithProfileStore(f.profiles)); err != nil {
+					t.Fatalf("valid refresh-only ADC was rejected: %v", err)
+				}
+				for _, path := range []string{f.source, f.live, f.home} {
+					updated, err := os.ReadFile(path)
+					if err != nil || authfile.ValidateCredentialData("gemini", "oauth_creds.json", updated) != nil {
+						t.Fatalf("first access-token publication produced an invalid login: %v", err)
+					}
+					var fields map[string]any
+					if err := json.Unmarshal(updated, &fields); err != nil {
+						t.Fatal(err)
+					}
+					if fields["access_token"] != "SYNTHETIC-FIRST-ACCESS" {
+						t.Fatal("refresh-only ADC did not receive its first access token")
+					}
+					if returned == "present" {
+						if fields["id_token"] != newID || fields["refresh_token"] != "SYNTHETIC-NEW-REFRESH" {
+							t.Fatal("first-access renewal discarded returned optional tokens")
+						}
+					} else if fields["id_token"] != auth["id_token"] || fields["refresh_token"] != auth["refresh_token"] {
+						t.Fatal("omitted optional tokens replaced the captured ADC grant")
+					}
+				}
+				if err := f.vault.ValidateProfileForSelection(authfile.GeminiAuthFiles(), "work"); err != nil {
+					t.Fatalf("renewed refresh-only ADC cannot be selected: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestGeminiRefreshRejectsMalformedSourcesBeforeExchange(t *testing.T) {
+	oldID := geminiRefreshTestJWT(`{"sub":"synthetic-user","email":"before@example.invalid"}`)
+	otherID := geminiRefreshTestJWT(`{"sub":"synthetic-user","email":"after@example.invalid"}`)
+	for _, tc := range []struct {
+		name   string
+		fields map[string]any
+	}{
+		{"access alias conflict", map[string]any{"access_token": "SYNTHETIC-OLD-ACCESS", "accessToken": "SYNTHETIC-OTHER"}},
+		{"refresh alias conflict", map[string]any{"refreshToken": "SYNTHETIC-OTHER"}},
+		{"padded canonical refresh", map[string]any{"refresh_token": " SYNTHETIC-OLD-REFRESH "}},
+		{"null refresh alias", map[string]any{"refreshToken": nil}},
+		{"null ID", map[string]any{"id_token": nil}},
+		{"object ID", map[string]any{"id_token": map[string]any{"sub": "synthetic-user"}}},
+		{"null ID alias", map[string]any{"idToken": nil}},
+		{"ID alias generation conflict", map[string]any{"id_token": oldID, "idToken": otherID}},
+		{"malformed retained subject", map[string]any{"id_token": geminiRefreshTestJWT(`{"sub":17}`)}},
+		{"malformed retained expiry", map[string]any{"id_token": geminiRefreshTestJWT(`{"sub":"synthetic-user","exp":{}}`)}},
+		{"null email", map[string]any{"email": nil}},
+		{"object account", map[string]any{"account_id": map[string]any{"id": "synthetic-user"}}},
+	} {
+		for _, refreshOnly := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/refresh-only=%t", tc.name, refreshOnly), func(t *testing.T) {
+				f := newTransactionFixture(t, "gemini")
+				var auth map[string]any
+				if err := json.Unmarshal(f.original, &auth); err != nil {
+					t.Fatal(err)
+				}
+				if refreshOnly {
+					delete(auth, "access_token")
+				}
+				for key, value := range tc.fields {
+					auth[key] = value
+				}
+				data, err := json.Marshal(auth)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, path := range []string{f.source, f.live, f.home} {
+					writeTransactionFile(t, path, data)
+				}
+				before := captureGeminiRefreshFiles(t, f)
+				var requests atomic.Int32
+				transactionServer(t, "gemini", func(w http.ResponseWriter, r *http.Request) {
+					requests.Add(1)
+					transactionResponse(w)
+				})
+				if err := RefreshProfile(context.Background(), "gemini", "work", f.vault, f.health, WithProfileStore(f.profiles)); err == nil {
+					t.Fatal("malformed retained credentials reached renewal")
+				}
+				if requests.Load() != 0 {
+					t.Fatal("spent a refresh token before validating retained fields")
+				}
+				requireGeminiRefreshFilesUnchanged(t, before)
+				stored, err := f.health.Load()
+				if err != nil || stored.Profiles["gemini/work"] != nil {
+					t.Fatal("local source validation recorded provider verification")
+				}
+			})
+		}
+	}
+}
+
+func TestGeminiRefreshPreservesSupportedBlankAliases(t *testing.T) {
+	f := newTransactionFixture(t, "gemini")
+	var auth map[string]any
+	if err := json.Unmarshal(f.original, &auth); err != nil {
+		t.Fatal(err)
+	}
+	auth["accessToken"], auth["refreshToken"], auth["id_token"], auth["idToken"] = "", "", "", ""
+	auth["email"], auth["user_email"], auth["client_email"], auth["account_id"] = "", "", "", ""
+	data, err := json.Marshal(auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{f.source, f.live, f.home} {
+		writeTransactionFile(t, path, data)
+	}
+	transactionServer(t, "gemini", func(w http.ResponseWriter, r *http.Request) { transactionResponse(w) })
+	if err := RefreshProfile(context.Background(), "gemini", "work", f.vault, f.health, WithProfileStore(f.profiles)); err != nil {
+		t.Fatalf("supported blank optional fields blocked renewal: %v", err)
+	}
+	for _, path := range []string{f.source, f.live, f.home} {
+		updated, err := os.ReadFile(path)
+		if err != nil || json.Unmarshal(updated, &auth) != nil {
+			t.Fatal("cannot read renewed credential")
+		}
+		if auth["accessToken"] != "SYNTHETIC-NEW-ACCESS" || auth["refreshToken"] != "SYNTHETIC-NEW-REFRESH" || auth["id_token"] != "" {
+			t.Fatal("blank token aliases were not updated consistently")
+		}
+	}
+}
+
+func TestGeminiRefreshRejectsInvalidResponseWithoutPublication(t *testing.T) {
+	oldID := geminiRefreshTestJWT(`{"sub":"synthetic-user"}`)
+	newID := geminiRefreshTestJWT(`{"sub":"synthetic-user","email":"updated@example.invalid"}`)
+	for _, tc := range []struct {
+		name   string
+		fields map[string]any
+		suffix string
+	}{
+		{"empty access", map[string]any{"access_token": ""}, ""},
+		{"padded access", map[string]any{"access_token": " SYNTHETIC-NEW-ACCESS "}, ""},
+		{"empty refresh", map[string]any{"refresh_token": ""}, ""},
+		{"blank refresh", map[string]any{"refresh_token": " \t"}, ""},
+		{"padded refresh", map[string]any{"refresh_token": " SYNTHETIC-NEW-REFRESH "}, ""},
+		{"nonstring refresh", map[string]any{"refresh_token": []any{"SYNTHETIC-NEW-REFRESH"}}, ""},
+		{"empty ID", map[string]any{"id_token": ""}, ""},
+		{"nonstring ID", map[string]any{"id_token": map[string]any{"sub": "synthetic-user"}}, ""},
+		{"malformed ID", map[string]any{"id_token": "SYNTHETIC-NOT-A-JWT"}, ""},
+		{"missing subject", map[string]any{"id_token": geminiRefreshTestJWT(`{"email":"test@example.invalid"}`)}, ""},
+		{"numeric subject", map[string]any{"id_token": geminiRefreshTestJWT(`{"sub":17}`)}, ""},
+		{"malformed returned ID expiry", map[string]any{"id_token": geminiRefreshTestJWT(`{"sub":"synthetic-user","exp":{}}`)}, ""},
+		{"different subject", map[string]any{"id_token": geminiRefreshTestJWT(`{"sub":"synthetic-other-user"}`)}, ""},
+		{"conflicting returned subject", map[string]any{"access_token": geminiRefreshTestJWT(`{"sub":"synthetic-other-user"}`)}, ""},
+		{"negative lifetime", map[string]any{"expires_in": -1}, ""},
+		{"overflowing lifetime", map[string]any{"expires_in": int64(1<<63 - 1)}, ""},
+		{"trailing JSON", nil, " {}"},
+		{"oversized response", map[string]any{"access_token": strings.Repeat("SYNTHETIC", maxErrorBodySize)}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newTransactionFixture(t, "gemini")
+			var auth map[string]any
+			if err := json.Unmarshal(f.original, &auth); err != nil {
+				t.Fatal(err)
+			}
+			auth["id_token"] = oldID
+			data, err := json.Marshal(auth)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, path := range []string{f.source, f.live, f.home} {
+				writeTransactionFile(t, path, data)
+			}
+			before := captureGeminiRefreshFiles(t, f)
+			response := map[string]any{"access_token": "SYNTHETIC-NEW-ACCESS", "refresh_token": "SYNTHETIC-NEW-REFRESH", "id_token": newID, "expires_in": 3600}
+			for key, value := range tc.fields {
+				response[key] = value
+			}
+			body, err := json.Marshal(response)
+			if err != nil {
+				t.Fatal(err)
+			}
+			transactionServer(t, "gemini", func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write(append(body, []byte(tc.suffix)...))
+			})
+			err = RefreshProfile(context.Background(), "gemini", "work", f.vault, f.health, WithProfileStore(f.profiles))
+			var rejected *RefreshRejectedError
+			if err == nil || errors.As(err, &rejected) || strings.Contains(err.Error(), "SYNTHETIC") {
+				t.Fatalf("invalid response needs a secret-free local error, got %v", err)
+			}
+			requireGeminiRefreshFilesUnchanged(t, before)
+			stored, err := f.health.Load()
+			if err != nil || stored.Profiles["gemini/work"] != nil {
+				t.Fatal("invalid response recorded provider acceptance or rejection")
+			}
+		})
+	}
+}
+
+func TestGeminiRefreshVerdictsFollowSelectedFlatGrant(t *testing.T) {
+	f := newTransactionFixture(t, "gemini")
+	var auth map[string]any
+	if err := json.Unmarshal(f.original, &auth); err != nil {
+		t.Fatal(err)
+	}
+	auth["tokens"] = map[string]any{"access_token": "SYNTHETIC-UNUSED-ACCESS", "refresh_token": "SYNTHETIC-UNUSED-REFRESH"}
+	data, err := json.Marshal(auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{f.source, f.live, f.home} {
+		writeTransactionFile(t, path, data)
+	}
+	var requests atomic.Int32
+	transactionServer(t, "gemini", func(w http.ResponseWriter, r *http.Request) {
+		request := requests.Add(1)
+		want := "SYNTHETIC-OLD-REFRESH"
+		if request > 1 {
+			want = "SYNTHETIC-REPLACEMENT-REFRESH"
+		}
+		if err := r.ParseForm(); err != nil || r.Form.Get("refresh_token") != want {
+			t.Error("request selected an unrelated or superseded refresh token")
+		}
+		if request == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
+			return
+		}
+		transactionResponse(w)
+	})
+	before := captureGeminiRefreshFiles(t, f)
+	var rejected *RefreshRejectedError
+	if err := RefreshProfile(context.Background(), "gemini", "work", f.vault, f.health, WithProfileStore(f.profiles)); !errors.As(err, &rejected) {
+		t.Fatalf("definitive provider refusal = %v", err)
+	}
+	requireGeminiRefreshFilesUnchanged(t, before)
+	current, err := f.health.GetProfile("gemini", "work")
+	if err != nil || current == nil || !current.ProviderRejected() {
+		t.Fatalf("provider rejection was not bound to the selected flat grant: %+v, %v", current, err)
+	}
+	// A new native login replaces only the selected flat grant. Leftover
+	// nested credentials must neither identify it nor retain the old refusal.
+	auth["access_token"], auth["refresh_token"] = "SYNTHETIC-REPLACEMENT-ACCESS", "SYNTHETIC-REPLACEMENT-REFRESH"
+	data, err = json.Marshal(auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{f.source, f.live, f.home} {
+		writeTransactionFile(t, path, data)
+	}
+	current, err = f.health.GetProfile("gemini", "work")
+	if err != nil || current == nil || current.ProviderRejected() {
+		t.Fatal("a new flat Gemini login inherited the old grant's rejection")
+	}
+	if err := RefreshProfile(context.Background(), "gemini", "work", f.vault, f.health, WithProfileStore(f.profiles)); err != nil {
+		t.Fatalf("replacement grant did not renew: %v", err)
+	}
+	current, err = f.health.GetProfile("gemini", "work")
+	if err != nil || current == nil || current.ProviderRejected() || current.LastVerifiedAt.IsZero() || current.VerifiedFingerprint != current.CredentialFingerprint {
+		t.Fatalf("acceptance was not bound to the renewed flat grant: %+v, %v", current, err)
+	}
+	if requests.Load() != 2 {
+		t.Fatalf("provider requests = %d, want rejection then replacement renewal", requests.Load())
+	}
+}
+
 func TestRefreshRejectsSourceReplacementDuringExchange(t *testing.T) {
 	for _, provider := range []string{"codex", "gemini"} {
 		for _, outcome := range []string{"success", "rejection"} {
