@@ -310,6 +310,7 @@ func (d *Daemon) initAuthPool() {
 				d.stats.RefreshErrors++
 				d.mu.Unlock()
 				d.logger.Printf("Pool: %s/%s refresh failed: %v", provider, profile, err)
+				d.alertRefreshFailure(provider, profile, err)
 			} else {
 				d.stats.RefreshCount++
 				d.mu.Unlock()
