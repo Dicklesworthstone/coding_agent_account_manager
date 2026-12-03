@@ -4,10 +4,15 @@
 package handoff
 
 import (
+	"errors"
 	"sync"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/pty"
 )
+
+// ErrInteractiveLoginUnsupported means the native CLI cannot change accounts
+// through its running terminal session. Callers must stop before swapping auth.
+var ErrInteractiveLoginUnsupported = errors.New("interactive login is unsupported")
 
 // LoginHandler defines the interface for provider-specific login handling.
 // Each provider (Claude, Codex, Gemini) has different login flows and
@@ -16,7 +21,13 @@ type LoginHandler interface {
 	// Provider returns the provider ID this handler supports (e.g., "claude").
 	Provider() string
 
-	// LoginCommand returns the command to trigger login (e.g., "/login").
+	// PreflightLogin checks whether the native session supports a login
+	// transition. It must not write credentials or interact with the terminal.
+	// Call it before changing the selected authentication files.
+	PreflightLogin() error
+
+	// LoginCommand returns the in-session login command (e.g., "/login"),
+	// or an empty string when interactive login is unsupported.
 	LoginCommand() string
 
 	// TriggerLogin injects the login command into the PTY.

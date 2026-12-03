@@ -1548,7 +1548,7 @@ outgoing profile, any automatic backup, and any profile updated with live tokens
 An incomplete workspace switch returns an error and keeps the previously recorded
 workspace name.
 
-Supported Codex and Gemini interactive handoffs capture the outgoing native
+Supported Gemini interactive handoffs capture the outgoing native
 files and the exact credential state being installed. If login fails, times out,
 or is cancelled, automatic recovery restores that captured state only while the
 installed files and relevant saved profiles remain unchanged. A newer native
@@ -1560,6 +1560,13 @@ After recovery, CAAM resolves the restored login's actual named owner before
 resuming automatic handling. An unknown owner stays in manual handling;
 `_backup_*` recovery directories never become the session account. The capture
 also supports in-process recovery with `auto_backup_before_switch: never`.
+
+Codex has no in-session login command. On a detected interactive rate limit,
+CAAM records the current account's cooldown and stops automatic handoff before
+selecting a backup or changing credentials. Exit Codex, run
+`caam activate codex <profile>` in your shell, then use `codex resume` to choose
+the session. Headless `caam run codex -- exec ...` commands retain automatic
+account retries.
 
 These checks run before each file publication, including immediately before an
 atomic file rename. Native clients do not share CAAM's vault lock, so the final
@@ -2389,7 +2396,8 @@ Redirected input is captured privately before execution and replayed on each
 attempt, up to 16 MiB. Provide headless input through arguments, a pipe, or file
 redirection; headless invocations from a terminal do not collect keystrokes.
 Interactive sessions retain their terminal behavior and are never replayed as
-commands. Existing interactive handoffs use the same retry budget and backoff;
+commands. Supported Gemini interactive handoffs use the same retry budget and
+backoff. Interactive Codex stops at manual recovery before changing credentials;
 Claude's native interactive TUI continues to run directly.
 
 Supported interactive handoffs join login diagnostics across terminal reads.

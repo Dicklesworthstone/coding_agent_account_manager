@@ -1,6 +1,7 @@
 package handoff
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -221,8 +222,19 @@ func TestCodexLoginHandler(t *testing.T) {
 	})
 
 	t.Run("LoginCommand", func(t *testing.T) {
-		if h.LoginCommand() != "codex login" {
-			t.Errorf("LoginCommand() = %q, want 'codex login'", h.LoginCommand())
+		if h.LoginCommand() != "" {
+			t.Errorf("LoginCommand() = %q, want no in-session command", h.LoginCommand())
+		}
+	})
+
+	t.Run("RejectsUnsupportedTransition", func(t *testing.T) {
+		if err := h.PreflightLogin(); !errors.Is(err, ErrInteractiveLoginUnsupported) {
+			t.Fatalf("preflight = %v, want unsupported interactive login", err)
+		}
+		// A nil controller deliberately panics if the handler touches the
+		// terminal. Even a direct caller must never send a shell command.
+		if err := h.TriggerLogin(nil); !errors.Is(err, ErrInteractiveLoginUnsupported) {
+			t.Fatalf("trigger = %v, want unsupported interactive login", err)
 		}
 	})
 

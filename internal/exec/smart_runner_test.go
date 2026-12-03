@@ -381,10 +381,20 @@ func TestSmartRunnerRecordsLimitWhenNoBackupExists(t *testing.T) {
 	writeSmartSwitchFile(t, livePath, current)
 	sr := NewSmartRunner(&Runner{}, SmartRunnerOptions{Vault: vault, DB: db, Rotation: rotation.NewSelector(rotation.AlgorithmSmart, nil, db), Notifier: &mockNotifier{}})
 	sr.currentProfile = "current"
-	sr.loginHandler = handoff.GetHandler("codex")
+	sr.loginHandler = &smartSwitchLoginHandler{
+		LoginHandler: handoff.GetHandler("codex"),
+		trigger: func() error {
+			t.Fatal("selection attempted a login without a backup")
+			return nil
+		},
+	}
 	sr.handleRateLimit(context.Background())
 	if sr.getState() != HandoffFailed {
 		t.Fatalf("state = %s, want failed without backup", sr.getState())
+	}
+	alerts := sr.notifier.(*mockNotifier).alerts
+	if len(alerts) == 0 || !strings.Contains(alerts[len(alerts)-1].Message, "no other profiles available") {
+		t.Fatalf("no-backup fixture did not reach selection: %+v", alerts)
 	}
 	cooldown, err := db.ActiveCooldown("codex", "current", time.Now())
 	if err != nil || cooldown == nil {
@@ -537,6 +547,10 @@ type smartSwitchLoginHandler struct {
 	trigger func() error
 }
 
+// These transaction tests provide a synthetic in-session login protocol. The
+// native Codex handler deliberately cannot perform that transition.
+func (h *smartSwitchLoginHandler) PreflightLogin() error { return nil }
+
 func (h *smartSwitchLoginHandler) TriggerLogin(pty.Controller) error { return h.trigger() }
 
 func smartSwitchCredentials(account string, refreshed time.Time) []byte {
@@ -609,6 +623,60 @@ func newSmartRetryRunner(t *testing.T, names []string, cfg *config.WrapConfig, c
 		t.Fatal(err)
 	}
 	return sr, livePath, credentials
+}
+
+func TestSmartRunner_CodexRefusesUnsupportedHandoffBeforeSelection(t *testing.T) {
+	sr, livePath, credentials := newSmartRetryRunner(t, []string{"alice", "bob"}, smartRetryPolicy(3, 0))
+	db, err := caamdb.OpenAt(filepath.Join(t.TempDir(), "caam.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	sr.db = db
+	sr.authPool = authpool.NewAuthPool()
+	sr.authPool.AddProfile("codex", "alice")
+	sr.loginHandler = handoff.GetHandler("codex")
+	ctrl := &fakeController{}
+	sr.ptyController = ctrl
+	sr.beforeSelection = func(context.Context, []string) error {
+		t.Fatal("unsupported handoff queried backup accounts")
+		return nil
+	}
+
+	sr.handleRateLimit(context.Background())
+	if sr.getState() != HandoffFailed || sr.currentProfile != "alice" || sr.handoffAttempts != 0 || sr.handoffCount != 0 {
+		t.Fatalf("unsupported handoff changed session state: state=%s profile=%s attempts=%d count=%d",
+			sr.getState(), sr.currentProfile, sr.handoffAttempts, sr.handoffCount)
+	}
+	if !sr.rateLimitHit || !sr.triedProfiles["alice"] {
+		t.Fatal("unsupported handoff discarded the observed rate limit")
+	}
+	cooldown, err := db.ActiveCooldown("codex", "alice", time.Now())
+	if err != nil || cooldown == nil || !sr.authPool.GetProfile("codex", "alice").IsInCooldown() {
+		t.Fatalf("unsupported handoff did not retain account cooldown: %+v, %v", cooldown, err)
+	}
+	assertSmartSwitchFile(t, livePath, credentials["alice"])
+	for name, want := range credentials {
+		assertSmartSwitchFile(t, sr.vault.BackupPath("codex", name, "auth.json"), want)
+	}
+	profiles, err := sr.vault.List("codex")
+	if err != nil || len(profiles) != 2 {
+		t.Fatalf("unsupported handoff changed vault inventory: profiles=%v err=%v", profiles, err)
+	}
+	if ctrl.calls != 0 || ctrl.injected() != "" {
+		t.Fatal("unsupported handoff injected terminal input")
+	}
+	notifier := sr.notifier.(*mockNotifier)
+	if len(notifier.alerts) != 1 || !strings.Contains(notifier.alerts[0].Message, "no in-session login command") ||
+		!strings.Contains(notifier.alerts[0].Action, "Exit Codex") ||
+		!strings.Contains(notifier.alerts[0].Action, "caam activate codex <profile>") ||
+		!strings.Contains(notifier.alerts[0].Action, "codex resume") {
+		t.Fatalf("missing actionable shell/resume guidance: %+v", notifier.alerts)
+	}
+	sr.handleRateLimit(context.Background())
+	if len(notifier.alerts) != 1 {
+		t.Fatal("repeated rate-limit output restarted the unsupported transition")
+	}
 }
 
 func TestSmartRunner_RefreshesQuotaBeforeRecoveryAndActivation(t *testing.T) {
@@ -1555,6 +1623,15 @@ func TestSmartRunner_LateRetryAfterWithoutHandoff(t *testing.T) {
 				sr.authPool = authpool.NewAuthPool()
 				sr.authPool.AddProfile("codex", "alice")
 				sr.loginHandler = handoff.GetHandler("codex")
+				if tc.retries > 0 {
+					sr.loginHandler = &smartSwitchLoginHandler{
+						LoginHandler: handoff.GetHandler("codex"),
+						trigger: func() error {
+							t.Fatal("late-header fixture attempted a login without a backup")
+							return nil
+						},
+					}
+				}
 				reads := 0
 				done := make(chan struct{})
 				sr.monitorOutput(context.Background(), &smartRetryOutputController{
@@ -1568,6 +1645,12 @@ func TestSmartRunner_LateRetryAfterWithoutHandoff(t *testing.T) {
 				}, done, nil)
 				<-done
 				sr.wg.Wait()
+				if tc.retries > 0 {
+					alerts := sr.notifier.(*mockNotifier).alerts
+					if len(alerts) == 0 || !strings.Contains(alerts[len(alerts)-1].Message, "no other profiles available") {
+						t.Fatalf("late-header fixture did not reach selection: %+v", alerts)
+					}
+				}
 				deadline := sr.detector.RetryAfter()
 				cooldown, err := db.ActiveCooldown("codex", "alice", time.Now())
 				if deadline.IsZero() || err != nil || cooldown == nil || cooldown.CooldownUntil.Before(deadline.Truncate(time.Second)) {

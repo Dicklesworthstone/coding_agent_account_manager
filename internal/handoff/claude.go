@@ -18,6 +18,9 @@ func (h *ClaudeLoginHandler) Provider() string {
 	return "claude"
 }
 
+// PreflightLogin confirms Claude exposes an in-session login command.
+func (h *ClaudeLoginHandler) PreflightLogin() error { return nil }
+
 // LoginCommand returns the command to trigger login.
 func (h *ClaudeLoginHandler) LoginCommand() string {
 	return "/login"

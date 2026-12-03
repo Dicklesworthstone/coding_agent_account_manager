@@ -428,6 +428,13 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 		r.failWithManual("context cancelled before handoff: %v", err)
 		return
 	}
+	// A shell login command is not a native in-session transition. Refuse
+	// unsupported providers before selecting a backup, spending a retry, or
+	// changing any credential. The observed account still keeps its cooldown.
+	if err := r.loginHandler.PreflightLogin(); err != nil {
+		r.failWithManual("%v", err)
+		return
+	}
 	if r.vault == nil || r.rotation == nil {
 		r.failWithManual("no backup selection is configured")
 		return
@@ -698,12 +705,16 @@ func (r *SmartRunner) rollback(fileSet authfile.AuthFileSet, switched *authfile.
 func (r *SmartRunner) failWithManual(format string, args ...interface{}) {
 	r.setState(HandoffFailed)
 	msg := fmt.Sprintf(format, args...)
+	action := "Run 'caam ls' to see available profiles, then 'caam activate <provider> <profile>'"
+	if r.loginHandler != nil && r.loginHandler.Provider() == "codex" {
+		action = "Exit Codex, run 'caam activate codex <profile>' in your shell, then use 'codex resume' to choose this session"
+	}
 
 	r.notifier.Notify(&notify.Alert{
 		Level:   notify.Warning,
 		Title:   "Auto-handoff failed",
 		Message: msg,
-		Action:  "Run 'caam ls' to see available profiles, then 'caam activate <profile>'",
+		Action:  action,
 	})
 
 	fmt.Fprintf(os.Stderr, "\n[caam] Auto-handoff failed: %s\n", msg)

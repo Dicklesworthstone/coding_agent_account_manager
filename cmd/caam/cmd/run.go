@@ -47,6 +47,11 @@ then explicit CLI flags. --max-retries 0 disables retries. An observable
 Retry-After header sets a minimum wait. Successful commands and other failures
 are not retried. A retry repeats the command; any completed work remains.
 
+Interactive Codex has no in-session login command. On a detected limit, caam
+records the cooldown and leaves the running account unchanged. Exit Codex,
+run 'caam activate codex <profile>' in your shell, then use 'codex resume' to
+choose the session. Headless Codex commands still support automatic retries.
+
 Use --precheck for proactive switching and quota-aware recovery:
   When enabled, caam checks real-time usage levels BEFORE running and
   automatically switches to a healthier profile if current usage is near
