@@ -317,10 +317,10 @@ func TestEnvCmdJSONIsDataOnlyAndReadOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantUnset := []string{"CODEX_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL"}
+	wantUnset := []string{"CODEX_ACCESS_TOKEN", "CODEX_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_FEDERATION_RULE_ID", "OPENAI_IDENTITY_TOKEN_FILE", "OPENAI_WORKLOAD_IDENTITY_CONTEXT"}
 	if runtime.GOOS == "windows" {
 		wantSet["USERPROFILE"] = prof.HomePath()
-		wantUnset = []string{"CODEX_API_KEY", "HOMEDRIVE", "HOMEPATH", "OPENAI_API_KEY", "OPENAI_BASE_URL"}
+		wantUnset = []string{"CODEX_ACCESS_TOKEN", "CODEX_API_KEY", "HOMEDRIVE", "HOMEPATH", "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_FEDERATION_RULE_ID", "OPENAI_IDENTITY_TOKEN_FILE", "OPENAI_WORKLOAD_IDENTITY_CONTEXT"}
 	}
 	originalPaths := observeEnvironmentPaths()
 	for _, unset := range []bool{false, true, false} {

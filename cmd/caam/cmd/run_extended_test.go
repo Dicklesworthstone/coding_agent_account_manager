@@ -449,8 +449,10 @@ func installRunQuotaResponses(
 	requests := make(map[string]int)
 
 	http.DefaultTransport = quotaTestTransport(func(req *http.Request) (*http.Response, error) {
-		if req.URL.String() != usage.ClaudeUsageURL {
-			return nil, fmt.Errorf("unexpected quota URL %s", req.URL)
+		// The synthetic service accepts the inventory query; this fixture
+		// returns only successful usage or a non-negotiable server failure.
+		if req.Method != http.MethodGet || req.URL.String() != usage.ClaudeUsageURL+"?cedar_ember=1" {
+			return nil, fmt.Errorf("unexpected quota request %s %s", req.Method, req.URL)
 		}
 		name := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
 		mu.Lock()

@@ -455,12 +455,14 @@ func setupSubscriptionQuotaProfiles(t *testing.T, provider string, responses map
 		}
 	}
 	http.DefaultTransport = quotaTestTransport(func(req *http.Request) (*http.Response, error) {
-		wantURL := usage.ClaudeUsageURL
+		// These fixtures accept the reset-inventory opt-in. Query rejection
+		// and ordinary-usage fallback are exercised by the usage package.
+		wantURL := usage.ClaudeUsageURL + "?cedar_ember=1"
 		if provider == "codex" {
 			wantURL = usage.CodexDefaultBaseURL + usage.CodexUsagePath
 		}
-		if req.URL.String() != wantURL {
-			return nil, fmt.Errorf("unexpected quota URL %s", req.URL)
+		if req.Method != http.MethodGet || req.URL.String() != wantURL {
+			return nil, fmt.Errorf("unexpected quota request %s %s", req.Method, req.URL)
 		}
 		name := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
 		body, ok := responses[name]
