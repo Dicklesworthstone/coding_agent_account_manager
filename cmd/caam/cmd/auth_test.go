@@ -19,6 +19,7 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/agy"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/claude"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/codex"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/testutil"
 	"github.com/spf13/cobra"
 )
@@ -153,6 +154,104 @@ test -z "${ANTHROPIC_AUTH_TOKEN+present}${ANTHROPIC_BASE_URL+present}${ANTHROPIC
 				}
 			})
 		}
+	}
+}
+
+func TestCodexImportedKeysKeepSelectedAccountRoutes(t *testing.T) {
+	for _, detected := range []bool{false, true} {
+		flow := "explicit"
+		if detected {
+			flow = "detected"
+		}
+		t.Run(flow, func(t *testing.T) {
+			setupInitImport(t)
+			t.Setenv("USERPROFILE", os.Getenv("HOME"))
+			t.Setenv("OPENAI_API_KEY", "synthetic-ambient-key")
+			t.Setenv("CODEX_API_KEY", "synthetic-ambient-codex-key")
+			t.Setenv("OPENAI_BASE_URL", "https://synthetic-ambient.invalid")
+			t.Setenv("ANTHROPIC_API_KEY", "synthetic-other-provider-key")
+			t.Setenv(environmentContextKey, "")
+			if err := os.Unsetenv(environmentContextKey); err != nil {
+				t.Fatal(err)
+			}
+			source := filepath.Join(codex.ResolveHome(), "auth.json")
+			const credential = `{"auth_mode":"apikey","OPENAI_API_KEY":"synthetic-selected-codex-key","tokens":null}`
+			writeInitCredential(t, source, credential)
+			before, err := os.Stat(source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := &cobra.Command{}
+			cmd.SetContext(context.Background())
+			cmd.Flags().String("name", "imported", "")
+			explicitSource := source
+			if detected {
+				explicitSource = ""
+			}
+			cmd.Flags().String("source", explicitSource, "")
+			cmd.Flags().Bool("json", true, "")
+			var output bytes.Buffer
+			cmd.SetOut(&output)
+			if err := runAuthImport(cmd, []string{"codex"}); err != nil {
+				t.Fatalf("import selected key: %v", err)
+			}
+			if strings.Contains(output.String(), "synthetic-selected-codex-key") {
+				t.Fatal("import exposed its credential")
+			}
+			prof, err := profileStore.Load("codex", "imported")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if prof.AuthMode != string(provider.AuthModeAPIKey) {
+				t.Fatalf("import registered %s, want api-key", prof.AuthMode)
+			}
+			exportCmd, envOutput := envOutputCommand(t, false, true, false)
+			if err := envCmd.RunE(exportCmd, []string{"codex", prof.Name}); err != nil {
+				t.Fatalf("export imported account: %v", err)
+			}
+			var changes provider.EnvironmentChanges
+			if err := json.Unmarshal(envOutput.Bytes(), &changes); err != nil {
+				t.Fatal(err)
+			}
+			if changes.Set["OPENAI_API_KEY"] != "synthetic-selected-codex-key" ||
+				changes.Set["CODEX_API_KEY"] != "synthetic-selected-codex-key" ||
+				!slices.Contains(changes.Unset, "OPENAI_BASE_URL") ||
+				strings.Contains(changes.Set[environmentContextKey], "synthetic-") {
+				t.Fatal("export did not isolate the saved key and endpoint or serialized a credential into recovery context")
+			}
+			if runtime.GOOS != "windows" {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				launch, _, diagnostics := profileShellTestCommand(ctx, "codex", prof.Name,
+					"--shell", profileShellTestBash(t), "--no-rc", "--", "-c", `
+test "$OPENAI_API_KEY" = synthetic-selected-codex-key || exit 11
+test "$CODEX_API_KEY" = synthetic-selected-codex-key || exit 12
+test -z "${OPENAI_BASE_URL+present}" || exit 13
+test "$ANTHROPIC_API_KEY" = synthetic-other-provider-key || exit 14
+`)
+				if err := launch.Execute(); err != nil {
+					t.Fatalf("launch imported account: %v; %s", err, diagnostics)
+				}
+			}
+			data, err := os.ReadFile(source)
+			after, statErr := os.Stat(source)
+			if err != nil || statErr != nil || string(data) != credential ||
+				!os.SameFile(before, after) || before.Mode() != after.Mode() || !before.ModTime().Equal(after.ModTime()) {
+				t.Fatal("imported execution changed the original native login")
+			}
+			t.Setenv(environmentContextKey, changes.Set[environmentContextKey])
+			reset, resetOutput := envOutputCommand(t, false, true, true)
+			if err := envCmd.RunE(reset, []string{"codex", prof.Name}); err != nil {
+				t.Fatalf("clear imported account: %v", err)
+			}
+			var restored provider.EnvironmentChanges
+			if err := json.Unmarshal(resetOutput.Bytes(), &restored); err != nil ||
+				!slices.Contains(restored.Unset, "OPENAI_API_KEY") ||
+				!slices.Contains(restored.Unset, "CODEX_API_KEY") ||
+				strings.Contains(resetOutput.String(), "synthetic-") {
+				t.Fatal("cleanup retained a selected key or serialized an earlier credential")
+			}
+		})
 	}
 }
 

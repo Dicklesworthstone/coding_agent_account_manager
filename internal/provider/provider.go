@@ -71,8 +71,9 @@ func profileEnvironmentChanges(ctx context.Context, prov Provider, prof *profile
 
 // CredentialEnvironment removes inherited overrides for the selected
 // provider, leaving other providers' keys available to tools. API-key profiles
-// retain their documented ambient key inputs. Callers selecting a saved vault
-// credential use OAuth mode here even if that file itself contains an API key:
+// retain their documented ambient key inputs unless a saved key was selected.
+// Callers selecting a saved vault credential use OAuth mode here even if that
+// file itself contains an API key:
 // the saved file, rather than an ambient key, is the selected account.
 // set may be nil for a global-home launch or contain shallow/isolated paths.
 func CredentialEnvironment(providerID string, mode AuthMode, set map[string]string) EnvironmentChanges {
@@ -107,7 +108,11 @@ func credentialEnvironmentForOS(providerID string, mode AuthMode, set map[string
 		// explicit caller overrides are still applied by MergeEnvironment.
 		unset = append(unset, "CODEX_ACCESS_TOKEN", "OPENAI_FEDERATION_RULE_ID",
 			"OPENAI_IDENTITY_TOKEN_FILE", "OPENAI_WORKLOAD_IDENTITY_CONTEXT")
-		if !apiKey {
+		_, savedOpenAIKey := changes.Set["OPENAI_API_KEY"]
+		_, savedCodexKey := changes.Set["CODEX_API_KEY"]
+		if !apiKey || savedOpenAIKey || savedCodexKey {
+			// A saved key selects the account and must not inherit another
+			// endpoint or a competing key for interactive or exec mode.
 			unset = append(unset, "OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL")
 		}
 	case "gemini", "agy":

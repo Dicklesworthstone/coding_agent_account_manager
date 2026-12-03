@@ -840,8 +840,11 @@ file-backed login. For example, a Claude OAuth profile clears an inherited
 clears an inherited `OPENAI_API_KEY`. Other providers' keys remain available
 to workflow tools. Explicit API-key profile modes retain their documented
 enrollment or helper inputs; saved Codex and Gemini keys take precedence over
-ambient keys. Callers of the Go runner can also supply deliberate environment
-overrides. `caam env --json` describes removals in `unset`, and
+ambient keys. A saved Codex key also clears an inherited `OPENAI_BASE_URL`, so
+the selected account is not silently sent to another endpoint. New Codex API-key
+profiles without a saved login retain their ambient enrollment key and endpoint.
+Callers of the Go runner can still supply deliberate key and endpoint overrides.
+`caam env --json` describes removals in `unset`, and
 shell output applies them before exporting the profile paths. Exports include
 `CAAM_ENV_CONTEXT`, a bounded record of original path values and variable names.
 Keep that variable while the environment is active. It contains no API keys or

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -504,7 +505,7 @@ func TestImportedAPIKeyOwnsMergedCodexEnvironment(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			ambient := []string{"OPENAI_API_KEY=synthetic-other-interactive", "CODEX_API_KEY=synthetic-other-exec", "ANTHROPIC_API_KEY=unrelated"}
+			ambient := []string{"OPENAI_API_KEY=synthetic-other-interactive", "CODEX_API_KEY=synthetic-other-exec", "OPENAI_BASE_URL=https://other.invalid", "ANTHROPIC_API_KEY=unrelated"}
 			merged := provider.MergeEnvironment(ambient, changes, nil)
 			if !slices.Contains(merged, "OPENAI_API_KEY=synthetic-saved-key") || !slices.Contains(merged, "CODEX_API_KEY=synthetic-saved-key") {
 				t.Fatal("imported key did not take precedence over both native ambient inputs")
@@ -512,9 +513,26 @@ func TestImportedAPIKeyOwnsMergedCodexEnvironment(t *testing.T) {
 			if !slices.Contains(merged, "ANTHROPIC_API_KEY=unrelated") {
 				t.Fatal("unrelated provider key was removed")
 			}
-			explicit := provider.MergeEnvironment(ambient, changes, map[string]string{"CODEX_API_KEY": "synthetic-explicit"})
-			if !slices.Contains(explicit, "CODEX_API_KEY=synthetic-explicit") {
-				t.Fatal("explicit caller credential lost its documented priority")
+			if slices.ContainsFunc(merged, func(entry string) bool { return strings.HasPrefix(entry, "OPENAI_BASE_URL=") }) {
+				t.Fatal("imported key retained an inherited API endpoint")
+			}
+			explicit := provider.MergeEnvironment(ambient, changes, map[string]string{"CODEX_API_KEY": "synthetic-explicit", "OPENAI_BASE_URL": "https://explicit.invalid"})
+			if !slices.Contains(explicit, "CODEX_API_KEY=synthetic-explicit") || !slices.Contains(explicit, "OPENAI_BASE_URL=https://explicit.invalid") {
+				t.Fatal("explicit caller credential or endpoint lost its documented priority")
+			}
+			if runtime.GOOS != "windows" {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				child := exec.CommandContext(ctx, "sh", "-c", `
+test "$OPENAI_API_KEY" = synthetic-saved-key || exit 11
+test "$CODEX_API_KEY" = synthetic-saved-key || exit 12
+test -z "${OPENAI_BASE_URL+present}" || exit 13
+test "$ANTHROPIC_API_KEY" = unrelated || exit 14
+`)
+				child.Env = merged
+				if output, err := child.CombinedOutput(); err != nil {
+					t.Fatalf("saved account child environment: %v, %s", err, output)
+				}
 			}
 			stored, err := os.ReadFile(filepath.Join(prof.CodexHomePath(), "auth.json"))
 			if err != nil || !bytes.Equal(stored, data) {
@@ -529,8 +547,12 @@ func TestImportedAPIKeyOwnsMergedCodexEnvironment(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !slices.Contains(provider.MergeEnvironment([]string{"OPENAI_API_KEY=synthetic-enrollment"}, changes, nil), "OPENAI_API_KEY=synthetic-enrollment") {
-			t.Fatal("new profile lost its ambient enrollment key")
+		ambient := []string{"OPENAI_API_KEY=synthetic-enrollment", "CODEX_API_KEY=synthetic-exec-enrollment", "OPENAI_BASE_URL=https://enrollment.invalid"}
+		merged := provider.MergeEnvironment(ambient, changes, nil)
+		for _, entry := range ambient {
+			if !slices.Contains(merged, entry) {
+				t.Fatal("new profile lost its ambient enrollment key or endpoint")
+			}
 		}
 	})
 

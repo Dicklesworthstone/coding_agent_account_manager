@@ -105,6 +105,41 @@ func TestClaudeSavedKeyEnvironmentRemovesInheritedRoutes(t *testing.T) {
 	}
 }
 
+func TestCodexSavedKeyEnvironmentRemovesInheritedRoutes(t *testing.T) {
+	for _, goos := range []string{"linux", "darwin", "windows"} {
+		for _, selected := range []string{"OPENAI_API_KEY", "CODEX_API_KEY"} {
+			t.Run(goos+"/"+selected, func(t *testing.T) {
+				changes := credentialEnvironmentForOS("codex", AuthModeAPIKey, map[string]string{selected: "synthetic-selected-key"}, goos)
+				inherited := []string{
+					"OPENAI_API_KEY=synthetic-ambient-interactive", "CODEX_API_KEY=synthetic-ambient-exec",
+					"OPENAI_BASE_URL=https://ambient.invalid", "ANTHROPIC_API_KEY=synthetic-unrelated",
+				}
+				if goos == "windows" {
+					inherited = append(inherited, "OpenAI_Base_Url=https://mixed-case.invalid", "Codex_Api_Key=synthetic-mixed-case")
+				}
+				got := environmentTestMap(mergeEnvironmentForOS(inherited, changes, nil, goos))
+				if got[selected] != "synthetic-selected-key" || got["ANTHROPIC_API_KEY"] != "synthetic-unrelated" {
+					t.Fatal("saved key or unrelated provider input was lost")
+				}
+				for _, key := range []string{"OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"} {
+					if key != selected {
+						if _, present := got[key]; present {
+							t.Errorf("inherited %s could redirect the saved account", key)
+						}
+					}
+				}
+				explicit := map[string]string{"OPENAI_API_KEY": "synthetic-explicit-interactive", "CODEX_API_KEY": "synthetic-explicit-exec", "OPENAI_BASE_URL": "https://explicit.invalid"}
+				got = environmentTestMap(mergeEnvironmentForOS(inherited, changes, explicit, goos))
+				for key, want := range explicit {
+					if got[key] != want {
+						t.Errorf("explicit caller input %s lost its final priority", key)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestCodexCredentialEnvironmentExplicitOverrides(t *testing.T) {
 	keys := []string{"CODEX_ACCESS_TOKEN", "OPENAI_FEDERATION_RULE_ID", "OPENAI_IDENTITY_TOKEN_FILE", "OPENAI_WORKLOAD_IDENTITY_CONTEXT"}
 	for _, goos := range []string{"linux", "darwin", "windows"} {

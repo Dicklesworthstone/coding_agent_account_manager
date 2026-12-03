@@ -494,6 +494,12 @@ and explicit API-key modes keep their supported key inputs. Rate-limit
 handoff records the current account's cooldown before selecting a different
 eligible account, including when the usage database is unavailable.
 
+Saved Codex API keys also own their execution route: inherited interactive and
+exec keys and `OPENAI_BASE_URL` are removed before the saved key is applied.
+Unenrolled API-key profiles retain ambient enrollment inputs, while explicit
+caller overrides keep their final priority. Environment exports and isolated
+shell launches apply the same policy without rewriting the saved or native login.
+
 Shallow `--print-env` exports the complete policy as quoted unset/export
 commands or a JSON set/unset object. Export validates existing Claude settings
 and state without repairing or refreshing them, and skips startup migration
