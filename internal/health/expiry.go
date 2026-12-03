@@ -366,68 +366,13 @@ func ParseClaudeExpiry(authDir string) (*ExpiryInfo, error) {
 // parseClaudeExpiryFiles locates and parses the Claude credential file for
 // authDir ("" means the live locations under HOME / CLAUDE_CONFIG_DIR).
 func parseClaudeExpiryFiles(authDir string) (*ExpiryInfo, error) {
-	homeDir, _ := os.UserHomeDir()
-
 	if authDir == "" {
-		var (
-			info *ExpiryInfo
-			err  error
-		)
-
-		var authCandidates []string
-		if cfg := os.Getenv("CLAUDE_CONFIG_DIR"); cfg != "" {
-			authCandidates = append(authCandidates, filepath.Join(cfg, "auth.json"))
-		}
-
-		xdgConfig := os.Getenv("XDG_CONFIG_HOME")
-		if xdgConfig == "" {
-			xdgConfig = filepath.Join(homeDir, ".config")
-		}
-		authCandidates = append(authCandidates, filepath.Join(xdgConfig, "claude-code", "auth.json"))
-
-		for _, candidate := range authCandidates {
-			info, err = parseOAuthFile(candidate)
-			if err == nil {
-				info.Source = candidate
-				return info, nil
-			}
-		}
-
-		// System state probing - check the actual credentials file location.
-		// On macOS the live token is in the login keychain and this file is
-		// its mirror, so refresh it first or expiry reads as unknown (#98).
-		credentialsPath := filepath.Join(homeDir, ".claude", ".credentials.json")
-		_, _ = keychain.EnsureMirror(credentialsPath)
-		info, err = parseClaudeCredentialsFile(credentialsPath)
-		if err == nil {
-			info.Source = credentialsPath
-			return info, nil
-		}
-
-		// Fallback to legacy locations for backwards compatibility
-		claudeJsonPath := filepath.Join(homeDir, ".claude.json")
-		info, err = parseOAuthFile(claudeJsonPath)
-		if err == nil {
-			info.Source = claudeJsonPath
-			return info, nil
-		}
-
-		if _, statErr := os.Stat(credentialsPath); os.IsNotExist(statErr) {
-			if _, statErr2 := os.Stat(claudeJsonPath); os.IsNotExist(statErr2) {
-				missing := true
-				for _, candidate := range authCandidates {
-					if _, statErr3 := os.Stat(candidate); !os.IsNotExist(statErr3) {
-						missing = false
-						break
-					}
-				}
-				if missing {
-					return nil, ErrNoAuthFile
-				}
-			}
-		}
-
-		return nil, ErrNoExpiry
+		// Resolve the same bounded, captured native authority as live health
+		// checks. An explicit config directory owns this login; absent or
+		// malformed credentials there cannot borrow another account's TTL.
+		// The keychain remains authoritative when applicable, but passive
+		// expiry inspection must never create or overwrite its disk mirror.
+		return ParseLiveExpiry(authfile.ClaudeAuthFiles())
 	}
 
 	// Vault/profile probing - check for credentials file in vault

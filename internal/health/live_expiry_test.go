@@ -576,19 +576,24 @@ func TestParseLiveExpiryClaudeKeychainIsReadOnly(t *testing.T) {
 			case "malformed":
 				testutil.FakeKeychainStore(t, items, keychain.ClaudeService, keychain.LoginAccount(), "synthetic-not-json")
 			}
-			info, err := ParseLiveExpiry(authfile.ClaudeAuthFiles())
-			if mode == "denied" || mode == "malformed" {
-				if err == nil || (mode == "denied" && !errors.Is(err, keychain.ErrDenied)) {
-					t.Fatalf("unreadable keychain accepted stale mirror: %v", err)
+			for _, parse := range []func() (*ExpiryInfo, error){
+				func() (*ExpiryInfo, error) { return ParseLiveExpiry(authfile.ClaudeAuthFiles()) },
+				func() (*ExpiryInfo, error) { return ParseClaudeExpiry("") },
+			} {
+				info, err := parse()
+				if mode == "denied" || mode == "malformed" {
+					if err == nil || (mode == "denied" && !errors.Is(err, keychain.ErrDenied)) {
+						t.Fatalf("unreadable keychain accepted stale mirror: %v", err)
+					}
+				} else if err != nil || info == nil {
+					t.Fatalf("read Claude live expiry: %v", err)
+				} else if mode == "explicit_config" {
+					if !info.Renewable || info.Fingerprint != credentialFingerprint("synthetic-file-refresh") {
+						t.Fatal("explicit config borrowed the default keychain credential")
+					}
+				} else if !info.ExpiresAt.Equal(expiry) || info.Renewable || info.Fingerprint != credentialFingerprint("synthetic-live") {
+					t.Fatal("expiry did not come from authoritative keychain bytes")
 				}
-			} else if err != nil || info == nil {
-				t.Fatalf("read Claude live expiry: %v", err)
-			} else if mode == "explicit_config" {
-				if !info.Renewable || info.Fingerprint != credentialFingerprint("synthetic-file-refresh") {
-					t.Fatal("explicit config borrowed the default keychain credential")
-				}
-			} else if !info.ExpiresAt.Equal(expiry) || info.Renewable || info.Fingerprint != credentialFingerprint("synthetic-live") {
-				t.Fatal("expiry did not come from authoritative keychain bytes")
 			}
 			after, readErr := os.ReadFile(path)
 			if mode == "keychain_only" {

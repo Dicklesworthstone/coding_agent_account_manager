@@ -1010,6 +1010,118 @@ func TestParseClaudeExpiry_UsesClaudeConfigDir(t *testing.T) {
 	}
 }
 
+func TestParseClaudeExpiryLiveSelectedAuthority(t *testing.T) {
+	const modern = `{"claudeAiOauth":{"accessToken":"synthetic-selected","refreshToken":"synthetic-selected-refresh","expiresAt":1700000000000}}`
+	const secondary = `{"access_token":"synthetic-secondary","refresh_token":"synthetic-secondary-refresh","expires_at":1893456000}`
+	for _, tc := range []struct {
+		name        string
+		explicit    bool
+		files       map[string]string
+		wantSource  string
+		wantExpiry  time.Time
+		wantRefresh bool
+		wantErr     bool
+		wantMissing bool
+	}{
+		{
+			name:       "native_credentials_precede_XDG_auth",
+			files:      map[string]string{".credentials.json": modern, "auth.json": secondary},
+			wantSource: ".credentials.json", wantExpiry: time.UnixMilli(1700000000000), wantRefresh: true,
+		},
+		{
+			name: "explicit_native_credentials_precede_all_other_accounts", explicit: true,
+			files:      map[string]string{".credentials.json": modern, "auth.json": secondary},
+			wantSource: ".credentials.json", wantExpiry: time.UnixMilli(1700000000000), wantRefresh: true,
+		},
+		{
+			name: "explicit_legacy_auth_remains_supported", explicit: true,
+			files:      map[string]string{"auth.json": secondary},
+			wantSource: "auth.json", wantExpiry: time.Unix(1893456000, 0), wantRefresh: true,
+		},
+		{name: "missing_explicit_account_does_not_borrow_host", explicit: true, wantErr: true, wantMissing: true},
+		{
+			name: "malformed_selected_credential_does_not_borrow_legacy", explicit: true,
+			files: map[string]string{".credentials.json": `{`, "auth.json": secondary}, wantErr: true,
+		},
+		{
+			name: "empty_selected_credential_does_not_borrow_legacy", explicit: true,
+			files: map[string]string{".credentials.json": "", "auth.json": secondary}, wantErr: true,
+		},
+		{
+			name: "invalid_selected_timestamp_does_not_borrow_legacy", explicit: true,
+			files: map[string]string{".credentials.json": `{"claudeAiOauth":{"accessToken":"synthetic-selected","expiresAt":-1}}`, "auth.json": secondary}, wantErr: true,
+		},
+		{
+			name: "unknown_selected_expiry_stays_unknown", explicit: true,
+			files:      map[string]string{".credentials.json": `{"claudeAiOauth":{"accessToken":"synthetic-selected"}}`, "auth.json": secondary},
+			wantSource: ".credentials.json",
+		},
+		{
+			name: "legacy_relative_lifetime_has_no_inspection_time_origin", explicit: true,
+			files:      map[string]string{"auth.json": `{"access_token":"synthetic-selected","expires_in":7200}`},
+			wantSource: "auth.json",
+		},
+		{
+			name: "credential_helper_does_not_borrow_legacy_oauth_expiry", explicit: true,
+			files:   map[string]string{"settings.json": `{"apiKeyHelper":"synthetic-helper"}`, ".claude.json": `{"oauthToken":"synthetic-obsolete","expiresAt":1893456000}`},
+			wantErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+			t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg"))
+			t.Setenv("CAAM_KEYCHAIN", "0")
+			t.Setenv("CLAUDE_CONFIG_DIR", "")
+			configDir := filepath.Join(home, ".claude")
+			authPath := filepath.Join(home, "xdg", "claude-code", "auth.json")
+			if tc.explicit {
+				writeLiveExpiryFile(t, filepath.Join(home, ".claude", ".credentials.json"), modern)
+				writeLiveExpiryFile(t, filepath.Join(home, ".claude.json"), `{"oauthToken":"synthetic-host-legacy","expiresAt":1893456000}`)
+				writeLiveExpiryFile(t, authPath, secondary)
+				configDir = filepath.Join(home, "selected")
+				authPath = filepath.Join(configDir, "auth.json")
+				t.Setenv("CLAUDE_CONFIG_DIR", configDir)
+			}
+			before := make(map[string]string)
+			for name, data := range tc.files {
+				path := filepath.Join(configDir, name)
+				if name == "auth.json" {
+					path = authPath
+				}
+				writeLiveExpiryFile(t, path, data)
+				before[path] = data
+			}
+			info, err := ParseClaudeExpiry("")
+			if tc.wantErr {
+				if err == nil || info != nil {
+					t.Fatalf("unavailable selected credential borrowed expiry: %+v, %v", info, err)
+				}
+				if tc.wantMissing && !errors.Is(err, ErrNoAuthFile) {
+					t.Fatalf("missing selected account error = %v, want ErrNoAuthFile", err)
+				}
+			} else {
+				if err != nil || info == nil {
+					t.Fatalf("selected credential expiry: %+v, %v", info, err)
+				}
+				wantPath := filepath.Join(configDir, tc.wantSource)
+				if tc.wantSource == "auth.json" {
+					wantPath = authPath
+				}
+				if info.Source != wantPath || !info.ExpiresAt.Equal(tc.wantExpiry) || info.HasRefreshToken != tc.wantRefresh || info.SelfRefreshing != tc.wantRefresh || info.Renewable != tc.wantRefresh || info.Fingerprint == "" {
+					t.Fatalf("health did not describe the selected credential: %+v", info)
+				}
+			}
+			for path, expected := range before {
+				if data, err := os.ReadFile(path); err != nil || string(data) != expected {
+					t.Fatalf("passive expiry changed source %s: %v", path, err)
+				}
+			}
+		})
+	}
+}
+
 func TestParseClaudeExpiry_CredentialsFile(t *testing.T) {
 	tmpDir := t.TempDir()
 
