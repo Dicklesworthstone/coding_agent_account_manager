@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,6 +20,49 @@ type DB struct {
 
 func Open() (*DB, error) {
 	return OpenAt(DefaultPath())
+}
+
+// OpenReadOnlyAt opens an existing database for inspection. It never creates a
+// database, runs migrations, changes journal mode, or repairs a corrupt store.
+func OpenReadOnlyAt(path string) (*DB, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, fmt.Errorf("path is required")
+	}
+	clean, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(clean)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("database must be a regular file")
+	}
+	conn, err := sql.Open("sqlite", readOnlyDSN(clean))
+	if err != nil {
+		return nil, fmt.Errorf("open read-only sqlite: %w", err)
+	}
+	conn.SetMaxOpenConns(1)
+	conn.SetMaxIdleConns(1)
+	if err := conn.Ping(); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("open read-only sqlite: %w", err)
+	}
+	return &DB{path: clean, conn: conn}, nil
+}
+
+func readOnlyDSN(path string) string {
+	path = filepath.ToSlash(path)
+	// A Windows drive path must be file:///C:/..., not file://C:/...,
+	// which would make the drive letter a URI authority. Keep Unix and
+	// UNC paths' existing leading slashes intact.
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	uri := &url.URL{Scheme: "file", Path: path}
+	uri.RawQuery = url.Values{"mode": []string{"ro"}}.Encode()
+	return uri.String()
 }
 
 func OpenAt(path string) (*DB, error) {

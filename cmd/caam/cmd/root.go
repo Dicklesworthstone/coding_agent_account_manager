@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -298,6 +299,9 @@ func shouldShowWarnings(cmd *cobra.Command) bool {
 // Both "detect" commands inspect native credentials. Init also has a preview
 // mode that must leave a previously unused CAAM_HOME untouched.
 func isReadOnlyDiscovery(cmd *cobra.Command) bool {
+	if cmd.Name() == "status" && cmd.Parent() == cmd.Root() {
+		return true // Inspecting native authentication must not migrate stores.
+	}
 	// Profile shells consume the same read-only environment as `caam env`.
 	// Starting one must not migrate the store or refresh unrelated logins.
 	if isProfileShell(cmd) {
@@ -1067,9 +1071,12 @@ type statusOutput struct {
 }
 
 type statusTool struct {
-	Tool          string `json:"tool"`
-	LoggedIn      bool   `json:"logged_in"`
-	ActiveProfile string `json:"active_profile,omitempty"`
+	Tool             string                     `json:"tool"`
+	LoggedIn         bool                       `json:"logged_in"`
+	ActiveProfile    string                     `json:"active_profile,omitempty"`
+	MatchBasis       string                     `json:"match_basis,omitempty"`
+	MatchingProfiles []string                   `json:"matching_profiles,omitempty"`
+	Activation       *authfile.ActivationStatus `json:"activation,omitempty"`
 	// SavedProfiles is the number of vault profiles saved for this tool. It is
 	// populated when the tool is logged in but the live auth matches no saved
 	// profile, so JSON consumers can reconcile `status` with `ls` (issue #20).
@@ -1138,7 +1145,7 @@ func runStatus(cmd *cobra.Command, args []string) error {
 	jsonOutput, _ := cmd.Flags().GetBool("json")
 	formatOpts := health.FormatOptions{NoColor: noColor || !isTerminal()}
 
-	toolsToCheck := []string{"codex", "claude", "gemini", "cursor"}
+	toolsToCheck := []string{"codex", "claude", "gemini", "cursor", "agy"}
 	if len(args) > 0 {
 		tool := strings.ToLower(args[0])
 		if _, ok := tools[tool]; !ok {
@@ -1163,6 +1170,17 @@ func runStatus(cmd *cobra.Command, args []string) error {
 			continue
 		}
 		fileSet := getFileSet()
+		if tool == "agy" {
+			st, accountWarnings, accountRecommendations := observeAgyStatus(fileSet)
+			warnings = append(warnings, accountWarnings...)
+			recommendations = append(recommendations, accountRecommendations...)
+			if jsonOutput {
+				output.Tools = append(output.Tools, st)
+			} else {
+				printAgyStatus(cmd.OutOrStdout(), st)
+			}
+			continue
+		}
 		hasAuth := authfile.HasAuthFiles(fileSet)
 
 		if !hasAuth {
@@ -1320,6 +1338,114 @@ func runStatus(cmd *cobra.Command, args []string) error {
 	}
 
 	return nil
+}
+
+func observeAgyStatus(fileSet authfile.AuthFileSet) (statusTool, []string, []string) {
+	st := statusTool{Tool: "agy"}
+	var warnings, recommendations []string
+	observed, err := vault.ObserveAgyAuth(fileSet)
+	st.LoggedIn, st.ActiveProfile = observed.LoggedIn, observed.ActiveProfile
+	st.MatchBasis, st.MatchingProfiles = observed.MatchBasis, observed.MatchingProfiles
+	st.Identity, st.Activation = observed.Identity, observed.Activation
+	if observed.ActivationError != "" {
+		warnings = append(warnings, "agy: cannot read the last activated account: "+observed.ActivationError)
+	}
+	if err != nil {
+		st.Error = err.Error()
+		return st, warnings, recommendations
+	}
+	if st.Activation != nil {
+		switch st.Activation.State {
+		case "drifted":
+			warnings = append(warnings, fmt.Sprintf("agy: live authentication differs from the account last activated as %q; a running CLI may retain another login", st.Activation.Profile))
+			recommendations = append(recommendations, "Select the intended account with caam activate agy, then restart agy and check its account.")
+		case "missing":
+			warnings = append(warnings, fmt.Sprintf("agy: no live credential remains for the account last activated as %q", st.Activation.Profile))
+		case "unknown":
+			warnings = append(warnings, fmt.Sprintf("agy: last activated %q; changed credential bytes have no comparable account identity, so activation cannot be confirmed", st.Activation.Profile))
+		}
+	}
+	if !st.LoggedIn {
+		return st, warnings, recommendations
+	}
+	if st.ActiveProfile == "" {
+		profiles, _ := vault.List("agy")
+		st.SavedProfiles = len(profiles)
+	}
+	if len(st.MatchingProfiles) > 0 {
+		warnings = append(warnings, "agy: live authentication matches multiple saved labels: "+strings.Join(st.MatchingProfiles, ", "))
+	}
+	ph := &health.ProfileHealth{}
+	if st.ActiveProfile != "" && healthStore != nil {
+		if stored, err := healthStore.GetProfile("agy", st.ActiveProfile); err == nil && stored != nil {
+			ph = stored
+		}
+	}
+	// Status uses exactly the native generation used for attribution, including
+	// a keychain-only credential. It neither mirrors it nor reads an unrelated
+	// same-named isolated profile to obtain an expiry.
+	applyExpiryInfo(ph, &health.ExpiryInfo{})
+	if expiry, err := health.ParseAgyToken(observed.Credential()); err == nil && expiry != nil {
+		applyExpiryInfo(ph, expiry)
+	}
+	if st.ActiveProfile != "" {
+		database, err := caamdb.OpenReadOnlyAt(caamdb.DefaultPath())
+		if err == nil {
+			defer database.Close()
+			if cooldown, err := database.ActiveCooldown("agy", st.ActiveProfile, time.Now()); err != nil {
+				warnings = append(warnings, "agy: cannot read account cooldown: "+err.Error())
+			} else if cooldown != nil {
+				ph.RateLimitedUntil = cooldown.CooldownUntil
+			}
+		} else if !os.IsNotExist(err) {
+			warnings = append(warnings, "agy: cannot read account cooldown: "+err.Error())
+		}
+	}
+	st.Health = buildStatusHealth(ph)
+	if remaining := time.Until(ph.RateLimitedUntil); remaining > 0 {
+		st.Health.CooldownRemaining = formatDurationShort(remaining)
+	}
+	if status := health.CalculateStatus(ph); status == health.StatusWarning || status == health.StatusCritical {
+		warnings = append(warnings, "agy: "+health.FormatStatusWithReason(status, ph, health.FormatOptions{NoColor: true}))
+	}
+	if rec := health.FormatRecommendation("agy", st.ActiveProfile, ph); rec != "" {
+		recommendations = append(recommendations, rec)
+	}
+	return st, warnings, recommendations
+}
+
+func printAgyStatus(w io.Writer, st statusTool) {
+	if st.Error != "" {
+		fmt.Fprintf(w, "%-10s  (error: %s)\n", st.Tool, st.Error)
+	} else if !st.LoggedIn {
+		fmt.Fprintf(w, "%-10s  (not logged in)\n", st.Tool)
+	} else {
+		name := st.ActiveProfile
+		if name == "" {
+			name = "(unmatched live auth)"
+			if len(st.MatchingProfiles) > 0 {
+				name = "(ambiguous profile)"
+			}
+		}
+		email, plan := formatIdentityDisplay(st.Identity)
+		status := st.Health.Status
+		if st.Health.Reason != "" {
+			status += ": " + st.Health.Reason
+		}
+		if st.Health.CooldownRemaining != "" {
+			status += " (cooldown: " + st.Health.CooldownRemaining + " remaining)"
+		}
+		fmt.Fprintf(w, "%-10s  %-20s  %-24s  %-10s  %s\n", st.Tool, name, email, plan, status)
+		if st.MatchBasis == "identity" {
+			fmt.Fprintln(w, "  Matched by the account identity in the native credential.")
+		}
+		if st.ActiveProfile == "" {
+			fmt.Fprintf(w, "  %d saved profiles available; inspect them with caam ls agy.\n", st.SavedProfiles)
+		}
+	}
+	if st.Activation != nil {
+		fmt.Fprintf(w, "  Last activated: %s (%s); observed native authentication only.\n", st.Activation.Profile, st.Activation.State)
+	}
 }
 
 // lsOutput is the JSON output structure for ls command.

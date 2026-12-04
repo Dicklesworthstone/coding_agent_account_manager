@@ -613,6 +613,11 @@ func (v *Vault) Switch(fileSet AuthFileSet, target string, opts SwitchOptions) (
 		result.PreviousProfile = target
 		result.KeptLive = true
 		result.InstalledIdentity = installed
+		if fileSet.Tool == "agy" {
+			if err := v.rememberAgyActivation(fileSet, target, live); err != nil {
+				result.Warnings = append(result.Warnings, fmt.Sprintf("record selected Antigravity account for status: %v", err))
+			}
+		}
 		return result, nil
 	}
 
@@ -768,6 +773,11 @@ func (v *Vault) Switch(fileSet AuthFileSet, target string, opts SwitchOptions) (
 		}
 	}
 	result.InstalledIdentity = incomingIdentity
+	if fileSet.Tool == "agy" {
+		if err := v.rememberAgyActivation(fileSet, target, incoming); err != nil {
+			result.Warnings = append(result.Warnings, fmt.Sprintf("record selected Antigravity account for status: %v", err))
+		}
+	}
 	return result, nil
 }
 

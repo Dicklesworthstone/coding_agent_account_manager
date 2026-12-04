@@ -1047,7 +1047,18 @@ func (v *Vault) BackupOriginal(fileSet AuthFileSet) (bool, error) {
 		return false, nil
 	}
 
-	active, err := v.ActiveProfile(fileSet)
+	var active string
+	if fileSet.Tool == "agy" {
+		// A display identity after native renewal does not prove that the
+		// current grant is preserved in a saved snapshot.
+		var observed *AgyAuthStatus
+		observed, err = v.ObserveAgyAuth(fileSet)
+		if err == nil && observed.MatchBasis == "credential" {
+			active = observed.ActiveProfile
+		}
+	} else {
+		active, err = v.ActiveProfile(fileSet)
+	}
 	if err != nil {
 		return false, fmt.Errorf("detect active profile: %w", err)
 	}
@@ -1848,6 +1859,12 @@ func (v *Vault) CopyProfile(tool, srcProfile, dstProfile string) error {
 // hashed so that volatile metadata (e.g., changelogLastFetched, numStartups)
 // does not break profile detection.
 func (v *Vault) ActiveProfile(fileSet AuthFileSet) (string, error) {
+	if fileSet.Tool == "agy" {
+		// Native renewal changes token bytes. Read-only display can use the
+		// selected credential's unambiguous embedded account identity.
+		status, err := v.ObserveAgyAuth(fileSet)
+		return status.ActiveProfile, err
+	}
 	if fileSet.Tool == "gemini" {
 		// settings.json is a required historical artifact but can contain
 		// identical preferences for two completely different accounts.
