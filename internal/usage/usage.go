@@ -234,7 +234,8 @@ func (u *UsageInfo) NumericQuotaKnown() bool {
 	default:
 		return false
 	}
-	if u.PrimaryWindow == nil && (!legacy || u.SecondaryWindow == nil) {
+	grouped := u.Provider == "agy" && len(u.ScopedWindows) > 0
+	if !grouped && u.PrimaryWindow == nil && (!legacy || u.SecondaryWindow == nil) {
 		return false
 	}
 	valid := func(w *UsageWindow) bool {
@@ -331,6 +332,17 @@ func (u *UsageInfo) AvailabilityScoreForModel(model string) int {
 	if u == nil || u.Error != "" || !u.NumericQuotaKnown() {
 		return 0
 	}
+	if u.Provider == "agy" {
+		windows := u.agyWindowsForModel(model)
+		if len(windows) == 0 {
+			return 0
+		}
+		worst := 0.0
+		for _, window := range windows {
+			worst = math.Max(worst, windowUtilization(window))
+		}
+		return int(math.Floor(100*(1-worst) + 1e-9))
+	}
 
 	// Base score starts at 100
 	score := 100.0
@@ -386,6 +398,9 @@ func (u *UsageInfo) premiumWindows(model string) []*UsageWindow {
 func (u *UsageInfo) modelWindowsForModel(model string) []*UsageWindow {
 	if u == nil {
 		return nil
+	}
+	if u.Provider == "agy" {
+		return u.agyWindowsForModel(model)
 	}
 	out := make([]*UsageWindow, 0, len(u.ModelWindows)+len(u.ScopedWindows))
 	seen := make(map[*UsageWindow]bool)
@@ -566,6 +581,9 @@ func (u *UsageInfo) IsNearLimit(threshold float64) bool {
 func (u *UsageInfo) IsNearLimitForModel(threshold float64, model string) bool {
 	if u == nil {
 		return false
+	}
+	if u.Provider == "agy" && len(u.agyWindowsForModel(model)) == 0 {
+		return true
 	}
 
 	atLimit := func(w *UsageWindow) bool {

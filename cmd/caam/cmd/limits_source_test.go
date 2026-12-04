@@ -55,6 +55,8 @@ func limitsSourceCredentialPath(t *testing.T, f *namespaceFixture, provider, sou
 		file := "auth.json"
 		if provider == "claude" {
 			file = ".credentials.json"
+		} else if provider == "agy" {
+			file = "antigravity-oauth-token"
 		}
 		path = filepath.Join(f.vaultDir, provider, name, file)
 	case credNamespaceIsolated:
@@ -65,6 +67,8 @@ func limitsSourceCredentialPath(t *testing.T, f *namespaceFixture, provider, sou
 		path = filepath.Join(p.CodexHomePath(), "auth.json")
 		if provider == "claude" {
 			path = filepath.Join(p.XDGConfigPath(), "claude-code", ".credentials.json")
+		} else if provider == "agy" {
+			path = filepath.Join(p.HomePath(), ".gemini", "antigravity-cli", "antigravity-oauth-token")
 		}
 	case credNamespaceShallow:
 		if _, err := f.shallow.Create(name, shallow.CreateOptions{Provider: provider}); err != nil {

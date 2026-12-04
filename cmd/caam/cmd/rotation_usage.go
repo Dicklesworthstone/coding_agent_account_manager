@@ -42,6 +42,11 @@ func toRotationUsageInfo(name string, u *usage.UsageInfo, model string) *rotatio
 		info.AvailScore = 0
 		return info
 	}
+	if u.Provider == "agy" && model != "" && u.ScopedLimit(model) == nil {
+		info.Error = "quota for the requested Antigravity model group is unavailable"
+		info.AvailScore = 0
+		return info
+	}
 
 	// Some readers provide only the utilization fraction, others an integer
 	// percentage. Neither representation may hide an exhausted allowance.

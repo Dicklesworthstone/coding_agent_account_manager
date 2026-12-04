@@ -319,6 +319,14 @@ which activation and shallow-profile creation ignore. New shallow profiles
 copy the current real-HOME settings when present, independently of their
 credential source. That copy stays private and is not refreshed on spawn.
 
+`caam status agy` recognizes a uniquely saved account after Antigravity renews
+its access token, using identity carried by the native credential. Exact token
+matches take precedence; duplicate identity matches are reported as ambiguous.
+Status also distinguishes the last account selected by CAAM from the current
+native login, so a later native login can be reported as activation drift.
+This is a read-only observation of credentials on disk or in the keychain;
+restart an already-running Antigravity session to load a newly activated account.
+
 Every shallow spawn, whatever its provider, scrubs every inherited provider-home override (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GEMINI_HOME`) plus `CAAM_HOME`/`XDG_DATA_HOME` before applying its own pins, so a shallow session started from inside another shallow session cannot inherit the outer profile's identity (issue #106).
 
 Claude creation preserves a cached provider proof from `--from-vault` or
@@ -1102,6 +1110,44 @@ sel=$(caam ls claude | fzf --prompt 'claude> ') && [ -n "$sel" ] && caam activat
 ```
 
 ### Smart Profile Management
+
+#### Antigravity quota and recovery
+
+On Linux, `caam limits agy` reads the native CLI's five-hour and weekly quota
+for each model group. Use `--model gemini` or `--model claude` to select the
+Gemini or Claude/GPT group; without a model, every group constrains account
+selection. An exhausted third-party group does not hide usable Gemini capacity.
+
+```bash
+caam limits agy --model gemini
+caam limits agy --model claude --best
+caam limits agy --profile work --source isolated --format json
+```
+
+The probe requires a recognized AGY version at least 1.1.11. It uses the native
+read-only `/usage` command, or `agy usage` from version 1.5.22, in a temporary
+home containing only the selected access credential. It does not copy refresh
+tokens, user hooks, plugins, or project configuration. Expired saved access
+tokens need native renewal and a fresh backup; the quota probe never renews a
+saved grant. Missing, incomplete, or failed measurements cannot become available
+capacity. macOS and Windows probes report unavailable because their native
+system-keyring selection cannot yet be isolated; use `/usage` inside the selected
+Antigravity account on those platforms.
+
+`caam run agy` recognizes the native **Individual quota reached** warning and
+persists its reset deadline, including multi-day resets such as `104h54m45s`.
+The exhausted profile remains on cooldown until the latest of that deadline,
+the provider's Retry-After, and the configured local cooldown. Headless
+`caam run agy -- -p "..."` can retry with another account after the normal
+retry backoff; it does not wait days before trying a healthy account.
+
+For an interactive session, CAAM records the cooldown and leaves the running
+session's account alone. Exit AGY, run `caam next agy --dry-run` to preview an
+available account, activate it with `caam activate agy <profile>`, then restart
+AGY. Isolated `caam exec agy` sessions retain their own credential namespace and
+do not assign a cooldown to a same-named vault account.
+
+#### Model-aware account selection
 
 Claude reports a separate weekly allowance per model (Opus, Fable) alongside its
 applicable session and weekly windows, and an account can exhaust one of those while its

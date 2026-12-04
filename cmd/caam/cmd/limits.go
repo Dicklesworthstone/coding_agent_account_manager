@@ -35,7 +35,15 @@ This command queries the provider's API to get current rate limit utilization,
 which is useful for deciding when to switch accounts. It also parses local logs
 to estimate token burn rate and predict when limits will be hit.
 
-Live limit fetching is available for providers with usage APIs (claude, codex, grok, cursor).
+Live limit fetching is available for claude, codex, grok, cursor, and agy.
+
+On Linux, Antigravity quota is read through the native agy CLI (version 1.1.11 or newer).
+The command uses a private home with the selected access credential, without
+renewing its grant, opening a login, or sending a model prompt. It reports the
+five-hour and weekly allowances for each model group. --model gemini or
+--model claude selects a group; an omitted model considers every group.
+On macOS and Windows, native system-keyring selection cannot yet be isolated;
+caam reports quota unavailable and directs you to /usage inside agy.
 
 Examples:
   caam limits                     # Show limits for all supported providers
@@ -43,6 +51,7 @@ Examples:
   caam limits codex               # Show Codex limits only
   caam limits grok                # Show Grok billing for each saved profile
   caam limits cursor              # Show Cursor limit status for each saved profile
+  caam limits agy --model gemini  # Show Antigravity's Gemini quota group
   caam limits --profile work      # Show limits for a specific profile
   caam limits --format json       # Output as JSON
   caam limits --best              # Show the best profile for rotation
@@ -234,7 +243,11 @@ func runLimitsWithFetcher(cmd *cobra.Command, args []string, fetcher *usage.Mult
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	parent := cmd.Context()
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, 60*time.Second)
 	defer cancel()
 
 	vaultDir := getVaultDir()
@@ -389,7 +402,7 @@ func sortResultsForModel(results []usage.ProfileUsage, model string) {
 }
 
 // limitsProviders are the providers with live limit/usage API support.
-var limitsProviders = []string{"claude", "codex", "grok", "cursor"}
+var limitsProviders = []string{"claude", "codex", "grok", "cursor", "agy"}
 
 func isLimitsProvider(p string) bool {
 	for _, lp := range limitsProviders {
@@ -469,13 +482,13 @@ func cachedProfileUsage(provider, name, claudeJSON string, now time.Time) usage.
 	return row
 }
 
-// nativeProfilesWithoutCredentialNotes names the saved grok/cursor profiles
+// nativeProfilesWithoutCredentialNotes names the saved native profiles
 // that LoadProfileCredentials skipped because the vault copy has no usable
 // auth.json. A backup taken by an older caam can hold only cli-config.json;
 // without this note such a profile vanishes from the table and the command
 // reports "No profiles found" (GH #109).
 func nativeProfilesWithoutCredentialNotes(vaultDir, provider string, loaded map[string]string) []string {
-	if provider != "grok" && provider != "cursor" {
+	if provider != "grok" && provider != "cursor" && provider != "agy" {
 		return nil
 	}
 	entries, err := os.ReadDir(filepath.Join(vaultDir, provider))
@@ -483,6 +496,10 @@ func nativeProfilesWithoutCredentialNotes(vaultDir, provider string, loaded map[
 		return nil
 	}
 	var notes []string
+	credentialName := "auth.json"
+	if provider == "agy" {
+		credentialName = "antigravity-oauth-token"
+	}
 	for _, entry := range entries {
 		name := entry.Name()
 		if !entry.IsDir() || !authfile.IsAutoSelectableProfile(name) {
@@ -492,8 +509,8 @@ func nativeProfilesWithoutCredentialNotes(vaultDir, provider string, loaded map[
 			continue
 		}
 		notes = append(notes, fmt.Sprintf(
-			"%s/%s: skipped, the saved profile has no auth.json with an access token (re-run `caam backup %s %s` while logged in to that account)",
-			provider, name, provider, name))
+			"%s/%s: skipped, the saved profile has no %s with an access token (re-run `caam backup %s %s` while logged in to that account)",
+			provider, name, credentialName, provider, name))
 	}
 	return notes
 }
@@ -713,6 +730,26 @@ func renderLimits(w io.Writer, format string, results []usage.ProfileUsage, mode
 		}
 
 		tw.Flush()
+		for _, row := range results {
+			if row.Provider != "agy" || row.Usage == nil {
+				continue
+			}
+			if row.Usage.Error != "" {
+				fmt.Fprintf(w, "agy/%s: %s\n", row.ProfileName, row.Usage.Error)
+				continue
+			}
+			for _, window := range row.Usage.ScopedWindows {
+				if window == nil {
+					continue
+				}
+				reset := "window not started"
+				if !window.ResetsAt.IsZero() {
+					reset = window.ResetsAt.Format(time.RFC3339)
+				}
+				fmt.Fprintf(w, "agy/%s: %s (%s): %.1f%% used; reset %s\n", row.ProfileName, window.Label,
+					formatLimitsDuration(window.WindowDuration), 100*window.Utilization, reset)
+			}
+		}
 		if notes := claudeResetCreditNotes(results); len(notes) > 0 {
 			fmt.Fprintln(w)
 			fmt.Fprintln(w, "Claude reset credits (reported inventory; redemption is manual)")

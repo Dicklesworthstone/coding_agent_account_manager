@@ -185,6 +185,8 @@ func (l credentialLookup) candidatePaths(namespace, provider, name string) []str
 			return []string{filepath.Join(dir, "auth.json")}
 		case "cursor":
 			return []string{filepath.Join(dir, "auth.json")}
+		case "agy":
+			return []string{filepath.Join(dir, "antigravity-oauth-token")}
 		}
 	case credNamespaceIsolated:
 		if l.Profiles == nil {
@@ -205,6 +207,8 @@ func (l credentialLookup) candidatePaths(namespace, provider, name string) []str
 			return []string{filepath.Join(prof.CodexHomePath(), "auth.json")}
 		case "grok":
 			return []string{filepath.Join(prof.HomePath(), ".grok", "auth.json")}
+		case "agy":
+			return []string{filepath.Join(prof.HomePath(), ".gemini", "antigravity-cli", "antigravity-oauth-token")}
 		case "cursor":
 			// The provider pins environment roots to this HOME's defaults.
 			// Use the same platform resolver, never the caller's environment
@@ -305,7 +309,7 @@ func (l credentialLookup) inspect(namespace, provider, name string) credentialCa
 			token, _, err = usage.ReadClaudeCredentials(path)
 		case "codex":
 			token, _, err = usage.ReadCodexCredentials(path)
-		case "grok", "cursor":
+		case "grok", "cursor", "agy":
 			token, err = usage.NativeCredentialLocator(provider, path)
 		default:
 			return out
@@ -423,11 +427,13 @@ func (l credentialLookup) credentialState(provider, path string) (string, time.T
 		info, err = health.ParseGrokExpiry(path)
 	case "cursor":
 		info, err = health.ParseCursorExpiry(path)
+	case "agy":
+		info, err = health.ParseAgyExpiry(path)
 	}
 	if err != nil || info == nil || info.ExpiresAt.IsZero() {
 		return credStateUnknown, time.Time{}
 	}
-	renewable := info.Renewable && provider != "grok" && provider != "cursor"
+	renewable := info.Renewable && provider != "grok" && provider != "cursor" && provider != "agy"
 	return l.credentialExpiryState(info.ExpiresAt, renewable)
 }
 

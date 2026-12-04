@@ -68,6 +68,7 @@ type MultiProfileFetcher struct {
 	codexFetcher  *CodexFetcher
 	grokFetcher   *GrokFetcher
 	cursorFetcher *CursorFetcher
+	agyFetcher    *AgyFetcher
 	logScanner    logs.Scanner // Optional scanner for burn rate calculation
 }
 
@@ -91,6 +92,7 @@ func NewMultiProfileFetcher(opts ...FetcherOption) *MultiProfileFetcher {
 		codexFetcher:  NewCodexFetcher(),
 		grokFetcher:   NewGrokFetcher(),
 		cursorFetcher: NewCursorFetcher(),
+		agyFetcher:    NewAgyFetcher(),
 	}
 	for _, opt := range opts {
 		opt(m)
@@ -108,6 +110,9 @@ func (m *MultiProfileFetcher) FetchAllProfiles(ctx context.Context, provider str
 	var wg sync.WaitGroup
 	results := make([]ProfileUsage, 0, len(profiles))
 	var mu sync.Mutex
+	// Native startup is costly; bound simultaneous AGY processes while
+	// retaining the caller's deadline for profiles waiting their turn.
+	agySlots := make(chan struct{}, 2)
 
 	// The logs are the same for every profile, and a busy machine has many
 	// megabytes of recent transcripts, so read them once per call rather than
@@ -181,6 +186,18 @@ func (m *MultiProfileFetcher) FetchAllProfiles(ctx context.Context, provider str
 				} else {
 					info, err = m.cursorFetcher.Fetch(ctx, token)
 				}
+			case "agy":
+				if m.agyFetcher == nil {
+					info = &UsageInfo{Provider: provider, FetchedAt: time.Now(), QuotaStatus: QuotaUnavailable, Error: "agy fetcher unavailable"}
+				} else {
+					select {
+					case agySlots <- struct{}{}:
+						info, err = m.agyFetcher.Fetch(ctx, token)
+						<-agySlots
+					case <-ctx.Done():
+						info = &UsageInfo{Provider: provider, FetchedAt: time.Now(), QuotaStatus: QuotaUnavailable, Error: "agy quota request was canceled"}
+					}
+				}
 			default:
 				info = &UsageInfo{
 					Provider:  provider,
@@ -206,7 +223,7 @@ func (m *MultiProfileFetcher) FetchAllProfiles(ctx context.Context, provider str
 			// Error as their eligibility check. Keep the precise native status
 			// and display metadata, but do not let an incomplete row appear
 			// healthy to those consumers.
-			if (provider == "grok" || provider == "cursor") && !info.NumericQuotaKnown() && info.Error == "" {
+			if (provider == "grok" || provider == "cursor" || provider == "agy") && !info.NumericQuotaKnown() && info.Error == "" {
 				info.Error = info.QuotaNote
 				if info.Error == "" {
 					info.Error = "numeric quota unavailable"
@@ -610,6 +627,9 @@ func LoadProfileCredentials(vaultDir, provider string) (map[string]string, error
 			token, _, readErr = ReadCodexCredentials(authPath)
 		case "grok", "cursor":
 			authPath := filepath.Join(profileDir, "auth.json")
+			token, readErr = NativeCredentialLocator(provider, authPath)
+		case "agy":
+			authPath := filepath.Join(profileDir, agyCredentialName)
 			token, readErr = NativeCredentialLocator(provider, authPath)
 		}
 

@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 )
 
 // NativeCredentialLocator validates the selected credential file and returns
@@ -15,6 +17,15 @@ import (
 // different file or namespace and never returns credential contents.
 func NativeCredentialLocator(provider, authPath string) (string, error) {
 	switch provider {
+	case "agy":
+		if filepath.Base(authPath) != agyCredentialName {
+			return "", fmt.Errorf("agy credential must be antigravity-oauth-token")
+		}
+		data, _, err := authfile.CaptureIsolatedFile(authPath, authfile.MaxDiscoveryFileBytes)
+		if err != nil || authfile.ValidateCredentialData(provider, agyCredentialName, data) != nil {
+			return "", fmt.Errorf("agy access credential is missing, invalid, or unreadable")
+		}
+		return "agy-file:" + authPath, nil
 	case "cursor":
 		if !fileHasCursorAccessToken(authPath) {
 			return "", fmt.Errorf("cursor access token is missing or unreadable")

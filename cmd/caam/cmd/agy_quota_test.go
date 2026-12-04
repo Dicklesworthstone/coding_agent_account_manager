@@ -1,0 +1,149 @@
+package cmd
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/usage"
+)
+
+func setupAgyQuotaProfiles(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("native quota probes require Linux file-backed credential isolation")
+	}
+	t.Setenv("CAAM_HOME", t.TempDir())
+	oldVault, oldHealth := vault, healthStore
+	vault, healthStore = authfile.NewVault(t.TempDir()), nil
+	t.Cleanup(func() { vault, healthStore = oldVault, oldHealth })
+	for _, name := range []string{"ready", "spent", "malformed"} {
+		writeNativeTestCredential(t, filepath.Join(vault.ProfilePath("agy", name), "antigravity-oauth-token"),
+			fmt.Sprintf(`{"token":{"access_token":%q,"refresh_token":"synthetic-renewal","expiry":"2099-01-01T00:00:00Z"},"id_token_email":%q}`, "synthetic-"+name, name+"@example.invalid"))
+	}
+	quota := func(remaining float64) string {
+		return fmt.Sprintf(`{"status":"SUCCESS","num_turns":0,"usage":{"total_tokens":0},"command":{"data":{"groups":[
+		{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":%g,"reset_time":"2099-01-01T03:00:00Z"},{"id":"gemini-weekly","window":"weekly","remaining_fraction":%g,"reset_time":"2099-01-06T00:00:00Z"}]},
+		{"name":"Claude and GPT models","buckets":[{"id":"3p-5h","window":"5h","remaining_fraction":0,"reset_time":"2099-01-01T03:00:00Z"},{"id":"3p-weekly","window":"weekly","remaining_fraction":0,"reset_time":"2099-01-06T00:00:00Z"}]}]}}}`, remaining, remaining)
+	}
+	t.Setenv("CAAM_TEST_AGY_READY", quota(0.75))
+	t.Setenv("CAAM_TEST_AGY_SPENT", quota(0))
+	dir := t.TempDir()
+	script := `#!/bin/sh
+set -eu
+if [ "$1" = --version ]; then
+  printf '1.5.22\n'
+  exit 0
+fi
+[ "$*" = 'usage --output-format json' ] || exit 80
+case "$(cat "$GEMINI_HOME/antigravity-cli/antigravity-oauth-token")" in
+  *synthetic-ready*) printf '%s' "$CAAM_TEST_AGY_READY" ;;
+  *synthetic-spent*) printf '%s' "$CAAM_TEST_AGY_SPENT" ;;
+  *synthetic-malformed*) printf '{}' ;;
+  *) exit 81 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "agy"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func TestLimitsAgyNativeQuotaAndModelSelection(t *testing.T) {
+	setupAgyQuotaProfiles(t)
+	cmd := quotaAdviceCommand("", "gemini", false)
+	var output bytes.Buffer
+	cmd.SetOut(&output)
+	if err := runLimits(cmd, []string{"agy"}); err != nil {
+		t.Fatal(err)
+	}
+	var rows []usage.ProfileUsage
+	if err := json.Unmarshal(output.Bytes(), &rows); err != nil || len(rows) != 3 {
+		t.Fatalf("native quota lost diagnostic rows: %s, %v", output.String(), err)
+	}
+	for _, row := range rows {
+		if row.Usage == nil || row.Provider != "agy" {
+			t.Fatalf("invalid native row: %+v", row)
+		}
+		if row.ProfileName == "malformed" {
+			if row.Usage.NumericQuotaKnown() || row.Usage.Error == "" {
+				t.Fatal("malformed native quota became available capacity")
+			}
+		} else if !row.Usage.NumericQuotaKnown() || len(row.Usage.ScopedWindows) != 4 {
+			t.Fatalf("native quota windows were lost: %+v", row.Usage)
+		}
+	}
+	if strings.Contains(output.String(), "synthetic-") {
+		t.Fatal("quota JSON exposed credentials")
+	}
+	for _, tc := range []struct{ model, want string }{{"gemini", "ready"}, {"claude", ""}, {"", ""}, {"unknown-model", ""}} {
+		output.Reset()
+		cmd = quotaAdviceCommand("best", tc.model, false)
+		cmd.SetOut(&output)
+		if err := runLimits(cmd, []string{"agy"}); err != nil {
+			t.Fatal(err)
+		}
+		var best *usage.ProfileUsage
+		if err := json.Unmarshal(output.Bytes(), &best); err != nil {
+			t.Fatal(err)
+		}
+		if tc.want == "" && best != nil || tc.want != "" && (best == nil || best.ProfileName != tc.want) {
+			t.Fatalf("model %q selected %+v, want %q", tc.model, best, tc.want)
+		}
+	}
+	output.Reset()
+	if err := renderLimits(&output, "table", rows, "gemini"); err != nil {
+		t.Fatal(err)
+	}
+	for _, text := range []string{"Gemini models", "Claude and GPT models", "25.0% used", "100.0% used", "2099-01-06", "agy/malformed:"} {
+		if !strings.Contains(output.String(), text) {
+			t.Errorf("quota table omitted %q: %s", text, output.String())
+		}
+	}
+}
+
+func TestAgyQuotaCredentialNamespacesAndExpiredGrant(t *testing.T) {
+	f := limitsSourceFixture(t)
+	t.Setenv("GEMINI_HOME", t.TempDir())
+	for _, source := range credNamespaces {
+		path := limitsSourceCredentialPath(t, f, "agy", source, "seat")
+		body := fmt.Sprintf(`{"token":{"access_token":%q,"refresh_token":"synthetic-renewal","expiry":"2099-01-01T00:00:00Z"}}`, "synthetic-"+source)
+		writeNativeTestCredential(t, path, body)
+		selected, err := resolveProfileCredential(f.lookup, "agy", "seat", source)
+		if err != nil || selected.Selected.Path != path || selected.Selected.Token != "agy-file:"+path {
+			t.Fatalf("%s selected another credential namespace: %+v, %v", source, selected, err)
+		}
+		if data, err := os.ReadFile(path); err != nil || string(data) != body {
+			t.Fatal("quota source inspection changed the credential")
+		}
+	}
+	path := filepath.Join(f.vaultDir, "agy", "seat", "antigravity-oauth-token")
+	writeNativeTestCredential(t, path, `{"token":{"access_token":"synthetic-expired","refresh_token":"still-renewable","expiry":"2000-01-01T00:00:00Z"}}`)
+	if state, _ := f.lookup.credentialState("agy", path); state != credStateExpired {
+		t.Fatalf("access-only quota inspection treated a refresh token as fresh access: %s", state)
+	}
+}
+
+func TestAgyQuotaRotationNeverBorrowsAnotherModelGroup(t *testing.T) {
+	u := &usage.UsageInfo{Provider: "agy", QuotaStatus: usage.QuotaOK, ScopedWindows: []*usage.UsageWindow{
+		{ModelID: "gemini", Label: "Gemini models", Utilization: 0.25, UsedPercent: 25, WindowDuration: 5 * time.Hour},
+		{ModelID: "gemini", Label: "Gemini models", Utilization: 0.5, UsedPercent: 50, WindowDuration: 7 * 24 * time.Hour},
+		{ModelID: "3p", Label: "Claude and GPT models", Utilization: 1, UsedPercent: 100, WindowDuration: 7 * 24 * time.Hour},
+	}}
+	if info := toRotationUsageInfo("seat", u, "gemini"); info.Error != "" || info.ScopedPercent != 50 || info.AvailScore != 50 {
+		t.Fatalf("Gemini headroom was lost: %+v", info)
+	}
+	if info := toRotationUsageInfo("seat", u, "claude"); info.ScopedPercent != 100 || info.AvailScore != 0 {
+		t.Fatalf("exhausted Claude quota was lost: %+v", info)
+	}
+	if info := toRotationUsageInfo("seat", u, "unknown-model"); info.Error == "" || info.AvailScore != 0 {
+		t.Fatalf("unknown model became available capacity: %+v", info)
+	}
+}

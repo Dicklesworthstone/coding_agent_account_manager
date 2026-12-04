@@ -66,7 +66,7 @@ func TestNativeBatchRejectsIncompleteQuotaInEverySelectionHelper(t *testing.T) {
 
 func TestNativeBatchUnavailableFetchersStayUnavailable(t *testing.T) {
 	fetcher := &MultiProfileFetcher{}
-	for _, provider := range []string{"grok", "cursor"} {
+	for _, provider := range []string{"grok", "cursor", "agy"} {
 		credentials := map[string]string{"one": "unused", "two": "unused"}
 		rows := fetcher.FetchAllProfiles(context.Background(), provider, credentials)
 		if len(rows) != 2 {
@@ -87,7 +87,7 @@ func TestNativeBatchUnavailableFetchersStayUnavailable(t *testing.T) {
 // asking which account should receive new work, regardless of provider.
 func TestBatchSelectionRejectsFailedFetchesForEveryProvider(t *testing.T) {
 	fetcher := &MultiProfileFetcher{}
-	for _, provider := range []string{"claude", "codex", "grok", "cursor"} {
+	for _, provider := range []string{"claude", "codex", "grok", "cursor", "agy"} {
 		t.Run(provider, func(t *testing.T) {
 			credentials := map[string]string{"one": "unused", "two": "unused"}
 			rows := fetcher.FetchAllProfiles(context.Background(), provider, credentials)
