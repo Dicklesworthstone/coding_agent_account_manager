@@ -37,6 +37,7 @@ func TestRegistry_Get(t *testing.T) {
 		{"claude", false},
 		{"codex", false},
 		{"gemini", false},
+		{"agy", false},
 		{"unknown", true},
 	}
 
@@ -62,6 +63,29 @@ func TestGetHandler(t *testing.T) {
 
 	if h.Provider() != "claude" {
 		t.Errorf("Provider() = %q, want claude", h.Provider())
+	}
+}
+
+func TestAGYHandlerObservesWithoutInteractiveAccountMutation(t *testing.T) {
+	h := GetHandler("agy")
+	if h == nil || h.Provider() != "agy" {
+		t.Fatal("AGY must enter the output-monitoring path")
+	}
+	if !errors.Is(h.PreflightLogin(), ErrInteractiveLoginUnsupported) || h.LoginCommand() != "" {
+		t.Fatal("AGY was exposed as a supported interactive login transition")
+	}
+	// A nil controller is intentional: an observation-only handler must not
+	// issue any terminal operation, even when called directly.
+	if !errors.Is(h.TriggerLogin(nil), ErrInteractiveLoginUnsupported) {
+		t.Fatal("AGY trigger did not refuse the unsupported transition")
+	}
+	for _, output := range []string{"Successfully authenticated", "Opening browser", "Authentication failed", "Individual quota reached"} {
+		if h.IsLoginInProgress(output) || h.IsLoginComplete(output) {
+			t.Fatal("ordinary AGY output was treated as an injected login")
+		}
+		if failed, _ := h.IsLoginFailed(output); failed {
+			t.Fatal("ordinary AGY output was treated as an injected login failure")
+		}
 	}
 }
 

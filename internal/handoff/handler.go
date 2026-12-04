@@ -5,6 +5,7 @@ package handoff
 
 import (
 	"errors"
+	"fmt"
 	"sync"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/pty"
@@ -50,6 +51,30 @@ type LoginHandler interface {
 	ExpectedPatterns() map[string]string
 }
 
+// AGYLoginHandler enables terminal quota observation without claiming that
+// swapping files changes an account already loaded by a running AGY session.
+// The operator can restart the CLI with another account after its cooldown is
+// recorded; this handler never injects input or starts a login transition.
+type AGYLoginHandler struct{}
+
+func (h *AGYLoginHandler) Provider() string { return "agy" }
+
+func (h *AGYLoginHandler) PreflightLogin() error {
+	return fmt.Errorf("%w: Antigravity recovery requires a restarted session; exit agy, run 'caam next agy --dry-run' and 'caam activate agy <profile>' in your shell, then restart agy", ErrInteractiveLoginUnsupported)
+}
+
+func (h *AGYLoginHandler) LoginCommand() string { return "" }
+
+func (h *AGYLoginHandler) TriggerLogin(pty.Controller) error { return h.PreflightLogin() }
+
+func (h *AGYLoginHandler) IsLoginInProgress(string) bool { return false }
+
+func (h *AGYLoginHandler) IsLoginComplete(string) bool { return false }
+
+func (h *AGYLoginHandler) IsLoginFailed(string) (bool, string) { return false, "" }
+
+func (h *AGYLoginHandler) ExpectedPatterns() map[string]string { return nil }
+
 // Registry manages provider-to-handler mappings.
 type Registry struct {
 	mu       sync.RWMutex
@@ -66,6 +91,7 @@ func NewRegistry() *Registry {
 	r.Register(&ClaudeLoginHandler{})
 	r.Register(&CodexLoginHandler{})
 	r.Register(&GeminiLoginHandler{})
+	r.Register(&AGYLoginHandler{})
 
 	return r
 }

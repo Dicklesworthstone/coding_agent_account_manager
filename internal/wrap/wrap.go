@@ -371,6 +371,7 @@ func (w *Wrapper) Run(ctx context.Context) *Result {
 		}
 		hitAt := time.Now()
 		cooldown := ratelimit.RetryDelay(w.config.CooldownDuration, attempt.retryAfter, hitAt)
+		cooldown = ratelimit.RetryDelay(cooldown, attempt.quotaReset, hitAt)
 		if w.db != nil && cooldown > 0 {
 			if _, err := w.db.SetCooldown(w.config.Provider, currentProfile, hitAt, cooldown, "auto-detected via caam run"); err != nil {
 				fmt.Fprintf(w.config.Stderr, "Warning: failed to record cooldown: %v\n", err)
@@ -412,6 +413,7 @@ type attemptResult struct {
 	started      bool
 	rateLimitHit bool
 	retryAfter   time.Time
+	quotaReset   time.Time
 	identity     *authfile.AccountIdentity
 	err          error
 }
@@ -501,6 +503,7 @@ func (w *Wrapper) runOnce(ctx context.Context, profile string, stdin io.Reader, 
 	}
 	attempt.rateLimitHit = detector.Detected()
 	attempt.retryAfter = detector.RetryAfter()
+	attempt.quotaReset = detector.QuotaReset()
 	return attempt
 }
 

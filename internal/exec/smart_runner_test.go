@@ -1317,6 +1317,95 @@ func (c *smartRetryOutputController) ReadOutput() (string, error) {
 	return output, nil
 }
 
+func TestSmartRunner_AGYQuotaUpdatesCooldownBeforeTerminalEOF(t *testing.T) {
+	const quotaDuration = 104*time.Hour + 54*time.Minute + 45*time.Second
+	for _, retries := range []int{0, 3} {
+		t.Run(fmt.Sprintf("retries=%d", retries), func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("GEMINI_HOME", filepath.Join(root, "gemini"))
+			t.Setenv("CAAM_KEYCHAIN", "0")
+			vault := authfile.NewVault(filepath.Join(root, "vault"))
+			credential := []byte(`{"token":"synthetic-agy-limited","id_token_email":"limited@example.com"}`)
+			savedPath := vault.BackupPath("agy", "limited", "antigravity-oauth-token")
+			livePath := authfile.AntigravityAuthFiles().Files[0].Path
+			writeSmartSwitchFile(t, savedPath, credential)
+			writeSmartSwitchFile(t, livePath, credential)
+			databasePath := filepath.Join(root, "usage.db")
+			database, err := caamdb.OpenAt(databasePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer database.Close()
+			pool := authpool.NewAuthPool()
+			pool.AddProfile("agy", "limited")
+			sr := NewSmartRunner(&Runner{}, SmartRunnerOptions{
+				Vault: vault, DB: database, AuthPool: pool, Notifier: &mockNotifier{},
+				RetryConfig: smartRetryPolicy(retries, 0), CooldownDuration: time.Minute,
+				BeforeSelection: func(context.Context, []string) error {
+					t.Error("observation-only AGY queried recovery accounts")
+					return errors.New("unexpected selection")
+				},
+			})
+			sr.currentProfile = "limited"
+			sr.loginHandler = handoff.GetHandler("agy")
+			sr.detector, err = ratelimit.NewDetector(ratelimit.ProviderAGY, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			input := &fakeController{}
+			sr.ptyController = input
+			output := &smartRetryOutputController{output: []string{
+				"\x1b[3", "3m⚠ Individual quo", "ta reached.\x1b[0m ",
+				"Please upgrade your subscription to increase your limits. Resets in 104h", "54m", "45s.",
+			}}
+			output.beforeRead = func() {
+				if len(output.output) == 0 && (!sr.detector.Detected() || sr.detector.QuotaReset().IsZero()) {
+					t.Error("AGY warning waited for newline or EOF before observation")
+				}
+			}
+			start := time.Now()
+			done := make(chan struct{})
+			sr.monitorOutput(context.Background(), output, done, nil)
+			<-done
+			sr.wg.Wait()
+			end := time.Now()
+			if !sr.rateLimitHit || sr.getState() != HandoffFailed || sr.currentProfile != "limited" || sr.handoffAttempts != 0 || input.calls != 0 {
+				t.Fatalf("observation mutated session or failed to detect quota: state=%s profile=%s attempts=%d input=%d", sr.getState(), sr.currentProfile, sr.handoffAttempts, input.calls)
+			}
+			assertSmartSwitchFile(t, livePath, credential)
+			assertSmartSwitchFile(t, savedPath, credential)
+			reader, err := caamdb.OpenAt(databasePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			for _, after := range []time.Duration{0, 2 * time.Hour, 100 * time.Hour} {
+				cooldown, err := reader.ActiveCooldown("agy", "limited", end.Add(after))
+				if err != nil || cooldown == nil {
+					t.Fatalf("cooldown expired after only %v: %+v %v", after, cooldown, err)
+				}
+				if cooldown.CooldownUntil.Before(start.Add(quotaDuration).Truncate(time.Second)) || cooldown.CooldownUntil.After(end.Add(quotaDuration)) {
+					t.Fatalf("saved reset lost its duration: %+v", cooldown)
+				}
+			}
+			if until := pool.GetProfile("agy", "limited").CooldownUntil; until.Before(start.Add(quotaDuration)) || until.After(end.Add(quotaDuration)) {
+				t.Fatalf("pool did not receive the multi-day reset: %v", until)
+			}
+			for _, algorithm := range []rotation.Algorithm{rotation.AlgorithmSmart, rotation.AlgorithmRandom, rotation.AlgorithmRoundRobin} {
+				selector := rotation.NewSelector(algorithm, nil, reader)
+				selector.SetVaultPath(vault.BasePath())
+				if selected, err := selector.Select("agy", []string{"limited"}, ""); err == nil || selected != nil {
+					t.Fatalf("%s selected the exhausted account: %+v %v", algorithm, selected, err)
+				}
+			}
+			notifier := sr.notifier.(*mockNotifier)
+			if len(notifier.alerts) != 1 || !strings.Contains(notifier.alerts[0].Action, "restart agy") {
+				t.Fatalf("missing restart guidance: %+v", notifier.alerts)
+			}
+		})
+	}
+}
+
 func TestSmartRunner_LoginOutputFragments(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

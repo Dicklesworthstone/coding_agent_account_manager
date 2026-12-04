@@ -55,6 +55,70 @@ func TestMockCLI_Handoff(t *testing.T) {
 	time.Sleep(500 * time.Millisecond)
 }
 
+func TestMockCLI_AGYQuota(t *testing.T) {
+	if os.Getenv("CAAM_TEST_AGY_QUOTA") != "1" {
+		return
+	}
+	for _, fragment := range []string{
+		"\x1b[33m⚠ Individual quota rea", "ched.\x1b[0m Please upgrade your subscription to increase your limits. ",
+		"Resets in 104h", "54m45s.",
+	} {
+		fmt.Fprint(os.Stderr, fragment)
+		time.Sleep(10 * time.Millisecond)
+	}
+	os.Exit(23)
+}
+
+func TestSmartRunner_AGYNativeQuotaObservation(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("GEMINI_HOME", filepath.Join(root, "gemini"))
+	t.Setenv("CAAM_KEYCHAIN", "0")
+	vault := authfile.NewVault(filepath.Join(root, "vault"))
+	credential := []byte(`{"token":"synthetic-agy-native","id_token_email":"native@example.com"}`)
+	savedPath := vault.BackupPath("agy", "active", "antigravity-oauth-token")
+	livePath := authfile.AntigravityAuthFiles().Files[0].Path
+	writeSmartSwitchFile(t, savedPath, credential)
+	writeSmartSwitchFile(t, livePath, credential)
+	database, err := caamdb.OpenAt(filepath.Join(root, "usage.db"))
+	require.NoError(t, err)
+	defer database.Close()
+	oldExec := ExecCommand
+	t.Cleanup(func() { ExecCommand = oldExec })
+	ExecCommand = func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+		return exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMockCLI_AGYQuota$")
+	}
+	notifier := &MockNotifier{}
+	sr := NewSmartRunner(&Runner{}, SmartRunnerOptions{
+		Vault: vault, DB: database, Notifier: notifier, RetryConfig: smartRetryPolicy(3, 0),
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err = sr.Run(ctx, RunOptions{
+		Provider: &MockProvider{id: "agy"}, Profile: &profile.Profile{Name: "active", Provider: "agy"},
+		Env:          map[string]string{"CAAM_TEST_AGY_QUOTA": "1"},
+		UseGlobalEnv: true,
+	})
+	var exitErr *ExitCodeError
+	require.ErrorAs(t, err, &exitErr)
+	require.Equal(t, 23, exitErr.Code, "native child exit status changed")
+	require.True(t, sr.rateLimitHit, "AGY bypassed the terminal monitor")
+	require.Equal(t, 0, sr.handoffAttempts)
+	require.Equal(t, "active", sr.currentProfile)
+	assertSmartSwitchFile(t, livePath, credential)
+	assertSmartSwitchFile(t, savedPath, credential)
+	cooldown, err := database.ActiveCooldown("agy", "active", time.Now().Add(100*time.Hour))
+	require.NoError(t, err)
+	require.NotNil(t, cooldown, "native multi-day quota was not persisted")
+	require.Len(t, notifier.Alerts, 1)
+	require.Contains(t, notifier.Alerts[0].Action, "restart agy")
+	sessions, err := database.GetWrapSessions("agy", time.Now().Add(-time.Hour), 10)
+	require.NoError(t, err)
+	require.Len(t, sessions, 1)
+	require.True(t, sessions[0].RateLimitHit)
+	require.Equal(t, "active", sessions[0].ProfileName)
+	require.Equal(t, 23, sessions[0].ExitCode)
+}
+
 type MockNotifier struct {
 	Alerts []*notify.Alert
 }

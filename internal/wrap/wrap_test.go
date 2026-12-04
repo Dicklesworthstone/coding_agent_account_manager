@@ -362,7 +362,14 @@ func TestWrapRetryProcess(t *testing.T) {
 		}
 	}
 	_, _ = os.Stdout.Write(decode("CAAM_WRAP_RETRY_STDOUT"))
-	_, _ = os.Stderr.Write(decode("CAAM_WRAP_RETRY_STDERR"))
+	stderr := decode("CAAM_WRAP_RETRY_STDERR")
+	if os.Getenv("CAAM_WRAP_RETRY_FRAGMENT_STDERR") == "1" {
+		for _, b := range stderr {
+			_, _ = os.Stderr.Write([]byte{b})
+		}
+	} else {
+		_, _ = os.Stderr.Write(stderr)
+	}
 	exitCode, err := strconv.Atoi(code)
 	if err != nil {
 		os.Exit(96)
@@ -669,6 +676,127 @@ func TestWrapperPersistsProviderDeadlineWithZeroLocalCooldown(t *testing.T) {
 				if next.Err == nil || len(next.ProfilesUsed) != 0 {
 					t.Fatalf("provider-limited account relaunched: %+v", next)
 				}
+			}
+		})
+	}
+}
+
+func TestWrapperAGYQuotaPersistsWithoutDelayingOtherAccounts(t *testing.T) {
+	const banner = "\x1b[33m⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 104h54m45s.\x1b[0m"
+	const quotaDuration = 104*time.Hour + 54*time.Minute + 45*time.Second
+	for _, tc := range []struct {
+		name     string
+		retries  int
+		backup   bool
+		exitCode int
+		cooldown time.Duration
+	}{
+		{"healthy backup", 1, true, 42, time.Minute},
+		{"retries disabled", 0, true, 42, 0},
+		{"no backup", 3, false, 42, 0},
+		{"local deadline longer", 0, false, 42, 120 * time.Hour},
+		{"successful output is not replayed", 3, true, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("HOME", filepath.Join(root, "home"))
+			t.Setenv("CAAM_HOME", filepath.Join(root, "caam"))
+			t.Setenv("GEMINI_HOME", filepath.Join(root, "gemini"))
+			t.Setenv("CAAM_KEYCHAIN", "0")
+			vault := authfile.NewVault(filepath.Join(root, "vault"))
+			credentials := func(name string) []byte {
+				return []byte(fmt.Sprintf(`{"auth_method":"oauth","token":%q,"id_token_email":%q}`, "synthetic-agy-"+name, name+"@example.com"))
+			}
+			writeWrapSwitchFile(t, vault.BackupPath("agy", "limited", "antigravity-oauth-token"), credentials("limited"))
+			if tc.backup {
+				writeWrapSwitchFile(t, vault.BackupPath("agy", "healthy", "antigravity-oauth-token"), credentials("healthy"))
+			}
+			fileSet := authfile.AntigravityAuthFiles()
+			livePath := fileSet.Files[0].Path
+			writeWrapSwitchFile(t, livePath, credentials("limited"))
+			databasePath := filepath.Join(root, "history.db")
+			database, err := caamdb.OpenAt(databasePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer database.Close()
+			cfg := DefaultConfig()
+			cfg.Provider, cfg.InitialProfile, cfg.Bin = "agy", "limited", "test-native-agy"
+			cfg.Args = []string{"-p", "hello"}
+			cfg.MaxRetries = tc.retries
+			cfg.InitialDelay, cfg.MaxDelay, cfg.CooldownDuration = 0, 0, tc.cooldown
+			cfg.Jitter, cfg.NotifyOnSwitch = false, false
+			cfg.Stdin, cfg.ReplayStdin = strings.NewReader(""), true
+			cfg.Stdout, cfg.Stderr = &bytes.Buffer{}, &bytes.Buffer{}
+			cfg.SwitchOptions = &authfile.SwitchOptions{BackupMode: "never"}
+			calls := 0
+			setRetryProcess(t, func(ctx context.Context, name string, args ...string) *exec.Cmd {
+				if name != cfg.Bin || strings.Join(args, ",") != "-p,hello" {
+					t.Fatalf("lost native AGY invocation: %s %v", name, args)
+				}
+				calls++
+				if calls == 1 {
+					assertWrapSwitchFile(t, livePath, credentials("limited"))
+					cmd := retryProcess(ctx, tc.exitCode, "", banner, "")
+					cmd.Env = append(cmd.Env, "CAAM_WRAP_RETRY_FRAGMENT_STDERR=1")
+					return cmd
+				}
+				if !tc.backup || calls != 2 {
+					t.Fatal("retried an exhausted account")
+				}
+				assertWrapSwitchFile(t, livePath, credentials("healthy"))
+				return retryProcess(ctx, 0, "healthy reply\n", "", "")
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			start := time.Now()
+			result := NewWrapper(vault, database, nil, cfg).Run(ctx)
+			end := time.Now()
+			wantCode, wantUsed := tc.exitCode, "limited"
+			if tc.exitCode != 0 && tc.backup && tc.retries > 0 {
+				wantCode, wantUsed = 0, "limited,healthy"
+			}
+			if result.Err != nil || result.ExitCode != wantCode || strings.Join(result.ProfilesUsed, ",") != wantUsed || result.RateLimitHit != (tc.exitCode != 0) {
+				t.Fatalf("account quota blocked healthy recovery or was lost: %+v calls=%d", result, calls)
+			}
+			if cfg.Stderr.(*bytes.Buffer).String() != banner {
+				t.Fatal("native quota output was altered")
+			}
+			reader, err := caamdb.OpenAt(databasePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			cooldown, err := reader.ActiveCooldown("agy", "limited", end)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.exitCode == 0 {
+				if cooldown != nil {
+					t.Fatal("successful output unexpectedly created a cooldown")
+				}
+				return
+			}
+			wantDuration := max(quotaDuration, tc.cooldown)
+			if cooldown == nil || cooldown.CooldownUntil.Before(start.Add(wantDuration).Truncate(time.Second)) || cooldown.CooldownUntil.After(end.Add(wantDuration)) {
+				t.Fatalf("multi-day deadline was capped or lost: %+v", cooldown)
+			}
+			for _, algorithm := range []rotation.Algorithm{rotation.AlgorithmSmart, rotation.AlgorithmRoundRobin, rotation.AlgorithmRandom} {
+				for _, policy := range []rotation.Policy{rotation.PolicyAvailability, rotation.PolicyDrain} {
+					selector := rotation.NewSelector(algorithm, nil, reader)
+					selector.SetPolicy(policy)
+					selector.SetVaultPath(vault.BasePath())
+					if selected, err := selector.Select("agy", []string{"limited"}, ""); err == nil || selected != nil {
+						t.Fatalf("%s/%s selected the exhausted account: %+v %v", algorithm, policy, selected, err)
+					}
+				}
+			}
+			// A later explicit invocation also refuses the persisted cooldown.
+			cfg.MaxRetries = 0
+			before := calls
+			blocked := NewWrapper(vault, reader, nil, cfg).Run(context.Background())
+			if blocked.Err == nil || calls != before || len(blocked.ProfilesUsed) != 0 {
+				t.Fatalf("later invocation relaunched exhausted AGY: %+v", blocked)
 			}
 		})
 	}

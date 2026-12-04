@@ -52,6 +52,12 @@ records the cooldown and leaves the running account unchanged. Exit Codex,
 run 'caam activate codex <profile>' in your shell, then use 'codex resume' to
 choose the session. Headless Codex commands still support automatic retries.
 
+Interactive Antigravity records its individual-quota reset as an account
+cooldown, including multi-day resets. Exit agy, use 'caam next agy --dry-run' and
+'caam activate agy <profile>' in your shell, then restart agy. Headless
+'agy -p' runs can retry on a different account after the configured backoff;
+an account's quota reset does not delay trying a different account.
+
 Use --precheck for proactive switching and quota-aware recovery:
   When enabled, caam checks real-time usage levels BEFORE running and
   automatically switches to a healthier profile if current usage is near
@@ -398,6 +404,9 @@ func newRunQuotaRefresher(vaultDir, tool, model string, selector *rotation.Selec
 }
 
 func runQuotaTimeout(tool string) time.Duration {
+	if tool == "agy" {
+		return 40 * time.Second // Allow the version check plus the native 30s quota probe.
+	}
 	if tool == "grok" || tool == "cursor" {
 		return 30 * time.Second // Native billing probes have their own 25s bound.
 	}
@@ -507,7 +516,7 @@ func runUsesHeadless(tool string, args []string, stdinTerminal bool) bool {
 		if arg == "--" {
 			break
 		}
-		if tool == "gemini" && (arg == "-i" || arg == "--prompt-interactive" || strings.HasPrefix(arg, "--prompt-interactive=")) {
+		if (tool == "gemini" || tool == "agy") && (arg == "-i" || arg == "--prompt-interactive" || strings.HasPrefix(arg, "--prompt-interactive=")) {
 			return false
 		}
 	}
@@ -523,8 +532,11 @@ func runUsesHeadless(tool string, args []string, stdinTerminal bool) bool {
 			if arg == "-p" || arg == "--print" || arg == "--print=true" {
 				return true
 			}
-		case "gemini":
+		case "gemini", "agy":
 			if arg == "-p" || arg == "--prompt" || strings.HasPrefix(arg, "--prompt=") {
+				return true
+			}
+			if tool == "agy" && (arg == "--print" || strings.HasPrefix(arg, "--print=")) {
 				return true
 			}
 		}

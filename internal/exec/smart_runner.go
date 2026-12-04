@@ -151,6 +151,12 @@ func NewSmartRunner(runner *Runner, opts SmartRunnerOptions) *SmartRunner {
 
 // Run executes the command with smart handoff capabilities.
 func (r *SmartRunner) Run(ctx context.Context, opts RunOptions) (err error) {
+	// AGY's observation-only handler records cooldowns in the native vault
+	// namespace. An isolated profile can name a different account, so retain
+	// its ordinary runner path instead of attributing that quota to the vault.
+	if opts.Provider.ID() == "agy" && !opts.UseGlobalEnv {
+		return r.Runner.Run(ctx, opts)
+	}
 	// Claude Code is a full TUI application that manages its own terminal.
 	// The nested PTY wrapper conflicts with its terminal handling, causing hangs.
 	// Bypass SmartRunner entirely but still log the session for analytics.
@@ -418,7 +424,7 @@ func captureHandoffIdentity(opts RunOptions) (*authfile.AccountIdentity, error) 
 		pathKeys = append(pathKeys, "CLAUDE_CONFIG_DIR")
 	case "codex":
 		pathKeys = append(pathKeys, "CODEX_HOME")
-	case "gemini":
+	case "gemini", "agy":
 		pathKeys = append(pathKeys, "GEMINI_HOME", "GEMINI_CLI_HOME")
 	}
 	equalKey := func(a, b string) bool {
@@ -720,6 +726,11 @@ func (r *SmartRunner) recordRateLimitCooldownLocked() {
 	if retryAfter := r.retryAfter(); retryAfter.After(until) {
 		until = retryAfter
 	}
+	if r.detector != nil {
+		if quotaReset := r.detector.QuotaReset(); quotaReset.After(until) {
+			until = quotaReset
+		}
+	}
 	if !until.After(now) || !until.After(r.cooldownUntil) {
 		return
 	}
@@ -809,6 +820,8 @@ func (r *SmartRunner) failWithManual(format string, args ...interface{}) {
 	action := "Run 'caam ls' to see available profiles, then 'caam activate <provider> <profile>'"
 	if r.loginHandler != nil && r.loginHandler.Provider() == "codex" {
 		action = "Exit Codex, run 'caam activate codex <profile>' in your shell, then use 'codex resume' to choose this session"
+	} else if r.loginHandler != nil && r.loginHandler.Provider() == "agy" {
+		action = "Exit agy, run 'caam next agy --dry-run' to find an available profile, activate it with 'caam activate agy <profile>', then restart agy"
 	}
 
 	r.notifier.Notify(&notify.Alert{
