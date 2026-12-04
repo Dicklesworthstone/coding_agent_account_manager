@@ -471,3 +471,125 @@ func TestDefaultPatterns(t *testing.T) {
 		t.Error("No default patterns for Gemini")
 	}
 }
+
+func TestAGYQuotaReset(t *testing.T) {
+	now := time.Date(2026, time.December, 4, 1, 2, 3, 0, time.UTC)
+	const prefix = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in "
+	for _, tc := range []struct {
+		name string
+		text string
+		want time.Duration
+	}{
+		{"reported multi-day limit", prefix + "104h54m45s.", 104*time.Hour + 54*time.Minute + 45*time.Second},
+		{"hours", prefix + "104h", 104 * time.Hour},
+		{"minutes", prefix + "90m15s.", 90*time.Minute + 15*time.Second},
+		{"seconds", prefix + "45s.", 45 * time.Second},
+		{"colored output", "\x1b[33m⚠ Individual quota \x1b[1mreached.\x1b[0m Resets in \x1b[33m104h54m45s.\x1b[0m", 104*time.Hour + 54*time.Minute + 45*time.Second},
+		{"unrelated reset", "Subscription renews in 104h54m45s. Resets in 104h54m45s.", 0},
+		{"header is not account quota", "Retry-After: 104", 0},
+		{"missing reset", "Individual quota reached. Please upgrade your subscription.", 0},
+		{"negative", prefix + "-3h.", 0},
+		{"signed", prefix + "+3h.", 0},
+		{"fractional", prefix + "1.5h.", 0},
+		{"overflow", prefix + "999999999999999999999h.", 0},
+		{"unrecognized unit", prefix + "104days.", 0},
+		{"malformed suffix", prefix + "104hours.", 0},
+		{"missing unit", prefix + "104h54m45.", 0},
+		{"out-of-order units", prefix + "45s104h.", 0},
+		{"zero", prefix + "0s.", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, err := NewDetector(ProviderAGY, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d.check(tc.text, now, true)
+			want := time.Time{}
+			if tc.want > 0 {
+				want = now.Add(tc.want)
+			}
+			if got := d.QuotaReset(); !got.Equal(want) {
+				t.Fatalf("quota reset = %v, want %v", got, want)
+			}
+			if tc.want > 0 && (!d.Detected() || !d.RetryAfter().IsZero()) {
+				t.Fatal("account quota must be detected without a cross-account retry delay")
+			}
+		})
+	}
+	for _, provider := range []Provider{ProviderClaude, ProviderCodex, ProviderGemini, ProviderGrok, ProviderCursor, ProviderOpenCode} {
+		d, err := NewDetector(provider, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.check(prefix+"104h54m45s.", now, true)
+		if !d.QuotaReset().IsZero() {
+			t.Fatalf("AGY banner assigned an account reset to %s", provider)
+		}
+	}
+}
+
+func TestAGYQuotaResetDoesNotRestartOnRedraw(t *testing.T) {
+	d, err := NewDetector(ProviderAGY, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, time.December, 4, 1, 2, 3, 0, time.UTC)
+	const banner = "Individual quota reached. Resets in 104h54m45s."
+	want := now.Add(104*time.Hour + 54*time.Minute + 45*time.Second)
+	d.check(banner, now, false)
+	d.check(banner, now.Add(time.Minute), true)
+	if !d.QuotaReset().Equal(want) {
+		t.Fatalf("redraw restarted the countdown: %v, want %v", d.QuotaReset(), want)
+	}
+	d.check("Retry-After: 180", now, true)
+	if !d.QuotaReset().Equal(want) || !d.RetryAfter().Equal(now.Add(3*time.Minute)) {
+		t.Fatal("account and retry deadlines were not retained independently")
+	}
+	d.Reset()
+	if d.Detected() || !d.QuotaReset().IsZero() || !d.RetryAfter().IsZero() {
+		t.Fatal("reset retained a previous attempt's rate limit")
+	}
+	d.check(banner, now.Add(time.Hour), true)
+	if !d.QuotaReset().Equal(want.Add(time.Hour)) {
+		t.Fatal("a new attempt reused the previous reset countdown")
+	}
+}
+
+func TestAGYObservingWriterDetectsFragmentedNativeWarning(t *testing.T) {
+	const banner = "\x1b[33m⚠ Individual quota \x1b[1mreached.\x1b[0m Please upgrade your subscription to increase your limits. Resets in 104h54m45s."
+	const duration = 104*time.Hour + 54*time.Minute + 45*time.Second
+	// Every byte boundary includes splits inside ANSI escapes, UTF-8 and the
+	// duration. TUI output need not end with a newline or close its PTY.
+	for split := 0; split <= len(banner); split++ {
+		d, err := NewDetector(ProviderAGY, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := NewObservingWriter(d, nil)
+		start := time.Now()
+		_, _ = w.Write([]byte(banner[:split]))
+		_, _ = w.Write([]byte(banner[split:]))
+		end := time.Now()
+		reset := d.QuotaReset()
+		if !d.Detected() || reset.Before(start.Add(duration)) || reset.After(end.Add(duration)) || !d.RetryAfter().IsZero() {
+			t.Fatalf("split %d lost the warning or duration: detected=%t quota=%v retry=%v", split, d.Detected(), reset, d.RetryAfter())
+		}
+		w.Flush()
+		if !d.QuotaReset().Equal(reset) {
+			t.Fatalf("split %d: EOF restarted the quota clock", split)
+		}
+	}
+	d, err := NewDetector(ProviderAGY, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := NewObservingWriter(d, nil)
+	_, _ = w.Write([]byte("Individual quota reached. Resets in 104h"))
+	if !d.Detected() || !d.QuotaReset().IsZero() {
+		t.Fatal("incomplete duration was accepted as a reset")
+	}
+	_, _ = w.Write([]byte("54m45s."))
+	if d.QuotaReset().IsZero() {
+		t.Fatal("completed duration was not observed before newline")
+	}
+}

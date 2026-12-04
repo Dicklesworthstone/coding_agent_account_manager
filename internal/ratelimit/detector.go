@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/charmbracelet/x/ansi"
 )
 
 // Provider identifies an AI CLI provider.
@@ -75,6 +77,7 @@ func DefaultPatterns() map[Provider][]string {
 			`(?i)\bRESOURCE_EXHAUSTED\b`,
 		}
 	}
+	patterns[ProviderAGY] = append(patterns[ProviderAGY], `(?i)\bindividual\s+quota\s+reached\b`)
 	return patterns
 }
 
@@ -109,6 +112,8 @@ type Detector struct {
 	detected   bool
 	reason     string
 	retryAfter time.Time
+	quotaReset time.Time
+	quotaText  string
 }
 
 // NewDetector creates a new rate limit detector for the given provider.
@@ -148,15 +153,37 @@ func NewDetector(provider Provider, customPatterns []string) (*Detector, error) 
 // Returns true if a rate limit pattern is detected.
 // The detection is sticky - once detected, it remains true.
 func (d *Detector) Check(text string) bool {
+	return d.check(text, time.Now(), true)
+}
+
+func (d *Detector) check(text string, now time.Time, complete bool) bool {
+	text = ansi.Strip(text)
 	// Headers may follow the line that first reported the limit. Continue
 	// collecting them even after detection becomes sticky.
-	deadline, text := parseRetryAfterHeaders(text, time.Now())
+	var deadline time.Time
+	if complete {
+		deadline, text = parseRetryAfterHeaders(text, now)
+	}
 	if !deadline.IsZero() {
 		d.mu.Lock()
 		if deadline.After(d.retryAfter) {
 			d.retryAfter = deadline
 		}
 		d.mu.Unlock()
+	}
+	if d.provider == ProviderAGY {
+		if delay, resetText, ok := parseAGYQuotaReset(text, complete); ok {
+			d.mu.Lock()
+			// A partial line can be checked again on newline or EOF. A
+			// repeated redraw must not restart the same reset countdown.
+			if resetText != d.quotaText {
+				d.quotaText = resetText
+				if reset := now.Add(delay); reset.After(d.quotaReset) {
+					d.quotaReset = reset
+				}
+			}
+			d.mu.Unlock()
+		}
 	}
 
 	// Fast path: check if already detected using read lock
@@ -209,6 +236,33 @@ func (d *Detector) RetryAfter() time.Time {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	return d.retryAfter
+}
+
+// QuotaReset returns an account-specific quota reset observed in native output.
+// It keeps that account in cooldown but does not postpone trying another account.
+// RetryAfter remains the separate minimum wait for command retries.
+func (d *Detector) QuotaReset() time.Time {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.quotaReset
+}
+
+var (
+	agyQuotaReachedPattern = regexp.MustCompile(`(?i)\bindividual\s+quota\s+reached\b`)
+	agyQuotaResetPattern   = regexp.MustCompile(`(?i)\bindividual\s+quota\s+reached\.[^\r\n]*?\bresets\s+in\s+([0-9]+h(?:[0-9]+m)?(?:[0-9]+s)?|[0-9]+m(?:[0-9]+s)?|[0-9]+s)(\.|[ \t]*$)`)
+)
+
+func parseAGYQuotaReset(text string, complete bool) (time.Duration, string, bool) {
+	match := agyQuotaResetPattern.FindStringSubmatch(text)
+	if match == nil || !complete && match[2] != "." {
+		return 0, "", false
+	}
+	value := strings.ToLower(match[1])
+	delay, err := time.ParseDuration(value)
+	if err != nil || delay <= 0 {
+		return 0, "", false
+	}
+	return delay, value, true
 }
 
 // RetryDelay respects both the configured backoff and the server's deadline.
@@ -282,6 +336,8 @@ func (d *Detector) Reset() {
 	d.detected = false
 	d.reason = ""
 	d.retryAfter = time.Time{}
+	d.quotaReset = time.Time{}
+	d.quotaText = ""
 }
 
 // Provider returns the provider this detector is configured for.
@@ -337,6 +393,16 @@ func (w *ObservingWriter) Write(p []byte) (n int, err error) {
 		// Call callback if provided
 		if w.callback != nil {
 			w.callback(line)
+		}
+	}
+
+	// AGY's TUI can leave a quota warning on screen without a trailing
+	// newline. Observe its assembled record without treating a fragmented
+	// duration ("104h" before "54m45s.") as a completed reset value.
+	if w.detector.Provider() == ProviderAGY && len(w.buffer) > 0 {
+		text := ansi.Strip(string(w.buffer))
+		if agyQuotaReachedPattern.MatchString(text) {
+			w.detector.check(text, time.Now(), false)
 		}
 	}
 
