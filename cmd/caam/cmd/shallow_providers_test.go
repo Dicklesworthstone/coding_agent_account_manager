@@ -15,6 +15,7 @@ import (
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/config"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
+	"github.com/stretchr/testify/require"
 )
 
 // stageVaultFile writes a file into the isolated CAAM vault for a given
@@ -77,6 +78,93 @@ func TestShallowCreateCodexFromVault(t *testing.T) {
 		t.Fatalf("read config.toml: %v", err)
 	} else if !strings.Contains(string(cfg), `cli_auth_credentials_store = "file"`) {
 		t.Fatalf("config.toml missing file-store: %q", cfg)
+	}
+}
+
+// Legacy Codex profiles link the daemon's control directory back to the host.
+// Check the actual launch boundary, including the optional daemon reload.
+func TestShallowSpawnRepairsCodexDaemonIsolation(t *testing.T) {
+	for _, mode := range []string{"normal", "no-sync-config"} {
+		t.Run(mode, func(t *testing.T) {
+			base, host := shallowEnv(t)
+			_, _, err := runCmdCaptured(t, "shallow-profile", "create", "seat", "--tool", "codex")
+			require.NoError(t, err)
+			codexHome := filepath.Join(base, "seat", ".codex")
+			control := filepath.Join(codexHome, "app-server-control")
+			hostControl := filepath.Join(host, ".codex", "app-server-control")
+			require.NoError(t, os.MkdirAll(hostControl, 0o700))
+			const lock = "app-server-startup.lock"
+			require.NoError(t, os.WriteFile(filepath.Join(hostControl, lock), []byte("host"), 0o600))
+			// Old farms also retained dangling links when a host endpoint
+			// disappeared between launches.
+			endpoints := []string{"app-server-control", "app-server-daemon", "ipc"}
+			for _, name := range endpoints {
+				require.NoError(t, os.Symlink(filepath.Join(host, ".codex", name), filepath.Join(codexHome, name)))
+			}
+			hostBefore := snapshotShallowTestTree(t, hostControl)
+			profileBefore := snapshotShallowTestTree(t, codexHome)
+
+			oldExec, oldCheck := spawnExec, shallowCodexDaemonCheck
+			t.Cleanup(func() { spawnExec, shallowCodexDaemonCheck = oldExec, oldCheck })
+			checks, execs := 0, 0
+			shallowCodexDaemonCheck = func(_ string, reload bool, home string) codexDaemonWarning {
+				checks++
+				require.True(t, reload)
+				require.Equal(t, codexHome, home)
+				for _, name := range endpoints {
+					info, err := os.Lstat(filepath.Join(codexHome, name))
+					if !os.IsNotExist(err) {
+						require.NoError(t, err)
+						require.True(t, info.IsDir(), "daemon check reached a shared %s", name)
+					}
+				}
+				return codexDaemonWarning{}
+			}
+			spawnExec = func(_ string, _ []string, env []string) error {
+				execs++
+				require.Equal(t, codexHome, shallowExportEnvironment(env)["CODEX_HOME"])
+				return nil
+			}
+			for _, format := range []string{"posix", "json"} {
+				args := []string{"shallow-spawn", "seat", "--print-env"}
+				if format == "json" {
+					args = append(args, "--json")
+				}
+				stdout, _, err := runCmdCaptured(t, args...)
+				require.Error(t, err, "%s export accepted a shared control directory", format)
+				assertShallowExportFailure(t, format, stdout)
+				require.Equal(t, profileBefore, snapshotShallowTestTree(t, codexHome))
+			}
+			args := []string{"shallow-spawn", "seat", "--reload-daemon"}
+			if mode == "no-sync-config" {
+				args = append(args, "--no-sync-config")
+			}
+			bin, err := os.Executable()
+			require.NoError(t, err)
+			args = append(args, "--", bin)
+			_, _, err = runCmdCaptured(t, args...)
+			require.NoError(t, err)
+			require.NoError(t, os.MkdirAll(control, 0o700))
+			localLock := filepath.Join(control, lock)
+			require.NoError(t, os.WriteFile(localLock, []byte("seat"), 0o600))
+			_, _, err = runCmdCaptured(t, args...)
+			require.NoError(t, err)
+			got, err := os.ReadFile(localLock)
+			require.NoError(t, err)
+			require.Equal(t, "seat", string(got))
+
+			// Refuse an unexpected file instead of deleting it to make a directory.
+			ipc := filepath.Join(codexHome, "ipc")
+			require.NoError(t, os.WriteFile(ipc, []byte("keep"), 0o600))
+			_, _, err = runCmdCaptured(t, args...)
+			require.Error(t, err, "launched with a file in place of the IPC directory")
+			got, err = os.ReadFile(ipc)
+			require.NoError(t, err)
+			require.Equal(t, "keep", string(got))
+			require.Equal(t, 2, checks)
+			require.Equal(t, 2, execs)
+			require.Equal(t, hostBefore, snapshotShallowTestTree(t, hostControl))
+		})
 	}
 }
 

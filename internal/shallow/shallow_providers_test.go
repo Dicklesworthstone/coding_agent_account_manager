@@ -147,6 +147,66 @@ func TestCreateCodexProfile(t *testing.T) {
 	}
 }
 
+// Each Codex daemon must be able to claim the same endpoint names while the
+// host daemon and the other profile are already using theirs (issue #146).
+func TestCreateCodexProfilesKeepRuntimeEndpointsPrivate(t *testing.T) {
+	home := multiHome(t)
+	mgr, err := NewManager(t.TempDir(), home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimEndpoints := func(home string) {
+		t.Helper()
+		for _, endpoint := range []string{
+			"app-server-control/app-server-startup.lock",
+			"app-server-daemon/daemon.pid.lock",
+			"ipc/ipc.sock",
+		} {
+			path := filepath.Join(home, ".codex", filepath.FromSlash(endpoint))
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+			if err != nil {
+				t.Fatalf("claim private endpoint %s: %v", path, err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	claimEndpoints(home)
+	for _, name := range []string{"alice", "bob"} {
+		profileHome, err := mgr.Create(name, CreateOptions{Provider: "codex"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		claimEndpoints(profileHome)
+	}
+}
+
+func TestCodexRuntimeUnlinkPreservesConcurrentPrivateDirectory(t *testing.T) {
+	// Model the second launcher reaching unlink after the first has already
+	// replaced the shared link with an empty private control directory.
+	dir := t.TempDir()
+	const name = "app-server-control"
+	path := filepath.Join(dir, name)
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	parent, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parent.Close()
+	if err := unlinkCodexRuntimeLink(parent, name); err == nil {
+		t.Fatal("unlink accepted a private directory")
+	}
+	if st, err := os.Lstat(path); err != nil || !st.IsDir() {
+		t.Fatalf("private directory was lost: %v", err)
+	}
+}
+
 // TestCreateCodexProfilePreservesMCPConfig is the #46 property: a shallow codex
 // profile must carry the user's real ~/.codex/config.toml (including
 // [mcp_servers.*] sections) into the shallow HOME, while still forcing

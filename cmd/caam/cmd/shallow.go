@@ -539,7 +539,9 @@ profile from your real HOME:
 Pass --no-sync-config to skip it, or run it on demand with
 'caam shallow-profile sync-config <name>'. Claude preparation errors stop the
 launch. Old links to shared Claude settings are made private even with
---no-sync-config; --print-env remains read-only.
+--no-sync-config. Codex spawns also detach legacy links to shared daemon
+and IPC directories before launch. --print-env requires private endpoints
+and leaves the profile untouched.
 
 An unknown name is an ERROR, not a new profile: a typo would otherwise become
 a fresh empty identity and a login prompt for the wrong account. The error
@@ -992,11 +994,11 @@ func runShallowSpawn(cmd *cobra.Command, args []string) (runErr error) {
 		return fmt.Errorf("shallow profile %q is a %s profile; --tool %s does not apply (drop --tool, or create a separate profile with `caam shallow-profile create <name> --tool %s`)",
 			name, provider, wantTool, wantTool)
 	}
-	// Keep the Codex store private on every launch, before any workflow or
-	// skill synchronization touches the profile. Environment export is read-only.
+	// Check the credential store and daemon endpoints before any sync, daemon
+	// reload, child launch, or read-only environment export.
 	if shallow.NormalizeProvider(provider) == "codex" {
-		if err := mgr.PrepareCodexStore(name, printEnv); err != nil {
-			return fmt.Errorf("prepare Codex credential store for %q: %w", name, err)
+		if err := mgr.PrepareCodexLaunch(name, printEnv); err != nil {
+			return fmt.Errorf("prepare Codex shallow profile %q: %w", name, err)
 		}
 	}
 	// Agent View policy (#49): disable Claude Code's cross-session background

@@ -308,8 +308,14 @@ Per-provider real (private) files — everything else under the provider's home 
 | Provider | Real / private files | Spawn pins |
 |----------|----------------------|------------|
 | `claude` | `.claude/.credentials.json`, `.claude/.credentials.lock`, `.claude/settings.json`, `.claude.json`; optional `.claude/.caam-identity.json`, `.claude/meta.json`, `.claude/auth.json`, `.claude/.claude.json` | (none; `$HOME/.claude` is the config dir) |
-| `codex`  | `.codex/auth.json`, `.codex/config.toml` (file credential store enforced; shared tables refreshed from your real config on every spawn, hook/project/notice state kept private) | `CODEX_HOME=<profile>/.codex` |
+| `codex`  | `.codex/auth.json`, `.codex/config.toml` (file credential store enforced; shared tables refreshed from your real config on every spawn, hook/project/notice state kept private), and runtime directories `app-server-control/`, `app-server-daemon/`, and `ipc/` under `.codex/` | `CODEX_HOME=<profile>/.codex` |
 | `agy`    | `.gemini/antigravity-cli/antigravity-oauth-token` (+ optional `.gemini/google_accounts.json`, `.gemini/oauth_creds.json`); `.gemini/antigravity-cli/settings.json` is a separate private configuration copy seeded from your current real HOME | `GEMINI_HOME=<profile>/.gemini` |
+
+Codex creates its daemon sockets and locks inside each shallow profile. On
+the first spawn after upgrading, CAAM detaches old links to shared runtime
+directories, including with `--no-sync-config`. If `--print-env` reports a
+shared directory, run `caam shallow-spawn <name> -- true` once, then export
+again. Existing connections use their original daemon until you relaunch them.
 
 Antigravity settings contain machine configuration, including permissions,
 trusted workspaces, model preferences and telemetry. `caam backup agy` saves

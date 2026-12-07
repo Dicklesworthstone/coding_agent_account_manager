@@ -236,7 +236,7 @@ func TestSyncCodexStoreWithoutHostPolicyAndWithQuotedHostKey(t *testing.T) {
 	if !strings.Contains(got, "model = 'shared'") || strings.Contains(got, "keyring") || !strings.Contains(got, "trust_level = 'trusted'") {
 		t.Fatalf("shared policy selected host storage or replaced local trust: %q", got)
 	}
-	if err := mgr.PrepareCodexStore("cx", true); err != nil {
+	if err := mgr.PrepareCodexLaunch("cx", true); err != nil {
 		t.Fatalf("merged config has ambiguous root credential selection: %v", err)
 	}
 	if changed, err := mgr.SyncCodexConfig("cx"); err != nil || len(changed) != 0 {

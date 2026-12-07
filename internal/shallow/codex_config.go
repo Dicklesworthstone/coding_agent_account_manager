@@ -126,11 +126,14 @@ func (m *Manager) codexPrivateHome(name string) (string, error) {
 	return dir, nil
 }
 
-// PrepareCodexStore enforces file-backed credentials independently of shared
-// workflow configuration. A read-only export cannot repair a changed store.
-func (m *Manager) PrepareCodexStore(name string, readOnly bool) error {
+// PrepareCodexLaunch checks the profile's daemon endpoints and credential store
+// even when shared config sync is disabled. Environment exports only inspect.
+func (m *Manager) PrepareCodexLaunch(name string, readOnly bool) error {
 	dir, err := m.codexPrivateHome(name)
 	if err != nil {
+		return err
+	}
+	if err := m.prepareCodexRuntimeDirs(dir, readOnly); err != nil {
 		return err
 	}
 	if !readOnly {
@@ -146,6 +149,60 @@ func (m *Manager) PrepareCodexStore(name string, readOnly bool) error {
 	}
 	if !bytes.Equal(updated, data) {
 		return fmt.Errorf("Codex profile %q must select file credential storage; run shallow-spawn without --print-env to prepare it", name)
+	}
+	return nil
+}
+
+func (m *Manager) prepareCodexRuntimeDirs(dir string, readOnly bool) error {
+	// Keep inspection and unlink anchored to the same directory. A profile
+	// replacement during repair must never redirect an unlink into the host.
+	base, err := os.OpenRoot(m.baseDir)
+	if err != nil {
+		return err
+	}
+	defer base.Close()
+	rel, err := filepath.Rel(m.baseDir, dir)
+	if err != nil {
+		return err
+	}
+	root, err := base.OpenRoot(rel)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	for _, name := range codexRuntimeDirs {
+		path := filepath.Join(root.Name(), name)
+		info, err := root.Lstat(name)
+		if errors.Is(err, os.ErrNotExist) {
+			continue // Codex will create its private directory on first use.
+		}
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			continue // A profile may already have a live daemon here.
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			return fmt.Errorf("expected a private Codex runtime directory at %s", path)
+		}
+		if readOnly {
+			return fmt.Errorf("Codex runtime directory %s is shared; run shallow-spawn without --print-env to detach the link", path)
+		}
+		// Old shallow profiles mirrored these names regardless of whether
+		// the host had a live socket. Detach the link, even if dangling.
+		parent, err := root.Open(".")
+		if err != nil {
+			return err
+		}
+		err = unlinkCodexRuntimeLink(parent, name)
+		parent.Close()
+		if err != nil {
+			current, statErr := root.Lstat(name)
+			if errors.Is(statErr, os.ErrNotExist) || (statErr == nil && current.IsDir()) {
+				continue // Another launch has already detached the link.
+			}
+			return fmt.Errorf("detach shared Codex runtime directory %s: %w", path, err)
+		}
 	}
 	return nil
 }

@@ -7,9 +7,9 @@
 // git config, ssh keys, conversation history, etc.
 //
 // The layout is provider-specific (see layoutFor): claude isolates
-// ~/.claude/.credentials.json, codex isolates ~/.codex/{auth.json,config.toml},
-// and agy isolates the ~/.gemini antigravity identity files. The Claude layout
-// is shown below as the canonical example.
+// ~/.claude/.credentials.json, codex isolates its credentials, configuration,
+// and daemon endpoints, and agy isolates the ~/.gemini antigravity identity
+// files. The Claude layout is shown below as the canonical example.
 //
 // Layout for ~/orch-homes/<name>/ (claude):
 //
@@ -48,6 +48,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -81,6 +82,10 @@ var alwaysSkip = map[string]bool{
 	"..":         true,
 	"orch-homes": true, // user-style default location
 }
+
+// Codex creates these directories under CODEX_HOME for its process sockets
+// and locks. A link to the real home would reconnect a different account's daemon.
+var codexRuntimeDirs = []string{"app-server-control", "app-server-daemon", "ipc"}
 
 // providerLayout describes a provider's shallow HOME layout: which paths are
 // REAL (private, never symlinked) versus symlinked passthroughs to the user's
@@ -1174,6 +1179,11 @@ func (m *Manager) populateInnerSymlinks(home, dirName string, layout *providerLa
 	for _, e := range entries {
 		name := e.Name()
 		if skip[name] || (runtime.GOOS == "windows" && isWindowsReservedName(name)) {
+			continue
+		}
+		// Reserve these names regardless of case: the shallow home can
+		// reside on a case-insensitive volume.
+		if layout.provider == "codex" && dirName == ".codex" && slices.Contains(codexRuntimeDirs, strings.ToLower(name)) {
 			continue
 		}
 		// Only macOS Claude layouts populate this private directory. A
