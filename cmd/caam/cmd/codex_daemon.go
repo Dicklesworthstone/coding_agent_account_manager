@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/codexd"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/signals"
 )
@@ -26,48 +28,34 @@ type codexDaemonWarning struct {
 	Reloaded bool `json:"reloaded,omitempty"`
 }
 
-// checkCodexDaemon runs ONLY for the codex tool. It detects whether a
-// persistent Codex daemon (app-server / mcp-server) is running after an
-// on-disk auth swap and, if so, warns the user that the swap will not take
-// effect for daemon-backed sessions until the daemon is reloaded.
-//
-// tool: the provider being switched ("codex", "claude", ...). Non-codex tools
-//
-//	return a zero warning and do nothing.
-//
-// reload: when true, caam will send SIGTERM to the detected daemon(s) so the
-//
-//	next session respawns one with the new auth. This is opt-in because
-//	killing a daemon can disrupt an in-flight session.
-func checkCodexDaemon(tool string, reload bool) codexDaemonWarning {
-	return checkCodexDaemonScoped(tool, reload, "")
+var detectCodexDaemons = codexd.Detect
+var signalCodexDaemon = signals.SendTerm
+
+// checkCodexDaemon uses the destination of the completed vault switch. A
+// different CODEX_HOME on the same machine has its own auth.json and daemon.
+func checkCodexDaemon(files authfile.AuthFileSet, reload bool) codexDaemonWarning {
+	if files.Tool == "codex" {
+		for _, spec := range files.Files {
+			if filepath.Base(spec.Path) == "auth.json" {
+				return checkCodexDaemonScoped(files.Tool, reload, filepath.Dir(spec.Path))
+			}
+		}
+	}
+	return codexDaemonWarning{}
 }
 
-// checkCodexDaemonScoped is checkCodexDaemon with an optional CODEX_HOME scope.
-//
-// codexHome == "" preserves the host-wide behavior used by the vault-style
-// `activate`/`next` flows (which swap the single real ~/.codex, so ANY running
-// Codex daemon is affected). When codexHome is non-empty (shallow-spawn), the
-// detected daemons are filtered down to only those whose environment points at
-// that exact CODEX_HOME (or HOME/.codex fallback), so reloading profile cod-a
-// never SIGTERMs the daemons serving a concurrent profile cod-b (issue #47).
-//
-// Attribution is fail-safe: a daemon whose environment cannot be inspected
-// (macOS/BSD, or an unreadable /proc/<pid>/environ) is EXCLUDED from a scoped
-// reload, so we never kill a process we could not positively tie to the target.
+// checkCodexDaemonScoped warns about or reloads daemons serving this Codex home.
 func checkCodexDaemonScoped(tool string, reload bool, codexHome string) codexDaemonWarning {
-	if strings.ToLower(strings.TrimSpace(tool)) != "codex" {
+	if strings.ToLower(strings.TrimSpace(tool)) != "codex" || !filepath.IsAbs(codexHome) {
 		return codexDaemonWarning{}
 	}
 
-	procs, supported := codexd.Detect()
-	if supported && strings.TrimSpace(codexHome) != "" {
-		procs = codexd.FilterByCodexHome(procs, codexHome)
+	procs, supported := detectCodexDaemons()
+	if !supported {
+		return codexDaemonWarning{}
 	}
-	if !supported || len(procs) == 0 {
-		// Either we cannot scan (e.g. Windows) or no daemon is running. In both
-		// cases there is nothing actionable to warn about; a switch with no
-		// daemon present is exactly the common, correct case.
+	procs = codexd.FilterByCodexHome(procs, codexHome)
+	if len(procs) == 0 {
 		return codexDaemonWarning{}
 	}
 
@@ -103,7 +91,7 @@ func checkCodexDaemonScoped(tool string, reload bool, codexHome string) codexDae
 			// SIGTERM (graceful) rather than SIGKILL: let the daemon shut down
 			// cleanly; whatever supervises it (editor, wrapper) will respawn it
 			// with the freshly-swapped auth on next use.
-			if err := signals.SendTerm(p.PID); err != nil {
+			if err := signalCodexDaemon(p.PID); err != nil {
 				failures = append(failures, fmt.Sprintf("pid %d: %v", p.PID, err))
 				continue
 			}

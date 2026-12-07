@@ -889,8 +889,7 @@ func createShallowForSpawn(cmd *cobra.Command, mgr *shallow.Manager, name, tool 
 // It defaults to checkCodexDaemonScoped and is a package var so tests can observe
 // the (tool, reload, codexHome) arguments and stub out real host process scanning
 // — mirroring the spawnExec seam below. shallow-spawn always passes the TARGET
-// profile's CODEX_HOME so a reload only touches that profile's daemons (#47),
-// unlike the host-wide activate/next path.
+// profile's CODEX_HOME so a reload only touches that profile's daemons (#47).
 var shallowCodexDaemonCheck = checkCodexDaemonScoped
 
 func runShallowSpawn(cmd *cobra.Command, args []string) (runErr error) {

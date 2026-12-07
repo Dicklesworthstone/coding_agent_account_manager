@@ -45,7 +45,7 @@ func init() {
 	nextCmd.Flags().String("algorithm", "", "override rotation algorithm (smart, round_robin, random)")
 	nextCmd.Flags().String("policy", "", "override rotation policy: availability (default), drain (prefer soonest-resetting usable quota; pair with --usage-aware)")
 	nextCmd.Flags().Bool("usage-aware", false, "fetch real-time rate limits to inform selection")
-	nextCmd.Flags().Bool("reload-daemon", false, "for codex: SIGTERM a running codex app-server/mcp-server daemon so the switched auth takes effect (it respawns on next use)")
+	nextCmd.Flags().Bool("reload-daemon", false, "for codex: send SIGTERM to daemons serving the switched Codex home (they respawn on next use)")
 	rootCmd.AddCommand(nextCmd)
 }
 
@@ -243,7 +243,7 @@ func runNext(cmd *cobra.Command, args []string) error {
 
 	// Codex daemon check (see issue #21): warn (or --reload-daemon restart) a
 	// running codex app-server that has cached the previous account's auth.
-	daemonWarn := checkCodexDaemon(tool, reloadDaemon)
+	daemonWarn := checkCodexDaemon(fileSet, reloadDaemon)
 	if !quiet {
 		printCodexDaemonWarning(cmd.ErrOrStderr(), daemonWarn)
 	}

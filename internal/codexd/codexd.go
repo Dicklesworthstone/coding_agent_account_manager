@@ -41,7 +41,7 @@ type Process struct {
 	//
 	// These are populated by reading the process environment AFTER the process
 	// has been classified as a Codex daemon, so we never inspect the environ of
-	// unrelated processes. They let a scoped reload (shallow-spawn) target only
+	// unrelated processes. They let account switches and shallow-spawn target only
 	// the daemon serving a specific CODEX_HOME instead of every Codex daemon on
 	// the host.
 
@@ -68,33 +68,36 @@ func (p Process) EffectiveCodexHome() (string, bool) {
 	if !p.EnvKnown {
 		return "", false
 	}
-	if h := strings.TrimSpace(p.CodexHome); h != "" {
-		return filepath.Clean(h), true
+	if p.CodexHome != "" {
+		return resolveCodexDir(p.CodexHome)
 	}
-	if home := strings.TrimSpace(p.Home); home != "" {
-		return filepath.Clean(filepath.Join(home, ".codex")), true
+	home, ok := resolveCodexDir(p.Home)
+	if !ok {
+		return "", false
 	}
-	return "", false
+	return resolveCodexDir(filepath.Join(home, ".codex"))
 }
 
-// FilterByCodexHome returns only the daemons whose effective CODEX_HOME matches
-// the target (issue #47). It is fail-safe: a daemon whose environment cannot be
-// inspected (EnvKnown == false) is EXCLUDED, so a scoped reload never SIGTERMs a
-// process it could not positively attribute to the target profile. An empty
-// target returns the input unchanged (host-wide behavior for activate/next).
-func FilterByCodexHome(procs []Process, codexHome string) []Process {
-	target := strings.TrimSpace(codexHome)
-	if target == "" {
-		return procs
+// A relative environment path belongs to the daemon's working directory.
+// Resolve absolute paths on disk so aliases and symlink/.. use filesystem semantics.
+func resolveCodexDir(path string) (string, bool) {
+	if !filepath.IsAbs(path) {
+		return "", false
 	}
-	target = filepath.Clean(target)
-	out := make([]Process, 0, len(procs))
+	dir, err := filepath.EvalSymlinks(path)
+	return dir, err == nil
+}
+
+// FilterByCodexHome returns only daemons positively attributed to the target.
+// A missing scope or an unreadable process environment cannot identify a daemon.
+func FilterByCodexHome(procs []Process, codexHome string) []Process {
+	target, ok := resolveCodexDir(codexHome)
+	if !ok {
+		return nil
+	}
+	var out []Process
 	for _, p := range procs {
-		eff, ok := p.EffectiveCodexHome()
-		if !ok {
-			continue
-		}
-		if eff == target {
+		if home, known := p.EffectiveCodexHome(); known && home == target {
 			out = append(out, p)
 		}
 	}
