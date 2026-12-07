@@ -689,6 +689,27 @@ func TestRunPrecheckPreservesAdvisoryFirstAttempt(t *testing.T) {
 	}
 }
 
+func TestRunPrecheckReportsWhyAlternativesWereSkipped(t *testing.T) {
+	cmd, _, stderr, _, logPath := setupHeadlessRun(t, `{}`, "success")
+	installRunQuotaResponses(t, func(name string, _ int) string {
+		switch name {
+		case "z-active":
+			return subscriptionQuotaResponse("claude", 90)
+		case "a-ready":
+			return subscriptionQuotaResponse("claude", 85)
+		default:
+			return "" // m-other's quota service is unavailable.
+		}
+	})
+	cmd.SetArgs([]string{"claude", "--precheck", "--quiet", "--", "-p", "fixture"})
+	require.NoError(t, cmd.Execute(), "stderr=%s", stderr)
+	calls := readRunInvocations(t, logPath)
+	require.Len(t, calls, 1)
+	require.Equal(t, "z-active", calls[0].Account)
+	require.Regexp(t, `(?i)(unavailable[^;\n]*m-other|m-other[^;\n]*unavailable)`, stderr.String())
+	require.Regexp(t, `(?i)(threshold[^;\n]*a-ready|a-ready[^;\n]*threshold)`, stderr.String())
+}
+
 func TestRunWithoutPrecheckDoesNotFetchQuota(t *testing.T) {
 	cmd, _, stderr, _, logPath := setupHeadlessRun(t, `{"max_retries":1}`, "failover")
 	counts := installRunQuotaResponses(t, func(string, int) string { return "" })

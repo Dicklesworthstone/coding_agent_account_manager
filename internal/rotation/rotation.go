@@ -434,20 +434,26 @@ func (s *Selector) selectEligible(tool string, available []string, currentProfil
 		return nil, fmt.Errorf("no launchable profiles for %s: login required for %s; log in again and save the replacement credentials before rotating", tool, strings.Join(blockedNames, ", "))
 	}
 
+	// Keep the credential verdicts and their survivors for a complete
+	// explanation if later quota and cooldown checks eliminate the rest.
+	credentialBlocked, credentialEligible := blocked, eligible
+
 	// Quota is an eligibility condition whenever it was requested, not a
 	// scoring hint. Apply it centrally so random/round-robin choices, drain
 	// reserves, singleton rechecks, and cooldown overrides cannot bypass it.
 	if s.usageData != nil {
 		measured := make([]string, 0, len(eligible))
 		for _, name := range eligible {
-			if reason := quotaIneligibilityReason(s.usageData[name]); reason != "" {
+			u := s.usageData[name]
+			if reason := quotaIneligibilityReason(u, scopedQuotaLabel(u)); reason != "" {
 				blocked = append(blocked, ProfileScore{Name: name, Score: -10000, Reasons: []Reason{{Text: reason}}})
 			} else {
 				measured = append(measured, name)
 			}
 		}
 		if len(measured) == 0 {
-			return nil, fmt.Errorf("no %s profiles with measured available quota; refusing usage-aware activation", tool)
+			err := fmt.Errorf("no %s profiles with measured available quota; refusing usage-aware activation", tool)
+			return nil, selectionFailure(err, credentialBlocked, credentialEligible, s.usageData, nil)
 		}
 		eligible = measured
 	}
@@ -485,10 +491,31 @@ func (s *Selector) selectEligible(tool string, available []string, currentProfil
 			result, err = s.selectSmart(tool, eligible, cooldowns, snapshots)
 		}
 	}
+	if errors.Is(err, ErrAllProfilesCooling) {
+		return nil, selectionFailure(err, credentialBlocked, credentialEligible, s.usageData, cooldowns)
+	}
 	if result != nil {
 		result.Alternatives = append(result.Alternatives, blocked...)
 	}
 	return result, err
+}
+
+// selectionFailure reports why each candidate was excluded, using the same
+// snapshots that decided eligibility. The wrapped error retains its identity.
+func selectionFailure(cause error, credentialBlocked []ProfileScore, credentialEligible []string, usageData map[string]*UsageInfo, cooldowns map[string]time.Duration) error {
+	details := make([]string, 0, len(credentialBlocked)+len(credentialEligible))
+	for _, profile := range credentialBlocked {
+		details = append(details, fmt.Sprintf("%q: %s", profile.Name, profile.Reasons[0].Text))
+	}
+	for _, name := range credentialEligible {
+		reason := QuotaIneligibilityReason(usageData[name])
+		if remaining, ok := cooldowns[name]; ok {
+			reason = fmt.Sprintf("in cooldown (%s remaining)", formatDuration(remaining))
+		}
+		details = append(details, fmt.Sprintf("%q: %s", name, reason))
+	}
+	sort.Strings(details)
+	return fmt.Errorf("%w (%s)", cause, strings.Join(details, "; "))
 }
 
 // selectDrain implements the opt-in drain-before-reset policy (issue #81).

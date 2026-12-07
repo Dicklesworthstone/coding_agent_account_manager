@@ -21,7 +21,7 @@ func TestGrokPrecheckSwitchesToResetZero(t *testing.T) {
 	if active, err := vault.ActiveProfile(files); err != nil || active != "spent" {
 		t.Fatalf("could not establish spent profile as active: %q, %v", active, err)
 	}
-	if switched := runPrecheck(context.Background(), "grok", 0.8, true, nil, rotation.AlgorithmSmart, config.DefaultSPMConfig(), ""); !switched {
+	if switched := runPrecheck(context.Background(), os.Stderr, "grok", 0.8, true, nil, rotation.AlgorithmSmart, config.DefaultSPMConfig(), ""); !switched {
 		t.Fatal("precheck did not switch from spent quota to the reset-zero account")
 	}
 	if active, err := vault.ActiveProfile(files); err != nil || active != "fresh" {
@@ -115,7 +115,7 @@ func TestSubscriptionPrecheckSwitchesOnlyToMeasuredBelowThreshold(t *testing.T) 
 				if err != nil {
 					t.Fatal(err)
 				}
-				switched := runPrecheck(context.Background(), provider, 0.8, true, nil, rotation.AlgorithmRoundRobin, config.DefaultSPMConfig(), "")
+				switched := runPrecheck(context.Background(), os.Stderr, provider, 0.8, true, nil, rotation.AlgorithmRoundRobin, config.DefaultSPMConfig(), "")
 				if switched != hasReady {
 					t.Fatalf("precheck switched=%v, want %v", switched, hasReady)
 				}
@@ -145,7 +145,7 @@ func TestClaudePrecheckRespectsModelQuotaDuringActivation(t *testing.T) {
 			if err := vault.Restore(files, "current"); err != nil {
 				t.Fatal(err)
 			}
-			switched := runPrecheck(context.Background(), "claude", 0.8, true, nil, rotation.AlgorithmRoundRobin, config.DefaultSPMConfig(), model)
+			switched := runPrecheck(context.Background(), os.Stderr, "claude", 0.8, true, nil, rotation.AlgorithmRoundRobin, config.DefaultSPMConfig(), model)
 			want := "current"
 			if model == "fable" {
 				want = "z-ready"

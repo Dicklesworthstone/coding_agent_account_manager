@@ -63,7 +63,7 @@ Use --precheck for proactive switching and quota-aware recovery:
   automatically switches to a healthier profile if current usage is near
   the limit. The explicit initial account remains advisory when quota is
   unknown or no replacement is below the proactive threshold.
-  Supported for claude, codex, grok and cursor. Automatic retries and supported
+  Supported for claude, codex, agy, grok and cursor. Automatic retries and supported
   interactive handoffs require fresh, measured quota with headroom. The chosen
   backup is checked again after backoff, before changing accounts. Weekly and
   applicable model limits remain binding when no session limit is reported.
@@ -198,7 +198,7 @@ func runWrap(cmd *cobra.Command, args []string) error {
 	precheck, _ := cmd.Flags().GetBool("precheck")
 	precheckThreshold, _ := cmd.Flags().GetFloat64("precheck-threshold")
 	if precheck && isLimitsProvider(tool) {
-		if switched := runPrecheck(ctx, tool, precheckThreshold, quiet, db, algorithm, spmCfg, modelFromArgs(cliArgs)); switched && !quiet {
+		if switched := runPrecheck(ctx, cmd.ErrOrStderr(), tool, precheckThreshold, quiet, db, algorithm, spmCfg, modelFromArgs(cliArgs)); switched && !quiet {
 			fmt.Fprintf(cmd.ErrOrStderr(), "caam: switched profile before running (usage was near limit)\n")
 		}
 	} else if precheck {
@@ -559,7 +559,7 @@ func runUsesHeadless(tool string, args []string, stdinTerminal bool) bool {
 // arguments, so a spent per-model quota counts as "near limit" even when the
 // account's general windows are idle (issue #97); "" means unknown, and then
 // every model-scoped quota counts.
-func runPrecheck(ctx context.Context, tool string, threshold float64, quiet bool, db *caamdb.DB, algorithm rotation.Algorithm, spmCfg *config.SPMConfig, model string) bool {
+func runPrecheck(ctx context.Context, stderr io.Writer, tool string, threshold float64, quiet bool, db *caamdb.DB, algorithm rotation.Algorithm, spmCfg *config.SPMConfig, model string) bool {
 	// Get current profile's access token
 	vaultDir := authfile.DefaultVaultPath()
 	if vault != nil {
@@ -570,7 +570,7 @@ func runPrecheck(ctx context.Context, tool string, threshold float64, quiet bool
 	fileSet := tools[tool]()
 	currentProfile, err := vault.CurrentProfile(fileSet)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "caam: precheck could not read current %s auth: %v\n", tool, err)
+		fmt.Fprintf(stderr, "caam: precheck could not read current %s auth: %v\n", tool, err)
 		return false
 	}
 	if currentProfile == "" {
@@ -581,7 +581,7 @@ func runPrecheck(ctx context.Context, tool string, threshold float64, quiet bool
 	credentials, err := usage.LoadProfileCredentials(vaultDir, tool)
 	token, ok := credentials[currentProfile]
 	if err != nil || !ok {
-		fmt.Fprintf(os.Stderr, "caam: precheck found no readable %s credential for %s; running without switching\n", tool, currentProfile)
+		fmt.Fprintf(stderr, "caam: precheck found no readable %s credential for %s; running without switching\n", tool, currentProfile)
 		return false
 	}
 
@@ -595,7 +595,7 @@ func runPrecheck(ctx context.Context, tool string, threshold float64, quiet bool
 	results := fetcher.FetchAllProfiles(queryCtx, tool, map[string]string{currentProfile: token})
 
 	if len(results) == 0 || results[0].Usage == nil {
-		fmt.Fprintf(os.Stderr, "caam: precheck could not read %s/%s quota; running without switching\n", tool, currentProfile)
+		fmt.Fprintf(stderr, "caam: precheck could not read %s/%s quota; running without switching\n", tool, currentProfile)
 		return false
 	}
 
@@ -606,7 +606,7 @@ func runPrecheck(ctx context.Context, tool string, threshold float64, quiet bool
 		// Unknown is neither "near limit" nor "fine". Keep the current
 		// account (the historical behaviour) but say so, rather than letting
 		// the flag look like it checked something.
-		fmt.Fprintf(os.Stderr, "caam: precheck could not measure %s/%s quota (status %s); running without switching\n",
+		fmt.Fprintf(stderr, "caam: precheck could not measure %s/%s quota (status %s); running without switching\n",
 			tool, currentProfile, precheckQuotaStatus(currentUsage))
 		return false
 	}
@@ -616,19 +616,30 @@ func runPrecheck(ctx context.Context, tool string, threshold float64, quiet bool
 
 	// Need to switch - find all profiles
 	allProfiles, err := vault.ListCandidates(tool)
-	if err != nil || len(allProfiles) <= 1 {
-		return false // Can't switch
-	}
-
-	// Find best alternative using usage-aware selection
-	allCredentials, err := usage.LoadProfileCredentials(vaultDir, tool)
-	if err != nil || len(allCredentials) == 0 {
-		fmt.Fprintf(os.Stderr, "caam: precheck could not read alternative %s credentials; running without switching\n", tool)
+	if err != nil {
+		fmt.Fprintf(stderr, "caam: precheck could not list saved %s profiles; running without switching\n", tool)
 		return false
 	}
-	selectedCredentials := make(map[string]string, len(allProfiles))
+	alternatives := make([]string, 0, len(allProfiles))
 	for _, name := range allProfiles {
-		if token := allCredentials[name]; token != "" && authfile.IsAutoSelectableProfile(name) {
+		if name != currentProfile && authfile.IsAutoSelectableProfile(name) {
+			alternatives = append(alternatives, name)
+		}
+	}
+	if len(alternatives) == 0 {
+		fmt.Fprintf(stderr, "caam: precheck found no other selectable %s profile; running without switching\n", tool)
+		return false
+	}
+
+	// Refresh the credential snapshot after measuring the current account.
+	allCredentials, err := usage.LoadProfileCredentials(vaultDir, tool)
+	if err != nil {
+		fmt.Fprintf(stderr, "caam: precheck could not read alternative %s credentials; running without switching\n", tool)
+		return false
+	}
+	selectedCredentials := make(map[string]string, len(alternatives))
+	for _, name := range alternatives {
+		if token := allCredentials[name]; token != "" {
 			selectedCredentials[name] = token
 		}
 	}
@@ -654,20 +665,30 @@ func runPrecheck(ctx context.Context, tool string, threshold float64, quiet bool
 	// measured, is not spent, and is itself below the precheck threshold;
 	// the selector's scoring alone would still pick an unknown one. If
 	// nothing qualifies, stay put and say so.
-	eligible, _ := rotation.QuotaCandidates(tool, allProfiles, usageData)
-	candidates := make([]string, 0, len(eligible))
-	for _, name := range eligible {
-		if name == currentProfile {
-			continue
+	var candidates, excluded []string
+	for _, name := range alternatives {
+		reason := rotation.QuotaIneligibilityReason(usageData[name])
+		switch {
+		case selectedCredentials[name] == "":
+			reason = "saved credential unavailable"
+		case reason == "":
+			near, measured := precheckNearLimit(tool, rawUsage[name], threshold, model)
+			if !measured {
+				reason = "quota unavailable"
+			} else if near {
+				reason = fmt.Sprintf("at or above the %.1f%% precheck threshold", 100*threshold)
+			}
 		}
-		if near, measured := precheckNearLimit(tool, rawUsage[name], threshold, model); near || !measured {
-			continue
+		if reason == "" {
+			candidates = append(candidates, name)
+		} else {
+			excluded = append(excluded, fmt.Sprintf("  %q: %s\n", name, reason))
 		}
-		candidates = append(candidates, name)
 	}
 	if len(candidates) == 0 {
-		fmt.Fprintf(os.Stderr, "caam: %s/%s is near its quota limit, but no other %s profile has measured quota below the precheck threshold; not switching\n",
+		fmt.Fprintf(stderr, "caam: %s/%s is near its quota limit, but no other %s profile has measured quota below the precheck threshold; not switching\n",
 			tool, currentProfile, tool)
+		fmt.Fprint(stderr, strings.Join(excluded, ""))
 		return false
 	}
 
@@ -678,7 +699,11 @@ func runPrecheck(ctx context.Context, tool string, threshold float64, quiet bool
 	selector.SetUsageData(usageData)
 
 	result, err := selector.Select(tool, candidates, currentProfile)
-	if err != nil || result == nil || result.Selected == "" || result.Selected == currentProfile {
+	if err != nil {
+		fmt.Fprintf(stderr, "caam: precheck could not select a replacement: %v\n%s", err, strings.Join(excluded, ""))
+		return false
+	}
+	if result == nil || result.Selected == "" || result.Selected == currentProfile {
 		return false // Couldn't find better alternative
 	}
 
@@ -688,13 +713,13 @@ func runPrecheck(ctx context.Context, tool string, threshold float64, quiet bool
 	}
 	switched, err := vault.Switch(fileSet, result.Selected, switchOptionsFromConfig(spmCfg))
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "caam: precheck could not switch %s to %s: %v\n", tool, result.Selected, err)
+		fmt.Fprintf(stderr, "caam: precheck could not switch %s to %s: %v\n", tool, result.Selected, err)
 		return false
 	}
 
 	if !quiet {
-		printSwitchPreservation(os.Stderr, tool, switched)
-		fmt.Fprintf(os.Stderr, "caam: precheck switched %s/%s -> %s/%s\n",
+		printSwitchPreservation(stderr, tool, switched)
+		fmt.Fprintf(stderr, "caam: precheck switched %s/%s -> %s/%s\n",
 			tool, currentProfile, tool, result.Selected)
 	}
 
