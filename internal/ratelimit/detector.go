@@ -44,7 +44,10 @@ func DefaultPatterns() map[Provider][]string {
 			// "You've hit your session limit · resets 3pm" (weekly, Opus, …)
 			`(?i)you['’]?ve hit your (?:[\w'’-]+ ){0,4}?limit`,
 			`(?i)you['’]?re out of usage credits`,
-			`(?i)capacity`,
+			// Capacity is also ordinary task vocabulary (for example buffer
+			// sizing). Require an explicit service-capacity denial.
+			`(?i)\b(?:over|at)[ \t]+capacity\b`,
+			`(?i)\bcapacity[ \t]+(?:exceeded|exhausted|unavailable)\b`,
 			`\b429\b`,
 			`(?i)too.?many.?requests`,
 			`(?i)exceeded.*quota`,
@@ -59,8 +62,14 @@ func DefaultPatterns() map[Provider][]string {
 			`(?i)slow.?down`,
 		},
 		ProviderGemini: {
-			`(?i)RESOURCE_EXHAUSTED`,
-			`(?i)quota`,
+			`(?i)\bRESOURCE_EXHAUSTED\b`,
+			// A mention of quota is not a rejected request. Preserve native
+			// denial codes and Gemini's daily-quota/model-capacity messages.
+			`(?i)\bquota(?:[ \t]+(?:is|has[ \t]+been))?[ \t_-]+(?:exceeded|exhausted|reached)\b`,
+			`(?i)\byou(?:[ \t]+have)?[ \t]+(?:exceeded|exhausted|reached)[ \t]+your[ \t]+(?:(?:current|daily|available)[ \t]+)?quota\b`,
+			`(?i)\byou(?:[ \t]+have)?[ \t]+exhausted[ \t]+your[ \t]+capacity[ \t]+on[ \t]+this[ \t]+model\b`,
+			`(?i)\bcapacity[ \t]+exceeded\b`,
+			`(?i)\bMODEL_CAPACITY_(?:EXHAUSTED|EXCEEDED)\b`,
 			`(?i)rate.?limit`,
 			`\b429\b`,
 			`(?i)too.?many.?requests`,

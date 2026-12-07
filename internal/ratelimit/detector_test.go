@@ -261,6 +261,129 @@ func TestDetector_CommonProviders(t *testing.T) {
 	}
 }
 
+func TestDetector_QuotaAndCapacityDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		provider Provider
+		text     string
+		want     bool
+	}{
+		{"claude buffer sizing", ProviderClaude, "Increased buffer capacity to 1024", false},
+		{"claude remaining capacity", ProviderClaude, "Capacity remaining: 90%", false},
+		{"claude task failure", ProviderClaude, "Error: unable to load the capacity fixture", false},
+		{"claude colored task", ProviderClaude, "Updated \x1b[36mbuffer capa\x1b[0mcity\nThe request completed successfully\n", false},
+		{"gemini quota reporting", ProviderGemini, "Added quota reporting to the dashboard", false},
+		{"gemini quota configuration", ProviderGemini, "The quota configuration was saved", false},
+		{"gemini task failure", ProviderGemini, "Error: unable to load quota fixture", false},
+		{"gemini remaining quota", ProviderGemini, "Quota: 10000 tokens remaining", false},
+		{"gemini negative quota statement", ProviderGemini, "Your quota has not been exceeded", false},
+		{"gemini negative exhaustion statement", ProviderGemini, "You have not exhausted your daily quota", false},
+		{"gemini colored task", ProviderGemini, "Added \x1b[33mquo\x1b[0mta reporting to the dashboard\r\n", false},
+		{"gemini resource identifier", ProviderGemini, "RESOURCE_EXHAUSTED_TEST_FIXTURE was loaded", false},
+		{"claude capacity denial", ProviderClaude, "Over capacity, please try again", true},
+		{"claude capacity unavailable", ProviderClaude, "API Error: service capacity unavailable", true},
+		{"claude capacity exhausted", ProviderClaude, "API Error: capacity exhausted", true},
+		{"claude colored denial", ProviderClaude, "\x1b[31mOver capa\x1b[0mcity, please try again\r\n", true},
+		{"gemini quota exceeded", ProviderGemini, "Quota exceeded for project", true},
+		{"gemini quota exhausted", ProviderGemini, "Your quota has been exhausted", true},
+		{"gemini quota code", ProviderGemini, `{"reason":"QUOTA_EXHAUSTED"}`, true},
+		{"gemini quota exceeded code", ProviderGemini, `{"reason":"QUOTA_EXCEEDED"}`, true},
+		{"gemini daily quota", ProviderGemini, "[API Error: You have exhausted your daily quota on this model.]", true},
+		{"gemini current quota", ProviderGemini, "You exceeded your current quota, please check your plan", true},
+		{"gemini model capacity", ProviderGemini, "You have exhausted your capacity on this model. Your quota will reset after 8h44m7s.", true},
+		{"gemini model capacity code", ProviderGemini, `{"reason":"MODEL_CAPACITY_EXHAUSTED"}`, true},
+		{"gemini model capacity exceeded code", ProviderGemini, `{"reason":"MODEL_CAPACITY_EXCEEDED"}`, true},
+		{"gemini colored denial", ProviderGemini, "\x1b[31mQuota ex\x1b[1mceeded\x1b[0m for project\n", true},
+		{"gemini http status", ProviderGemini, "HTTP 429 Too Many Requests", true},
+		{"gemini structured status", ProviderGemini, `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, err := NewDetector(tc.provider, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := d.Check(tc.text); got != tc.want {
+				t.Fatalf("Check(%q) = %t, want %t (reason %q)", tc.text, got, tc.want, d.Reason())
+			}
+
+			// Native output arrives in arbitrary packets, including inside ANSI
+			// escapes and the diagnostic itself. Ordinary task prose must remain
+			// harmless at every packet boundary, including a final record at EOF.
+			for split := 0; split <= len(tc.text); split++ {
+				d.Reset()
+				w := NewObservingWriter(d, nil)
+				for _, chunk := range []string{tc.text[:split], tc.text[split:]} {
+					if n, err := w.Write([]byte(chunk)); err != nil || n != len(chunk) {
+						t.Fatalf("split %d: Write = %d, %v", split, n, err)
+					}
+					if !tc.want && d.Detected() {
+						t.Fatalf("split %d: ordinary output triggered detection before EOF (reason %q)", split, d.Reason())
+					}
+				}
+				w.Flush()
+				if got := d.Detected(); got != tc.want {
+					t.Fatalf("split %d: detected = %t, want %t (reason %q)", split, got, tc.want, d.Reason())
+				}
+				if !tc.want && d.Reason() != "" {
+					t.Fatalf("split %d: ordinary output retained a rate-limit reason %q", split, d.Reason())
+				}
+			}
+		})
+	}
+}
+
+func TestDetector_CustomQuotaAndCapacityPatterns(t *testing.T) {
+	for _, tc := range []struct {
+		provider Provider
+		pattern  string
+		text     string
+	}{
+		{ProviderClaude, `(?i)capacity`, "Increased buffer capacity to 1024"},
+		{ProviderGemini, `(?i)quota`, "Added quota reporting to the dashboard"},
+	} {
+		t.Run(string(tc.provider), func(t *testing.T) {
+			d, err := NewDetector(tc.provider, []string{tc.pattern})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !d.Check(tc.text) {
+				t.Fatal("custom patterns must retain their explicit matching semantics")
+			}
+		})
+	}
+}
+
+func TestDetector_QuotaTopicsDoNotTurnRetryHeadersIntoDenials(t *testing.T) {
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		provider Provider
+		topic    string
+		denial   string
+	}{
+		{ProviderClaude, "Capacity remaining: 90%", "Over capacity, please try again"},
+		{ProviderGemini, "Quota: 10000 tokens remaining", "Quota exceeded for project"},
+	} {
+		t.Run(string(tc.provider), func(t *testing.T) {
+			d, err := NewDetector(tc.provider, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if d.check(tc.topic+"\nRetry-After: 90\n", now, true) {
+				t.Fatal("a quota topic and a retry header do not prove rate limiting")
+			}
+			if !d.RetryAfter().Equal(now.Add(90 * time.Second)) {
+				t.Fatal("the server retry deadline was discarded")
+			}
+			if !d.check(tc.denial, now.Add(time.Second), true) {
+				t.Fatal("a later explicit denial was not detected")
+			}
+			if !d.RetryAfter().Equal(now.Add(90*time.Second)) || !d.QuotaReset().IsZero() {
+				t.Fatal("denial matching changed server deadlines or invented an account reset")
+			}
+		})
+	}
+}
+
 func TestParseRetryAfterHeaders(t *testing.T) {
 	now := time.Date(2026, 10, 7, 12, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {
