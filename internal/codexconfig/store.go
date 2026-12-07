@@ -12,23 +12,55 @@ import (
 )
 
 const MaxConfigBytes = 16 << 20
+const cliStoreKey = "cli_auth_credentials_store"
+const MCPStoreKey = "mcp_oauth_credentials_store"
 
 // WithFileStore selects file storage without rewriting unrelated TOML.
 func WithFileStore(data []byte, exists bool) ([]byte, error) {
-	const settingLine = `cli_auth_credentials_store = "file"`
 	if !exists {
-		return []byte("# Managed by caam to ensure file-based auth storage\n" + settingLine + "\n"), nil
+		return []byte("# Managed by caam to ensure file-based auth storage\n" + cliStoreKey + " = \"file\"\n"), nil
 	}
-	start, end, err := codexCredentialStoreValue(string(data))
+	start, end, err := codexCredentialStoreValue(string(data), cliStoreKey)
 	if err != nil {
 		return nil, fmt.Errorf("inspect config.toml credential store: %w", err)
 	}
-	if start >= 0 {
-		if isFileStoreValue(string(data[start:end])) {
-			return data, nil
+	return setStoreValue(data, cliStoreKey, start, end, "file"), nil
+}
+
+// WithPrivateMCPStore pins MCP OAuth to the shallow profile's own credential
+// file. An explicit disabled setting in either policy still forbids local OAuth.
+// host is optional and is read only when synchronizing shared policy.
+func WithPrivateMCPStore(data, host []byte) ([]byte, error) {
+	start, end, err := codexCredentialStoreValue(string(data), MCPStoreKey)
+	if err != nil {
+		return nil, fmt.Errorf("inspect profile MCP OAuth store: %w", err)
+	}
+	want := "file"
+	if start >= 0 && storeValueEquals(string(data[start:end]), "disabled") {
+		want = "disabled"
+	}
+	if len(host) != 0 {
+		hStart, hEnd, err := codexCredentialStoreValue(string(host), MCPStoreKey)
+		if err != nil {
+			return nil, fmt.Errorf("inspect host MCP OAuth store: %w", err)
 		}
-		updated := string(data[:start]) + `"file"` + string(data[end:])
-		return []byte(updated), nil
+		if hStart >= 0 && storeValueEquals(string(host[hStart:hEnd]), "disabled") {
+			want = "disabled"
+		}
+	}
+	updated := setStoreValue(data, MCPStoreKey, start, end, want)
+	if len(updated) > MaxConfigBytes {
+		return nil, errors.New("updated Codex config would exceed size limit")
+	}
+	return updated, nil
+}
+
+func setStoreValue(data []byte, key string, start, end int, want string) []byte {
+	if start >= 0 {
+		if storeValueEquals(string(data[start:end]), want) {
+			return data
+		}
+		return []byte(string(data[:start]) + strconv.Quote(want) + string(data[end:]))
 	}
 
 	// The key is absent, so we must add it as a TOP-LEVEL key. Appending to the
@@ -53,14 +85,14 @@ func WithFileStore(data []byte, exists bool) ([]byte, error) {
 	}
 	newLines := make([]string, 0, len(lines)+1)
 	newLines = append(newLines, lines[:insertAt]...)
-	newLines = append(newLines, settingLine)
+	newLines = append(newLines, key+" = "+strconv.Quote(want))
 	newLines = append(newLines, lines[insertAt:]...)
-	return []byte(strings.Join(newLines, "\n")), nil
+	return []byte(strings.Join(newLines, "\n"))
 }
 
-// isFileStoreValue compares a validated TOML string with the native file
-// storage mode, including literal, basic and multiline spellings.
-func isFileStoreValue(value string) bool {
+// storeValueEquals compares a validated TOML string with a storage mode,
+// including literal, basic and multiline spellings.
+func storeValueEquals(value, want string) bool {
 	quote := value[0]
 	multi := strings.HasPrefix(value, strings.Repeat(string(quote), 3))
 	if multi {
@@ -70,9 +102,8 @@ func isFileStoreValue(value string) bool {
 		value = value[1 : len(value)-1]
 	}
 	if quote == '\'' {
-		return value == "file"
+		return value == want
 	}
-	want := "file"
 	for len(value) > 0 {
 		if multi && value[0] == '\\' {
 			rest := strings.TrimLeft(value[1:], " \t\r\n")
@@ -118,11 +149,11 @@ func CheckFileStore(home string) error {
 // CheckFileStoreData checks an already captured config without reopening its
 // path. An absent config selects the native default file store.
 func CheckFileStoreData(data []byte) error {
-	start, end, err := codexCredentialStoreValue(string(data))
+	start, end, err := codexCredentialStoreValue(string(data), cliStoreKey)
 	if err != nil {
 		return fmt.Errorf("inspect Codex credential store: %w", err)
 	}
-	if start >= 0 && !isFileStoreValue(string(data[start:end])) {
+	if start >= 0 && !storeValueEquals(string(data[start:end]), "file") {
 		return ErrNonFileStore
 	}
 	return nil
@@ -132,8 +163,7 @@ func CheckFileStoreData(data []byte) error {
 // unrelated TOML. This is a bounded source editor, not a general TOML validator:
 // it rejects malformed structure and ambiguous target assignments before any
 // write, while leaving unrelated settings and string contents verbatim.
-func codexCredentialStoreValue(data string) (int, int, error) {
-	const key = "cli_auth_credentials_store"
+func codexCredentialStoreValue(data, key string) (int, int, error) {
 	start, end := -1, -1
 	root := true
 	for pos := 0; pos < len(data); {

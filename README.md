@@ -308,14 +308,25 @@ Per-provider real (private) files — everything else under the provider's home 
 | Provider | Real / private files | Spawn pins |
 |----------|----------------------|------------|
 | `claude` | `.claude/.credentials.json`, `.claude/.credentials.lock`, `.claude/settings.json`, `.claude.json`; optional `.claude/.caam-identity.json`, `.claude/meta.json`, `.claude/auth.json`, `.claude/.claude.json` | (none; `$HOME/.claude` is the config dir) |
-| `codex`  | `.codex/auth.json`, `.codex/config.toml` (file credential store enforced; shared tables refreshed from your real config on every spawn, hook/project/notice state kept private), and runtime directories `app-server-control/`, `app-server-daemon/`, and `ipc/` under `.codex/` | `CODEX_HOME=<profile>/.codex` |
+| `codex`  | `auth.json` (Codex login), `.credentials.json` (MCP OAuth logins), `config.toml`, `secrets/` (encrypted storage), `mcp-oauth-locks/` (refresh locks), and daemon directories `app-server-control/`, `app-server-daemon/`, and `ipc/`, all under `.codex/` | `CODEX_HOME=<profile>/.codex` |
 | `agy`    | `.gemini/antigravity-cli/antigravity-oauth-token` (+ optional `.gemini/google_accounts.json`, `.gemini/oauth_creds.json`); `.gemini/antigravity-cli/settings.json` is a separate private configuration copy seeded from your current real HOME | `GEMINI_HOME=<profile>/.gemini` |
 
-Codex creates its daemon sockets and locks inside each shallow profile. On
-the first spawn after upgrading, CAAM detaches old links to shared runtime
-directories, including with `--no-sync-config`. If `--print-env` reports a
-shared directory, run `caam shallow-spawn <name> -- true` once, then export
-again. Existing connections use their original daemon until you relaunch them.
+Each shallow Codex profile has its own daemon sockets, locks, and MCP OAuth
+logins. Profiles inherit the host's MCP server definitions. To sign in to one
+of those servers for a profile, run
+`caam shallow-spawn <name> -- codex mcp login <server>`. CAAM selects file
+storage in the base configuration, so ordinary MCP OAuth reads and writes
+use the profile's `$CODEX_HOME/.credentials.json`. An explicit
+`mcp_oauth_credentials_store = "disabled"` keeps local MCP OAuth storage off.
+Codex's own `--profile` settings and CLI overrides can supersede the base
+configuration. Even in file mode, `codex mcp logout <server>` can also
+attempt to delete the matching entry from the operating system's keyring.
+
+On the first spawn after upgrading, CAAM detaches legacy links to the host's
+MCP credentials and daemon directories, including with `--no-sync-config`.
+If `--print-env` reports that the profile needs repair, run
+`caam shallow-spawn <name> -- true` once, then export again. Existing
+connections use their original daemon until you relaunch them.
 
 Antigravity settings contain machine configuration, including permissions,
 trusted workspaces, model preferences and telemetry. `caam backup agy` saves
@@ -607,10 +618,10 @@ The providers preserve their respective configuration formats:
 - **Codex retains profile-only tables.** A table your profile has and your real
   HOME does not is left alone; the real side wins where it defines a setting.
 
-`cli_auth_credentials_store = "file"` is re-enforced on every codex sync, so a
-profile can never be talked into a shared keychain. Codex uses structural edits
-that preserve comments, key order and formatting; Claude writes private JSON
-documents. A second sync writes nothing. Pass `--no-sync-config` to skip policy
+CAAM enforces file storage for the Codex login and for enabled MCP OAuth
+storage on every shallow Codex sync. Codex uses structural edits that preserve
+comments, key order and formatting. Claude writes private JSON documents.
+A second sync writes nothing. Pass `--no-sync-config` to skip policy
 refresh. Claude settings must still be valid and private: old links to host
 settings are detached even with this flag, and preparation failures stop the
 launch. `--print-env` stays read-only.

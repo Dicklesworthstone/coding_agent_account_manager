@@ -317,7 +317,7 @@ func TestShallowCodexStoreSelectionBeforeLaunchAndExport(t *testing.T) {
 			}
 			dir := filepath.Join(base, "seat", ".codex")
 			cfg := filepath.Join(dir, "config.toml")
-			const original = "cli_auth_credentials_store = 'keyring' # local choice\nmodel = 'local'\n"
+			const original = "cli_auth_credentials_store = 'keyring' # local choice\nmcp_oauth_credentials_store = 'keyring'\nmodel = 'local'\n"
 			if err := os.WriteFile(cfg, []byte(original), 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -338,7 +338,7 @@ func TestShallowCodexStoreSelectionBeforeLaunchAndExport(t *testing.T) {
 			spawnExec = func(_ string, _ []string, _ []string) error {
 				calls++
 				got, err := os.ReadFile(cfg)
-				if err != nil || string(got) != strings.Replace(original, "'keyring'", "\"file\"", 1) {
+				if err != nil || string(got) != strings.ReplaceAll(original, "'keyring'", "\"file\"") {
 					t.Errorf("wrong Codex config at exec: %q, %v", got, err)
 				}
 				return nil
@@ -358,6 +358,64 @@ func TestShallowCodexStoreSelectionBeforeLaunchAndExport(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestShallowCodexDetachesInheritedMCPCredentialsBeforeLaunch(t *testing.T) {
+	base, host := shallowEnv(t)
+	_, _, err := runCmdCaptured(t, "shallow-profile", "create", "seat", "--tool", "codex")
+	require.NoError(t, err)
+	hostDir := filepath.Join(host, ".codex")
+	require.NoError(t, os.MkdirAll(hostDir, 0o700))
+	hostFile := filepath.Join(hostDir, ".credentials.json")
+	profileFile := filepath.Join(base, "seat", ".codex", ".credentials.json")
+	require.NoError(t, os.WriteFile(hostFile, []byte("host login"), 0o600))
+	require.NoError(t, os.Symlink(hostFile, profileFile))
+	hostBefore := snapshotShallowTestTree(t, hostDir)
+	profileBefore := snapshotShallowTestTree(t, filepath.Dir(profileFile))
+
+	oldExec, oldCheck := spawnExec, shallowCodexDaemonCheck
+	t.Cleanup(func() { spawnExec, shallowCodexDaemonCheck = oldExec, oldCheck })
+	var calls []string
+	loggedIn := false
+	check := func() {
+		t.Helper()
+		info, err := os.Lstat(profileFile)
+		if !loggedIn {
+			require.ErrorIs(t, err, os.ErrNotExist)
+			return
+		}
+		require.NoError(t, err)
+		require.True(t, info.Mode().IsRegular())
+		body, err := os.ReadFile(profileFile)
+		require.NoError(t, err)
+		require.Equal(t, "seat login", string(body))
+	}
+	shallowCodexDaemonCheck = func(string, bool, string) codexDaemonWarning {
+		check()
+		calls = append(calls, "daemon")
+		return codexDaemonWarning{}
+	}
+	spawnExec = func(string, []string, []string) error {
+		check()
+		calls = append(calls, "exec")
+		if !loggedIn {
+			loggedIn = true
+			return os.WriteFile(profileFile, []byte("seat login"), 0o600)
+		}
+		return nil
+	}
+	stdout, _, err := runCmdCaptured(t, "shallow-spawn", "seat", "--print-env", "--json")
+	require.ErrorContains(t, err, "MCP credentials")
+	assertShallowExportFailure(t, "json", stdout)
+	require.Equal(t, profileBefore, snapshotShallowTestTree(t, filepath.Dir(profileFile)))
+	bin, err := os.Executable()
+	require.NoError(t, err)
+	for range 2 {
+		_, _, err := runCmdCaptured(t, "shallow-spawn", "seat", "--no-sync-config", "--reload-daemon", "--", bin)
+		require.NoError(t, err)
+	}
+	require.Equal(t, []string{"daemon", "exec", "daemon", "exec"}, calls)
+	require.Equal(t, hostBefore, snapshotShallowTestTree(t, hostDir))
 }
 
 func TestShallowCodexSharedStoreRefused(t *testing.T) {

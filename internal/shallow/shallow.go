@@ -41,6 +41,7 @@
 package shallow
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -55,7 +56,6 @@ import (
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/claudesettings"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
-	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/codex"
 )
 
 // ProfileMetaFilename is the JSON sidecar that records when/where the
@@ -83,9 +83,12 @@ var alwaysSkip = map[string]bool{
 	"orch-homes": true, // user-style default location
 }
 
-// Codex creates these directories under CODEX_HOME for its process sockets
-// and locks. A link to the real home would reconnect a different account's daemon.
-var codexRuntimeDirs = []string{"app-server-control", "app-server-daemon", "ipc"}
+// Daemon endpoints, OAuth refresh coordination, and encrypted secret stores
+// belong to one CODEX_HOME, even when operator settings are shared.
+var codexPrivateDirs = []string{"app-server-control", "app-server-daemon", "ipc", "mcp-oauth-locks", "secrets"}
+
+// Codex writes the MCP servers' OAuth tokens here on the first MCP login.
+const codexMCPCredentialsFile = ".credentials.json"
 
 // providerLayout describes a provider's shallow HOME layout: which paths are
 // REAL (private, never symlinked) versus symlinked passthroughs to the user's
@@ -667,12 +670,7 @@ func (m *Manager) writeRealFiles(home string, layout *providerLayout, opts Creat
 			return err
 		}
 	case "codex":
-		// Seed the shallow config.toml from the user's real ~/.codex/config.toml
-		// (preserving [mcp_servers.*] and every other user section), THEN force
-		// file-based credential storage on top of it. Without the seed, the
-		// shallow .codex starts empty and EnsureFileCredentialStore would write a
-		// stub config containing only the credential-store line, silently dropping
-		// the user's MCP configuration so MCP tools stop loading (issue #46).
+		// Preserve host MCP server definitions while isolating their logins.
 		if err := m.writeCodexConfig(home); err != nil {
 			return err
 		}
@@ -794,10 +792,7 @@ func (m *Manager) ensureClaudeOnboarding(home string, opts CreateOptions) error 
 // mutate the user's real one); seeding a copy is what preserves the content
 // (issue #46).
 //
-// If the real config.toml is absent, we fall back to EnsureFileCredentialStore's
-// minimal stub — there is simply nothing to preserve. If a config already exists
-// in the (staging) shallow HOME, it is kept and only the credential-store line
-// is reconciled.
+// If the host config is absent, only the credential-store settings are needed.
 func (m *Manager) writeCodexConfig(home string) error {
 	shallowCodex := filepath.Join(home, ".codex")
 	shallowConfig := filepath.Join(shallowCodex, "config.toml")
@@ -817,10 +812,8 @@ func (m *Manager) writeCodexConfig(home string) error {
 		return fmt.Errorf("stat shallow codex config: %w", err)
 	}
 
-	// Force file-based credential storage (replaces a keychain setting if the
-	// seeded config had one; appends the line otherwise; no-op if already file).
-	if err := codex.EnsureFileCredentialStore(shallowCodex); err != nil {
-		return fmt.Errorf("configure codex credential store: %w", err)
+	if err := prepareCodexCredentialStores(shallowCodex, false); err != nil {
+		return fmt.Errorf("configure codex credential stores: %w", err)
 	}
 	return nil
 }
@@ -1183,8 +1176,10 @@ func (m *Manager) populateInnerSymlinks(home, dirName string, layout *providerLa
 		}
 		// Reserve these names regardless of case: the shallow home can
 		// reside on a case-insensitive volume.
-		if layout.provider == "codex" && dirName == ".codex" && slices.Contains(codexRuntimeDirs, strings.ToLower(name)) {
-			continue
+		if layout.provider == "codex" && dirName == ".codex" {
+			if strings.EqualFold(name, codexMCPCredentialsFile) || slices.Contains(codexPrivateDirs, strings.ToLower(name)) {
+				continue
+			}
 		}
 		// Only macOS Claude layouts populate this private directory. A
 		// security preference can name the host Keychain by absolute path,
@@ -2042,6 +2037,41 @@ func copyFileMode(src, dst string, mode os.FileMode) error {
 		return fmt.Errorf("rename: %w", err)
 	}
 	return nil
+}
+
+// Keep the moved entry if a native login has replaced the inspected alias.
+// Link can restore it without overwriting a newer login at the original name.
+func retireInheritedAuth(dir *os.Root, name string, observed os.FileInfo, guard func() error) error {
+	backup := ".caam-inherited-auth-" + rand.Text()
+	placeholder, err := dir.OpenFile(backup, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	if err := placeholder.Close(); err != nil {
+		_ = dir.Remove(backup)
+		return err
+	}
+	if guard != nil {
+		if err := guard(); err != nil {
+			_ = dir.Remove(backup)
+			return err
+		}
+	}
+	if err := dir.Rename(name, backup); err != nil {
+		_ = dir.Remove(backup)
+		return err
+	}
+	info, err := dir.Lstat(backup)
+	if err != nil || info.Mode().Type() != observed.Mode().Type() || !os.SameFile(info, observed) {
+		if err := dir.Link(backup, name); err == nil {
+			if err := dir.Remove(backup); err != nil {
+				return err
+			}
+			return fmt.Errorf("%s changed during credential isolation repair; retry", name)
+		}
+		return fmt.Errorf("%s changed during credential isolation repair; preserved at %s", name, filepath.Join(dir.Name(), backup))
+	}
+	return dir.Remove(backup)
 }
 
 // writeFileAtomic writes data to path with mode, atomically.

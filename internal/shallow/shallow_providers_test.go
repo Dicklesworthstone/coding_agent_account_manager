@@ -127,6 +127,9 @@ func TestCreateCodexProfile(t *testing.T) {
 	if !strings.Contains(string(cfg), `cli_auth_credentials_store = "file"`) {
 		t.Fatalf("config.toml missing file-store enforcement: %q", cfg)
 	}
+	if !strings.Contains(string(cfg), `mcp_oauth_credentials_store = "file"`) {
+		t.Fatalf("config.toml missing MCP file store: %q", cfg)
+	}
 
 	// Non-auth codex state (sessions) passes through as a symlink.
 	target := mustSymlink(t, filepath.Join(got, ".codex", "sessions"), ".codex/sessions")
@@ -161,6 +164,8 @@ func TestCreateCodexProfilesKeepRuntimeEndpointsPrivate(t *testing.T) {
 			"app-server-control/app-server-startup.lock",
 			"app-server-daemon/daemon.pid.lock",
 			"ipc/ipc.sock",
+			"mcp-oauth-locks/file-store.lock",
+			"secrets/mcp_oauth.age",
 		} {
 			path := filepath.Join(home, ".codex", filepath.FromSlash(endpoint))
 			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
@@ -207,6 +212,46 @@ func TestCodexRuntimeUnlinkPreservesConcurrentPrivateDirectory(t *testing.T) {
 	}
 }
 
+func TestCreateCodexProfileKeepsMCPCredentialsPrivate(t *testing.T) {
+	for _, hostName := range []string{".credentials.json", ".Credentials.JSON"} {
+		t.Run(hostName, func(t *testing.T) {
+			host := multiHome(t)
+			hostFile := filepath.Join(host, ".codex", hostName)
+			writeFile(t, hostFile, "host MCP login")
+			mgr, err := NewManager(t.TempDir(), host)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"alice", "bob"} {
+				home, err := mgr.Create(name, CreateOptions{Provider: "codex"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Lstat(filepath.Join(home, ".codex", hostName)); !os.IsNotExist(err) {
+					t.Fatalf("new profile %s inherited the host MCP credential entry: %v", name, err)
+				}
+				writeFile(t, filepath.Join(home, ".codex", ".credentials.json"), name)
+			}
+			for _, name := range []string{"alice", "bob"} {
+				if got := readFile(t, filepath.Join(mgr.BaseDir(), name, ".codex", ".credentials.json")); got != name {
+					t.Fatalf("profile %s read another MCP login", name)
+				}
+			}
+			if got := readFile(t, hostFile); got != "host MCP login" {
+				t.Fatal("profile changed host MCP credentials")
+			}
+		})
+	}
+}
+
+func TestCreateCodexProfilePreservesDisabledMCPOAuth(t *testing.T) {
+	const disabled = `mcp_oauth_credentials_store = "disabled"`
+	_, home, _ := codexFixture(t, disabled+"\n")
+	if body := readFile(t, filepath.Join(home, ".codex", "config.toml")); !strings.Contains(body, disabled) {
+		t.Fatal("profile creation enabled explicitly disabled MCP OAuth storage")
+	}
+}
+
 // TestCreateCodexProfilePreservesMCPConfig is the #46 property: a shallow codex
 // profile must carry the user's real ~/.codex/config.toml (including
 // [mcp_servers.*] sections) into the shallow HOME, while still forcing
@@ -217,7 +262,7 @@ func TestCreateCodexProfilePreservesMCPConfig(t *testing.T) {
 
 	// Give the real HOME a codex config with an MCP section AND a non-file
 	// credential store, so we prove BOTH preservation and enforcement.
-	realConfig := "cli_auth_credentials_store = \"keychain\"\n\n" +
+	realConfig := "cli_auth_credentials_store = \"keychain\"\nmcp_oauth_credentials_store = \"keyring\"\n\n" +
 		"[mcp_servers.tavily]\n" +
 		"command = \"npx\"\n" +
 		"args = [\"-y\", \"tavily-mcp\"]\n\n" +
@@ -254,8 +299,10 @@ func TestCreateCodexProfilePreservesMCPConfig(t *testing.T) {
 	if !strings.Contains(body, `cli_auth_credentials_store = "file"`) {
 		t.Fatalf("shallow config.toml did not enforce file credential store:\n%s", body)
 	}
-	if strings.Contains(body, `"keychain"`) {
-		t.Fatalf("shallow config.toml kept the keychain credential store:\n%s", body)
+	root, _, _ := strings.Cut(body, "[mcp_servers.")
+	if !strings.Contains(root, `mcp_oauth_credentials_store = "file"`) || strings.Contains(root, `"keyring"`) ||
+		strings.Contains(root, `"keychain"`) {
+		t.Fatalf("shallow config.toml did not select private stores for both logins:\n%s", body)
 	}
 
 	// Editing the shallow config must NOT mutate the user's real config.
