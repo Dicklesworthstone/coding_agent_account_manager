@@ -1311,8 +1311,7 @@ func (m *Manager) validateClaudeLibrary(home string) error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("inspect shallow Keychains: %w", err)
 	}
-	// Existing links may expose the host Keychain under another name. Refuse
-	// unsafe or unresolvable links while leaving profile-local resources alone.
+	// Existing links may expose the host Keychain under another name.
 	entries, err := os.ReadDir(lib)
 	if err != nil {
 		return fmt.Errorf("read shallow Library: %w", err)
@@ -1321,7 +1320,11 @@ func (m *Manager) validateClaudeLibrary(home string) error {
 		if entry.Type()&os.ModeSymlink == 0 {
 			continue
 		}
-		resolved, err := filepath.EvalSymlinks(filepath.Join(lib, entry.Name()))
+		link := filepath.Join(lib, entry.Name())
+		resolved, err := filepath.EvalSymlinks(link)
+		if errors.Is(err, os.ErrNotExist) && m.missingClaudeLibraryPassthrough(link) {
+			continue
+		}
 		if err != nil {
 			return fmt.Errorf("cannot verify shallow Library link %q: %w", entry.Name(), err)
 		}
@@ -1331,6 +1334,28 @@ func (m *Manager) validateClaudeLibrary(home string) error {
 		}
 	}
 	return nil
+}
+
+// macOS updates can remove an ordinary Library entry after CAAM mirrored it
+// (#147). Only accept the literal host path written by populateInnerSymlinks.
+// Lstat distinguishes an absent entry from a host alias with a missing target.
+func (m *Manager) missingClaudeLibraryPassthrough(link string) bool {
+	name := filepath.Base(link)
+	if strings.EqualFold(name, "Keychains") || strings.EqualFold(name, "Preferences") {
+		return false
+	}
+	hostLibrary := filepath.Join(m.realHome, "Library")
+	hostEntry := filepath.Join(hostLibrary, name)
+	target, err := os.Readlink(link)
+	if err != nil || target != hostEntry {
+		return false
+	}
+	parent, err := os.Lstat(hostLibrary)
+	if err != nil || !parent.IsDir() {
+		return false
+	}
+	_, err = os.Lstat(hostEntry)
+	return errors.Is(err, os.ErrNotExist)
 }
 
 // RepairClaudeKeychainBoundary migrates pre-fix macOS Claude profiles before

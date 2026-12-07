@@ -483,7 +483,10 @@ symlink's target. If a private `Library` already contains a `Keychains`
 entry or an existing symlink resolving into the host Keychain, launch stops
 and the entry is left untouched. New host entries are also checked before
 they are linked into a profile: Library-level aliases into Keychains and links
-that cannot be resolved stop creation or spawn. Existing private files and
+that cannot be resolved stop creation or spawn. If macOS removes an ordinary
+host Library entry, profiles that already linked to that exact entry can
+still launch or export their environment. CAAM checks the target again on
+each launch and export if the entry reappears. Existing private files and
 directories keep their contents. Ordinary preference links retain their
 passthrough behavior, including temporarily dangling links.
 

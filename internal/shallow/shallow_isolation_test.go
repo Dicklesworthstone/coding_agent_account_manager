@@ -585,6 +585,12 @@ func TestValidateClaudeLibraryReadOnly(t *testing.T) {
 		{"alias descendant", true},
 		{"alias chain", true},
 		{"unresolved alias", true},
+		{"missing sibling host entry", true},
+		{"missing non-Library host entry", true},
+		{"dangling host alias", true},
+		{"dangling host Preferences", true},
+		{"missing host Library parent", true},
+		{"symlinked host Library parent", true},
 		{"cyclic alias", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -641,6 +647,23 @@ func TestValidateClaudeLibraryReadOnly(t *testing.T) {
 				link("Bridge", filepath.Join(lib, "Alias"))
 			case "unresolved alias":
 				link("missing", filepath.Join(lib, "Alias"))
+			case "missing sibling host entry":
+				link(filepath.Join(hostLibrary, "Missing"), filepath.Join(lib, "Alias"))
+			case "missing non-Library host entry":
+				link(filepath.Join(mgr.RealHome(), "Alias"), filepath.Join(lib, "Alias"))
+			case "dangling host alias":
+				link(filepath.Join(hostKeys, "missing"), filepath.Join(hostLibrary, "Alias"))
+				link(filepath.Join(hostLibrary, "Alias"), filepath.Join(lib, "Alias"))
+			case "dangling host Preferences":
+				link(filepath.Join(hostLibrary, "Preferences"), filepath.Join(lib, "Preferences"))
+			case "missing host Library parent", "symlinked host Library parent":
+				if err := os.Rename(hostLibrary, hostLibrary+".old"); err != nil {
+					t.Fatal(err)
+				}
+				if tc.name == "symlinked host Library parent" {
+					link(hostLibrary+".old", hostLibrary)
+				}
+				link(filepath.Join(hostLibrary, "Alias"), filepath.Join(lib, "Alias"))
 			case "cyclic alias":
 				link("Alias", filepath.Join(lib, "Alias"))
 			}
@@ -657,6 +680,72 @@ func TestValidateClaudeLibraryReadOnly(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Issue #147: the host removed an ordinary resource after CAAM mirrored it.
+// Validate the same profile as the resource disappears and changes identity.
+func TestClaudeLibraryPassthroughAfterHostEntryDisappears(t *testing.T) {
+	mgr, profile := claudeLibrarySourceFixture(t)
+	hostLibrary := filepath.Join(mgr.RealHome(), "Library")
+	resource := filepath.Join(hostLibrary, "Stickers")
+	writeFile(t, filepath.Join(resource, "data"), "ordinary resource")
+	if runtime.GOOS == "darwin" {
+		if _, err := mgr.Create("p", CreateOptions{Provider: "claude"}); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		// Exercise the same filesystem policy on builders without macOS.
+		if err := os.MkdirAll(filepath.Join(profile, "Library"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		layout := &providerLayout{provider: "claude", realEntries: []string{"Library/Keychains"}}
+		if err := mgr.populateInnerSymlinks(profile, "Library", layout); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	check := func(phase string, wantErr bool) {
+		t.Helper()
+		before := snapshotClaudeLibraryTree(t, profile)
+		hostBefore := snapshotClaudeLibraryTree(t, mgr.RealHome())
+		err := mgr.validateClaudeLibrary(profile)
+		if (err != nil) != wantErr {
+			t.Fatalf("%s: validation error = %v, want error %v", phase, err, wantErr)
+		}
+		if runtime.GOOS == "darwin" {
+			if err := mgr.ValidateClaudeKeychainBoundary("p"); (err != nil) != wantErr {
+				t.Fatalf("%s: export validation error = %v, want error %v", phase, err, wantErr)
+			}
+		}
+		if !maps.Equal(before, snapshotClaudeLibraryTree(t, profile)) ||
+			!maps.Equal(hostBefore, snapshotClaudeLibraryTree(t, mgr.RealHome())) {
+			t.Fatalf("%s: validation modified profile or host", phase)
+		}
+		if runtime.GOOS == "darwin" {
+			if err := mgr.RepairClaudeKeychainBoundary("p"); (err != nil) != wantErr {
+				t.Fatalf("%s: preparation error = %v, want error %v", phase, err, wantErr)
+			}
+		}
+	}
+	if got := readFile(t, filepath.Join(profile, "Library", "Stickers", "data")); got != "ordinary resource" {
+		t.Fatalf("mirrored resource = %q", got)
+	}
+	moved := filepath.Join(mgr.RealHome(), "previous-stickers")
+	if err := os.Rename(resource, moved); err != nil {
+		t.Fatal(err)
+	}
+	check("absent", false)
+	if err := os.Rename(moved, resource); err != nil {
+		t.Fatal(err)
+	}
+	check("restored directory", false)
+	if err := os.Rename(resource, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(hostLibrary, "Keychains"), resource); err != nil {
+		t.Fatal(err)
+	}
+	check("replaced with Keychains alias", true)
 }
 
 // Exercise the private Preferences layout without requiring native macOS.
