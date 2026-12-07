@@ -311,6 +311,8 @@ func TestShellMappedWrapperExecutesImportedAccount(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// An older isolated profile selects only the CLI file store.
+			writeInitCredential(t, filepath.Join(prof.CodexHomePath(), "config.toml"), "cli_auth_credentials_store = 'file'\n")
 			accounts, err := authfile.NewVault(authfile.DefaultVaultPath()).List("codex")
 			if err != nil || len(accounts) != 0 {
 				t.Fatalf("setup unexpectedly needs a vault account: %v, %v", accounts, err)
@@ -332,6 +334,7 @@ func TestShellMappedWrapperExecutesImportedAccount(t *testing.T) {
 set -eu
 test -f "$CODEX_HOME/../.lock" || exit 91
 test -z "${OPENAI_API_KEY-}${OPENAI_BASE_URL-}" || exit 92
+grep -Fqx 'mcp_oauth_credentials_store = "file"' "$CODEX_HOME/config.toml" || exit 93
 cat "$CODEX_HOME/auth.json" > "$CAAM_SHELL_NATIVE_AUTH"
 printf '%s\000' "$CODEX_HOME" "$HOME" "$@" > "$CAAM_SHELL_NATIVE_ARGS"
 exit "$CAAM_SHELL_NATIVE_STATUS"
@@ -586,10 +589,7 @@ func TestProfileShellRunsSelectedEnvironment(t *testing.T) {
 			setupEnvCommandProfile(t, t.TempDir())
 			registry.Register(claude.New())
 			registry.Register(gemini.New())
-			prof, err := profileStore.Create(tc.tool, "selected", "oauth")
-			if err != nil {
-				t.Fatal(err)
-			}
+			prof := createEnvironmentTestProfile(t, profileStore, tc.tool, "selected")
 			for _, key := range tc.keys {
 				t.Setenv(key, "synthetic-wrong-account")
 			}
@@ -791,6 +791,19 @@ func TestProfileShellParseErrorsCannotBecomeSuccessfulEval(t *testing.T) {
 }
 
 func TestCodexProfileEnvironmentHonorsChangedCredentialStore(t *testing.T) {
+	for _, tc := range []struct{ name, config, wantError string }{
+		{"CLI keyring", "cli_auth_credentials_store = 'keyring'\n", "file credential storage"},
+		{"MCP keyring", "mcp_oauth_credentials_store = 'keyring'\n", "MCP OAuth"},
+		{"legacy missing MCP setting", "cli_auth_credentials_store = 'file'\n", "MCP OAuth"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkChangedProfileStore(t, tc.config, tc.wantError)
+		})
+	}
+}
+
+func checkChangedProfileStore(t *testing.T, contents, wantError string) {
+	t.Helper()
 	prof := setupEnvCommandProfile(t, t.TempDir())
 	export, exported := envOutputCommand(t, false, true, false)
 	if err := envCmd.RunE(export, []string{"codex", prof.Name}); err != nil {
@@ -802,7 +815,7 @@ func TestCodexProfileEnvironmentHonorsChangedCredentialStore(t *testing.T) {
 	}
 	t.Setenv(environmentContextKey, original.Set[environmentContextKey])
 	config := filepath.Join(prof.CodexHomePath(), "config.toml")
-	if err := os.WriteFile(config, []byte("cli_auth_credentials_store = 'keyring'\n"), 0600); err != nil {
+	if err := os.WriteFile(config, []byte(contents), 0600); err != nil {
 		t.Fatal(err)
 	}
 	before := profileShellSnapshot(t, prof.BasePath)
@@ -814,7 +827,7 @@ func TestCodexProfileEnvironmentHonorsChangedCredentialStore(t *testing.T) {
 			args = append(args, mode)
 		}
 		cmd, out, _ := profileShellTestCommand(context.Background(), args...)
-		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "file credential storage") {
+		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), wantError) {
 			t.Fatalf("profile shell %q did not reject the selected backend: %v", mode, err)
 		}
 		if mode == "--print" && !strings.HasPrefix(out.String(), "false ") || mode != "--print" && out.Len() != 0 {
@@ -822,7 +835,7 @@ func TestCodexProfileEnvironmentHonorsChangedCredentialStore(t *testing.T) {
 		}
 	}
 	cmd, out := envOutputCommand(t, false, true, false)
-	if err := envCmd.RunE(cmd, []string{"codex", prof.Name}); err == nil || out.Len() != 0 {
+	if err := envCmd.RunE(cmd, []string{"codex", prof.Name}); err == nil || !strings.Contains(err.Error(), wantError) || out.Len() != 0 {
 		t.Fatalf("caam env exported a non-file store: %v, %s", err, out)
 	}
 	cmd, out = envOutputCommand(t, false, true, true)

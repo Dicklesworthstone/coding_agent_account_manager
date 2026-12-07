@@ -111,18 +111,75 @@ func EnsureFileCredentialStore(home string) error {
 	return atomicWriteFile(configPath, updated, 0600)
 }
 
-// CheckProfileCredentialStore verifies that the native CLI will use this
-// profile's auth.json. Exporting or launching an environment must not rewrite
-// a user's config or silently fall through to the host credential backend.
+type profileStoreAction int
+
+const (
+	checkStores profileStoreAction = iota
+	migrateMCPStore
+	setupStores
+)
+
+// CheckProfileCredentialStore validates both stores before exporting an
+// isolated environment. A read-only export cannot migrate an older profile.
 func (p *Provider) CheckProfileCredentialStore(prof *profile.Profile) error {
-	home := prof.CodexHomePath()
-	if err := codexconfig.CheckFileStore(home); err != nil {
-		if errors.Is(err, codexconfig.ErrNonFileStore) {
-			return fmt.Errorf("%w in %s; preview 'caam setup codex-store' with CODEX_HOME set to this profile directory", err, home)
-		}
+	return prepareProfileStores(prof, checkStores)
+}
+
+// PrepareRun migrates the MCP store before an isolated child starts. An
+// existing CLI keyring selection still requires an explicit setup or login.
+func (p *Provider) PrepareRun(ctx context.Context, prof *profile.Profile) error {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return nil
+	return prepareProfileStores(prof, migrateMCPStore)
+}
+
+func prepareProfileStores(prof *profile.Profile, action profileStoreAction) error {
+	if err := checkProfileMCPPaths(prof); err != nil {
+		return err
+	}
+	home := prof.CodexHomePath()
+	path := filepath.Join(home, "config.toml")
+	current, err := readStoreConfig(path)
+	if err != nil {
+		return err
+	}
+	data := current.Data
+	if action == setupStores {
+		data, err = codexconfig.WithFileStore(data, current.Exists)
+	} else {
+		err = codexconfig.CheckFileStoreData(data)
+	}
+	if err != nil {
+		return profileCLIStoreError(home, err)
+	}
+	updated, err := codexconfig.WithPrivateMCPStore(data, nil)
+	if err != nil || bytes.Equal(current.Data, updated) {
+		return err
+	}
+	if action == checkStores {
+		return fmt.Errorf("Codex profile %q requires a private MCP OAuth store; run caam exec codex <profile> -- --version once before exporting", prof.Name)
+	}
+	return atomicWriteFileGuarded(path, updated, 0600, func() error {
+		if err := checkProfileMCPPaths(prof); err != nil {
+			return err
+		}
+		live, err := readStoreConfig(path)
+		if err != nil {
+			return err
+		}
+		if !live.equal(current) && !bytes.Equal(live.Data, updated) {
+			return errors.New("Codex profile config changed during credential store preparation; retry")
+		}
+		return nil
+	})
+}
+
+func profileCLIStoreError(home string, err error) error {
+	if errors.Is(err, codexconfig.ErrNonFileStore) {
+		return fmt.Errorf("%w in %s; preview 'caam setup codex-store' with CODEX_HOME set to this profile directory", err, home)
+	}
+	return err
 }
 
 // AuthFiles returns the auth file specifications for Codex.
@@ -139,12 +196,7 @@ func (p *Provider) AuthFiles() []provider.AuthFileSpec {
 
 // PrepareProfile sets up the profile directory structure.
 func (p *Provider) PrepareProfile(ctx context.Context, prof *profile.Profile) error {
-	// Create codex_home directory for isolated context
-	codexHomePath := prof.CodexHomePath()
-	if err := os.MkdirAll(codexHomePath, 0700); err != nil {
-		return fmt.Errorf("create codex_home: %w", err)
-	}
-	if err := EnsureFileCredentialStore(codexHomePath); err != nil {
+	if err := prepareProfileStores(prof, setupStores); err != nil {
 		return fmt.Errorf("configure codex credential store: %w", err)
 	}
 
@@ -212,12 +264,13 @@ func (p *Provider) Env(ctx context.Context, prof *profile.Profile) (map[string]s
 
 // Login initiates the authentication flow.
 func (p *Provider) Login(ctx context.Context, prof *profile.Profile) error {
-	if err := EnsureFileCredentialStore(prof.CodexHomePath()); err != nil {
+	if provider.AuthMode(prof.AuthMode) == provider.AuthModeDeviceCode {
+		return p.LoginWithDeviceCode(ctx, prof)
+	}
+	if err := prepareProfileStores(prof, setupStores); err != nil {
 		return fmt.Errorf("configure codex credential store: %w", err)
 	}
 	switch provider.AuthMode(prof.AuthMode) {
-	case provider.AuthModeDeviceCode:
-		return p.LoginWithDeviceCode(ctx, prof)
 	case provider.AuthModeAPIKey:
 		return p.loginWithAPIKey(ctx, prof)
 	default:
@@ -230,6 +283,9 @@ func (p *Provider) SupportsDeviceCode() bool {
 }
 
 func (p *Provider) LoginWithDeviceCode(ctx context.Context, prof *profile.Profile) error {
+	if err := prepareProfileStores(prof, setupStores); err != nil {
+		return fmt.Errorf("configure codex credential store: %w", err)
+	}
 	env, err := provider.ProfileEnvironment(ctx, p, prof)
 	if err != nil {
 		return err
@@ -354,8 +410,24 @@ func (p *Provider) loginWithAPIKey(ctx context.Context, prof *profile.Profile) e
 
 // Logout clears authentication credentials.
 func (p *Provider) Logout(ctx context.Context, prof *profile.Profile) error {
-	authPath := filepath.Join(prof.CodexHomePath(), "auth.json")
-	if err := os.Remove(authPath); err != nil && !os.IsNotExist(err) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := checkProfileMCPPaths(prof); err != nil {
+		return err
+	}
+	// Contain removal inside the selected profile even if its Codex home
+	// is replaced between the layout check and the unlink.
+	base, err := os.OpenRoot(prof.BasePath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer base.Close()
+	authPath := filepath.Join(filepath.Base(prof.CodexHomePath()), "auth.json")
+	if err := base.Remove(authPath); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove auth.json: %w", err)
 	}
 	return nil
@@ -366,7 +438,7 @@ func (p *Provider) Status(ctx context.Context, prof *profile.Profile) (*provider
 	status := &provider.ProfileStatus{
 		HasLockFile: prof.IsLocked(),
 	}
-	if err := p.CheckProfileCredentialStore(prof); err != nil {
+	if err := checkProfileCLIStore(prof); err != nil {
 		status.Error = err.Error()
 		return status, nil
 	}
@@ -378,6 +450,13 @@ func (p *Provider) Status(ctx context.Context, prof *profile.Profile) (*provider
 	}
 
 	return status, nil
+}
+
+// Passive account checks inspect the CLI login backend without migrating the
+// MCP configuration or requiring an adopted native home to be writable.
+func checkProfileCLIStore(prof *profile.Profile) error {
+	home := prof.CodexHomePath()
+	return profileCLIStoreError(home, codexconfig.CheckFileStore(home))
 }
 
 // ValidateProfile checks if the profile is correctly configured.
@@ -505,6 +584,9 @@ func (p *Provider) ImportAuth(ctx context.Context, sourcePath string, prof *prof
 	if prof == nil || strings.TrimSpace(prof.BasePath) == "" {
 		return nil, fmt.Errorf("profile has no base path")
 	}
+	if err := checkProfileMCPPaths(prof); err != nil {
+		return nil, err
+	}
 	data, err := readCodexCredentialSource(sourcePath)
 	if err != nil {
 		return nil, err
@@ -522,7 +604,9 @@ func (p *Provider) ImportAuth(ctx context.Context, sourcePath string, prof *prof
 			return nil, fmt.Errorf("source and destination refer to the same credential file")
 		}
 	}
-	if err := atomicWriteFile(targetPath, data, 0600); err != nil {
+	if err := atomicWriteFileGuarded(targetPath, data, 0600, func() error {
+		return checkProfileMCPPaths(prof)
+	}); err != nil {
 		return nil, fmt.Errorf("write imported auth.json: %w", err)
 	}
 	prof.AuthMode = string(credential.mode)
@@ -763,7 +847,7 @@ func (p *Provider) VerifyCredential(ctx context.Context, prof *profile.Profile) 
 			Outcome: provider.VerificationInconclusive, Code: "verification_canceled", Error: err.Error(), CheckedAt: time.Now(),
 		}, err
 	}
-	if err := p.CheckProfileCredentialStore(prof); err != nil {
+	if err := checkProfileCLIStore(prof); err != nil {
 		return &provider.CredentialVerification{
 			Outcome: provider.VerificationInconclusive, Code: "credential_store_unavailable", Error: err.Error(), CheckedAt: time.Now(),
 		}, nil
@@ -772,7 +856,7 @@ func (p *Provider) VerifyCredential(ctx context.Context, prof *profile.Profile) 
 	if err == nil && result.Attempts > 0 {
 		// Identical auth.json bytes no longer identify the running account
 		// when the native config selects a different backend mid-request.
-		if storeErr := p.CheckProfileCredentialStore(prof); storeErr != nil {
+		if storeErr := checkProfileCLIStore(prof); storeErr != nil {
 			result.Outcome, result.Code = provider.VerificationChanged, "credential_store_changed"
 			result.Error = "Codex credential store changed during verification; verify the current login again"
 		}
@@ -802,7 +886,7 @@ func (p *Provider) validateTokenPassive(ctx context.Context, prof *profile.Profi
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := p.CheckProfileCredentialStore(prof); err != nil {
+	if err := checkProfileCLIStore(prof); err != nil {
 		result.Error = err.Error()
 		return result, nil
 	}

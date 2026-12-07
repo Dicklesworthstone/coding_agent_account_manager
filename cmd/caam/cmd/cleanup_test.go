@@ -388,10 +388,7 @@ func TestEnvCmdClearsInheritedCredentialOverrides(t *testing.T) {
 		t.Run(tc.tool, func(t *testing.T) {
 			setupEnvCommandProfile(t, t.TempDir())
 			registry.Register(claude.New())
-			prof, err := profileStore.Create(tc.tool, "selected", "oauth")
-			if err != nil {
-				t.Fatal(err)
-			}
+			prof := createEnvironmentTestProfile(t, profileStore, tc.tool, "selected")
 			for _, key := range tc.keys {
 				t.Setenv(key, "synthetic-parent-credential")
 			}
@@ -688,14 +685,8 @@ func newEnvironmentRootFixture(t *testing.T, layout string) environmentRootFixtu
 	t.Setenv("OPENAI_API_KEY", os.Getenv("CAAM_TEST_ENV_SECRET"))
 	t.Setenv("ANTHROPIC_API_KEY", os.Getenv("CAAM_TEST_ENV_SECRET"))
 	store := profile.NewStore(profile.DefaultStorePath())
-	first, err := store.Create(firstTool, "work", "oauth")
-	if err != nil {
-		t.Fatal(err)
-	}
-	next, err := store.Create(nextTool, "other", "oauth")
-	if err != nil {
-		t.Fatal(err)
-	}
+	first := createEnvironmentTestProfile(t, store, firstTool, "work")
+	next := createEnvironmentTestProfile(t, store, nextTool, "other")
 	configuration := config.ConfigPath()
 	writeNativeTestCredential(t, configuration, `{}`)
 	for _, prof := range []*profile.Profile{first, next} {
@@ -1020,9 +1011,19 @@ func setupEnvCommandProfile(t *testing.T, base string) *profile.Profile {
 	profileStore = profile.NewStore(base)
 	registry = provider.NewRegistry()
 	registry.Register(codex.New())
-	prof, err := profileStore.Create("codex", "exports", "oauth")
+	return createEnvironmentTestProfile(t, profileStore, "codex", "exports")
+}
+
+func createEnvironmentTestProfile(t *testing.T, store *profile.Store, tool, name string) *profile.Profile {
+	t.Helper()
+	prof, err := store.Create(tool, name, "oauth")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if tool == "codex" {
+		if err := codex.New().PrepareRun(t.Context(), prof); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return prof
 }

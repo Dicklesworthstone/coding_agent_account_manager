@@ -198,6 +198,16 @@ caam exec codex personal@gmail.com -- "review code"
 
 Each profile gets its own `$HOME` and `$CODEX_HOME` with symlinks to your real `.ssh`, `.gitconfig`, etc.
 
+For Codex, `caam exec` prepares legacy profiles to keep MCP OAuth logins in
+the profile's own credential file. An explicit `disabled` setting stays in
+effect. If `caam env` or `caam profile shell` reports that migration is
+needed, run `caam exec codex <profile> -- --version` once.
+
+Older adopted profiles can have a `codex_home` symlink to the host.
+Use `caam profile clone codex <source> <target> --with-auth` to make an
+independent copy with the selected credentials. The clone starts with fresh
+daemon sockets, PID files, and locks.
+
 **What is and isn't isolated inside a profile:**
 
 | Path | Treatment | Why |

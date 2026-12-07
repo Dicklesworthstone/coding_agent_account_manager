@@ -480,6 +480,10 @@ printf success > "$CAAM_TEST_LOGIN_MARKER"
 			if content, err := os.ReadFile(marker); err != nil || string(content) != "success" {
 				t.Fatalf("native login did not use selected environment: %q, %v", content, err)
 			}
+			config, err := os.ReadFile(filepath.Join(prof.CodexHomePath(), "config.toml"))
+			if err != nil || !strings.Contains(string(config), `mcp_oauth_credentials_store = "file"`) {
+				t.Fatalf("login did not prepare the private MCP store: %q, %v", config, err)
+			}
 		})
 	}
 }
@@ -499,6 +503,9 @@ func TestImportedAPIKeyOwnsMergedCodexEnvironment(t *testing.T) {
 			}
 			p := New()
 			if _, err := p.ImportAuth(context.Background(), source, prof); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.PrepareRun(context.Background(), prof); err != nil {
 				t.Fatal(err)
 			}
 			changes, err := provider.ProfileEnvironment(context.Background(), p, prof)
@@ -543,6 +550,9 @@ test "$ANTHROPIC_API_KEY" = unrelated || exit 14
 
 	t.Run("new profile retains ambient enrollment input", func(t *testing.T) {
 		prof := &profile.Profile{Name: "new", Provider: "codex", AuthMode: "api-key", BasePath: t.TempDir()}
+		if err := New().PrepareRun(context.Background(), prof); err != nil {
+			t.Fatal(err)
+		}
 		changes, err := provider.ProfileEnvironment(context.Background(), New(), prof)
 		if err != nil {
 			t.Fatal(err)
@@ -562,6 +572,9 @@ test "$ANTHROPIC_API_KEY" = unrelated || exit 14
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(filepath.Join(prof.CodexHomePath(), "auth.json"), []byte(`{"auth_mode":"chatgpt","tokens":{"access_token":"synthetic-oauth","refresh_token":"synthetic-renewal"}}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := New().PrepareRun(context.Background(), prof); err != nil {
 			t.Fatal(err)
 		}
 		changes, err := provider.ProfileEnvironment(context.Background(), New(), prof)
@@ -586,6 +599,9 @@ test "$ANTHROPIC_API_KEY" = unrelated || exit 14
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(filepath.Join(prof.CodexHomePath(), "auth.json"), []byte(`{"OPENAI_API_KEY":42}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := New().PrepareRun(context.Background(), prof); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := provider.ProfileEnvironment(context.Background(), New(), prof); err == nil {
@@ -782,6 +798,10 @@ func TestPrepareProfile(t *testing.T) {
 		if !info.IsDir() {
 			t.Error("codex_home should be a directory")
 		}
+		config, err := os.ReadFile(filepath.Join(codexHomePath, "config.toml"))
+		if err != nil || !strings.Contains(string(config), `mcp_oauth_credentials_store = "file"`) {
+			t.Fatalf("new profile's MCP store = %q, %v", config, err)
+		}
 
 		// Check home (pseudo-home for passthroughs)
 		homePath := prof.HomePath()
@@ -831,6 +851,58 @@ func TestPrepareProfile(t *testing.T) {
 			t.Errorf("second PrepareProfile() error = %v", err)
 		}
 	})
+}
+
+func TestIsolatedCodexMCPStoreMigration(t *testing.T) {
+	const rootPolicy = "model = 'local'\n"
+	const server = "[mcp_servers.tools]\nurl = 'https://mcp.example'\n"
+	for _, tc := range []struct {
+		name, policy, want string
+		needsMigration     bool
+	}{
+		{"missing", "", `mcp_oauth_credentials_store = "file"`, true},
+		{"keyring", "mcp_oauth_credentials_store = 'keyring' # note\n", `mcp_oauth_credentials_store = "file" # note`, true},
+		{"auto", "mcp_oauth_credentials_store = 'auto'\n", `mcp_oauth_credentials_store = "file"`, true},
+		{"disabled", "'mcp_oauth_credentials_store' = 'disabled'\n", `'mcp_oauth_credentials_store' = 'disabled'`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			p := New()
+			prof := &profile.Profile{Name: "work", Provider: "codex", BasePath: t.TempDir()}
+			if err := os.MkdirAll(prof.CodexHomePath(), 0700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(prof.CodexHomePath(), "config.toml")
+			original := rootPolicy + tc.policy + server
+			if err := os.WriteFile(path, []byte(original), 0600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := provider.ProfileEnvironment(ctx, p, prof)
+			if (err != nil) != tc.needsMigration {
+				t.Fatalf("export err = %v, needs migration = %v", err, tc.needsMigration)
+			}
+			if data, err := os.ReadFile(path); err != nil || string(data) != original {
+				t.Fatal("environment export changed the config")
+			}
+			if err := p.PrepareRun(ctx, prof); err != nil {
+				t.Fatal(err)
+			}
+			config, err := os.ReadFile(path)
+			if err != nil || !strings.Contains(string(config), tc.want) ||
+				!strings.Contains(string(config), rootPolicy) || !strings.Contains(string(config), server) {
+				t.Fatalf("updated config = %q, %v", config, err)
+			}
+			if _, err := provider.ProfileEnvironment(ctx, p, prof); err != nil {
+				t.Fatalf("export after preparation: %v", err)
+			}
+			if err := p.PrepareRun(ctx, prof); err != nil {
+				t.Fatal(err)
+			}
+			if data, err := os.ReadFile(path); err != nil || !bytes.Equal(config, data) {
+				t.Fatal("repeat preparation changed the config")
+			}
+		})
+	}
 }
 
 // =============================================================================
@@ -883,6 +955,25 @@ func TestEnv(t *testing.T) {
 // =============================================================================
 
 func TestLogout(t *testing.T) {
+	t.Run("leaves login in linked host home alone", func(t *testing.T) {
+		prof := &profile.Profile{Name: "adopted", Provider: "codex", BasePath: t.TempDir()}
+		host := t.TempDir()
+		path := filepath.Join(host, "auth.json")
+		const login = `{"access_token":"synthetic-host-account"}`
+		if err := os.WriteFile(path, []byte(login), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(host, prof.CodexHomePath()); err != nil {
+			t.Skipf("directory symlinks unavailable: %v", err)
+		}
+		if err := New().Logout(context.Background(), prof); err == nil {
+			t.Fatal("logout accepted a linked Codex home")
+		}
+		if data, err := os.ReadFile(path); err != nil || string(data) != login {
+			t.Fatalf("host login changed: %q, %v", data, err)
+		}
+	})
+
 	t.Run("removes auth.json", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		prof := &profile.Profile{
@@ -899,6 +990,13 @@ func TestLogout(t *testing.T) {
 		if err := os.WriteFile(authPath, []byte(`{"token":"test"}`), 0600); err != nil {
 			t.Fatal(err)
 		}
+		// Clearing the login is independent of the MCP store in an existing
+		// private profile. Logout must not migrate the config.
+		configPath := filepath.Join(prof.CodexHomePath(), "config.toml")
+		const legacyConfig = "mcp_oauth_credentials_store = 'auto'\n"
+		if err := os.WriteFile(configPath, []byte(legacyConfig), 0600); err != nil {
+			t.Fatal(err)
+		}
 
 		// Logout
 		if err := p.Logout(context.Background(), prof); err != nil {
@@ -908,6 +1006,9 @@ func TestLogout(t *testing.T) {
 		// Verify removed
 		if _, err := os.Stat(authPath); !os.IsNotExist(err) {
 			t.Error("auth.json should be removed after Logout")
+		}
+		if data, err := os.ReadFile(configPath); err != nil || string(data) != legacyConfig {
+			t.Fatal("logout changed the MCP configuration")
 		}
 	})
 

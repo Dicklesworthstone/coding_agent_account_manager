@@ -56,6 +56,7 @@ func setupIsolatedLoginTest(t *testing.T, mode string) (*profile.Profile, string
 	// same real native PID whose marker the parent observes.
 	script := `#!/bin/sh
 set -eu
+grep -Fqx 'mcp_oauth_credentials_store = "file"' "$CODEX_HOME/config.toml"
 locked=no
 if [ -f "$CODEX_HOME/../.lock" ]; then locked=yes; fi
 printf '%s\n' "$$" "$locked" "$@" > "$CAAM_LOGIN_TEST_MARKER"
