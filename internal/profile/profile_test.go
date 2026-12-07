@@ -1606,6 +1606,19 @@ func TestStoreCloneWithAuthSymlinkedCodexHome(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(realCodex, "auth.json"), authContent, 0600); err != nil {
 		t.Fatalf("WriteFile() error = %v", err)
 	}
+	for _, name := range []string{"app-server-control", "app-server-daemon", "MCP-OAUTH-LOCKS"} {
+		dir := filepath.Join(realCodex, name)
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "running.lock"), []byte("source"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Some older layouts link IPC to a live runtime directory outside the home.
+	if err := os.Symlink(t.TempDir(), filepath.Join(realCodex, "ipc")); err != nil {
+		t.Fatal(err)
+	}
 
 	codexHome := source.CodexHomePath()
 	_ = os.RemoveAll(codexHome)
@@ -1624,6 +1637,14 @@ func TestStoreCloneWithAuthSymlinkedCodexHome(t *testing.T) {
 	}
 	if string(got) != string(authContent) {
 		t.Errorf("cloned auth content = %q, want %q", string(got), string(authContent))
+	}
+	for _, name := range []string{"app-server-control", "app-server-daemon", "MCP-OAUTH-LOCKS", "ipc"} {
+		if _, err := os.Lstat(filepath.Join(cloned.CodexHomePath(), name)); !os.IsNotExist(err) {
+			t.Errorf("cloned source runtime entry %q: %v", name, err)
+		}
+		if _, err := os.Lstat(filepath.Join(realCodex, name)); err != nil {
+			t.Errorf("lost source runtime entry %q: %v", name, err)
+		}
 	}
 
 	if n := cloned.CountAuthFiles(); n == 0 {

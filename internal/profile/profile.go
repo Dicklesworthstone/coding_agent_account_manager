@@ -16,12 +16,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/claudesettings"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/codexconfig"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/passthrough"
 )
@@ -1555,7 +1557,7 @@ func copyDir(src, dst, root string) error {
 		return err
 	}
 
-	return filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
+	return filepath.WalkDir(src, func(path string, entry os.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -1569,8 +1571,20 @@ func copyDir(src, dst, root string) error {
 		if rel == "." {
 			return nil
 		}
+		// An adopted home may be serving live sessions during a clone. Leave
+		// their endpoints and process state entirely in the source home.
+		if root == "codex_home" && slices.Contains(codexconfig.RuntimeDirs(), strings.ToLower(rel)) {
+			if entry.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 
 		targetPath := filepath.Join(dst, rel)
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			// Provider preparation recreates these ambient tooling links. Never
 			// copy shared SSH/cloud trees or preserve a provider credential link.

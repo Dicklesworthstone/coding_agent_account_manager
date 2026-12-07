@@ -55,6 +55,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/claudesettings"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/codexconfig"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 )
 
@@ -85,7 +86,7 @@ var alwaysSkip = map[string]bool{
 
 // Daemon endpoints, OAuth refresh coordination, and encrypted secret stores
 // belong to one CODEX_HOME, even when operator settings are shared.
-var codexPrivateDirs = []string{"app-server-control", "app-server-daemon", "ipc", "mcp-oauth-locks", "secrets"}
+var codexPrivateDirs = codexconfig.PrivateDirs()
 
 // Codex writes the MCP servers' OAuth tokens here on the first MCP login.
 const codexMCPCredentialsFile = ".credentials.json"
