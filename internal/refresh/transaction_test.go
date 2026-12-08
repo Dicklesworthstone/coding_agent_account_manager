@@ -23,6 +23,7 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	profilepkg "github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
+	caamsync "github.com/Dicklesworthstone/coding_agent_account_manager/internal/sync"
 )
 
 type transactionFixture struct {
@@ -100,6 +101,82 @@ func transactionServer(t *testing.T, provider string, handler http.HandlerFunc) 
 func transactionResponse(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write([]byte(`{"access_token":"SYNTHETIC-NEW-ACCESS","refresh_token":"SYNTHETIC-NEW-REFRESH","expires_in":3600}`))
+}
+
+func TestRefreshQueuesOnlyAcceptedVaultPublication(t *testing.T) {
+	for _, outcome := range []string{"accepted", "live-changed", "rejected", "queue-corrupt"} {
+		t.Run(outcome, func(t *testing.T) {
+			f := newTransactionFixture(t, "codex")
+			t.Setenv("XDG_CONFIG_HOME", filepath.Join(filepath.Dir(f.vault.BasePath()), "config"))
+			machine := caamsync.NewMachine("offline-peer", "localhost")
+			if err := caamsync.UpdateSyncState(context.Background(), caamsync.SyncDataDir(), func(state *caamsync.SyncState) error {
+				state.Pool.Enabled, state.Pool.AutoSync = true, true
+				state.Pool.Machines[machine.ID] = machine
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			queuePath := filepath.Join(caamsync.SyncDataDir(), "queue.json")
+			corrupt := []byte(`{"entries":`)
+			if outcome == "queue-corrupt" {
+				if err := os.WriteFile(queuePath, corrupt, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var requests atomic.Int32
+			transactionServer(t, "codex", func(w http.ResponseWriter, _ *http.Request) {
+				requests.Add(1)
+				if outcome == "rejected" {
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
+					return
+				}
+				if outcome == "live-changed" {
+					writeTransactionFile(t, f.live, []byte(`{"access_token":"different-login","refresh_token":"different-family","account_id":"different-account"}`))
+				}
+				transactionResponse(w)
+			})
+			err := RefreshProfile(context.Background(), "codex", "work", f.vault, f.health, WithProfileStore(f.profiles))
+			source, readErr := os.ReadFile(f.source)
+			if readErr != nil || requests.Load() != 1 {
+				t.Fatalf("refresh did not perform one owned exchange: requests=%d err=%v", requests.Load(), readErr)
+			}
+			if outcome == "rejected" {
+				if err == nil || IsDeliveryIncomplete(err) || !bytes.Equal(source, f.original) {
+					t.Fatalf("rejected exchange became a publication: %v", err)
+				}
+			} else {
+				if !bytes.Contains(source, []byte("SYNTHETIC-NEW-ACCESS")) {
+					t.Fatal("accepted vault grant was not retained")
+				}
+				wantWarning := outcome != "accepted"
+				if (err != nil) != wantWarning || wantWarning && !IsDeliveryIncomplete(err) {
+					t.Fatalf("publication or queue warning changed accepted-renewal classification: %v", err)
+				}
+			}
+			if outcome == "queue-corrupt" {
+				got, readErr := os.ReadFile(queuePath)
+				if readErr != nil || !bytes.Equal(got, corrupt) || !strings.Contains(err.Error(), "automatic sync queue") {
+					t.Fatal("queue persistence failure was hidden or erased durable state")
+				}
+				return
+			}
+			state, stateErr := caamsync.ReadSyncState(context.Background(), caamsync.SyncDataDir())
+			if stateErr != nil {
+				t.Fatal(stateErr)
+			}
+			if outcome == "rejected" {
+				if len(state.Queue.Entries) != 0 {
+					t.Fatal("rejected exchange queued a credential publication")
+				}
+				return
+			}
+			canonical, pathErr := filepath.EvalSymlinks(f.vault.BasePath())
+			if pathErr != nil || len(state.Queue.Entries) != 1 || state.Queue.Entries[0].VaultPath != canonical || state.Queue.Entries[0].Provider != "codex" || state.Queue.Entries[0].Profile != "work" || state.Queue.Entries[0].Trigger != "refresh" {
+				t.Fatal("accepted custom-vault renewal was not durably queued")
+			}
+		})
+	}
 }
 
 func codexRefreshTestJWT(payload string) string {

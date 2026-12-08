@@ -1858,6 +1858,36 @@ errors preserve existing pending work, and malformed state is reported instead
 of being replaced with empty defaults. Each state file is published atomically;
 the files do not form a single crash-atomic transaction.
 
+#### Automatic synchronization
+
+Configure your peers, then enable automatic sync and keep the daemon running:
+
+```bash
+caam sync enable
+caam daemon start
+caam sync queue
+caam sync log --errors
+```
+
+Accepted native and isolated backups, token renewals and discovered logins create
+durable jobs for their actual vault profiles. Publication does not wait for SSH.
+The daemon reconciles saved profiles at startup and periodically, drains pending
+jobs, and retries unavailable peers with backoff. Jobs survive daemon restarts.
+A full or damaged queue produces a warning while preserving the accepted backup
+or renewal; existing pending jobs are never evicted to make room.
+
+Automatic transfers retain the provider policies above. Claude and Codex default
+to host-local metadata; credential replication uses the guarded Claude/Gemini
+exchange. Cursor and OpenCode require explicit host-local policy for automatic
+sync; their existing credential transfers remain available through explicit
+`caam sync`. Both hosts need the corresponding guarded peer support.
+
+`caam sync disable` pauses automatic dispatch while preserving pending jobs.
+Run `caam sync queue --process` for an explicit drain, including when automatic
+sync is disabled. New jobs retain their vault path; older retries without a
+vault path require this command and use the current configured vault. Removing
+a machine cancels its pending jobs and records the cancellation in history.
+
 ### Uninstall Notes
 
 `caam uninstall` restores auth from any available `_original` backups first, then removes caam’s data/config. Useful flags:

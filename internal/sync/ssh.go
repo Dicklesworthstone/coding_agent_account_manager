@@ -1,6 +1,7 @@
 package sync
 
 import (
+	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -58,17 +59,42 @@ func NewSSHClient(m *Machine) *SSHClient {
 
 // Connect establishes an SSH connection to the machine.
 func (c *SSHClient) Connect(opts ConnectOptions) error {
+	return c.ConnectContext(context.Background(), opts)
+}
+
+// ConnectContext bounds TCP establishment, SSH negotiation and agent signing.
+// Cancellation closes only the connection being established by this call.
+func (c *SSHClient) ConnectContext(ctx context.Context, opts ConnectOptions) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if c.IsConnected() {
 		return nil // Already connected
 	}
 
 	c.opts = opts
-	if c.opts.Timeout == 0 {
+	if c.opts.Timeout <= 0 {
 		c.opts.Timeout = 10 * time.Second
 	}
+	ctx, cancel := context.WithTimeout(ctx, c.opts.Timeout)
+	defer cancel()
 
 	// Get authentication methods
-	authMethods, err := c.getAuthMethods()
+	authMethods, err := c.getAuthMethods(ctx)
+	if agentConn := c.agentConn; agentConn != nil {
+		done := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			_ = agentConn.Close()
+			close(done)
+		})
+		defer func() {
+			if !stop() {
+				<-done
+			}
+			_ = agentConn.Close()
+			c.agentConn = nil
+		}()
+	}
 	if err != nil {
 		return &SSHError{
 			Machine:    c.machine,
@@ -111,9 +137,46 @@ func (c *SSHClient) Connect(opts ConnectOptions) error {
 		Timeout:         c.opts.Timeout,
 	}
 
-	// Connect
+	// ssh.Dial only bounds TCP dialing. Keep the raw transport cancellable
+	// until negotiation finishes, and join its callback before publication.
 	addr := c.machine.HostPort()
-	client, err := ssh.Dial("tcp", addr, config)
+	client, err := func() (*ssh.Client, error) {
+		connection, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+		if err != nil {
+			return nil, err
+		}
+		deadline, _ := ctx.Deadline()
+		if err := connection.SetDeadline(deadline); err != nil {
+			_ = connection.Close()
+			return nil, err
+		}
+		done := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			_ = connection.Close()
+			close(done)
+		})
+		defer func() {
+			if !stop() {
+				<-done
+			}
+		}()
+		transport, channels, requests, err := ssh.NewClientConn(connection, addr, config)
+		if err != nil {
+			_ = connection.Close()
+			return nil, err
+		}
+		if err := connection.SetDeadline(time.Time{}); err != nil {
+			_ = transport.Close()
+			return nil, err
+		}
+		return ssh.NewClient(transport, channels, requests), nil
+	}()
+	if ctx.Err() != nil {
+		if client != nil {
+			_ = client.Close()
+		}
+		err = ctx.Err()
+	}
 	if err != nil {
 		return &SSHError{
 			Machine:    c.machine,
@@ -189,12 +252,12 @@ func (c *SSHClient) invalidateTransport(client *ssh.Client) error {
 }
 
 // getAuthMethods returns available SSH authentication methods.
-func (c *SSHClient) getAuthMethods() ([]ssh.AuthMethod, error) {
+func (c *SSHClient) getAuthMethods(ctx context.Context) ([]ssh.AuthMethod, error) {
 	var methods []ssh.AuthMethod
 
 	// 1. Try ssh-agent first
 	if c.opts.UseAgent {
-		if agentAuth, agentConn, err := getSSHAgentAuth(); err == nil {
+		if agentAuth, agentConn, err := getSSHAgentAuth(ctx); err == nil {
 			methods = append(methods, agentAuth)
 			c.agentConn = agentConn // Store for cleanup in Disconnect()
 		}
@@ -299,15 +362,21 @@ func addToKnownHosts(path, hostname string, key ssh.PublicKey) error {
 
 // getSSHAgentAuth returns an authentication method using ssh-agent.
 // Returns the auth method and the connection (caller must close when done).
-func getSSHAgentAuth() (ssh.AuthMethod, net.Conn, error) {
+func getSSHAgentAuth(ctx context.Context) (ssh.AuthMethod, net.Conn, error) {
 	socket := os.Getenv("SSH_AUTH_SOCK")
 	if socket == "" {
 		return nil, nil, errors.New("SSH_AUTH_SOCK not set")
 	}
 
-	conn, err := net.Dial("unix", socket)
+	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", socket)
 	if err != nil {
 		return nil, nil, err
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		if err := conn.SetDeadline(deadline); err != nil {
+			_ = conn.Close()
+			return nil, nil, err
+		}
 	}
 
 	agentClient := agent.NewClient(conn)

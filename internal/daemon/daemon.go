@@ -23,6 +23,7 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/notify"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/refresh"
+	caamsync "github.com/Dicklesworthstone/coding_agent_account_manager/internal/sync"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/update"
 )
 
@@ -122,6 +123,11 @@ type Daemon struct {
 	// discoveryWatcher owns native credential capture and is joined before the
 	// PID lock or log file is released, including during concurrent Stop calls.
 	discoveryWatcher *discovery.Watcher
+
+	// Automatic sync has its own joined lifetime, independent of the legacy
+	// maintenance loop's shutdown timeout.
+	autoSyncDone chan struct{}
+	autoSyncRun  func(context.Context, caamsync.AutoSyncConfig) error
 
 	ctx           context.Context
 	cancel        context.CancelFunc
@@ -384,6 +390,25 @@ func (d *Daemon) Start() error {
 			return fmt.Errorf("start automatic discovery: %w", err)
 		}
 	}
+	if d.vault != nil {
+		syncConfig := caamsync.DefaultAutoSyncConfig()
+		syncConfig.VaultPath = d.vault.BasePath()
+		syncConfig.Verbose = d.isVerbose()
+		syncConfig.OnError = func(err error) { d.logger.Printf("Automatic sync: %v", err) }
+		run := d.autoSyncRun
+		if run == nil {
+			run = caamsync.RunAutoSync
+		}
+		done := make(chan struct{})
+		d.autoSyncDone = done
+		workerContext := d.ctx
+		go func() {
+			defer close(done)
+			if err := run(workerContext, syncConfig); err != nil {
+				d.logger.Printf("Automatic sync stopped: %v", err)
+			}
+		}()
+	}
 	// Register startup and the run loop before exposing running=true to Stop.
 	d.wg.Add(1)
 	d.mu.Unlock()
@@ -471,6 +496,9 @@ func (d *Daemon) newDiscoveryWatcher() (*discovery.Watcher, error) {
 			d.stats.LastDiscoveredProfile = provider + "/" + profile
 			d.stats.LastDiscoveryError = ""
 			d.mu.Unlock()
+			if err := caamsync.QueuePublishedProfile(d.ctx, d.vault.BasePath(), provider, profile, "discovery"); err != nil {
+				d.logger.Printf("Saved discovered %s/%s, but could not queue automatic sync: %v", provider, profile, err)
+			}
 		},
 		OnError: func(err error) {
 			d.mu.Lock()
@@ -537,6 +565,7 @@ func (d *Daemon) Stop() error {
 	d.running = false
 	shutdownDone := d.stopDone
 	watcher := d.discoveryWatcher
+	autoSyncDone := d.autoSyncDone
 	d.mu.Unlock()
 	defer close(shutdownDone)
 	if d.cancel != nil {
@@ -547,6 +576,9 @@ func (d *Daemon) Stop() error {
 			d.logger.Printf("Automatic discovery stopped with a notifier error: %v", err)
 		}
 		d.logger.Println("Automatic discovery stopped")
+	}
+	if autoSyncDone != nil {
+		<-autoSyncDone
 	}
 
 	// Wait for goroutines to finish with timeout

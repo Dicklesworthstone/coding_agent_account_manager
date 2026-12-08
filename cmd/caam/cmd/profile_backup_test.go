@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
+	caamsync "github.com/Dicklesworthstone/coding_agent_account_manager/internal/sync"
 	"github.com/spf13/cobra"
 )
 
@@ -138,6 +140,50 @@ func TestProfileBackupCommandNonDisruptiveJSON(t *testing.T) {
 			t.Fatalf("missing snapshot artifact %s: %v", name, err)
 		}
 		requireOfflineClaudeSnapshot(t, name, source, saved)
+	}
+}
+
+func TestIsolatedBackupQueuesDestinationAndPreservesSource(t *testing.T) {
+	for _, command := range []string{"profile-backup", "backup-from-profile"} {
+		t.Run(command, func(t *testing.T) {
+			source, live := setupProfileBackupCommand(t)
+			sourceBefore, err := captureBackupTree(filepath.Dir(filepath.Dir(source)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			liveBefore, err := os.ReadFile(live)
+			if err != nil {
+				t.Fatal(err)
+			}
+			machine := caamsync.NewMachine("configured-peer", "localhost")
+			if err := caamsync.UpdateSyncState(context.Background(), caamsync.SyncDataDir(), func(state *caamsync.SyncState) error {
+				state.Pool.Enabled, state.Pool.AutoSync = true, true
+				state.Pool.Machines[machine.ID] = machine
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var output string
+			if command == "profile-backup" {
+				output, _, err = executeProfileBackupTest(t, "claude", "isolated", "--as", "saved-destination", "--json")
+			} else {
+				output, _, err = executeBackupSourceTest(t, "claude", "saved-destination", "--from-profile", "isolated", "--json")
+			}
+			var result profileBackupResult
+			if err != nil || json.Unmarshal([]byte(output), &result) != nil || !result.Success {
+				t.Fatalf("isolated backup failed: %v", err)
+			}
+			state, err := caamsync.ReadSyncState(context.Background(), caamsync.SyncDataDir())
+			canonical, pathErr := filepath.EvalSymlinks(authfile.DefaultVaultPath())
+			if err != nil || pathErr != nil || len(state.Queue.Entries) != 1 || state.Queue.Entries[0].Profile != "saved-destination" || state.Queue.Entries[0].VaultPath != canonical || state.Queue.Entries[0].Trigger != "backup" {
+				t.Fatal("isolated source name or a default namespace replaced the accepted target job")
+			}
+			assertBackupTreeUnchanged(t, filepath.Dir(filepath.Dir(source)), sourceBefore)
+			liveAfter, err := os.ReadFile(live)
+			if err != nil || !bytes.Equal(liveBefore, liveAfter) {
+				t.Fatal("queueing isolated backup changed the native login")
+			}
+		})
 	}
 }
 

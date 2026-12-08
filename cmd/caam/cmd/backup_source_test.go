@@ -17,6 +17,7 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/claude"
+	caamsync "github.com/Dicklesworthstone/coding_agent_account_manager/internal/sync"
 	"github.com/spf13/cobra"
 )
 
@@ -40,6 +41,87 @@ func executeBackupSourceTest(t *testing.T, args ...string) (string, string, erro
 	root.SetArgs(append([]string{"backup"}, args...))
 	err := root.Execute()
 	return out.String(), stderr.String(), err
+}
+
+func TestNativeBackupQueuesOnlyAcceptedCustomVaultSnapshot(t *testing.T) {
+	for _, outcome := range []string{"accepted", "caller-canceled", "failed", "queue-corrupt"} {
+		t.Run(outcome, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("CAAM_HOME", filepath.Join(root, "caam"))
+			t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
+			t.Setenv("CODEX_HOME", filepath.Join(root, "native"))
+			if err := os.MkdirAll(os.Getenv("CODEX_HOME"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(os.Getenv("CODEX_HOME"), "auth.json"), []byte(`{"OPENAI_API_KEY":"synthetic-native-key"}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			oldVault := vault
+			t.Cleanup(func() { vault = oldVault })
+			vault = authfile.NewVault(filepath.Join(root, "custom-vault"))
+			if outcome == "failed" {
+				if err := os.WriteFile(vault.BasePath(), []byte("blocked directory"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			machine := caamsync.NewMachine("configured-peer", "localhost")
+			if err := caamsync.UpdateSyncState(context.Background(), caamsync.SyncDataDir(), func(state *caamsync.SyncState) error {
+				state.Pool.Enabled, state.Pool.AutoSync = true, true
+				state.Pool.Machines[machine.ID] = machine
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			queuePath := filepath.Join(caamsync.SyncDataDir(), "queue.json")
+			if outcome == "queue-corrupt" {
+				if err := os.WriteFile(queuePath, []byte(`{"entries":`), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			command := &cobra.Command{}
+			if outcome == "caller-canceled" {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				command.SetContext(ctx)
+			}
+			command.Flags().Bool("json", true, "")
+			var stdout bytes.Buffer
+			command.SetOut(&stdout)
+			err := runBackup(command, []string{"codex", "accepted-target"})
+			var output backupOutput
+			if decodeErr := json.Unmarshal(stdout.Bytes(), &output); decodeErr != nil {
+				t.Fatal(decodeErr)
+			}
+			if outcome == "failed" {
+				if err == nil || output.Success {
+					t.Fatal("failed vault publication was reported as accepted")
+				}
+			} else if err != nil || !output.Success {
+				t.Fatalf("accepted backup became a failed command: %v", err)
+			}
+			if outcome == "queue-corrupt" {
+				data, readErr := os.ReadFile(queuePath)
+				if readErr != nil || string(data) != `{"entries":` || len(output.Warnings) != 1 || !strings.Contains(output.Warnings[0], "could not be queued") {
+					t.Fatal("accepted backup hid or overwrote a queue persistence failure")
+				}
+				return
+			}
+			state, stateErr := caamsync.ReadSyncState(context.Background(), caamsync.SyncDataDir())
+			if stateErr != nil {
+				t.Fatal(stateErr)
+			}
+			if outcome == "failed" {
+				if len(state.Queue.Entries) != 0 {
+					t.Fatal("failed publication created an automatic job")
+				}
+				return
+			}
+			canonical, pathErr := filepath.EvalSymlinks(vault.BasePath())
+			if pathErr != nil || len(state.Queue.Entries) != 1 || state.Queue.Entries[0].VaultPath != canonical || state.Queue.Entries[0].Profile != "accepted-target" || state.Queue.Entries[0].Trigger != "backup" {
+				t.Fatal("native backup queued the wrong vault or profile")
+			}
+		})
+	}
 }
 
 func TestBackupFromProfilePublishesUsableVaultWithoutTouchingLive(t *testing.T) {

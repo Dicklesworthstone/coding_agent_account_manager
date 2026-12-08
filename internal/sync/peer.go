@@ -114,7 +114,9 @@ func (p *peerStream) receive() (peerMessage, error) {
 func closePeerOnCancellation(ctx context.Context, connection io.Closer) func() {
 	bounded, cancel := context.WithTimeout(ctx, peerSessionTimeout)
 	stopped := make(chan struct{})
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		select {
 		case <-bounded.Done():
 			select {
@@ -131,7 +133,7 @@ func closePeerOnCancellation(ctx context.Context, connection io.Closer) func() {
 		}
 	}()
 	var once sync.Once
-	return func() { once.Do(func() { close(stopped); cancel() }) }
+	return func() { once.Do(func() { close(stopped); cancel(); <-done }) }
 }
 
 type sshPeerConnection struct {
@@ -778,7 +780,7 @@ func (s *Syncer) syncGuardedProfile(ctx context.Context, client *SSHClient, mach
 		return nil, errors.New("invalid local sync profile path")
 	}
 	planned := false
-	err := authfile.NewVault(s.vaultPath).WithMutationLock(func() error {
+	err := authfile.NewVault(s.vaultPath).WithMutationLockContext(ctx, func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -789,6 +791,14 @@ func (s *Syncer) syncGuardedProfile(ctx context.Context, client *SSHClient, mach
 		local, err := vaulttransfer.Capture(localPath)
 		if err != nil {
 			return errors.New("cannot capture local sync profile")
+		}
+		if s.expectedLocalDigest != "" && local.Digest() != s.expectedLocalDigest {
+			return errors.New("queued source changed before transfer; newer saved profile was preserved")
+		}
+		if s.beforeTransfer != nil {
+			if err := s.beforeTransfer(ctx); err != nil {
+				return err
+			}
 		}
 		dial := s.peerDial
 		if dial == nil {
@@ -831,6 +841,11 @@ func (s *Syncer) syncGuardedProfile(ctx context.Context, client *SSHClient, mach
 		if local.Check() != nil {
 			return errors.New("local sync profile changed; retry")
 		}
+		if s.beforeTransfer != nil {
+			if err := s.beforeTransfer(ctx); err != nil {
+				return err
+			}
+		}
 		if op.Direction == SyncPull {
 			if op.PayloadExcluded && local.Exists() {
 				return errors.New("host-local metadata cannot replace an existing profile")
@@ -854,6 +869,11 @@ func (s *Syncer) syncGuardedProfile(ctx context.Context, client *SSHClient, mach
 			recovery, publicationErr := vaulttransfer.Publish(remote, local, &vaulttransfer.Options{
 				Provider: provider,
 				CheckSource: func() error {
+					if s.beforeTransfer != nil {
+						if err := s.beforeTransfer(ctx); err != nil {
+							return err
+						}
+					}
 					if _, err := vaulttransfer.ProfilePath(s.vaultPath, ref.Provider, ref.Profile); err != nil {
 						return errors.New("local vault path changed during publication")
 					}
@@ -892,6 +912,11 @@ func (s *Syncer) syncGuardedProfile(ctx context.Context, client *SSHClient, mach
 		if ready.Kind != "ready" || !ready.OK {
 			return errors.New("peer rejected sync snapshot")
 		}
+		if s.beforeTransfer != nil {
+			if err := s.beforeTransfer(ctx); err != nil {
+				return err
+			}
+		}
 		if err := sendPeerSnapshotData(stream, outgoing); err != nil {
 			return err
 		}
@@ -903,7 +928,11 @@ func (s *Syncer) syncGuardedProfile(ctx context.Context, client *SSHClient, mach
 			switch message.Kind {
 			case "check_source":
 				_, pathErr := vaulttransfer.ProfilePath(s.vaultPath, ref.Provider, ref.Profile)
-				if err := stream.send(peerMessage{Kind: "source_checked", OK: pathErr == nil && local.Check() == nil}); err != nil {
+				var permissionErr error
+				if s.beforeTransfer != nil {
+					permissionErr = s.beforeTransfer(ctx)
+				}
+				if err := stream.send(peerMessage{Kind: "source_checked", OK: pathErr == nil && permissionErr == nil && local.Check() == nil}); err != nil {
 					return err
 				}
 			case "result":

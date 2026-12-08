@@ -979,7 +979,11 @@ func runSyncQueue(cmd *cobra.Command, args []string) error {
 	}
 
 	if process {
-		return runSyncQueueProcess(state, cmd.OutOrStdout())
+		ctx := cmd.Context()
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		return runSyncQueueProcess(ctx, state, cmd.OutOrStdout())
 	}
 
 	// Show queue
@@ -1362,78 +1366,21 @@ func runSyncStatusJSON(state *sync.SyncState, out io.Writer) error {
 }
 
 // runSyncQueueProcess processes pending queue entries.
-func runSyncQueueProcess(state *sync.SyncState, out io.Writer) error {
+func runSyncQueueProcess(ctx context.Context, state *sync.SyncState, out io.Writer) error {
 	if state.Queue == nil || len(state.Queue.Entries) == 0 {
 		fmt.Fprintln(out, "Sync queue is empty.")
 		return nil
 	}
 
-	ctx := context.Background()
-	syncer, err := sync.NewSyncer(sync.DefaultSyncerConfig())
-	if err != nil {
-		return fmt.Errorf("create syncer: %w", err)
-	}
-	defer syncer.Close()
-
 	fmt.Fprintln(out, "Processing pending retries...")
 	fmt.Fprintln(out, "")
-
-	// Track entries to remove after processing (avoid modifying slice during iteration)
-	type entryKey struct {
-		provider, profile, machine string
-	}
-	var toRemove []entryKey
-
-	processed := 0
 	total := len(state.Queue.Entries)
-	for _, entry := range state.Queue.Entries {
-		profile := fmt.Sprintf("%s/%s", entry.Provider, entry.Profile)
-		fmt.Fprintf(out, "  Retrying %s on %s...", profile, entry.Machine)
-
-		// Find the specific machine that failed
-		machine := state.Pool.GetMachine(entry.Machine)
-		if machine == nil {
-			fmt.Fprintf(out, " ✗ machine not found in pool\n")
-			// Machine was removed from pool, remove from queue
-			toRemove = append(toRemove, entryKey{entry.Provider, entry.Profile, entry.Machine})
-			continue
-		}
-
-		// Sync only with the specific machine that failed, not all machines
-		result, err := syncer.SyncProfileWithMachine(ctx, entry.Provider, entry.Profile, machine)
-		if err != nil {
-			fmt.Fprintf(out, " ✗ %v\n", err)
-			state.AddToQueue(entry.Provider, entry.Profile, entry.Machine, err.Error())
-			continue
-		}
-
-		if result.Success {
-			fmt.Fprintln(out, " ✓ OK")
-			toRemove = append(toRemove, entryKey{entry.Provider, entry.Profile, entry.Machine})
-			processed++
-		} else {
-			errMsg := "sync failed"
-			if result.Error != nil {
-				errMsg = result.Error.Error()
-			}
-			fmt.Fprintf(out, " ✗ %s\n", errMsg)
-			state.AddToQueue(entry.Provider, entry.Profile, entry.Machine, errMsg)
-		}
-	}
-
-	// Remove successful entries from queue
-	for _, key := range toRemove {
-		state.RemoveFromQueue(key.provider, key.profile, key.machine)
-	}
-
-	// Save updated state
-	if err := state.Save(); err != nil {
-		return fmt.Errorf("save state: %w", err)
-	}
-
+	cfg := sync.DefaultAutoSyncConfig()
+	cfg.StatePath = state.BasePath()
+	processed, err := sync.DrainSyncQueue(ctx, cfg)
 	fmt.Fprintln(out, "")
 	fmt.Fprintf(out, "Processed %d/%d queue entries\n", processed, total)
-	return nil
+	return err
 }
 
 // Helper functions

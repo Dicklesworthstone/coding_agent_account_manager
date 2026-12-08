@@ -694,6 +694,25 @@ root; discovery and transfer both use its `vault` subdirectory. These operations
 provide per-profile returned-error recovery, not a transaction across machines
 or a guarantee after a crash.
 
+Automatic sync now connects accepted credential publication to the existing
+daemon. Successful native/isolated backups, accepted refreshes (including
+incomplete live delivery), and discovery durably enqueue work with its canonical
+vault namespace. Startup and periodic reconciliation recover complete saved
+profiles whose publication hook was missed. The daemon owns and joins its worker;
+SSH setup, peer operations and vault-lock waits honor cancellation. Each attempt
+rechecks enablement, destination and transfer policy, binds to the captured
+source, and acknowledges only its queued generation. Newer publications survive
+older completions. Pending work survives restarts and failures with persisted
+backoff and no age eviction; full or malformed state is reported. Legacy retries
+without a vault namespace require explicit manual resolution. Automatic
+credential transfer uses only the guarded Claude/Gemini exchange; other providers
+require host-local metadata policy or an explicit direct manual sync.
+
+Configuration, queue and history saves merge against current state under a
+separate directory lease, preventing stale workers from undoing edits or
+resurrecting acknowledged work. Each state file is published atomically; this
+does not promise a transaction across all state files.
+
 #### 5.4 Explicit setup tokens for a single shallow launch
 
 For issue #131, `shallow-spawn --claude-oauth-token-fd N` reads a deliberately

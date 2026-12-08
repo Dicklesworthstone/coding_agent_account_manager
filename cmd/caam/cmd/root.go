@@ -40,6 +40,7 @@ import (
 	grokprovider "github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/grok"
 	opencodeprovider "github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/opencode"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/rotation"
+	caamsync "github.com/Dicklesworthstone/coding_agent_account_manager/internal/sync"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/tui"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/version"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/warnings"
@@ -974,6 +975,9 @@ func runBackup(cmd *cobra.Command, args []string) error {
 	output.Path = vault.ProfilePath(tool, profileName)
 	if tool == "claude" {
 		output.Warnings = claudeBackupIdentityWarnings(output.Path)
+	}
+	if err := caamsync.QueuePublishedProfile(cmd.Context(), vault.BasePath(), tool, profileName, "backup"); err != nil {
+		output.Warnings = append(output.Warnings, "Backup saved, but automatic sync could not be queued: "+err.Error())
 	}
 
 	if jsonOutput {

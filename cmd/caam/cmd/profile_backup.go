@@ -8,6 +8,7 @@ import (
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
+	caamsync "github.com/Dicklesworthstone/coding_agent_account_manager/internal/sync"
 	"github.com/spf13/cobra"
 )
 
@@ -202,6 +203,11 @@ func runIsolatedVaultBackup(cmd *cobra.Command, tool, source, target string) err
 			result.Warnings = append([]string{isolatedBackupWarning}, claudeBackupIdentityWarnings(result.Path)...)
 		} else {
 			result.Warnings = []string{"The snapshot shares the isolated profile's credential. For OAuth accounts, keep the isolated session stopped while using the vault copy because a refresh can invalidate the other copy."}
+		}
+	}
+	if result.Success {
+		if queueErr := caamsync.QueuePublishedProfile(cmd.Context(), authfile.DefaultVaultPath(), tool, target, "backup"); queueErr != nil {
+			result.Warnings = append(result.Warnings, "Backup saved, but automatic sync could not be queued: "+queueErr.Error())
 		}
 	}
 	if jsonOutput {

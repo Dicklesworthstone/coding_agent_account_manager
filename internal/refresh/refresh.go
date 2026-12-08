@@ -16,6 +16,7 @@ import (
 	caamdb "github.com/Dicklesworthstone/coding_agent_account_manager/internal/db"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	profilepkg "github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
+	caamsync "github.com/Dicklesworthstone/coding_agent_account_manager/internal/sync"
 )
 
 // maxErrorBodySize limits how much of an error response body we read.
@@ -123,7 +124,11 @@ func RefreshProfile(ctx context.Context, provider, profile string, vault *authfi
 	if err != nil {
 		return err
 	}
-	defer release()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	// Another CAAM refresh may have completed while this invocation waited.
 	// It must not exchange either the spent token or the newly rotated token.
 	if err := source.unchanged(); err != nil {
@@ -197,6 +202,16 @@ func RefreshProfile(ctx context.Context, provider, profile string, vault *authfi
 		if buildErr != nil || delivery.source.publish(data) != nil {
 			skipped = append(skipped, delivery.label)
 		}
+	}
+	// The refreshed vault grant is already accepted, including when a captured
+	// live destination changed. Release credential locks before durable enqueue.
+	release()
+	release = nil
+	queueErr := caamsync.QueuePublishedProfile(ctx, vault.BasePath(), provider, profile, "refresh")
+	if queueErr != nil {
+		// Preserve the accepted-renewal classifier: this is an undelivered
+		// synchronization task, never a rejected or retryable token exchange.
+		skipped = append(skipped, "automatic sync queue: "+queueErr.Error())
 	}
 	details := map[string]any{"operation": "refresh"}
 	if len(skipped) > 0 {

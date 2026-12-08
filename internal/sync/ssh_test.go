@@ -1,8 +1,16 @@
 package sync
 
 import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
+	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -250,6 +258,86 @@ func TestConnectionPool(t *testing.T) {
 		// Should not panic
 		pool.CloseAll()
 	})
+}
+
+func TestConnectionPoolBoundsStalledSSHHandshake(t *testing.T) {
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(t.TempDir(), "key")
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: encoded}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, canceled := range []bool{true, false} {
+		name := "timeout"
+		if canceled {
+			name = "cancellation"
+		}
+		t.Run(name, func(t *testing.T) {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			accepted := make(chan struct{})
+			serverDone := make(chan struct{})
+			go func() {
+				defer close(serverDone)
+				connection, err := listener.Accept()
+				if err != nil {
+					return
+				}
+				defer connection.Close()
+				close(accepted)
+				_, _ = io.Copy(io.Discard, connection)
+			}()
+			machine := NewMachine("stalled", "127.0.0.1")
+			machine.Port = listener.Addr().(*net.TCPAddr).Port
+			machine.SSHKeyPath = keyPath
+			timeout := 100 * time.Millisecond
+			if canceled {
+				timeout = time.Minute
+			}
+			pool := NewConnectionPool(ConnectOptions{Timeout: timeout, SkipHostKeyCheck: true})
+			defer pool.CloseAll()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			completed := make(chan error, 1)
+			go func() {
+				_, err := pool.GetContext(ctx, machine)
+				completed <- err
+			}()
+			select {
+			case <-accepted:
+			case <-time.After(2 * time.Second):
+				t.Fatal("SSH fixture was not reached")
+			}
+			if canceled {
+				cancel()
+			}
+			select {
+			case err := <-completed:
+				if err == nil || canceled && !errors.Is(err, context.Canceled) {
+					t.Fatalf("stalled handshake returned %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("SSH handshake outlived cancellation or timeout")
+			}
+			if pool.Size() != 0 || pool.IsConnected(machine.ID) {
+				t.Fatal("failed handshake published a pooled transport")
+			}
+			select {
+			case <-serverDone:
+			case <-time.After(2 * time.Second):
+				t.Fatal("canceled handshake retained its network connection")
+			}
+		})
+	}
 }
 
 func TestConnectOptions(t *testing.T) {

@@ -138,6 +138,14 @@ type Syncer struct {
 
 	// peerDial permits testing the production protocol over helper subprocesses.
 	peerDial func(context.Context, *SSHClient) (io.ReadWriteCloser, error)
+
+	// beforeTransfer rechecks automatic work ownership after network setup and
+	// immediately before guarded payload publication. Manual sync leaves it nil.
+	beforeTransfer func(context.Context) error
+
+	// expectedLocalDigest binds a queued attempt to the complete profile it
+	// captured before connection establishment. Empty means manual planning.
+	expectedLocalDigest string
 }
 
 // SyncerConfig configures a Syncer instance.
@@ -442,7 +450,7 @@ func (s *Syncer) SyncProfileWithMachine(ctx context.Context, provider, profile s
 	default:
 	}
 
-	client, err := s.pool.Get(m)
+	client, err := s.pool.GetContext(ctx, m)
 	if err != nil {
 		m.SetError(err.Error())
 		s.mirrorMachine(m)
@@ -622,7 +630,7 @@ func (s *Syncer) syncProfileOperation(ctx context.Context, client *SSHClient, m 
 	// its old client. Reacquire before either peer or legacy SFTP work.
 	if s.pool != nil && (client == nil || !client.IsConnected()) {
 		var err error
-		client, err = s.pool.Get(m)
+		client, err = s.pool.GetContext(ctx, m)
 		if err != nil {
 			return nil, fmt.Errorf("reconnect sync peer: %w", err)
 		}

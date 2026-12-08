@@ -27,6 +27,7 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/notify"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/refresh"
+	caamsync "github.com/Dicklesworthstone/coding_agent_account_manager/internal/sync"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/update"
 )
 
@@ -678,6 +679,75 @@ func TestDaemonStartAndStop(t *testing.T) {
 		t.Error("daemon should not be running after Stop")
 	}
 
+}
+
+func TestDaemonJoinsAutomaticSyncBeforeReleasingPIDAndLog(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("CAAM_HOME", filepath.Join(root, "caam"))
+	pidPath := filepath.Join(root, "owned.pid")
+	previousPIDPath := PIDFilePath()
+	SetPIDFilePath(pidPath)
+	t.Cleanup(func() { SetPIDFilePath(previousPIDPath) })
+	vault := authfile.NewVault(filepath.Join(root, "vault"))
+	d := New(vault, health.NewStorage(filepath.Join(root, "health.json")), &Config{
+		CheckInterval: time.Hour, LogPath: filepath.Join(root, "daemon.log"),
+	})
+	started := make(chan string, 1)
+	canceled := make(chan struct{})
+	allowExit := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(allowExit) }) }
+	defer release()
+	d.autoSyncRun = func(ctx context.Context, cfg caamsync.AutoSyncConfig) error {
+		started <- cfg.VaultPath
+		<-ctx.Done()
+		close(canceled)
+		<-allowExit
+		return nil
+	}
+	stop := startDaemonForTest(t, d)
+	select {
+	case path := <-started:
+		if path != vault.BasePath() {
+			t.Fatal("daemon automatic worker selected a different vault")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("daemon did not start its automatic worker")
+	}
+	stopped := make(chan error, 1)
+	go func() { stopped <- d.Stop() }()
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop did not cancel the automatic worker")
+	}
+	select {
+	case err := <-stopped:
+		t.Fatalf("Stop returned before the worker joined: %v", err)
+	default:
+	}
+	if _, err := os.Stat(pidPath); err != nil {
+		t.Fatalf("Stop released the PID before the worker joined: %v", err)
+	}
+	if d.logFile == nil {
+		t.Fatal("Stop closed the log before the worker joined")
+	}
+	if _, err := d.logFile.Stat(); err != nil {
+		t.Fatalf("worker's log was already closed: %v", err)
+	}
+	release()
+	select {
+	case err := <-stopped:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop did not complete after worker exit")
+	}
+	stop()
+	if _, err := os.Stat(pidPath); !os.IsNotExist(err) {
+		t.Fatal("joined worker prevented final PID cleanup")
+	}
 }
 
 func TestDaemonDoubleStart(t *testing.T) {
