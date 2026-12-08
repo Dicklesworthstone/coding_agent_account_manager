@@ -32,6 +32,8 @@ const (
 	StateResuming
 	// StateFailed - auth failed, manual intervention needed.
 	StateFailed
+	// StatePreparingLogin - waiting for a current empty native input before /login.
+	StatePreparingLogin
 )
 
 func (s PaneState) String() string {
@@ -54,6 +56,8 @@ func (s PaneState) String() string {
 		return "RESUMING"
 	case StateFailed:
 		return "FAILED"
+	case StatePreparingLogin:
+		return "PREPARING_LOGIN"
 	default:
 		return "UNKNOWN"
 	}
@@ -61,19 +65,22 @@ func (s PaneState) String() string {
 
 // PaneTracker tracks the state of a single pane.
 type PaneTracker struct {
-	PaneID       int
-	State        PaneState
-	LastCheck    time.Time
-	StateEntered time.Time
-	OAuthURL     string
-	RequestID    string // ID for auth request
-	ReceivedCode string // Code received from local agent
-	UsedAccount  string // Account used for auth
-	ErrorMessage string
-	RetryCount   int
-	ContinueSent bool // Enter sent to dismiss the post-login screen this cycle
-	SelectSends  int  // login-method selections sent this cycle
-	GaveUp       bool // retries spent this rate-limit episode; left to a human (survives Reset)
+	PaneID        int
+	State         PaneState
+	LastCheck     time.Time
+	StateEntered  time.Time
+	OAuthURL      string
+	RequestID     string // ID for auth request
+	ReceivedCode  string // Code received from local agent
+	CodeSubmitted bool   // native code write succeeded for ReceivedCode this cycle
+	UsedAccount   string // Account used for auth
+	ErrorMessage  string
+	RetryCount    int
+	ContinueSent  bool // Enter sent to dismiss the post-login screen this cycle
+	SelectSends   int  // login-method selections sent this cycle
+	LoginRetry    bool // this preparation follows a failed login
+	LoginEscaped  bool // a positively identified login/limit menu was dismissed
+	GaveUp        bool // retries spent this rate-limit episode; left to a human (survives Reset)
 	// LimitedAccount and LimitReset describe this episode's limit: the
 	// account Claude Code was signed in with and the banner's reset. They
 	// survive Reset, so retried logins still report them.
@@ -133,11 +140,35 @@ func (t *PaneTracker) Reset() {
 	t.OAuthURL = ""
 	t.RequestID = ""
 	t.ReceivedCode = ""
+	t.CodeSubmitted = false
 	t.UsedAccount = ""
 	t.ErrorMessage = ""
 	t.ContinueSent = false
 	t.SelectSends = 0
+	t.LoginRetry = false
+	t.LoginEscaped = false
 	t.Cooldowns = make(map[string]time.Time)
+}
+
+func (t *PaneTracker) prepareLogin(retry bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.State = StatePreparingLogin
+	t.StateEntered = time.Now()
+	t.LoginRetry = retry
+	t.LoginEscaped = false
+}
+
+func (t *PaneTracker) loginPreparation() (retry, escaped bool) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.LoginRetry, t.LoginEscaped
+}
+
+func (t *PaneTracker) markLoginEscaped() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.LoginEscaped = true
 }
 
 // CountSelectSend records a login-method selection and returns how many were
@@ -283,6 +314,22 @@ func (t *PaneTracker) SetReceivedCode(code string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.ReceivedCode = code
+	t.CodeSubmitted = false
+}
+
+func (t *PaneTracker) markCodeSubmitted(code string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.CodeSubmitted = t.ReceivedCode == code
+}
+
+func (t *PaneTracker) submittedCode() string {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if t.CodeSubmitted {
+		return t.ReceivedCode
+	}
+	return ""
 }
 
 // GetUsedAccount returns the used account.
@@ -333,6 +380,7 @@ func (t *PaneTracker) SetAuthResponse(code, account string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.ReceivedCode = code
+	t.CodeSubmitted = false
 	t.UsedAccount = account
 }
 
@@ -482,7 +530,95 @@ var (
 	resumeContinueLine     = regexp.MustCompile(`(?i)^press enter to continue(?:\.{1,3}|…)?$`)
 	nativePermissionFooter = regexp.MustCompile(`^(?:⏸ (?:manual|plan) mode on|⏵⏵ (?:accept edits|auto mode|don't ask|bypass permissions) on)(?: \(shift\+tab to cycle\))?$`)
 	nativeChoiceLine       = regexp.MustCompile(`^(?:[❯>]\s*)?[1-9]\.\s+`)
+	nativeMenuChoice       = regexp.MustCompile(`^([❯>]\s*)?([1-9])\.\s+(.+)$`)
+	nativeSubscription     = regexp.MustCompile(`(?i)^Claude account with subscription(?:\s*(?:·\s*|\()(?:Pro|Max|Team|Enterprise)(?:,?\s+(?:or\s+)?(?:Pro|Max|Team|Enterprise))*\)?)?$`)
+	nativeWaitChoice       = regexp.MustCompile(`(?i)^wait here, then continue automatically at [0-9][0-9: ]*(?:am|pm)?(?:\s*\([A-Za-z0-9_+/-]+\))?$`)
 )
+
+// currentNativeMenu requires the menu to own the bottom of the current screen.
+// A historical heading, an unknown option, a draft, or a shell below it cannot
+// authorize a digit, Enter, or Escape. Only recognized wrapped labels are joined.
+func currentNativeMenu(output, heading string, allowed func(string) bool) (map[string]string, string) {
+	lines := resumeScreenLines(output)
+	choices := make(map[string]string)
+	selected, continuation := "", ""
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := lines[i]
+		if len(choices) == 0 && continuation == "" && (nativePromptRule(line) ||
+			strings.EqualFold(line, "Esc to cancel") || strings.EqualFold(line, "Enter to confirm · Esc to cancel")) {
+			continue
+		}
+		if strings.EqualFold(line, heading) {
+			if len(choices) == 0 || continuation != "" {
+				return nil, ""
+			}
+			return choices, selected
+		}
+		match := nativeMenuChoice.FindStringSubmatch(line)
+		if match == nil {
+			if len(line)+len(continuation) > 160 {
+				return nil, ""
+			}
+			continuation = strings.TrimSpace(line + " " + continuation)
+			continue
+		}
+		label := strings.Join(strings.Fields(match[3]+" "+continuation), " ")
+		if !allowed(label) || choices[match[2]] != "" {
+			return nil, ""
+		}
+		choices[match[2]] = label
+		continuation = ""
+		if match[1] != "" {
+			if selected != "" {
+				return nil, ""
+			}
+			selected = match[2]
+		}
+	}
+	return nil, ""
+}
+
+func currentUsageLimitMenu(output string) bool {
+	choices, _ := currentNativeMenu(output, "What do you want to do?", func(label string) bool {
+		lower := strings.ToLower(label)
+		switch lower {
+		case "stop", "stop and wait for limit to reset", "switch to usage credits",
+			"add funds to continue with usage", "add funds to continue with usage credits", "upgrade your plan":
+			return true
+		default:
+			return nativeWaitChoice.MatchString(label)
+		}
+	})
+	if len(choices) < 2 {
+		return false
+	}
+	for _, label := range choices {
+		if strings.EqualFold(label, "Stop") || strings.EqualFold(label, "Stop and wait for limit to reset") {
+			return true
+		}
+	}
+	return false
+}
+
+func currentSubscriptionChoice(output string) (digit string, highlighted bool) {
+	choices, selected := currentNativeMenu(output, "Select login method:", func(label string) bool {
+		if nativeSubscription.MatchString(label) {
+			return true
+		}
+		lower := strings.ToLower(label)
+		return lower == "anthropic console account" || lower == "anthropic console account · api usage billing" ||
+			lower == "3rd-party platform" || lower == "3rd-party platform · amazon bedrock, microsoft foundry, or vertex ai"
+	})
+	for choice, label := range choices {
+		if nativeSubscription.MatchString(label) {
+			if digit != "" {
+				return "", false
+			}
+			digit = choice
+		}
+	}
+	return digit, digit != "" && digit == selected
+}
 
 func nativePromptFooter(line string) bool {
 	switch line {
@@ -574,6 +710,30 @@ func EmptyClaudePromptWithFooter(output string) bool {
 	return false
 }
 
+// emptyClaudePromptAfterEvent lets a fresh native event separate completed
+// conversation history from the current composer. Completed user turns have
+// unframed prompt lines; the live draft starts below a ruler. An event inside
+// such a framed input must not turn a later, draft-contained frame into an
+// empty composer. The stricter post-login screen guard remains unchanged.
+func emptyClaudePromptAfterEvent(output string, event *regexp.Regexp) bool {
+	lines := resumeScreenLines(output)
+	latest := -1
+	for i, line := range lines {
+		if event.MatchString(line) {
+			latest = i
+		}
+	}
+	if latest < 0 {
+		return false
+	}
+	for i := 0; i < latest; i++ {
+		if nativePromptRule(lines[i]) && (strings.HasPrefix(lines[i+1], "❯") || strings.HasPrefix(lines[i+1], ">")) {
+			return false
+		}
+	}
+	return EmptyClaudePromptWithFooter(strings.Join(lines[latest:], "\n"))
+}
+
 // InspectResumeScreen permits input only on a current post-login continuation
 // screen or an empty native Claude prompt. A bare > or ❯ can be a shell prompt,
 // and a login-success message alone says nothing about who now owns input.
@@ -638,8 +798,9 @@ func DetectState(output string) (PaneState, map[string]string) {
 	}
 
 	// A limit banner in a session that is working is text it printed (a diff,
-	// say), not a limit: a stopped session shows no spinner.
-	if state == StateRateLimited && atBottom(normalizedOutput, Patterns.Busy) {
+	// say), not a limit: a stopped session shows no spinner. A spinner above
+	// the newest limit belongs to the preceding turn, even in short history.
+	if state == StateRateLimited && atBottom(normalizedOutput[latest:], Patterns.Busy) {
 		state = StateIdle
 	}
 

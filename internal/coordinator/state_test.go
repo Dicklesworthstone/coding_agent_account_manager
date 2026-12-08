@@ -55,6 +55,49 @@ func TestStripANSI(t *testing.T) {
 
 const resumeTestPrompt = "────\n❯ \n────\n? for shortcuts\n"
 
+func TestCurrentNativeMenusRejectHistoricalOrAmbiguousInput(t *testing.T) {
+	const subscription = "Select login method:\n1. Anthropic Console account · API usage billing\n❯ 2. Claude account with subscription · Pro, Max, Team, or Enterprise\nEsc to cancel"
+	for _, tc := range []struct {
+		name, screen, digit string
+		highlighted         bool
+	}{
+		{"subscription is second", subscription, "2", true},
+		{"wrapped subscription", "Select login method:\n1. Anthropic Console account\n2. Claude account with subscription · Pro, Max, Team,\nor Enterprise\nEsc to cancel", "2", false},
+		{"ANSI selection", "\x1b[32mSelect login method:\x1b[0m\n❯ 3. Claude account with subscription\nEsc to cancel", "3", true},
+		{"old menu then shell", subscription + "\nuser@host:~$ ", "", false},
+		{"old menu then draft", subscription + "\n❯ keep this draft", "", false},
+		{"unknown option", "Select login method:\n1. Claude account with subscription\n2. Buy credits", "", false},
+		{"duplicate digits", "Select login method:\n1. Claude account with subscription\n1. Anthropic Console account", "", false},
+		{"duplicate subscription", "Select login method:\n1. Claude account with subscription\n2. Claude account with subscription", "", false},
+		{"multiple highlighted options", "Select login method:\n❯ 1. Claude account with subscription\n❯ 2. Anthropic Console account", "", false},
+		{"unrelated trailing text", "Select login method:\n1. Claude account with subscription · Pro, Max, Team, or Enterprise\nanything else", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			digit, highlighted := currentSubscriptionChoice(tc.screen)
+			if digit != tc.digit || highlighted != tc.highlighted {
+				t.Fatalf("choice=%q highlighted=%v, want %q/%v", digit, highlighted, tc.digit, tc.highlighted)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name, screen string
+		want         bool
+	}{
+		{"native limit menu", usageLimitMenu, true},
+		{"usage billing stop", "What do you want to do?\n❯ 1. Add funds to continue with usage\n2. Stop\nEsc to cancel", true},
+		{"old menu then shell", usageLimitMenu + "\n$ ", false},
+		{"old menu then composer", usageLimitMenu + "\n" + resumeTestPrompt, false},
+		{"ambiguous action", "What do you want to do?\n1. Stop\n2. Run the highlighted command", false},
+		{"trailing draft", "What do you want to do?\n1. Stop\n2. Upgrade your plan\ndo not send this", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := currentUsageLimitMenu(tc.screen); got != tc.want {
+				t.Fatalf("current usage menu=%v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestInspectResumeScreenRequiresCurrentEmptyNativeInput(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -1371,7 +1414,7 @@ func TestOAuthURLPattern_Regex(t *testing.T) {
 func TestCoordinator_CompactionReminderInjection(t *testing.T) {
 	client := &fakePaneClient{
 		panes:  []Pane{{PaneID: 1}},
-		output: "Conversation compacted · ctrl+o for history",
+		output: "Conversation compacted · ctrl+o for history\n" + resumeTestPrompt,
 	}
 
 	cfg := DefaultConfig()
@@ -1407,7 +1450,7 @@ func TestCoordinator_CompactionReminderInjection(t *testing.T) {
 func TestCoordinator_CompactionReminderDisabled(t *testing.T) {
 	client := &fakePaneClient{
 		panes:  []Pane{{PaneID: 1}},
-		output: "Conversation compacted · ctrl+o for history",
+		output: "Conversation compacted · ctrl+o for history\n" + resumeTestPrompt,
 	}
 
 	cfg := DefaultConfig()
@@ -1437,7 +1480,7 @@ func TestCoordinator_CompactionReminderDisabled(t *testing.T) {
 func TestCoordinator_CompactionReminderCooldown(t *testing.T) {
 	client := &fakePaneClient{
 		panes:  []Pane{{PaneID: 1}},
-		output: "Conversation compacted · ctrl+o for history",
+		output: "Conversation compacted · ctrl+o for history\n" + resumeTestPrompt,
 	}
 
 	cfg := DefaultConfig()
@@ -1482,7 +1525,7 @@ func TestCoordinator_CompactionReminderSkipsIfAlreadyPresent(t *testing.T) {
 	client := &fakePaneClient{
 		panes: []Pane{{PaneID: 1}},
 		// Output contains both compaction banner AND the reminder already
-		output: "Conversation compacted · ctrl+o for history\n" + prompt,
+		output: "Conversation compacted · ctrl+o for history\n" + prompt + "\n" + resumeTestPrompt,
 	}
 
 	cfg := DefaultConfig()
@@ -1515,7 +1558,7 @@ func TestCoordinator_CompactionReminderDoesNotTriggerOnRateLimit(t *testing.T) {
 	client := &fakePaneClient{
 		panes: []Pane{{PaneID: 1}},
 		// Output has BOTH rate limit AND compaction banner
-		output: "You've hit your limit · resets 2pm\nConversation compacted · ctrl+o for history",
+		output: "You've hit your limit · resets 2pm\nConversation compacted · ctrl+o for history\n" + resumeTestPrompt,
 	}
 
 	cfg := DefaultConfig()
@@ -1539,7 +1582,7 @@ func TestCoordinator_CompactionReminderDoesNotTriggerOnRateLimit(t *testing.T) {
 	client.mu.Unlock()
 
 	// Should inject /login, not the compaction reminder
-	if want := []string{KeyEndOfLine, KeyKillLine, "/login\n"}; !slices.Equal(sent, want) {
+	if want := []string{"/login\n"}; !slices.Equal(sent, want) {
 		t.Fatalf("expected only the /login keys %q (rate limit takes precedence), got %q", want, sent)
 	}
 }
@@ -1634,6 +1677,7 @@ func TestRateLimitBannerVariants(t *testing.T) {
 		{"You've hit your monthly spend limit · raise it at claude.ai/settings · your session limit resets 3pm", "3pm"},
 		{"You're out of usage credits · resets 6pm", "6pm"},
 		// A spinner in scrollback, above the banner, is an earlier turn.
+		{"❯ fix the bug\n✻ Thinking… (3s · esc to interrupt)\n  ⎿  You've hit your session limit · resets 4pm", "4pm"},
 		{"✻ Thinking… (3s · esc to interrupt)\n⏺ Done.\n" + strings.Repeat("⏺ more output\n", bottomLines) +
 			"  ⎿  You've hit your session limit · resets 4pm", "4pm"},
 	} {

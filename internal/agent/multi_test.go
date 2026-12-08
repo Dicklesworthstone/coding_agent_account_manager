@@ -497,7 +497,7 @@ func (p *scriptedPane) GetText(ctx context.Context, paneID int, startLine int) (
 	case p.loggedIn:
 		return "Browse to https://claude.ai/oauth/authorize?code=true&state=abc\nPaste code here if prompted >", nil
 	default:
-		return "You've hit your limit · resets 2pm", nil
+		return "You've hit your limit · resets 2pm\n────\n❯ \n────\n? for shortcuts\n", nil
 	}
 }
 
@@ -1127,6 +1127,7 @@ func TestHungCoordinatorDoesNotStarveOthers(t *testing.T) {
 // would be taken as an empty code.
 const fakeClaudeScript = `out=$1
 echo "You've hit your limit · resets 2pm (America/New_York)"
+printf '────\n❯ \n────\n? for shortcuts\n\033[3A\r\033[2C'
 read -r cmd; printf '%s' "$cmd" > "$out/cmd"
 echo "Select login method:"
 echo "❯ 1. Claude account with subscription · Pro, Max, Team, or Enterprise"

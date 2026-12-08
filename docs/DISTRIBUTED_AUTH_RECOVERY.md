@@ -298,51 +298,21 @@ any host failed or was rolled back.
 
 #### State Machine
 
-```
-                    ┌──────────────────┐
-                    │      IDLE        │
-                    └────────┬─────────┘
-                             │ detect "You've hit your limit"
-                             ↓
-                    ┌──────────────────┐
-                    │  RATE_LIMITED    │
-                    └────────┬─────────┘
-                             │ type /login
-                             ↓
-                    ┌──────────────────┐
-                    │ AWAITING_METHOD  │
-                    └────────┬─────────┘
-                             │ detect "Select login method:" → press "1"
-                             ↓
-                    ┌──────────────────┐
-                    │  AWAITING_URL    │
-                    └────────┬─────────┘
-                             │ extract OAuth URL
-                             ↓
-                    ┌──────────────────┐
-                    │ AUTH_PENDING     │──────┐
-                    └────────┬─────────┘      │
-                             │ receive code   │ timeout (5m after browser claim)
-                             ↓                │
-                    ┌──────────────────┐      │
-                    │ CODE_RECEIVED    │      │
-                    └────────┬─────────┘      │
-                             │ inject code    │
-                             ↓                │
-                    ┌──────────────────┐      │
-                    │ AWAITING_CONFIRM │      │
-                    └────────┬─────────┘      │
-                             │ detect success │
-                             ↓                ↓
-                    ┌──────────────────┐  ┌───────────┐
-                    │    RESUMING      │  │  FAILED   │
-                    └────────┬─────────┘  └───────────┘
-                             │ inject resume prompt
-                             ↓
-                    ┌──────────────────┐
-                    │      IDLE        │
-                    └──────────────────┘
-```
+| State | Next action or transition |
+|-------|---------------------------|
+| `IDLE` | Detect a native rate limit, or adopt a current native login already in progress. |
+| `PREPARING_LOGIN` | Dismiss a recognized current limit menu once, then wait for an empty native input frame before submitting `/login`. |
+| `RATE_LIMITED` | `/login` was submitted; wait for the native subscription menu or OAuth challenge. |
+| `AWAITING_METHOD_SELECT` | Re-read the current menu and choose the option labelled Claude account with subscription. |
+| `AWAITING_URL` | Capture the current OAuth URL and publish an authentication request. |
+| `AUTH_PENDING` | Wait for a browser claim and response; the five-minute default timeout starts with the claim. |
+| `CODE_RECEIVED` | Check the exact challenge and empty code field before delivering the accepted code. |
+| `AWAITING_CONFIRM` | Observe native login success or failure. |
+| `RESUMING` | Dismiss a current confirmation screen, then submit the resume prompt only into empty native input. |
+| `FAILED` | Retry within the budget through guarded login preparation, or cancel an owned challenge while all accounts are held. |
+
+A changed or ambiguous input surface ends automatic recovery for that attempt.
+Transient redraws receive a bounded wait; elapsed time never authorizes a key.
 
 #### Pattern Detection
 
@@ -352,13 +322,13 @@ scrollback the most recent one decides the state.
 
 | Pattern | Matches (case-insensitive) | Leads to |
 |---------|----------------------------|----------|
-| `RateLimit` | `You've hit your limit · resets …`; `You've hit your session/usage/weekly/Opus/Sonnet/Fable/usage credit limit · resets …` and `You're out of usage credits · resets …` at the start of a line (Claude Code 2.1+); `Claude usage limit reached … reset at …`; `5-hour/Weekly/Opus limit reached ∙ resets …`. The reset must be on the same line. | inject `/login` |
-| `SelectMethod` | `Select login method:` | press `1` alone (the menu acts on the digit; an Enter would reach the code prompt that follows); if the menu stays with option 1 highlighted (`OptionOne`), press Enter |
+| `RateLimit` | `You've hit your limit · resets …`; `You've hit your session/usage/weekly/Opus/Sonnet/Fable/usage credit limit · resets …` and `You're out of usage credits · resets …` at the start of a line (Claude Code 2.1+); `Claude usage limit reached … reset at …`; `5-hour/Weekly/Opus limit reached ∙ resets …`. The reset must be on the same line. | prepare a guarded `/login` |
+| `SelectMethod` | `Select login method:` | read the current complete menu and send the subscription option's digit alone; on a later poll, Enter may confirm that same highlighted subscription option |
 | `OAuthURL` | `https://claude.ai/oauth/authorize?…` (the newest one) | publish auth request |
 | `PastePrompt` | `Paste code here if prompted` | wait for the code |
 | `LoginSuccess` | `Logged in as`, `Login successful`, `Successfully authenticated/logged in`, `Welcome back` | observe success; resume only when the current native input frame is empty |
 | `PressEnter` | `Press Enter to continue` | while resuming, dismiss a current post-login confirmation screen once, then inspect the next rendered screen |
-| `RateLimitMenu` | `What do you want to do?` / `Stop and wait for limit to reset` near the bottom of the pane | close the menu with Esc before typing `/login` |
+| `RateLimitMenu` | `What do you want to do?` / `Stop and wait for limit to reset` near the bottom of the pane | verify the current complete native menu, close it with Esc once, and wait for the empty input frame |
 | `Busy` | `esc to interrupt` (Claude Code's working spinner) near the bottom of the pane | not a limit: a banner in a working session is text it printed, so nothing is typed |
 | `LoginFailed` | `Login failed`, `Authentication error`, `Invalid code`, `expired`, `Error signing` | retry `/login` within the budget, then fail |
 
@@ -366,7 +336,8 @@ At a usage limit Claude Code opens a `What do you want to do?` menu. Its
 options depend on the account and can put `Switch to usage credits` or `Add
 funds to continue with usage credits` first. Typed into the menu, `/login` is
 ignored and its Enter picks the highlighted option, which could buy extra
-usage. So `/login` is typed as separate keys (`coordinator.LoginKeys`):
+usage. Explicit `caam wezterm login-all claude` and the `caam run` handoff
+use separate keys (`coordinator.LoginKeys`):
 1. Esc, only when the menu is on screen; Claude Code treats it like `Stop and
    wait for limit to reset`.
 2. Ctrl+E then Ctrl+U, to empty the prompt line. Claude Code can prefill
@@ -374,10 +345,19 @@ usage. So `/login` is typed as separate keys (`coordinator.LoginKeys`):
    message. Ctrl+Y brings back what was cleared.
 3. `/login` and Enter.
 
-Explicit `caam wezterm login-all claude` and the `caam run` handoff use this
-key sequence. Automatic local recovery checks the current Claude menu or input
-before each action and preserves existing drafts. Post-login resume uses the
-separate empty-input checks below and sends no line-clearing keys.
+Automatic local and distributed recovery preserve existing drafts. The
+distributed coordinator re-reads the current screen before each action. It
+sends Escape only to a recognized complete limit menu or the exact login
+challenge owned by a retry, then waits for a subsequent empty native composer
+with a recognized Claude footer. It submits `/login` in one write without
+Ctrl+E or Ctrl+U. A nonempty `continue` prefill is preserved like any other draft.
+
+Retries may cancel an empty field for their exact OAuth challenge, or a field
+containing the code that this attempt actually submitted. A different challenge
+or human-entered code stops the attempt. An all-accounts-held response likewise
+cancels only the owned empty challenge; it cannot send Escape to a replacement
+terminal session. Failed writes do not count as successful login, menu selection,
+or cancellation. Post-login resume uses the separate empty-input checks below.
 
 #### Guarded code delivery
 
@@ -416,8 +396,7 @@ unrecognized custom status lines require manual continuation.
 Text-only captures can leave restored conversation history indistinguishable
 from a multiline draft. Earlier prompt markers or numbered choices after the
 last visible login confirmation therefore require manual continuation. This
-also applies before standalone local recovery types `/login`; the coordinator's
-initial login key sequence is unchanged.
+also applies before automatic local or distributed recovery types `/login`.
 
 Blank or partial redraws get a bounded wait. A changed input surface or a
 resume prompt that remains unavailable ends that attempt without clearing the
@@ -601,6 +580,11 @@ The default resume prompt includes the AGENTS reminder and trailing newline.
 
 The distributed coordinator can optionally inject a reminder when Claude shows the
 compaction banner ("Conversation compacted · ctrl+o for history").
+
+The banner alone does not authorize typing. The coordinator requires a current
+empty native composer with a recognized Claude footer, re-reads the screen
+immediately before sending, and confirms that the compaction event is still
+present. Drafts, busy sessions, menus and shell prompts receive no reminder.
 
 As of **January 23, 2026**, this is an internal coordinator config (no CLI flag yet).
 Config fields in `internal/coordinator.Config`:

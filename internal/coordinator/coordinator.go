@@ -567,6 +567,9 @@ func (c *Coordinator) processPaneState(ctx context.Context, pane Pane) {
 	case StateRateLimited:
 		c.handleRateLimitedState(ctx, tracker, output)
 
+	case StatePreparingLogin:
+		c.handlePreparingLogin(ctx, tracker)
+
 	case StateAwaitingMethodSelect:
 		c.handleAwaitingMethodSelectState(ctx, tracker, output)
 
@@ -604,10 +607,30 @@ func (c *Coordinator) processPaneState(ctx context.Context, pane Pane) {
 	}
 }
 
-// standDown closes Claude Code's login screen in a pane the agent cannot sign
-// in before until, and returns the pane to IDLE. Esc cancels the login;
-// Claude Code shows "Esc to cancel" on each of its screens.
+// standDown cancels only the current challenge owned by this attempt. A late
+// all-accounts-limited response cannot send Escape into a replacement session.
 func (c *Coordinator) standDown(ctx context.Context, tracker *PaneTracker, until time.Time) {
+	if ctx.Err() != nil {
+		return
+	}
+	current, err := c.paneClient.GetText(ctx, tracker.PaneID, -c.config.OutputLines)
+	if err != nil || strings.TrimSpace(StripANSI(current)) == "" {
+		if tracker.TimeSinceStateChange() > c.config.StateTimeout {
+			c.retireInterruptedRecovery(tracker, "native login unavailable while cancelling exhausted recovery")
+		}
+		return
+	}
+	if EmptyClaudePromptWithFooter(current) {
+		tracker.Reset() // The login is already closed; no key is necessary.
+		return
+	}
+	if !currentOwnedLoginPrompt(current, tracker.GetOAuthURL(), "") {
+		c.retireInterruptedRecovery(tracker, "native login changed before cancelling exhausted recovery")
+		return
+	}
+	if ctx.Err() != nil {
+		return
+	}
 	if err := c.paneClient.SendText(ctx, tracker.PaneID, KeyEscape, true); err != nil {
 		c.logger.Error("injection failed",
 			"pane_id", tracker.PaneID,
@@ -615,6 +638,7 @@ func (c *Coordinator) standDown(ctx context.Context, tracker *PaneTracker, until
 			"inject_type", "cancel_login",
 			"error", err,
 			"action", "inject_failed")
+		return
 	}
 	tracker.Reset()
 	c.logger.Warn("no account available; leaving the pane until the first limit lifts",
@@ -625,7 +649,7 @@ func (c *Coordinator) standDown(ctx context.Context, tracker *PaneTracker, until
 
 // retryOrGiveUp re-injects /login into a failed pane while its retry budget
 // lasts, otherwise returns it to IDLE.
-func (c *Coordinator) retryOrGiveUp(ctx context.Context, tracker *PaneTracker, output string) {
+func (c *Coordinator) retryOrGiveUp(ctx context.Context, tracker *PaneTracker, _ string) {
 	retries := tracker.GetRetryCount()
 	if retries >= c.config.MaxLoginRetries {
 		c.logger.Warn("login retries exhausted; leaving pane for manual recovery",
@@ -637,26 +661,93 @@ func (c *Coordinator) retryOrGiveUp(ctx context.Context, tracker *PaneTracker, o
 		return
 	}
 
-	if err := sendKeys(ctx, c.paneClient, tracker.PaneID, LoginKeys(output)); err != nil {
-		c.logger.Error("injection failed",
-			"pane_id", tracker.PaneID,
-			"state", StateFailed.String(),
-			"inject_type", "login_retry",
-			"error", err,
-			"action", "inject_failed")
-		tracker.Reset()
+	tracker.prepareLogin(true)
+	c.handlePreparingLogin(ctx, tracker)
+}
+
+// handlePreparingLogin advances one observed native transition per poll. No
+// line-clearing keys are sent: even a native "continue" prefill can be a draft.
+func (c *Coordinator) handlePreparingLogin(ctx context.Context, tracker *PaneTracker) {
+	if ctx.Err() != nil {
 		return
 	}
-
+	if tracker.TimeSinceStateChange() > c.config.StateTimeout {
+		c.retireInterruptedRecovery(tracker, "empty native input unavailable before login")
+		return
+	}
+	current, err := c.paneClient.GetText(ctx, tracker.PaneID, -c.config.OutputLines)
+	if err != nil || ctx.Err() != nil {
+		return
+	}
+	if strings.TrimSpace(StripANSI(current)) == "" {
+		return
+	}
+	retry, escaped := tracker.loginPreparation()
+	detected, _ := DetectState(current)
+	if !retry && !escaped {
+		// A person may already have started the native login while /login
+		// was on cooldown. Adopt its positively identified current screen.
+		if url := activeCodePromptURL(current); url != "" {
+			tracker.SetOAuthURL(url)
+			tracker.SetState(StateAwaitingURL)
+			return
+		}
+		if digit, _ := currentSubscriptionChoice(current); digit != "" {
+			tracker.SetState(StateAwaitingMethodSelect)
+			c.sendMethodSelect(ctx, tracker, current)
+			return
+		}
+	}
+	if tracker.IsOnCooldown("login") || tracker.IsOnCooldown("login_transition") {
+		return
+	}
+	ownedLogin := retry && currentOwnedLoginPrompt(current, tracker.GetOAuthURL(), tracker.submittedCode())
+	limitMenu := detected == StateRateLimited && currentUsageLimitMenu(current)
+	if ownedLogin || limitMenu {
+		if !escaped {
+			if err := c.paneClient.SendText(ctx, tracker.PaneID, KeyEscape, true); err != nil {
+				c.logger.Warn("cannot dismiss native login screen", "pane_id", tracker.PaneID, "error", err)
+				return
+			}
+			tracker.markLoginEscaped()
+			tracker.SetCooldown("login_transition", KeyGap)
+		}
+		return
+	}
+	if detected == StateResuming || (!retry && !escaped && detected != StateRateLimited) {
+		c.retireInterruptedRecovery(tracker, "native recovery state changed before login")
+		return
+	}
+	emptyPrompt := EmptyClaudePromptWithFooter(current)
+	if detected == StateRateLimited {
+		emptyPrompt = emptyClaudePromptAfterEvent(current, Patterns.RateLimit)
+	}
+	if !emptyPrompt {
+		lines := resumeScreenLines(current)
+		if detected == StateRateLimited && len(lines) > 0 && Patterns.RateLimit.MatchString(lines[len(lines)-1]) {
+			return // A banner without its input frame can be a partial redraw.
+		}
+		if InspectResumeScreen(current) != ResumeScreenUnknown {
+			c.retireInterruptedRecovery(tracker, "native input changed or contains a draft before login")
+		}
+		return
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if err := c.paneClient.SendText(ctx, tracker.PaneID, "/login\n", true); err != nil {
+		c.logger.Warn("cannot start native login", "pane_id", tracker.PaneID, "error", err)
+		return
+	}
+	retries := tracker.GetRetryCount()
 	tracker.Reset()
-	tracker.SetRetryCount(retries + 1)
+	if retry {
+		tracker.SetRetryCount(retries + 1)
+	}
 	tracker.SetState(StateRateLimited)
 	tracker.SetCooldown("login", c.config.LoginCooldown)
-	c.logger.Info("retrying login after failure",
-		"pane_id", tracker.PaneID,
-		"retry", retries+1,
-		"max_retries", c.config.MaxLoginRetries,
-		"action", "login_retry")
+	c.logger.Info("started native login from empty input", "pane_id", tracker.PaneID,
+		"retry", tracker.GetRetryCount(), "action", "login_inject")
 }
 
 // bottomLines is how much of the end of a pane counts as "on screen" for
@@ -706,6 +797,40 @@ func activeCodePromptURL(output string) string {
 		return ExtractOAuthURL(strings.Join(lines[:i], "\n"))
 	}
 	return ""
+}
+
+// currentOwnedLoginPrompt recognizes a cancellable code screen for this exact
+// challenge. After a failed submission, only the code we actually sent may
+// remain in the field; unrelated human input is never discarded by Escape.
+func currentOwnedLoginPrompt(output, expectedURL, submittedCode string) bool {
+	if expectedURL == "" {
+		return false
+	}
+	lines := strings.Split(StripANSI(output), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(strings.Trim(strings.TrimSpace(lines[i]), boxBorders+"─━╭╮╰╯┌┐└┘┏┓┗┛"))
+		if line == "" || strings.EqualFold(line, "Esc to cancel") {
+			continue
+		}
+		switch strings.ToLower(line) {
+		case "invalid code", "invalid code.", "login failed", "login failed.", "authentication error", "code expired", "code expired.":
+			continue
+		}
+		prompt := Patterns.PastePrompt.FindStringIndex(line)
+		if prompt == nil || prompt[0] != 0 {
+			return false
+		}
+		input := strings.TrimSpace(line[prompt[1]:])
+		for _, prefix := range []string{">", "❯", ":"} {
+			if strings.HasPrefix(input, prefix) {
+				input = strings.TrimSpace(strings.TrimPrefix(input, prefix))
+				break
+			}
+		}
+		return (input == "" || (submittedCode != "" && input == submittedCode)) &&
+			ExtractOAuthURL(strings.Join(lines[:i], "\n")) == expectedURL
+	}
+	return false
 }
 
 // codePromptReady protects both waiting and delivery. A blank or partially
@@ -803,7 +928,7 @@ func (c *Coordinator) handleIdleState(ctx context.Context, pane Pane, tracker *P
 			"reason", "rate_limit_detected",
 			"reset_time", metadata["reset_time"],
 			"action", "transition")
-		tracker.SetState(StateRateLimited)
+		tracker.prepareLogin(false)
 		// A new rate-limit episode gets a fresh retry budget.
 		tracker.SetRetryCount(0)
 		tracker.SetGaveUp(false)
@@ -832,28 +957,7 @@ func (c *Coordinator) handleIdleState(ctx context.Context, pane Pane, tracker *P
 			return
 		}
 
-		// Auto-inject /login, closing the usage-limit menu first if it is open.
-		if RateLimitMenuOpen(output) {
-			c.logger.Info("closing usage-limit menu before /login",
-				"pane_id", tracker.PaneID,
-				"action", "dismiss_menu")
-		}
-		if err := sendKeys(ctx, c.paneClient, tracker.PaneID, LoginKeys(output)); err != nil {
-			c.logger.Error("injection failed",
-				"pane_id", tracker.PaneID,
-				"state", StateRateLimited.String(),
-				"inject_type", "login_command",
-				"error", err,
-				"action", "inject_failed")
-		} else {
-			c.logger.Debug("injection succeeded",
-				"pane_id", tracker.PaneID,
-				"state", StateRateLimited.String(),
-				"inject_type", "login_command",
-				"cooldown_set", c.config.LoginCooldown,
-				"action", "inject_success")
-			tracker.SetCooldown("login", c.config.LoginCooldown)
-		}
+		c.handlePreparingLogin(ctx, tracker)
 		return // Don't check for compaction if rate limited
 	}
 
@@ -927,6 +1031,26 @@ func (c *Coordinator) handleCompactionReminder(ctx context.Context, tracker *Pan
 			"blocked_action", "compaction_reminder_inject",
 			"cooldown_remaining", tracker.CooldownRemaining("compaction"),
 			"action", "cooldown_skip")
+		return
+	}
+	// A compaction banner can remain in scrollback after control returns to a
+	// shell or the user begins typing. Require a current empty native composer,
+	// then re-read it immediately before submitting the opt-in reminder.
+	pattern := c.config.CompactionReminderRegex
+	if pattern == nil {
+		pattern = Patterns.CompactingBanner
+	}
+	if !emptyClaudePromptAfterEvent(output, pattern) || ctx.Err() != nil {
+		return
+	}
+	current, err := c.paneClient.GetText(ctx, tracker.PaneID, -c.config.OutputLines)
+	if err != nil || ctx.Err() != nil || !emptyClaudePromptAfterEvent(current, pattern) {
+		return
+	}
+	if compacted, _ := DetectCompactingBannerWithPattern(current, c.config.CompactionReminderRegex); !compacted {
+		return
+	}
+	if c.config.CompactionReminderPrompt != "" && strings.Contains(current, strings.TrimSpace(c.config.CompactionReminderPrompt)) {
 		return
 	}
 
@@ -1017,17 +1141,31 @@ func (c *Coordinator) handleRateLimitedState(ctx context.Context, tracker *PaneT
 // maxSelectSends bounds login-method selections per cycle.
 const maxSelectSends = 3
 
-// sendMethodSelect chooses option 1 (Claude account with subscription) in
-// the login-method menu. Claude Code's menus act on a digit at once, so "1"
-// goes alone: an Enter after it would land on the next screen, the OAuth code
-// prompt. If the menu is still showing on a later attempt with option 1
-// highlighted, Enter confirms it (for a menu where digits only move the
-// highlight).
-func (c *Coordinator) sendMethodSelect(ctx context.Context, tracker *PaneTracker, output string) {
-	time.Sleep(200 * time.Millisecond)
-	sends := tracker.CountSelectSend()
-	key := "1"
-	if sends > 1 && atBottom(output, Patterns.OptionOne) {
+// sendMethodSelect reads the current native menu and sends the subscription
+// option's digit alone. A subsequent Enter is permitted only while that same
+// labelled option is visibly highlighted in a freshly read native menu.
+func (c *Coordinator) sendMethodSelect(ctx context.Context, tracker *PaneTracker, _ string) {
+	if ctx.Err() != nil {
+		return
+	}
+	if tracker.TimeSinceStateChange() > c.config.StateTimeout {
+		c.retireInterruptedRecovery(tracker, "native subscription menu unavailable")
+		return
+	}
+	current, err := c.paneClient.GetText(ctx, tracker.PaneID, -c.config.OutputLines)
+	if err != nil || ctx.Err() != nil || strings.TrimSpace(StripANSI(current)) == "" {
+		return
+	}
+	key, highlighted := currentSubscriptionChoice(current)
+	if key == "" {
+		lines := resumeScreenLines(current)
+		if len(lines) > 0 && strings.EqualFold(lines[len(lines)-1], "Select login method:") {
+			return // Wait for the options to finish drawing, within StateTimeout.
+		}
+		c.retireInterruptedRecovery(tracker, "native subscription menu changed before selection")
+		return
+	}
+	if tracker.GetSelectSends() > 0 && highlighted {
 		key = "\n"
 	}
 	if err := c.paneClient.SendText(ctx, tracker.PaneID, key, true); err != nil {
@@ -1039,6 +1177,7 @@ func (c *Coordinator) sendMethodSelect(ctx context.Context, tracker *PaneTracker
 			"action", "inject_failed")
 		return
 	}
+	sends := tracker.CountSelectSend()
 	c.logger.Debug("injection succeeded",
 		"pane_id", tracker.PaneID,
 		"state", StateAwaitingMethodSelect.String(),
@@ -1251,6 +1390,7 @@ func (c *Coordinator) handleCodeReceivedState(ctx context.Context, tracker *Pane
 		tracker.SetState(StateFailed)
 		return
 	}
+	tracker.markCodeSubmitted(code)
 
 	c.logger.Debug("state transition",
 		"pane_id", tracker.PaneID,
