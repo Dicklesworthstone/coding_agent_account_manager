@@ -307,6 +307,113 @@ func TestInteractiveRunChecksActiveCursorCredential(t *testing.T) {
 	}
 }
 
+func TestInteractiveRunKeepsNativeCredentialsWithoutReadableIdentity(t *testing.T) {
+	for _, tool := range []string{"claude", "cursor"} {
+		for _, cooling := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/cooling=%t", tool, cooling), func(t *testing.T) {
+				setupRobotCredentialEnv(t)
+				var native provider.Provider = claude.New()
+				path := filepath.Join(os.Getenv("CLAUDE_CONFIG_DIR"), "settings.json")
+				body := `{"apiKeyHelper":"synthetic-helper-not-executed"}`
+				if tool == "cursor" {
+					native = cursor.New()
+					paths := authfile.ResolveCursorPaths(os.Getenv("HOME"), runtime.GOOS, os.Getenv)
+					path = filepath.Join(paths.ConfigDir, "cli-config.json")
+					body = `{"authInfo":{"email":"synthetic@example.invalid"}}`
+				}
+				cmd, prov, marker := setupInteractiveRun(t, native)
+				writeNativeTestCredential(t, path, body)
+				fileSet := tools[tool]()
+				require.NoError(t, vault.Backup(fileSet, "active"))
+				account, err := authfile.CaptureLiveIdentity(fileSet)
+				require.NoError(t, err)
+				require.Nil(t, account, "fixture unexpectedly exposed a comparable grant")
+				current, err := vault.CurrentProfile(fileSet)
+				require.NoError(t, err)
+				require.Equal(t, "active", current)
+				if cooling {
+					db, err := getDB()
+					require.NoError(t, err)
+					_, err = db.SetCooldown(tool, "active", time.Now(), time.Hour, "manual restriction")
+					require.NoError(t, err)
+				}
+				before := snapshotKeepaliveCLIFiles(t, vault.BasePath())
+				cmd.SetArgs([]string{tool, "--quiet", "--", "-test.run=^TestHelperProcess_InteractiveRun$"})
+				err = cmd.Execute()
+				if cooling {
+					require.ErrorContains(t, err, "cooldown")
+					require.Zero(t, prov.commandCalls)
+					require.NoFileExists(t, marker)
+				} else {
+					require.NoError(t, err)
+					require.Equal(t, 1, prov.commandCalls)
+					require.FileExists(t, marker)
+				}
+				requireSwitchCredential(t, path, body)
+				require.Equal(t, before, snapshotKeepaliveCLIFiles(t, vault.BasePath()))
+			})
+		}
+	}
+}
+
+func TestInteractiveRunEnforcesReopenedAccountCooldown(t *testing.T) {
+	for _, scenario := range []string{"renamed account", "hidden alias", "replacement account"} {
+		t.Run(scenario, func(t *testing.T) {
+			paths := setupCursorHealthVault(t)
+			cmd, prov, marker := setupInteractiveRun(t, cursor.New())
+			limited := []byte(`{"apiKey":"SYNTHETIC-LIMITED-KEY","accessToken":"unused-one"}`)
+			replacement := []byte(`{"apiKey":"SYNTHETIC-REPLACEMENT-KEY","accessToken":"unused-one"}`)
+			require.NoError(t, os.MkdirAll(filepath.Dir(paths.AuthFile), 0700))
+			require.NoError(t, os.WriteFile(paths.AuthFile, limited, 0600))
+			require.NoError(t, vault.Backup(authfile.CursorAuthFiles(), "original"))
+			account, err := authfile.CaptureLiveIdentity(authfile.CursorAuthFiles())
+			require.NoError(t, err)
+			require.NotNil(t, account)
+			db, err := getDB()
+			require.NoError(t, err)
+			_, err = db.SetAccountCooldown("cursor", "original", time.Now(), time.Hour, "denied child", account)
+			require.NoError(t, err)
+			require.NoError(t, db.Close())
+			globalDB = nil
+			name := "original"
+			live := replacement
+			if scenario != "replacement account" {
+				name = "renamed"
+				if scenario == "hidden alias" {
+					name = ".hidden"
+				}
+				// The selected API key is unchanged even when native OAuth cache
+				// metadata differs from the originally denied snapshot.
+				live = []byte(`{"apiKey":"SYNTHETIC-LIMITED-KEY","accessToken":"unused-two"}`)
+				require.NoError(t, os.WriteFile(paths.AuthFile, live, 0600))
+				require.NoError(t, vault.Backup(authfile.CursorAuthFiles(), name))
+			} else {
+				require.NoError(t, os.WriteFile(paths.AuthFile, replacement, 0600))
+			}
+			require.NoError(t, os.WriteFile(vault.BackupPath("cursor", "original", "auth.json"), replacement, 0600))
+			current, err := vault.CurrentProfile(authfile.CursorAuthFiles())
+			require.NoError(t, err)
+			require.Equal(t, name, current)
+			before := snapshotKeepaliveCLIFiles(t, vault.BasePath())
+			cmd.SetArgs([]string{"cursor", "--quiet", "--", "-test.run=^TestHelperProcess_InteractiveRun$"})
+			err = cmd.Execute()
+			if scenario == "replacement account" {
+				require.NoError(t, err)
+				require.Equal(t, 1, prov.commandCalls)
+				require.FileExists(t, marker, "replacement did not reach real child execution")
+			} else {
+				require.ErrorContains(t, err, "cooldown")
+				require.Zero(t, prov.commandCalls)
+				require.NoFileExists(t, marker)
+			}
+			after, err := os.ReadFile(paths.AuthFile)
+			require.NoError(t, err)
+			require.Equal(t, live, after)
+			require.Equal(t, before, snapshotKeepaliveCLIFiles(t, vault.BasePath()))
+		})
+	}
+}
+
 func TestInteractiveRunKeepsHiddenCurrentOwner(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	for _, expired := range []bool{false, true} {

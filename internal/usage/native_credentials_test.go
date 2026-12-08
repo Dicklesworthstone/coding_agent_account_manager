@@ -61,7 +61,7 @@ func TestLoadNativeCredentialsUsesCanonicalVaultLayout(t *testing.T) {
 			}
 		}
 		got, err := LoadProfileCredentials(root, provider)
-		if err != nil || len(got) != 1 || got["selected"] == "" {
+		if err != nil || len(got) != 1 || got["selected"].AccessToken == "" {
 			t.Errorf("%s credential lookup = %v, %v", provider, got, err)
 		}
 	}
@@ -88,7 +88,7 @@ func TestUsageCredentialInventoryMatchesAutomaticCandidates(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(credentials) != 3 || credentials["work"] == "" || credentials["personal.account"] == "" || credentials["user+tag@example.com"] == "" {
+			if len(credentials) != 3 || credentials["work"].AccessToken == "" || credentials["personal.account"].AccessToken == "" || credentials["user+tag@example.com"].AccessToken == "" {
 				t.Fatalf("usage inventory included hidden/recovery data or lost an account: count=%d", len(credentials))
 			}
 			candidates, err := vault.ListCandidates(provider)
@@ -96,7 +96,7 @@ func TestUsageCredentialInventoryMatchesAutomaticCandidates(t *testing.T) {
 				t.Fatalf("vault and usage candidate inventories disagree: %v, %v", candidates, err)
 			}
 			for _, name := range candidates {
-				if credentials[name] == "" {
+				if credentials[name].AccessToken == "" {
 					t.Fatalf("automatic candidate %q was absent from usage inventory", name)
 				}
 			}
@@ -402,8 +402,15 @@ func TestCodexUsageReaderHonorsSelectedAuthMethod(t *testing.T) {
 		{"explicit OAuth with unused key", `{"auth_mode":"chatgpt","OPENAI_API_KEY":"SYNTHETIC-UNUSED","tokens":{"access_token":"SYNTHETIC-SELECTED","account_id":"selected-seat"}}`, "SYNTHETIC-SELECTED", "selected-seat", ""},
 		{"legacy nested OAuth", `{"tokens":{"access_token":"SYNTHETIC-SELECTED","account_id":"selected-seat"}}`, "SYNTHETIC-SELECTED", "selected-seat", ""},
 		{"legacy root OAuth", `{"access_token":"SYNTHETIC-SELECTED","account_id":"selected-seat"}`, "SYNTHETIC-SELECTED", "selected-seat", ""},
-		{"implicit mixed preserves native OAuth precedence", `{"OPENAI_API_KEY":"SYNTHETIC-UNUSED","tokens":{"access_token":"SYNTHETIC-SELECTED","account_id":"selected-seat"}}`, "SYNTHETIC-SELECTED", "selected-seat", ""},
-		{"nested OAuth precedes old root", `{"tokens":{"access_token":"SYNTHETIC-SELECTED","account_id":"selected-seat"},"access_token":"SYNTHETIC-OLD","account_id":"old-seat"}`, "SYNTHETIC-SELECTED", "selected-seat", ""},
+		{"implicit mixed methods require selection", `{"OPENAI_API_KEY":"SYNTHETIC-UNUSED","tokens":{"access_token":"SYNTHETIC-SELECTED","account_id":"selected-seat"}}`, "", "", "invalid Codex credential selection"},
+		{"nested and root credentials conflict", `{"tokens":{"access_token":"SYNTHETIC-SELECTED","account_id":"selected-seat"},"access_token":"SYNTHETIC-OLD","account_id":"old-seat"}`, "", "", "invalid Codex credential selection"},
+		{"nested identity ignores root label", `{"tokens":{"accessToken":"SYNTHETIC-SELECTED","accountId":"selected-seat"},"account_id":"old-seat"}`, "SYNTHETIC-SELECTED", "selected-seat", ""},
+		{"native access aliases", `{"token":"SYNTHETIC-SELECTED","accountId":"selected-seat"}`, "SYNTHETIC-SELECTED", "selected-seat", ""},
+		{"identical aliases", `{"accessToken":"SYNTHETIC-SELECTED","access_token":"SYNTHETIC-SELECTED","accountId":"selected-seat","account_id":"selected-seat"}`, "SYNTHETIC-SELECTED", "selected-seat", ""},
+		{"access aliases conflict", `{"access_token":"SYNTHETIC-SELECTED","accessToken":"SYNTHETIC-OTHER"}`, "", "", "invalid Codex credential selection"},
+		{"workspace aliases conflict", `{"access_token":"SYNTHETIC-SELECTED","account_id":"selected-seat","accountId":"other-seat"}`, "", "", "invalid Codex credential selection"},
+		{"empty nested credential cannot use root", `{"tokens":{},"access_token":"SYNTHETIC-OLD"}`, "", "", "invalid Codex credential selection"},
+		{"opaque token without scope remains supported", `{"accessToken":"SYNTHETIC-SELECTED"}`, "SYNTHETIC-SELECTED", "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "auth.json")
@@ -448,7 +455,7 @@ func TestCodexUsagePoolExcludesSelectedKeysWithLeftoverOAuth(t *testing.T) {
 		writeNativeLiveFixture(t, filepath.Join(root, "codex", name, "auth.json"), []byte(data))
 	}
 	credentials, err := LoadProfileCredentials(root, "codex")
-	if err != nil || len(credentials) != 1 || credentials["oauth"] != "SYNTHETIC-SELECTED" {
+	if err != nil || len(credentials) != 1 || credentials["oauth"].AccessToken != "SYNTHETIC-SELECTED" {
 		t.Fatalf("quota pool included an unselected account: count=%d, error=%v", len(credentials), err)
 	}
 	for name, want := range fixtures {

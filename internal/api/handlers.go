@@ -20,6 +20,7 @@ import (
 	caamdb "github.com/Dicklesworthstone/coding_agent_account_manager/internal/db"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/rotation"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/version"
 )
 
@@ -751,8 +752,11 @@ func (h *Handlers) Activate(req ActivateRequest) (*ActivateResponse, error) {
 	// Check cooldown if not forcing
 	if !req.Force && h.db != nil {
 		now := time.Now()
-		cooldown, err := h.db.ActiveCooldown(req.Tool, req.Profile, now)
-		if err == nil && cooldown != nil {
+		cooldown, err := rotation.ActiveProfileCooldown(h.db, h.vault, req.Tool, req.Profile, now)
+		if err != nil {
+			return nil, fmt.Errorf("check activation cooldown: %w", err)
+		}
+		if cooldown != nil {
 			remaining := cooldown.CooldownUntil.Sub(now)
 			if remaining > 0 {
 				return &ActivateResponse{
@@ -866,7 +870,7 @@ func (h *Handlers) getProfileHealth(tool, name string) *HealthStatus {
 	// Check cooldown
 	if h.db != nil {
 		now := time.Now()
-		cooldown, err := h.db.ActiveCooldown(tool, name, now)
+		cooldown, err := rotation.ActiveProfileCooldown(h.db, h.vault, tool, name, now)
 		if err == nil && cooldown != nil {
 			remaining := cooldown.CooldownUntil.Sub(now)
 			if remaining > 0 {

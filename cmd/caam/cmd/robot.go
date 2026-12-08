@@ -544,7 +544,7 @@ func buildProfileInfo(tool, profileName, activeProfile string, db *caamdb.DB, co
 	// Check cooldown
 	if db != nil {
 		now := time.Now()
-		if cooldown, err := db.ActiveCooldown(tool, profileName, now); err == nil && cooldown != nil {
+		if cooldown, err := rotation.ActiveProfileCooldown(db, vault, tool, profileName, now); err == nil && cooldown != nil {
 			remaining := cooldown.CooldownUntil.Sub(now)
 			if remaining > 0 {
 				pInfo.Cooldown = &RobotCooldown{
@@ -1638,23 +1638,15 @@ func fetchRobotUsage(ctx context.Context, vaultDir, provider string, profiles []
 		unavailable("quota reads are not supported for this provider")
 		return results
 	}
-	credentials, err := usage.LoadProfileCredentials(vaultDir, provider)
-	if err != nil {
-		unavailable("saved quota credentials could not be read")
-		return results
-	}
-	selected := make(map[string]string, len(results))
+	selected := make([]string, 0, len(results))
 	for name := range results {
-		if token := credentials[name]; token != "" {
-			selected[name] = token
-		}
+		selected = append(selected, name)
 	}
 	queryCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	// The machine's local session logs do not identify these saved accounts.
 	// Do not attach their shared burn rate to individual quota responses.
-	fetcher := usage.NewMultiProfileFetcher()
-	for _, result := range fetcher.FetchAllProfiles(queryCtx, provider, selected) {
+	for _, result := range fetchSavedProfileUsage(queryCtx, authfile.NewVault(vaultDir), provider, selected) {
 		if _, requested := results[result.ProfileName]; requested && result.Provider == provider && result.Usage != nil {
 			results[result.ProfileName] = result.Usage
 		}
@@ -1921,7 +1913,7 @@ func runRobotPrecheck(cmd *cobra.Command, args []string) error {
 
 		// Check cooldown
 		if db != nil {
-			if ev, err := db.ActiveCooldown(provider, profileName, now); err == nil && ev != nil {
+			if ev, err := rotation.ActiveProfileCooldown(db, vault, provider, profileName, now); err == nil && ev != nil {
 				remaining := time.Until(ev.CooldownUntil)
 				if remaining > 0 {
 					data.InCooldown = append(data.InCooldown, RobotCooldownProfile{

@@ -133,6 +133,12 @@ func (f *CodexFetcher) FetchWithOptions(ctx context.Context, accessToken string,
 	if accessToken == "" {
 		return nil, fmt.Errorf("access token is empty")
 	}
+	accountID := codexAccountID(accessToken, opts)
+	if opts != nil && opts.AccountID != "" && (strings.TrimSpace(opts.AccountID) == "" || accountID == "") {
+		// Dropping a selected workspace would query another quota scope. Do
+		// not turn an invalid explicit identifier into an unscoped request.
+		return nil, fmt.Errorf("invalid explicit Codex account ID")
+	}
 
 	url := f.resolveUsageURL()
 
@@ -145,7 +151,6 @@ func (f *CodexFetcher) FetchWithOptions(ctx context.Context, accessToken string,
 	req.Header.Set("User-Agent", CodexUserAgent)
 	req.Header.Set("Accept", "application/json")
 
-	accountID := codexAccountID(accessToken, opts)
 	if accountID != "" {
 		req.Header.Set("ChatGPT-Account-Id", accountID)
 	}

@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -86,6 +87,169 @@ func limitsSourceCredentialPath(t *testing.T, f *namespaceFixture, provider, sou
 		t.Fatal(err)
 	}
 	return path
+}
+
+func TestLimitsCodexExplicitNamespacePreservesWorkspace(t *testing.T) {
+	for _, source := range credNamespaces {
+		t.Run(source, func(t *testing.T) {
+			setupSubscriptionQuotaProfiles(t, "codex", nil)
+			f := limitsSourceFixture(t)
+			for _, namespace := range credNamespaces {
+				for _, name := range []string{"alpha", "beta"} {
+					path := limitsSourceCredentialPath(t, f, "codex", namespace, name)
+					writeQuotaSelectionFile(t, path, fmt.Sprintf(`{"tokens":{"accessToken":"SYNTHETIC-SHARED","accountId":%q}}`, namespace+"-"+name))
+				}
+			}
+			var requests, invalid atomic.Int32
+			http.DefaultTransport = quotaTestTransport(func(req *http.Request) (*http.Response, error) {
+				requests.Add(1)
+				percent := 10
+				switch req.Header.Get("ChatGPT-Account-Id") {
+				case source + "-alpha":
+				case source + "-beta":
+					percent = 65
+				default:
+					invalid.Add(1)
+				}
+				if req.Header.Get("Authorization") != "Bearer SYNTHETIC-SHARED" {
+					invalid.Add(1)
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(subscriptionQuotaResponse("codex", percent))), Request: req}, nil
+			})
+			for _, name := range []string{"", "alpha"} {
+				cmd := quotaAdviceCommand("", "", false)
+				_ = cmd.Flags().Set("source", source)
+				_ = cmd.Flags().Set("profile", name)
+				var output bytes.Buffer
+				cmd.SetOut(&output)
+				if err := runLimitsWithFetcher(cmd, []string{"codex"}, usage.NewMultiProfileFetcher()); err != nil {
+					t.Fatal(err)
+				}
+				var rows []usage.ProfileUsage
+				wantRows := 2
+				if name != "" {
+					wantRows = 1
+				}
+				if err := json.Unmarshal(output.Bytes(), &rows); err != nil || len(rows) != wantRows {
+					t.Fatalf("namespace quota output: rows=%d error=%v", len(rows), err)
+				}
+				for _, row := range rows {
+					percent := 10
+					if row.ProfileName == "beta" {
+						percent = 65
+					}
+					if row.Usage == nil || !row.Usage.NumericQuotaKnown() || row.Usage.AccountID != source+"-"+row.ProfileName || row.Usage.SecondaryWindow == nil || row.Usage.SecondaryWindow.UsedPercent != percent {
+						t.Fatalf("namespace selected another workspace: %+v", row.Usage)
+					}
+				}
+			}
+			if requests.Load() != 3 || invalid.Load() != 0 {
+				t.Fatalf("namespace requests=%d invalid=%d", requests.Load(), invalid.Load())
+			}
+		})
+	}
+}
+
+func TestLimitsCodexInvalidVaultDoesNotSelectAnotherNamespace(t *testing.T) {
+	for _, tc := range []struct {
+		name, credential string
+	}{
+		{"conflicting aliases", `{"tokens":{"access_token":"synthetic-first","accessToken":"synthetic-second","account_id":"saved-workspace"}}`},
+		{"malformed JSON", `{"access_token":"synthetic-invalid"`},
+		{"selected API key", `{"auth_mode":"apikey","OPENAI_API_KEY":"synthetic-key","tokens":{"access_token":"synthetic-unused-oauth"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupSubscriptionQuotaProfiles(t, "codex", nil)
+			f := limitsSourceFixture(t)
+			vaultPath := limitsSourceCredentialPath(t, f, "codex", credNamespaceVault, "work")
+			isolatedPath := limitsSourceCredentialPath(t, f, "codex", credNamespaceIsolated, "work")
+			writeQuotaSelectionFile(t, vaultPath, tc.credential)
+			writeQuotaSelectionFile(t, isolatedPath, `{"tokens":{"access_token":"synthetic-isolated","account_id":"isolated-workspace"}}`)
+			vaultBefore := captureQuotaSelectionTree(t, f.vaultDir)
+			isolatedBefore := captureQuotaSelectionTree(t, f.root)
+			var requests, invalid atomic.Int32
+			http.DefaultTransport = quotaTestTransport(func(req *http.Request) (*http.Response, error) {
+				requests.Add(1)
+				if req.Header.Get("Authorization") != "Bearer synthetic-isolated" || req.Header.Get("ChatGPT-Account-Id") != "isolated-workspace" {
+					invalid.Add(1)
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(subscriptionQuotaResponse("codex", 17))), Request: req}, nil
+			})
+			candidate := f.lookup.inspect(credNamespaceVault, "codex", "work")
+			if candidate.State != credStateInvalid || candidate.Err == nil || candidate.Found() || candidate.Token != "" || candidate.AccountID != "" {
+				t.Fatal("invalid saved credential was treated as absent or fetchable")
+			}
+			for _, source := range []string{"", credNamespaceVault} {
+				resolved, err := resolveProfileCredential(f.lookup, "codex", "work", source)
+				if err == nil || resolved != nil || !strings.Contains(err.Error(), "selected vault Codex credential") || strings.Contains(err.Error(), "synthetic") {
+					t.Fatalf("invalid saved source did not produce a safe refusal: %v", err)
+				}
+				for _, format := range []string{"json", "table"} {
+					cmd := quotaAdviceCommand("", "", false)
+					for flag, value := range map[string]string{"source": source, "profile": "work", "format": format} {
+						if err := cmd.Flags().Set(flag, value); err != nil {
+							t.Fatal(err)
+						}
+					}
+					var output bytes.Buffer
+					cmd.SetOut(&output)
+					if err := runLimitsWithFetcher(cmd, []string{"codex"}, usage.NewMultiProfileFetcher()); err != nil {
+						t.Fatal(err)
+					}
+					if format == "json" && strings.TrimSpace(output.String()) != "[]" ||
+						format == "table" && !strings.Contains(output.String(), "selected vault Codex credential") ||
+						requests.Load() != 0 || strings.Contains(output.String(), "synthetic") {
+						t.Fatalf("source=%q format=%s borrowed another login or exposed credentials: requests=%d output=%s", source, format, requests.Load(), output.String())
+					}
+				}
+			}
+			// An explicit alternate source remains independent of the invalid
+			// vault copy and must use that source's own token and workspace.
+			cmd := quotaAdviceCommand("", "", false)
+			if err := cmd.Flags().Set("source", credNamespaceIsolated); err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Flags().Set("profile", "work"); err != nil {
+				t.Fatal(err)
+			}
+			var output bytes.Buffer
+			cmd.SetOut(&output)
+			if err := runLimitsWithFetcher(cmd, []string{"codex"}, usage.NewMultiProfileFetcher()); err != nil {
+				t.Fatal(err)
+			}
+			var rows []usage.ProfileUsage
+			if err := json.Unmarshal(output.Bytes(), &rows); err != nil || len(rows) != 1 {
+				t.Fatalf("explicit isolated source lost its quota: rows=%d error=%v", len(rows), err)
+			}
+			row := rows[0]
+			if requests.Load() != 1 || invalid.Load() != 0 || row.CredentialSource == nil || row.CredentialSource.Namespace != credNamespaceIsolated || !row.CredentialSource.Explicit || row.Usage == nil || !row.Usage.NumericQuotaKnown() || row.Usage.AccountID != "isolated-workspace" || row.Usage.SecondaryWindow == nil || row.Usage.SecondaryWindow.UsedPercent != 17 {
+				t.Fatal("explicit alternate source did not preserve its independent credential and workspace")
+			}
+			if strings.Contains(output.String(), "synthetic") {
+				t.Fatal("explicit source output exposed a credential")
+			}
+			assertQuotaSelectionTree(t, f.vaultDir, vaultBefore)
+			assertQuotaSelectionTree(t, f.root, isolatedBefore)
+		})
+	}
+}
+
+func TestCodexCredentialSourceFallsThroughOnlyWhenAbsent(t *testing.T) {
+	f := newNamespaceFixture(t)
+	limitsSourceCredentialPath(t, f, "codex", credNamespaceVault, "work")
+	path := limitsSourceCredentialPath(t, f, "codex", credNamespaceIsolated, "work")
+	writeQuotaSelectionFile(t, path, `{"tokens":{"access_token":"synthetic-isolated","account_id":"isolated-workspace"}}`)
+	before := captureQuotaSelectionTree(t, f.root)
+	for _, source := range []string{"", credNamespaceIsolated} {
+		resolved, err := resolveProfileCredential(f.lookup, "codex", "work", source)
+		if err != nil || resolved == nil || resolved.Selected.Namespace != credNamespaceIsolated || resolved.Selected.Token != "synthetic-isolated" || resolved.Selected.AccountID != "isolated-workspace" || resolved.Explicit != (source != "") {
+			t.Fatalf("absent vault source blocked the isolated login: %v", err)
+		}
+	}
+	if resolved, err := resolveProfileCredential(f.lookup, "codex", "work", credNamespaceVault); err == nil || resolved != nil || !strings.Contains(err.Error(), "no vault credential") {
+		t.Fatalf("explicit missing source borrowed another login: %v", err)
+	}
+	assertQuotaSelectionTree(t, f.root, before)
 }
 
 // Issue #139: batching inside MultiProfileFetcher is ineffective when limits

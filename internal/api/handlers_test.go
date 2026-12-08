@@ -547,6 +547,84 @@ func TestActivatePreservesOutgoingCredentials(t *testing.T) {
 	}
 }
 
+func TestAPIActivateUsesPersistedAccountCooldown(t *testing.T) {
+	for _, scenario := range []string{"renamed account", "replacement account", "manual restriction", "closed database"} {
+		t.Run(scenario, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("CAAM_HOME", filepath.Join(root, "caam"))
+			t.Setenv("CODEX_HOME", filepath.Join(root, "codex"))
+			if err := config.DefaultSPMConfig().Save(); err != nil {
+				t.Fatal(err)
+			}
+			vault := authfile.NewVault(filepath.Join(root, "vault"))
+			credential := func(name string) []byte {
+				return []byte(fmt.Sprintf(`{"auth_mode":"apikey","OPENAI_API_KEY":%q}`, "synthetic-"+name))
+			}
+			livePath := filepath.Join(root, "codex", "auth.json")
+			writeAPIActivationFile(t, livePath, credential("live"))
+			writeAPIActivationFile(t, vault.BackupPath("codex", "original", "auth.json"), credential("limited"))
+			writeAPIActivationFile(t, vault.BackupPath("codex", "renamed", "auth.json"), credential("limited"))
+			account, err := vault.CaptureProfileIdentity(authfile.CodexAuthFiles(), "original")
+			if err != nil || account == nil {
+				t.Fatalf("capture limited account: %v", err)
+			}
+			path := filepath.Join(root, "caam.db")
+			db, err := caamdb.OpenAt(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.SetAccountCooldown("codex", "original", time.Now(), time.Hour, "automatic", account); err != nil {
+				t.Fatal(err)
+			}
+			writeAPIActivationFile(t, vault.BackupPath("codex", "original", "auth.json"), credential("replacement"))
+			if scenario == "manual restriction" {
+				if _, err := db.SetCooldown("codex", "original", time.Now(), time.Hour, "manual"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			db, err = caamdb.OpenAt(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if scenario == "closed database" {
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			name, want := "original", credential("replacement")
+			if scenario == "renamed account" {
+				name, want = "renamed", credential("limited")
+			}
+			h := NewHandlers(vault, nil, db)
+			result, err := h.Activate(ActivateRequest{Tool: "codex", Profile: name})
+			if scenario == "replacement account" {
+				if err != nil || result == nil || !result.Success {
+					t.Fatalf("replacement inherited old account restriction: %+v, %v", result, err)
+				}
+				assertAPIActivationFile(t, livePath, want)
+				return
+			}
+			if scenario == "closed database" {
+				if err == nil || result != nil || !strings.Contains(err.Error(), "cooldown") {
+					t.Fatalf("failed cooldown read admitted activation: %+v, %v", result, err)
+				}
+			} else if err != nil || result == nil || result.Success || !strings.Contains(result.Message, "cooldown") {
+				t.Fatalf("restriction did not block activation: %+v, %v", result, err)
+			}
+			assertAPIActivationFile(t, livePath, credential("live"))
+			result, err = h.Activate(ActivateRequest{Tool: "codex", Profile: name, Force: true})
+			if err != nil || result == nil || !result.Success {
+				t.Fatalf("explicit force failed: %+v, %v", result, err)
+			}
+			assertAPIActivationFile(t, livePath, want)
+		})
+	}
+}
+
 func TestActivateInvalidSafetyConfigDoesNotChangeLogin(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("CAAM_HOME", root)

@@ -274,8 +274,8 @@ func TestUsageInfo_TimeUntilReset(t *testing.T) {
 func TestMultiProfileFetcher_NilFetcherDoesNotPanic(t *testing.T) {
 	t.Run("nil receiver", func(t *testing.T) {
 		var m *MultiProfileFetcher
-		results := m.FetchAllProfiles(context.Background(), "claude", map[string]string{
-			"work": "token",
+		results := m.FetchAllProfiles(context.Background(), "claude", map[string]ProfileCredential{
+			"work": {AccessToken: "token"},
 		})
 		if len(results) != 1 {
 			t.Fatalf("results len = %d, want 1", len(results))
@@ -290,8 +290,8 @@ func TestMultiProfileFetcher_NilFetcherDoesNotPanic(t *testing.T) {
 
 	t.Run("claude nil fetcher", func(t *testing.T) {
 		m := &MultiProfileFetcher{}
-		results := m.FetchAllProfiles(context.Background(), "claude", map[string]string{
-			"work": "token",
+		results := m.FetchAllProfiles(context.Background(), "claude", map[string]ProfileCredential{
+			"work": {AccessToken: "token"},
 		})
 		if len(results) != 1 {
 			t.Fatalf("results len = %d, want 1", len(results))
@@ -306,8 +306,8 @@ func TestMultiProfileFetcher_NilFetcherDoesNotPanic(t *testing.T) {
 
 	t.Run("codex nil fetcher", func(t *testing.T) {
 		m := &MultiProfileFetcher{}
-		results := m.FetchAllProfiles(context.Background(), "codex", map[string]string{
-			"work": "token",
+		results := m.FetchAllProfiles(context.Background(), "codex", map[string]ProfileCredential{
+			"work": {AccessToken: "token"},
 		})
 		if len(results) != 1 {
 			t.Fatalf("results len = %d, want 1", len(results))
@@ -347,7 +347,7 @@ func TestMultiProfileFetcherScansLogsOncePerCall(t *testing.T) {
 	multi := logs.NewMultiScanner()
 	multi.Register("claude", scanner)
 	m := &MultiProfileFetcher{logScanner: multi}
-	results := m.FetchAllProfiles(context.Background(), "claude", map[string]string{"a": "t", "b": "t", "c": "t", "d": "t"})
+	results := m.FetchAllProfiles(context.Background(), "claude", map[string]ProfileCredential{"a": {AccessToken: "t"}, "b": {AccessToken: "t"}, "c": {AccessToken: "t"}, "d": {AccessToken: "t"}})
 	if len(results) != 4 {
 		t.Fatalf("results = %d, want 4", len(results))
 	}
@@ -359,7 +359,7 @@ func TestMultiProfileFetcherScansLogsOncePerCall(t *testing.T) {
 	if scanner.scans != 1 {
 		t.Fatalf("logs scanned %d times for 4 profiles, want once", scanner.scans)
 	}
-	if rows := (&MultiProfileFetcher{logScanner: multi}).FetchAllProfiles(context.Background(), "codex", map[string]string{"x": "t"}); rows[0].Usage.BurnRate != nil {
+	if rows := (&MultiProfileFetcher{logScanner: multi}).FetchAllProfiles(context.Background(), "codex", map[string]ProfileCredential{"x": {AccessToken: "t"}}); rows[0].Usage.BurnRate != nil {
 		t.Fatal("a provider without a scanner got another provider's burn rate")
 	}
 }

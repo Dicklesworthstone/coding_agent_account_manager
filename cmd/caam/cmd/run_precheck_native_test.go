@@ -2,8 +2,11 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
@@ -130,6 +133,73 @@ func TestSubscriptionPrecheckSwitchesOnlyToMeasuredBelowThreshold(t *testing.T) 
 				}
 			})
 		}
+	}
+}
+
+func TestProactivePrecheckSkipsMalformedSibling(t *testing.T) {
+	files, live := setupSubscriptionQuotaProfiles(t, "codex", map[string]string{
+		"current": subscriptionQuotaResponse("codex", 95),
+		"broken":  subscriptionQuotaResponse("codex", 0),
+		"ready":   subscriptionQuotaResponse("codex", 20),
+	})
+	writeNativeTestCredential(t, vault.BackupPath("codex", "broken", "auth.json"), "{")
+	if err := vault.Restore(files, "current"); err != nil {
+		t.Fatal(err)
+	}
+	if !runPrecheck(context.Background(), os.Stderr, "codex", 0.8, true, nil, rotation.AlgorithmRoundRobin, config.DefaultSPMConfig(), "") {
+		t.Fatal("malformed sibling prevented a measured healthy backup from being selected")
+	}
+	if active, err := vault.ActiveProfile(files); err != nil || active != "ready" {
+		t.Fatalf("precheck did not choose healthy account: %q, %v", active, err)
+	}
+	requireSwitchCredential(t, live, `{"access_token":"ready"}`)
+	requireSwitchCredential(t, vault.BackupPath("codex", "broken", "auth.json"), "{")
+}
+
+func TestRunQuotaRefresherClearsCanceledAndChangedCredentialEvidence(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	setupSubscriptionQuotaProfiles(t, "codex", map[string]string{"backup": subscriptionQuotaResponse("codex", 20)})
+	selector := rotation.NewSelector(rotation.AlgorithmSmart, nil, nil)
+	selector.SetVaultPath(vault.BasePath())
+	refresh := newRunQuotaRefresher(vault.BasePath(), "codex", "", selector)
+	if err := refresh(context.Background(), []string{"backup"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := selector.CheckExplicit("codex", "backup"); err != nil {
+		t.Fatalf("initial measured account was not eligible: %v", err)
+	}
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := refresh(canceled, []string{"backup"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled refresh did not return cancellation: %v", err)
+	}
+	if err := selector.CheckExplicit("codex", "backup"); err == nil || !strings.Contains(err.Error(), "quota") {
+		t.Fatalf("canceled refresh retained old eligibility: %v", err)
+	}
+	path := vault.BackupPath("codex", "backup", "auth.json")
+	transport := http.DefaultTransport
+	http.DefaultTransport = quotaTestTransport(func(req *http.Request) (*http.Response, error) {
+		response, err := transport.RoundTrip(req)
+		if err == nil {
+			if writeErr := os.WriteFile(path, []byte(`{"access_token":"synthetic-replacement"}`), 0600); writeErr != nil {
+				if response != nil && response.Body != nil {
+					response.Body.Close()
+				}
+				return nil, writeErr
+			}
+		}
+		return response, err
+	})
+	if err := refresh(context.Background(), []string{"backup"}); err != nil {
+		t.Fatalf("one changed candidate should yield unavailable evidence: %v", err)
+	}
+	requireSwitchCredential(t, path, `{"access_token":"synthetic-replacement"}`)
+	// The selector deliberately sanitizes detailed quota errors. Assert the
+	// eligibility verdict, while the shared-helper tests check its diagnosis.
+	if err := selector.CheckExplicit("codex", "backup"); err == nil || !strings.Contains(err.Error(), "measured available quota") {
+		t.Fatalf("changed credential retained old quota eligibility: %v", err)
 	}
 }
 

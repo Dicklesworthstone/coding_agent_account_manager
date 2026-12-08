@@ -573,8 +573,11 @@ func TestNextUsageAwareMissingCredentialsRefusesWithoutMutation(t *testing.T) {
 			original := `{"access_token":"synthetic-live-account"}`
 			writeNativeTestCredential(t, live, original)
 			data := fetchUsageDataForProfiles(provider, []string{"only"})
-			if data == nil || len(data) != 0 {
-				t.Fatalf("failed quota read became an opt-out: %+v", data)
+			if len(data) != 1 || data["only"] == nil || data["only"].Error == "" || data["only"].AvailScore != 0 {
+				t.Fatalf("failed quota read lost its unavailable measurement: %+v", data)
+			}
+			if _, err := rotation.QuotaCandidates(provider, []string{"only"}, data); err == nil {
+				t.Fatal("failed quota read established account eligibility")
 			}
 			if err := runNext(quotaAwareNextCommand(), []string{provider}); err == nil || !strings.Contains(err.Error(), "saved credentials unavailable for only") {
 				t.Fatalf("missing native credential was not refused: %v", err)

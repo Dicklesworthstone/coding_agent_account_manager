@@ -528,7 +528,7 @@ func TestRecordCodexUsageVerdicts(t *testing.T) {
 	}
 	for i := range results {
 		results[i].Provider = "codex"
-		results[i].AccessToken = credentials[results[i].ProfileName]
+		results[i].AccessToken = credentials[results[i].ProfileName].AccessToken
 	}
 	recordCodexUsageVerdicts(vaultDir, results, captured)
 	// Other providers are left alone.
@@ -577,7 +577,7 @@ func TestRecordCodexUsageVerdicts(t *testing.T) {
 // work nor change provider evidence that belongs to its replacement credential.
 func TestLimitsCodexVerdictsStayWithRequestedCredential(t *testing.T) {
 	for _, mode := range []string{"default batch", "explicit vault batch", "named vault"} {
-		for _, change := range []string{"unchanged", "refresh token", "account"} {
+		for _, change := range []string{"unchanged", "refresh token", "account", "workspace only"} {
 			for _, status := range []int{http.StatusOK, http.StatusUnauthorized} {
 				t.Run(fmt.Sprintf("%s/%s/%d", mode, change, status), func(t *testing.T) {
 					_, store := setupCodexVerificationVault(t)
@@ -592,6 +592,13 @@ func TestLimitsCodexVerdictsStayWithRequestedCredential(t *testing.T) {
 					}
 					replacement := []byte(fmt.Sprintf(`{"access_token":%q,"refresh_token":"synthetic-replacement-refresh","expires_at":%d}`,
 						replacementToken, time.Now().Add(2*time.Hour).Unix()))
+					if change == "workspace only" {
+						original = bytes.Replace(original, []byte(`"access_token":`), []byte(`"account_id":"workspace-a","access_token":`), 1)
+						replacement = bytes.Replace(original, []byte(`"workspace-a"`), []byte(`"workspace-b"`), 1)
+						if err := os.WriteFile(filepath.Join(vaultDir, "codex", "work", "auth.json"), original, 0600); err != nil {
+							t.Fatal(err)
+						}
+					}
 					marker := time.Now()
 					var requests atomic.Int32
 					handlerErrors := make(chan error, 2)
@@ -599,6 +606,9 @@ func TestLimitsCodexVerdictsStayWithRequestedCredential(t *testing.T) {
 						requests.Add(1)
 						if r.Header.Get("Authorization") != "Bearer at-work" {
 							handlerErrors <- fmt.Errorf("request used another credential")
+						}
+						if change == "workspace only" && r.Header.Get("ChatGPT-Account-Id") != "workspace-a" {
+							handlerErrors <- fmt.Errorf("request dropped the selected workspace")
 						}
 						if change != "unchanged" {
 							if err := os.WriteFile(filepath.Join(vaultDir, "codex", "work", "auth.json"), replacement, 0600); err != nil {
@@ -725,9 +735,14 @@ func TestLimitsDoesNotSendCredentialsChangedBeforeRequest(t *testing.T) {
 		return nil, fmt.Errorf("unexpected request with an unselected credential")
 	})
 	t.Cleanup(func() { http.DefaultTransport = oldTransport })
-	rows := fetchLimitsUsage(context.Background(), usage.NewMultiProfileFetcher(), vaultDir, "codex", credNamespaceVault, map[string]string{"work": "synthetic-previous-access"})
-	if requests.Load() != 0 || len(rows) != 1 || rows[0].Usage.NumericQuotaKnown() || !strings.Contains(rows[0].Usage.Error, "credential changed before") {
-		t.Fatalf("unbound request was not refused: requests=%d, rows=%+v", requests.Load(), rows)
+	for _, requested := range []usage.ProfileCredential{
+		{AccessToken: "synthetic-previous-access"},
+		{AccessToken: "at-work", AccountID: "previous-workspace"},
+	} {
+		rows := fetchLimitsUsage(context.Background(), usage.NewMultiProfileFetcher(), vaultDir, "codex", credNamespaceVault, map[string]usage.ProfileCredential{"work": requested})
+		if requests.Load() != 0 || len(rows) != 1 || rows[0].Usage.NumericQuotaKnown() || !strings.Contains(rows[0].Usage.Error, "credential changed before") {
+			t.Fatalf("unbound token/workspace request was not refused: requests=%d, rows=%+v", requests.Load(), rows)
+		}
 	}
 	stored, err := store.Load()
 	if err != nil || len(stored.Profiles) != 0 {
@@ -934,7 +949,7 @@ func TestAccessTokenAcceptanceKeepsRefreshTokenRejection(t *testing.T) {
 	if res := probeVaultToken("codex", "work"); res != nil {
 		t.Fatalf("200 probe: %+v, want no finding", res)
 	}
-	credentials := map[string]string{"work": "at-work"}
+	credentials := map[string]usage.ProfileCredential{"work": {AccessToken: "at-work"}}
 	recordCodexUsageVerdicts(vaultDir, []usage.ProfileUsage{
 		{Provider: "codex", ProfileName: "work", AccessToken: "at-work", Usage: &usage.UsageInfo{FetchedAt: time.Now()}},
 	}, captureCodexUsageCredentials(vaultDir, credentials))

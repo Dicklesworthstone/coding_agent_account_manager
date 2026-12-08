@@ -368,7 +368,7 @@ func runWrap(cmd *cobra.Command, args []string) error {
 // Constructing the hook leaves the explicit first attempt advisory. Once called,
 // even an empty or failed read must keep quota checks enabled: nil would opt out.
 func newRunQuotaRefresher(vaultDir, tool, model string, selector *rotation.Selector) func(context.Context, []string) error {
-	fetcher := usage.NewMultiProfileFetcher()
+	vaultInst := authfile.NewVault(vaultDir)
 	return func(ctx context.Context, candidates []string) error {
 		selector.SetUsageData(make(map[string]*rotation.UsageInfo))
 		if err := ctx.Err(); err != nil {
@@ -377,19 +377,15 @@ func newRunQuotaRefresher(vaultDir, tool, model string, selector *rotation.Selec
 		if len(candidates) == 0 {
 			return nil
 		}
-		credentials, err := usage.LoadProfileCredentials(vaultDir, tool)
-		if err != nil {
-			return fmt.Errorf("load %s quota credentials: %w", tool, err)
-		}
-		selected := make(map[string]string, len(candidates))
+		selected := make([]string, 0, len(candidates))
 		for _, name := range candidates {
-			if token := credentials[name]; token != "" && authfile.IsAutoSelectableProfile(name) {
-				selected[name] = token
+			if authfile.IsAutoSelectableProfile(name) {
+				selected = append(selected, name)
 			}
 		}
 		queryCtx, cancel := context.WithTimeout(ctx, runQuotaTimeout(tool))
 		defer cancel()
-		results := fetcher.FetchAllProfiles(queryCtx, tool, selected)
+		results := fetchSavedProfileUsage(queryCtx, vaultInst, tool, selected)
 		// Never mutate the map already installed in the selector. Publish the
 		// complete new snapshot once all bounded reads have returned.
 		measured := make(map[string]*rotation.UsageInfo, len(results))
@@ -421,6 +417,20 @@ func checkInteractiveRunCredential(ctx context.Context, fileSet authfile.AuthFil
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	account, err := authfile.CaptureLiveIdentity(fileSet)
+	if err != nil {
+		return fmt.Errorf("read live %s account identity", fileSet.Tool)
+	}
+	var uncomparable *authfile.LiveAuthSnapshot
+	if account == nil {
+		// Native keychain logins and dynamic helpers can be valid without a
+		// comparable account. Preserve their name restrictions and ensure the
+		// captured configuration does not change during the health check.
+		uncomparable, err = authfile.CaptureLiveAuth(fileSet)
+		if err != nil {
+			return fmt.Errorf("capture live %s credential configuration", fileSet.Tool)
+		}
+	}
 	store := healthStore
 	if store == nil {
 		store = health.NewStorage(filepath.Join(filepath.Dir(vault.BasePath()), "health.json"))
@@ -444,10 +454,19 @@ func checkInteractiveRunCredential(ctx context.Context, fileSet authfile.AuthFil
 	if info != nil {
 		applyExpiryInfo(ph, info)
 	}
+	current, err := authfile.CaptureLiveIdentity(fileSet)
+	if err != nil || account != nil && !account.SameCredential(current) || account == nil && current != nil {
+		return fmt.Errorf("live %s credential changed while checking eligibility", fileSet.Tool)
+	}
+	if uncomparable != nil {
+		if err := uncomparable.CheckUnchanged(fileSet); err != nil {
+			return fmt.Errorf("live %s credential configuration changed while checking eligibility", fileSet.Tool)
+		}
+	}
 	selector.SetProfileHealth(map[string]*health.ProfileHealth{name: ph})
 	// Later handoffs must hydrate their own saved credentials normally.
 	defer selector.SetProfileHealth(nil)
-	if err := selector.CheckExplicit(fileSet.Tool, name); err != nil {
+	if err := selector.CheckExplicitAccount(fileSet.Tool, name, account); err != nil {
 		return fmt.Errorf("active %s profile %q cannot launch: %w", fileSet.Tool, name, err)
 	}
 	return ctx.Err()
@@ -565,10 +584,11 @@ func runPrecheck(ctx context.Context, stderr io.Writer, tool string, threshold f
 	if vault != nil {
 		vaultDir = vault.BasePath()
 	}
+	vaultInst := authfile.NewVault(vaultDir)
 
 	// Get the currently active profile
 	fileSet := tools[tool]()
-	currentProfile, err := vault.CurrentProfile(fileSet)
+	currentProfile, err := vaultInst.CurrentProfile(fileSet)
 	if err != nil {
 		fmt.Fprintf(stderr, "caam: precheck could not read current %s auth: %v\n", tool, err)
 		return false
@@ -577,22 +597,16 @@ func runPrecheck(ctx context.Context, stderr io.Writer, tool string, threshold f
 		return false // No active profile
 	}
 
-	// Load credentials for current profile
-	credentials, err := usage.LoadProfileCredentials(vaultDir, tool)
-	token, ok := credentials[currentProfile]
-	if err != nil || !ok {
-		fmt.Fprintf(stderr, "caam: precheck found no readable %s credential for %s; running without switching\n", tool, currentProfile)
-		return false
-	}
-
 	// Fetch current usage. A Grok billing read starts the grok CLI, which
 	// its own reader bounds at 25s; keep that within reach.
 	timeout := runQuotaTimeout(tool)
 	queryCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	fetcher := usage.NewMultiProfileFetcher()
-	results := fetcher.FetchAllProfiles(queryCtx, tool, map[string]string{currentProfile: token})
+	results := fetchSavedProfileUsage(queryCtx, vaultInst, tool, []string{currentProfile})
+	if ctx.Err() != nil {
+		return false
+	}
 
 	if len(results) == 0 || results[0].Usage == nil {
 		fmt.Fprintf(stderr, "caam: precheck could not read %s/%s quota; running without switching\n", tool, currentProfile)
@@ -615,7 +629,7 @@ func runPrecheck(ctx context.Context, stderr io.Writer, tool string, threshold f
 	}
 
 	// Need to switch - find all profiles
-	allProfiles, err := vault.ListCandidates(tool)
+	allProfiles, err := vaultInst.ListCandidates(tool)
 	if err != nil {
 		fmt.Fprintf(stderr, "caam: precheck could not list saved %s profiles; running without switching\n", tool)
 		return false
@@ -631,24 +645,14 @@ func runPrecheck(ctx context.Context, stderr io.Writer, tool string, threshold f
 		return false
 	}
 
-	// Refresh the credential snapshot after measuring the current account.
-	allCredentials, err := usage.LoadProfileCredentials(vaultDir, tool)
-	if err != nil {
-		fmt.Fprintf(stderr, "caam: precheck could not read alternative %s credentials; running without switching\n", tool)
-		return false
-	}
-	selectedCredentials := make(map[string]string, len(alternatives))
-	for _, name := range alternatives {
-		if token := allCredentials[name]; token != "" {
-			selectedCredentials[name] = token
-		}
-	}
-
 	// Fetch usage for all profiles, on a fresh deadline: the read above may
 	// have used most of the first one.
 	allCtx, allCancel := context.WithTimeout(ctx, timeout)
 	defer allCancel()
-	allResults := fetcher.FetchAllProfiles(allCtx, tool, selectedCredentials)
+	allResults := fetchSavedProfileUsage(allCtx, vaultInst, tool, alternatives)
+	if ctx.Err() != nil {
+		return false
+	}
 
 	// Convert to rotation.UsageInfo format
 	usageData := make(map[string]*rotation.UsageInfo)
@@ -668,10 +672,7 @@ func runPrecheck(ctx context.Context, stderr io.Writer, tool string, threshold f
 	var candidates, excluded []string
 	for _, name := range alternatives {
 		reason := rotation.QuotaIneligibilityReason(usageData[name])
-		switch {
-		case selectedCredentials[name] == "":
-			reason = "saved credential unavailable"
-		case reason == "":
+		if reason == "" {
 			near, measured := precheckNearLimit(tool, rawUsage[name], threshold, model)
 			if !measured {
 				reason = "quota unavailable"
@@ -711,7 +712,7 @@ func runPrecheck(ctx context.Context, stderr io.Writer, tool string, threshold f
 	if ctx.Err() != nil {
 		return false
 	}
-	switched, err := vault.Switch(fileSet, result.Selected, switchOptionsFromConfig(spmCfg))
+	switched, err := vaultInst.Switch(fileSet, result.Selected, switchOptionsFromConfig(spmCfg))
 	if err != nil {
 		fmt.Fprintf(stderr, "caam: precheck could not switch %s to %s: %v\n", tool, result.Selected, err)
 		return false

@@ -428,9 +428,9 @@ func TestFetchFailuresStayOnTheirOwnProvider(t *testing.T) {
 	// in the same batch.
 	ctx := context.Background()
 	fetcher := usage.NewMultiProfileFetcher()
-	cursorRows := fetcher.FetchAllProfiles(ctx, "cursor", map[string]string{
-		"one": t.TempDir(),
-		"two": t.TempDir(),
+	cursorRows := fetcher.FetchAllProfiles(ctx, "cursor", map[string]usage.ProfileCredential{
+		"one": {AccessToken: t.TempDir()},
+		"two": {AccessToken: t.TempDir()},
 	})
 	if len(cursorRows) != 2 {
 		t.Fatalf("cursor rows = %d, want 2", len(cursorRows))
@@ -440,8 +440,8 @@ func TestFetchFailuresStayOnTheirOwnProvider(t *testing.T) {
 			t.Fatalf("cursor row %+v", row.Usage)
 		}
 	}
-	grokRows := fetcher.FetchAllProfiles(ctx, "grok", map[string]string{
-		"g": t.TempDir(),
+	grokRows := fetcher.FetchAllProfiles(ctx, "grok", map[string]usage.ProfileCredential{
+		"g": {AccessToken: t.TempDir()},
 	})
 	if len(grokRows) != 1 || grokRows[0].Usage == nil || grokRows[0].Usage.Error == "" {
 		t.Fatalf("grok row %+v", grokRows)
@@ -485,7 +485,7 @@ func TestNativeProfilesWithoutCredentialNotes(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(vault, "cursor/stale/cli-config.json"), []byte(`{}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	notes := nativeProfilesWithoutCredentialNotes(vault, "cursor", map[string]string{"good": "cursor-root:x"})
+	notes := nativeProfilesWithoutCredentialNotes(vault, "cursor", map[string]usage.ProfileCredential{"good": {AccessToken: "cursor-root:x"}})
 	if len(notes) != 1 || !strings.HasPrefix(notes[0], "cursor/stale: skipped") || !strings.Contains(notes[0], "caam backup cursor stale") {
 		t.Fatalf("notes = %q", notes)
 	}

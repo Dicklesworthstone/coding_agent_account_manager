@@ -18,6 +18,14 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/logs"
 )
 
+// ProfileCredential keeps the selected workspace paired with its access token
+// for one quota request. Native provider locators occupy AccessToken as before;
+// neither request credential nor workspace routing is serialized as profile data.
+type ProfileCredential struct {
+	AccessToken string `json:"-"`
+	AccountID   string `json:"-"`
+}
+
 // ProfileUsage combines usage info with profile metadata.
 type ProfileUsage struct {
 	Provider    string     `json:"provider"`
@@ -101,8 +109,8 @@ func NewMultiProfileFetcher(opts ...FetcherOption) *MultiProfileFetcher {
 }
 
 // FetchAllProfiles fetches usage for all profiles of a given provider.
-// profiles is a map of profile name to access token.
-func (m *MultiProfileFetcher) FetchAllProfiles(ctx context.Context, provider string, profiles map[string]string) []ProfileUsage {
+// profiles pairs each profile name with its selected credential and workspace.
+func (m *MultiProfileFetcher) FetchAllProfiles(ctx context.Context, provider string, profiles map[string]ProfileCredential) []ProfileUsage {
 	if m == nil {
 		m = &MultiProfileFetcher{}
 	}
@@ -135,10 +143,11 @@ func (m *MultiProfileFetcher) FetchAllProfiles(ctx context.Context, provider str
 		return burnScan
 	}
 
-	for name, token := range profiles {
+	for name, credential := range profiles {
 		wg.Add(1)
-		go func(name, token string) {
+		go func(name string, credential ProfileCredential) {
 			defer wg.Done()
+			token := credential.AccessToken
 
 			var info *UsageInfo
 			var err error
@@ -162,7 +171,7 @@ func (m *MultiProfileFetcher) FetchAllProfiles(ctx context.Context, provider str
 						Error:     "codex fetcher unavailable",
 					}
 				} else {
-					info, err = m.codexFetcher.Fetch(ctx, token)
+					info, err = m.codexFetcher.FetchWithOptions(ctx, token, &CodexFetchOptions{AccountID: credential.AccountID})
 				}
 			case "grok":
 				if m.grokFetcher == nil {
@@ -252,7 +261,7 @@ func (m *MultiProfileFetcher) FetchAllProfiles(ctx context.Context, provider str
 				AccessToken: token,
 			})
 			mu.Unlock()
-		}(name, token)
+		}(name, credential)
 	}
 
 	wg.Wait()
@@ -278,7 +287,7 @@ func (m *MultiProfileFetcher) FetchAllProfiles(ctx context.Context, provider str
 
 // GetBestProfile returns the highest-scoring profile with usable quota below
 // its limits, or nil when every fetch failed or every account is exhausted.
-func (m *MultiProfileFetcher) GetBestProfile(ctx context.Context, provider string, profiles map[string]string) *ProfileUsage {
+func (m *MultiProfileFetcher) GetBestProfile(ctx context.Context, provider string, profiles map[string]ProfileCredential) *ProfileUsage {
 	results := m.GetProfilesAboveThreshold(ctx, provider, profiles, 1)
 	if len(results) > 0 {
 		return &results[0]
@@ -288,7 +297,7 @@ func (m *MultiProfileFetcher) GetBestProfile(ctx context.Context, provider strin
 
 // GetProfilesAboveThreshold returns profiles with usage below the threshold.
 // threshold is the maximum utilization (e.g., 0.8 for 80%).
-func (m *MultiProfileFetcher) GetProfilesAboveThreshold(ctx context.Context, provider string, profiles map[string]string, threshold float64) []ProfileUsage {
+func (m *MultiProfileFetcher) GetProfilesAboveThreshold(ctx context.Context, provider string, profiles map[string]ProfileCredential, threshold float64) []ProfileUsage {
 	return profilesBelowThreshold(m.FetchAllProfiles(ctx, provider, profiles), threshold)
 }
 
@@ -561,41 +570,18 @@ func ReadCodexCredentials(path string) (accessToken string, accountID string, er
 // document. Callers can bind a provider request and its verdict to these same
 // bytes even when a native login replaces the file during the request.
 func ParseCodexCredentials(data []byte) (accessToken string, accountID string, err error) {
-	if _, selectedKey, err := authfile.CodexSelectedAPIKey(data); err != nil {
+	selected, err := authfile.ParseCodexCredential(data)
+	if err != nil {
 		return "", "", fmt.Errorf("invalid Codex credential selection")
-	} else if selectedKey {
+	}
+	if selected.Mode != "oauth" {
 		return "", "", fmt.Errorf("API key auth does not support usage fetch")
 	}
-
-	var creds struct {
-		// OAuth token format
-		Tokens *struct {
-			AccessToken string `json:"access_token"`
-			AccountID   string `json:"account_id"`
-		} `json:"tokens"`
-
-		AccessToken string `json:"access_token"`
-		AccountID   string `json:"account_id"`
-	}
-
-	if err := json.Unmarshal(data, &creds); err != nil {
-		return "", "", err
-	}
-
-	// Preserve the native OAuth formats and their nested-token precedence.
-	if creds.Tokens != nil && creds.Tokens.AccessToken != "" {
-		return creds.Tokens.AccessToken, creds.Tokens.AccountID, nil
-	}
-
-	if creds.AccessToken != "" {
-		return creds.AccessToken, creds.AccountID, nil
-	}
-
-	return "", "", fmt.Errorf("no access token found in credentials")
+	return selected.AccessToken, selected.AccountID, nil
 }
 
 // LoadProfileCredentials loads credentials for all profiles of a provider from the vault.
-func LoadProfileCredentials(vaultDir, provider string) (map[string]string, error) {
+func LoadProfileCredentials(vaultDir, provider string) (map[string]ProfileCredential, error) {
 	providerDir := filepath.Join(vaultDir, provider)
 	entries, err := os.ReadDir(providerDir)
 	if err != nil {
@@ -605,7 +591,7 @@ func LoadProfileCredentials(vaultDir, provider string) (map[string]string, error
 		return nil, err
 	}
 
-	credentials := make(map[string]string)
+	credentials := make(map[string]ProfileCredential)
 
 	for _, entry := range entries {
 		profileName := entry.Name()
@@ -615,30 +601,30 @@ func LoadProfileCredentials(vaultDir, provider string) (map[string]string, error
 
 		profileDir := filepath.Join(providerDir, profileName)
 
-		var token string
+		var credential ProfileCredential
 		var readErr error
 
 		switch provider {
 		case "claude":
 			selected, err := ReadClaudeProfileCredentials(profileDir)
-			token, readErr = selected.AccessToken, err
+			credential.AccessToken, credential.AccountID, readErr = selected.AccessToken, selected.AccountID, err
 		case "codex":
 			authPath := filepath.Join(profileDir, "auth.json")
-			token, _, readErr = ReadCodexCredentials(authPath)
+			credential.AccessToken, credential.AccountID, readErr = ReadCodexCredentials(authPath)
 		case "grok", "cursor":
 			authPath := filepath.Join(profileDir, "auth.json")
-			token, readErr = NativeCredentialLocator(provider, authPath)
+			credential.AccessToken, readErr = NativeCredentialLocator(provider, authPath)
 		case "agy":
 			authPath := filepath.Join(profileDir, agyCredentialName)
-			token, readErr = NativeCredentialLocator(provider, authPath)
+			credential.AccessToken, readErr = NativeCredentialLocator(provider, authPath)
 		}
 
 		if readErr != nil {
 			continue // Skip profiles with invalid credentials
 		}
 
-		if token != "" {
-			credentials[profileName] = token
+		if credential.AccessToken != "" {
+			credentials[profileName] = credential
 		}
 	}
 

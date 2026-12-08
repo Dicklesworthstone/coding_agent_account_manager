@@ -196,7 +196,7 @@ func runActivate(cmd *cobra.Command, args []string) error {
 			} else if spmCfg.Stealth.Rotation.Enabled && db != nil && !force {
 				// If the resolved default is in cooldown, automatically pick another profile.
 				now := time.Now().UTC()
-				if ev, err := db.ActiveCooldown(tool, profileName, now); err == nil && ev != nil {
+				if ev, err := rotation.ActiveProfileCooldown(db, vault, tool, profileName, now); err == nil && ev != nil {
 					autoSelect = true
 					source = "rotation (default in cooldown)"
 				}
@@ -252,7 +252,7 @@ func runActivate(cmd *cobra.Command, args []string) error {
 			}
 		} else {
 			now := time.Now().UTC()
-			ev, err := db.ActiveCooldown(tool, profileName, now)
+			ev, err := rotation.ActiveProfileCooldown(db, vault, tool, profileName, now)
 			if err != nil {
 				if !force {
 					return emitJSONError(fmt.Errorf("read cooldown for %s/%s: %w", tool, profileName, err))

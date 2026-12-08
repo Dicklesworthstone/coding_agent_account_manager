@@ -40,6 +40,7 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/gemini"
 	grokprovider "github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/grok"
 	opencodeprovider "github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/opencode"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/rotation"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/tui"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/version"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/warnings"
@@ -516,7 +517,7 @@ func applyActiveCooldown(tool, profileName string, ph *health.ProfileHealth) {
 		return
 	}
 	now := time.Now()
-	if ev, err := db.ActiveCooldown(tool, profileName, now); err == nil && ev != nil && ev.CooldownUntil.After(now) {
+	if ev, err := rotation.ActiveProfileCooldown(db, vault, tool, profileName, now); err == nil && ev != nil && ev.CooldownUntil.After(now) {
 		ph.RateLimitedUntil = ev.CooldownUntil
 	}
 }
@@ -779,7 +780,7 @@ func getCooldownString(provider, profile string, opts health.FormatOptions) stri
 	}
 
 	now := time.Now()
-	cooldown, err := db.ActiveCooldown(provider, profile, now)
+	cooldown, err := rotation.ActiveProfileCooldown(db, vault, provider, profile, now)
 	if err != nil || cooldown == nil {
 		return ""
 	}
@@ -842,7 +843,7 @@ func checkAllProfilesCooldown(tool string) (bool, time.Duration, string) {
 	var bestProfile string
 
 	for _, profile := range profiles {
-		cooldown, err := db.ActiveCooldown(tool, profile, now)
+		cooldown, err := rotation.ActiveProfileCooldown(db, vault, tool, profile, now)
 		if err != nil || cooldown == nil {
 			// This profile is NOT in cooldown
 			return false, 0, ""
@@ -1392,7 +1393,7 @@ func observeAgyStatus(fileSet authfile.AuthFileSet) (statusTool, []string, []str
 		database, err := caamdb.OpenReadOnlyAt(caamdb.DefaultPath())
 		if err == nil {
 			defer database.Close()
-			if cooldown, err := database.ActiveCooldown("agy", st.ActiveProfile, time.Now()); err != nil {
+			if cooldown, err := rotation.ActiveProfileCooldown(database, vault, "agy", st.ActiveProfile, time.Now()); err != nil {
 				warnings = append(warnings, "agy: cannot read account cooldown: "+err.Error())
 			} else if cooldown != nil {
 				ph.RateLimitedUntil = cooldown.CooldownUntil

@@ -2,10 +2,16 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,6 +24,326 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func plannerTestCommand(noFetch bool, algorithm, policy, model string) *cobra.Command {
+	c := &cobra.Command{}
+	c.Flags().String("format", "json", "")
+	c.Flags().Bool("no-fetch", noFetch, "")
+	c.Flags().Duration("timeout", 5*time.Second, "")
+	c.Flags().String("algorithm", algorithm, "")
+	c.Flags().String("policy", policy, "")
+	c.Flags().String("model", model, "")
+	return c
+}
+
+func setupCursorPlannerProfiles(t *testing.T) {
+	t.Helper()
+	t.Setenv("CAAM_HOME", t.TempDir())
+	oldVault, oldHealthStore, oldTransport := vault, healthStore, http.DefaultTransport
+	vault, healthStore = authfile.NewVault(t.TempDir()), nil
+	t.Cleanup(func() { vault, healthStore, http.DefaultTransport = oldVault, oldHealthStore, oldTransport })
+	for _, name := range []string{"ready", "spent", "malformed"} {
+		writeNativeTestCredential(t, vault.BackupPath("cursor", name, "auth.json"),
+			fmt.Sprintf(`{"accessToken":%q}`, "SYNTHETIC-"+name))
+	}
+	http.DefaultTransport = quotaTestTransport(func(req *http.Request) (*http.Response, error) {
+		if req.Method != http.MethodPost || req.URL.Host != "api2.cursor.sh" {
+			return nil, fmt.Errorf("unexpected Cursor quota request %s %s", req.Method, req.URL)
+		}
+		body := `{}`
+		if strings.HasSuffix(req.URL.Path, "/GetCurrentPeriodUsage") {
+			switch req.Header.Get("Authorization") {
+			case "Bearer SYNTHETIC-ready":
+				body = `{"planUsage":{"limit":100,"includedSpend":20,"apiPercentUsed":20}}`
+			case "Bearer SYNTHETIC-spent":
+				body = `{"planUsage":{"limit":100,"includedSpend":100,"apiPercentUsed":100}}`
+			case "Bearer SYNTHETIC-malformed":
+			default:
+				return nil, fmt.Errorf("unexpected selected Cursor credential")
+			}
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+	})
+}
+
+func TestPrecheckFetchesEverySupportedNativeQuota(t *testing.T) {
+	for _, provider := range []string{"grok", "cursor", "agy"} {
+		t.Run(provider, func(t *testing.T) {
+			want, model, filename := "ready", "", "auth.json"
+			switch provider {
+			case "grok":
+				setupGrokResetProfiles(t)
+				want = "fresh"
+			case "cursor":
+				setupCursorPlannerProfiles(t)
+			case "agy":
+				setupAgyQuotaProfiles(t)
+				model, filename = "gemini", "antigravity-oauth-token"
+			}
+			profiles, err := vault.ListCandidates(provider)
+			require.NoError(t, err)
+			before := make(map[string][]byte, len(profiles))
+			for _, name := range profiles {
+				path := vault.BackupPath(provider, name, filename)
+				before[path], err = os.ReadFile(path)
+				require.NoError(t, err)
+			}
+			for _, algorithm := range []string{"smart", "random", "round_robin"} {
+				for _, policy := range []string{"availability", "drain"} {
+					t.Run(algorithm+"/"+policy, func(t *testing.T) {
+						c := plannerTestCommand(false, algorithm, policy, model)
+						var output, diagnostics bytes.Buffer
+						c.SetOut(&output)
+						c.SetErr(&diagnostics)
+						require.NoError(t, runPrecheckCmd(c, []string{provider}), "diagnostics=%s", diagnostics.String())
+						var result PrecheckResult
+						require.NoError(t, json.Unmarshal(output.Bytes(), &result), "output=%s", output.String())
+						require.True(t, result.QuotaChecked)
+						require.NotNil(t, result.Recommended)
+						require.Equal(t, want, result.Recommended.Name)
+						require.Empty(t, result.Backups)
+						require.Equal(t, 1, result.Summary.ReadyProfiles)
+						if provider == "agy" {
+							require.Equal(t, 25, result.Recommended.UsagePercent)
+						}
+						require.NotContains(t, strings.ToLower(output.String()), "synthetic-")
+						for path, original := range before {
+							current, err := os.ReadFile(path)
+							require.NoError(t, err)
+							require.Equal(t, original, current, "planner changed saved credential %s", path)
+						}
+					})
+				}
+			}
+		})
+	}
+}
+
+func TestPrecheckNativeNoFetchKeepsQuotaUnchecked(t *testing.T) {
+	setupCursorPlannerProfiles(t)
+	var requests atomic.Int32
+	http.DefaultTransport = quotaTestTransport(func(*http.Request) (*http.Response, error) {
+		requests.Add(1)
+		return nil, fmt.Errorf("no-fetch must not request quota")
+	})
+	c := plannerTestCommand(true, "smart", "availability", "")
+	var output bytes.Buffer
+	c.SetOut(&output)
+	require.NoError(t, runPrecheckCmd(c, []string{"cursor"}))
+	var result PrecheckResult
+	require.NoError(t, json.Unmarshal(output.Bytes(), &result))
+	require.False(t, result.QuotaChecked)
+	require.Equal(t, 3, result.Summary.ReadyProfiles)
+	require.NotNil(t, result.Recommended)
+	require.Len(t, result.Backups, 2)
+	require.Zero(t, requests.Load())
+}
+
+func TestPrecheckDoesNotPromoteInvalidProfilesBesideCooldown(t *testing.T) {
+	setupSubscriptionQuotaProfiles(t, "claude", map[string]string{"cooled": subscriptionQuotaResponse("claude", 20)})
+	writeNativeTestCredential(t, vault.BackupPath("claude", "malformed", ".credentials.json"), "{")
+	require.NoError(t, os.MkdirAll(vault.ProfilePath("claude", "missing"), 0700))
+	db, err := caamdb.Open()
+	require.NoError(t, err)
+	_, err = db.SetCooldown("claude", "cooled", time.Now(), time.Hour, "synthetic restriction")
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+	for _, algorithm := range []string{"smart", "random", "round_robin"} {
+		for _, policy := range []string{"availability", "drain"} {
+			t.Run(algorithm+"/"+policy, func(t *testing.T) {
+				c := plannerTestCommand(true, algorithm, policy, "")
+				var output, diagnostics bytes.Buffer
+				c.SetOut(&output)
+				c.SetErr(&diagnostics)
+				require.NoError(t, runPrecheckCmd(c, []string{"claude"}), "diagnostics=%s", diagnostics.String())
+				var result PrecheckResult
+				require.NoError(t, json.Unmarshal(output.Bytes(), &result))
+				require.Nil(t, result.Recommended)
+				require.Empty(t, result.Backups)
+				require.Equal(t, 3, result.Summary.TotalProfiles)
+				require.Zero(t, result.Summary.ReadyProfiles)
+				require.Equal(t, 1, result.Summary.CooldownCount)
+				unavailable := make(map[string]bool)
+				for _, alert := range result.Alerts {
+					if alert.Type == "profile_unavailable" {
+						unavailable[alert.Profile] = true
+					}
+				}
+				require.True(t, unavailable["malformed"])
+				require.True(t, unavailable["missing"])
+				var brief bytes.Buffer
+				require.NoError(t, precheckOutputBrief(&brief, &result))
+				require.Contains(t, brief.String(), "no eligible profiles")
+			})
+		}
+	}
+}
+
+func TestPrecheckRejectsInvalidOptionsAndCancellationBeforeState(t *testing.T) {
+	for _, tc := range []struct {
+		name, flag, value string
+		canceled          bool
+	}{
+		{name: "format", flag: "format", value: "yaml"},
+		{name: "zero timeout", flag: "timeout", value: "0s"},
+		{name: "negative timeout", flag: "timeout", value: "-1s"},
+		{name: "algorithm", flag: "algorithm", value: "unknown"},
+		{name: "policy", flag: "policy", value: "unknown"},
+		{name: "canceled context", canceled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := filepath.Join(t.TempDir(), "uninitialized")
+			t.Setenv("CAAM_HOME", home)
+			oldVault, oldHealth := vault, healthStore
+			vault, healthStore = nil, nil
+			t.Cleanup(func() { vault, healthStore = oldVault, oldHealth })
+			c := plannerTestCommand(true, "smart", "availability", "")
+			if tc.flag != "" {
+				require.NoError(t, c.Flags().Set(tc.flag, tc.value))
+			}
+			if tc.canceled {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				c.SetContext(ctx)
+			}
+			var output bytes.Buffer
+			c.SetOut(&output)
+			c.SetErr(&output)
+			err := runPrecheckCmd(c, []string{"claude"})
+			require.Error(t, err)
+			if tc.canceled {
+				require.ErrorIs(t, err, context.Canceled)
+			}
+			require.Empty(t, output.String())
+			_, err = os.Stat(home)
+			require.ErrorIs(t, err, os.ErrNotExist, "invalid invocation initialized CAAM state")
+		})
+	}
+}
+
+func TestPrecheckPropagatesCancellationDuringQuotaFetch(t *testing.T) {
+	setupCursorPlannerProfiles(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var requests atomic.Int32
+	http.DefaultTransport = quotaTestTransport(func(req *http.Request) (*http.Response, error) {
+		requests.Add(1)
+		cancel()
+		return nil, req.Context().Err()
+	})
+	c := plannerTestCommand(false, "smart", "availability", "")
+	c.SetContext(ctx)
+	var output, diagnostics bytes.Buffer
+	c.SetOut(&output)
+	c.SetErr(&diagnostics)
+	require.ErrorIs(t, runPrecheckCmd(c, []string{"cursor"}), context.Canceled)
+	require.Greater(t, requests.Load(), int32(0))
+	require.Empty(t, output.String(), "canceled planner emitted a recommendation")
+}
+
+func TestSavedQuotaRejectsUnrelatedCursorSessionWithAPIKey(t *testing.T) {
+	setupCursorPlannerProfiles(t)
+	writeNativeTestCredential(t, vault.BackupPath("cursor", "ready", "auth.json"),
+		`{"apiKey":"SYNTHETIC-SELECTED-KEY","accessToken":"SYNTHETIC-ready"}`)
+	var requests atomic.Int32
+	http.DefaultTransport = quotaTestTransport(func(*http.Request) (*http.Response, error) {
+		requests.Add(1)
+		return nil, fmt.Errorf("selected API key cannot borrow session quota")
+	})
+	rows := fetchSavedProfileUsage(context.Background(), vault, "cursor", []string{"ready"})
+	require.Len(t, rows, 1)
+	require.NotNil(t, rows[0].Usage)
+	require.Equal(t, usage.QuotaUnavailable, rows[0].Usage.QuotaStatus)
+	require.False(t, rows[0].Usage.NumericQuotaKnown())
+	require.Contains(t, rows[0].Usage.Error, "API-key")
+	require.NotContains(t, rows[0].Usage.Error, "SYNTHETIC")
+	require.Empty(t, rows[0].AccessToken)
+	require.Zero(t, requests.Load())
+}
+
+func TestSavedQuotaDiscardsCredentialReplacedDuringFetch(t *testing.T) {
+	setupCursorPlannerProfiles(t)
+	path := vault.BackupPath("cursor", "ready", "auth.json")
+	const replacement = `{"accessToken":"SYNTHETIC-replacement"}`
+	transport := http.DefaultTransport
+	var once sync.Once
+	writeErrors := make(chan error, 1)
+	http.DefaultTransport = quotaTestTransport(func(req *http.Request) (*http.Response, error) {
+		once.Do(func() {
+			if err := os.WriteFile(path, []byte(replacement), 0600); err != nil {
+				writeErrors <- err
+			}
+		})
+		return transport.RoundTrip(req)
+	})
+	rows := fetchSavedProfileUsage(context.Background(), vault, "cursor", []string{"ready"})
+	select {
+	case err := <-writeErrors:
+		t.Fatal(err)
+	default:
+	}
+	require.Len(t, rows, 1)
+	require.NotNil(t, rows[0].Usage)
+	require.Equal(t, usage.QuotaUnavailable, rows[0].Usage.QuotaStatus)
+	require.False(t, rows[0].Usage.NumericQuotaKnown())
+	require.Contains(t, rows[0].Usage.Error, "changed during quota fetch")
+	require.Empty(t, rows[0].AccessToken)
+	requireSwitchCredential(t, path, replacement)
+}
+
+func TestSavedQuotaBindsCodexWorkspaceAndGeneration(t *testing.T) {
+	for _, replaceScope := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replace-workspace=%t", replaceScope), func(t *testing.T) {
+			setupSubscriptionQuotaProfiles(t, "codex", map[string]string{"ready": subscriptionQuotaResponse("codex", 13)})
+			path := vault.BackupPath("codex", "ready", "auth.json")
+			const original = `{"tokens":{"access_token":"SYNTHETIC-SHARED","account_id":"workspace-one"}}`
+			const replacement = `{"tokens":{"access_token":"SYNTHETIC-SHARED","account_id":"workspace-two"}}`
+			writeNativeTestCredential(t, path, original)
+			type observedRequest struct {
+				account string
+				err     error
+			}
+			seen := make(chan observedRequest, 1)
+			var once sync.Once
+			http.DefaultTransport = quotaTestTransport(func(req *http.Request) (*http.Response, error) {
+				if req.Method != http.MethodGet || req.URL.String() != usage.CodexDefaultBaseURL+usage.CodexUsagePath || req.Header.Get("Authorization") != "Bearer SYNTHETIC-SHARED" {
+					return nil, fmt.Errorf("unexpected Codex quota request")
+				}
+				once.Do(func() {
+					observed := observedRequest{account: req.Header.Get("ChatGPT-Account-Id")}
+					if replaceScope {
+						observed.err = os.WriteFile(path, []byte(replacement), 0600)
+					}
+					seen <- observed
+				})
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(subscriptionQuotaResponse("codex", 13))), Request: req}, nil
+			})
+			rows := fetchSavedProfileUsage(context.Background(), vault, "codex", []string{"ready"})
+			select {
+			case request := <-seen:
+				require.NoError(t, request.err)
+				require.Equal(t, "workspace-one", request.account)
+			default:
+				t.Fatal("saved Codex account was not queried")
+			}
+			require.Len(t, rows, 1)
+			require.NotNil(t, rows[0].Usage)
+			require.Empty(t, rows[0].AccessToken)
+			if replaceScope {
+				require.Equal(t, usage.QuotaUnavailable, rows[0].Usage.QuotaStatus)
+				require.False(t, rows[0].Usage.NumericQuotaKnown())
+				require.Contains(t, rows[0].Usage.Error, "changed during quota fetch")
+				requireSwitchCredential(t, path, replacement)
+			} else {
+				require.True(t, rows[0].Usage.NumericQuotaKnown())
+				require.Equal(t, "workspace-one", rows[0].Usage.AccountID)
+				require.NotNil(t, rows[0].Usage.SecondaryWindow)
+				require.Equal(t, 13, rows[0].Usage.SecondaryWindow.UsedPercent)
+				requireSwitchCredential(t, path, original)
+			}
+		})
+	}
+}
 
 func TestPrecheckCommandHelp(t *testing.T) {
 	cmd := rootCmd
@@ -43,10 +369,12 @@ func TestPrecheckDoesNotCountExpiredSessionAsReadyBackup(t *testing.T) {
 	writeNativeTestCredential(t, filepath.Join(vault.ProfilePath("cursor", "expired"), "auth.json"), string(cursorHealthCredential(t, time.Now().Add(-time.Hour), false)))
 	writeNativeTestCredential(t, filepath.Join(vault.ProfilePath("cursor", "renewable"), "auth.json"), string(cursorHealthCredential(t, time.Time{}, true)))
 	healthStore.SetVaultPath(vault.BasePath())
-	// Even when selection has no result (for example every usable account
-	// is capped), the planner must not turn a default score into readiness.
-	result := buildPrecheckResult("cursor", []string{"expired", "renewable"}, nil, nil, nil, healthStore, nil, "smart", "")
-	if result.Recommended != nil || result.Summary.ReadyProfiles != 1 || len(result.Backups) != 1 || result.Backups[0].Name != "renewable" {
+	selector := rotation.NewSelector(rotation.AlgorithmSmart, healthStore, nil)
+	selector.SetVaultPath(vault.BasePath())
+	selection, err := selector.Select("cursor", []string{"expired", "renewable"}, "")
+	require.NoError(t, err)
+	result := buildPrecheckResult("cursor", []string{"expired", "renewable"}, selection, nil, nil, healthStore, nil, "smart", "", vault)
+	if result.Recommended == nil || result.Recommended.Name != "renewable" || result.Summary.ReadyProfiles != 1 || len(result.Backups) != 0 {
 		t.Fatalf("planner advertised a hard-expired session as ready: %+v", result)
 	}
 	found := false
@@ -271,7 +599,7 @@ func TestPrecheckAggregateIncludesMissingRequestedRows(t *testing.T) {
 		"spent":       {Provider: "claude", SecondaryWindow: &usage.UsageWindow{UsedPercent: 100}},
 		"unrequested": {Provider: "claude", SecondaryWindow: &usage.UsageWindow{UsedPercent: 100}},
 	}
-	result := buildPrecheckResult("claude", []string{"spent", "missing"}, nil, usageMap, nil, nil, nil, "smart", "")
+	result := buildPrecheckResult("claude", []string{"spent", "missing"}, nil, usageMap, nil, nil, nil, "smart", "", nil)
 	require.Zero(t, result.Summary.ReadyProfiles)
 	var spentWarning bool
 	for _, alert := range result.Alerts {
@@ -313,7 +641,7 @@ func TestPrecheckForecastUsesCurrentModelEvidence(t *testing.T) {
 			}
 			result := buildPrecheckResult("claude", []string{"ready"},
 				&rotation.Result{Selected: "ready"},
-				map[string]*usage.UsageInfo{"ready": info}, nil, nil, nil, "smart", "sonnet")
+				map[string]*usage.UsageInfo{"ready": info}, nil, nil, nil, "smart", "sonnet", nil)
 			require.NotNil(t, result.Recommended)
 			if tc.wantETA {
 				require.Equal(t, formatDurationShort(4*time.Hour), result.Recommended.TimeToDepletion)
@@ -489,6 +817,7 @@ func TestPrecheckResult_Brief(t *testing.T) {
 			name: "all in cooldown",
 			result: &PrecheckResult{
 				Provider: "codex",
+				Summary:  &UsageSummary{TotalProfiles: 1, CooldownCount: 1},
 				InCooldown: []CooldownProfile{
 					{Name: "a", Remaining: "30m"},
 				},
@@ -635,18 +964,17 @@ func TestBuildPrecheckResult(t *testing.T) {
 	profiles := []string{"work", "personal"}
 
 	// Build result without usage data or selection
-	result := buildPrecheckResult("claude", profiles, nil, nil, nil, healthStore, nil, "smart", "")
+	result := buildPrecheckResult("claude", profiles, nil, nil, nil, healthStore, nil, "smart", "", nil)
 
 	assert.Equal(t, "claude", result.Provider)
 	assert.Equal(t, "smart", result.Algorithm)
 	assert.NotNil(t, result.Summary)
 	assert.Equal(t, 2, result.Summary.TotalProfiles)
 
-	// With no selection, both profiles should be in backups
-	// or recommended should be nil
-	if result.Recommended == nil {
-		assert.Len(t, result.Backups, 2)
-	}
+	// A missing selection does not establish that either profile is usable.
+	assert.Nil(t, result.Recommended)
+	assert.Empty(t, result.Backups)
+	assert.Zero(t, result.Summary.ReadyProfiles)
 }
 
 func TestPrecheckResultAlerts(t *testing.T) {

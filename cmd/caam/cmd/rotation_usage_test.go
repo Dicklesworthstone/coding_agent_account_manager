@@ -132,8 +132,8 @@ func TestDrainSelectionUsesOnlyApplicableModelResets(t *testing.T) {
 			}
 			setupSubscriptionQuotaProfiles(t, "claude", responses)
 			fetcher := usage.NewMultiProfileFetcher()
-			rows := fetcher.FetchAllProfiles(context.Background(), "claude", map[string]string{
-				"a-unrelated-reset": "a-unrelated-reset", "b-sonnet-reset": "b-sonnet-reset",
+			rows := fetcher.FetchAllProfiles(context.Background(), "claude", map[string]usage.ProfileCredential{
+				"a-unrelated-reset": {AccessToken: "a-unrelated-reset"}, "b-sonnet-reset": {AccessToken: "b-sonnet-reset"},
 			})
 			data := make(map[string]*rotation.UsageInfo, len(rows))
 			for _, row := range rows {

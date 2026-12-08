@@ -25,14 +25,14 @@ func TestNativeBatchRejectsIncompleteQuotaInEverySelectionHelper(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	credentials := make(map[string]string)
+	credentials := make(map[string]ProfileCredential)
 	for name, token := range map[string]string{"known": "SYNTHETIC-KNOWN", "incomplete": "SYNTHETIC-INCOMPLETE"} {
 		dir := t.TempDir()
 		path := filepath.Join(dir, "auth.json")
 		if err := os.WriteFile(path, []byte(`{"accessToken":"`+token+`"}`), 0600); err != nil {
 			t.Fatal(err)
 		}
-		credentials[name] = "cursor-root:" + path
+		credentials[name] = ProfileCredential{AccessToken: "cursor-root:" + path}
 	}
 	fetcher := &MultiProfileFetcher{cursorFetcher: &CursorFetcher{BaseURL: server.URL, ClientVersion: "synthetic"}}
 	ctx := context.Background()
@@ -58,7 +58,7 @@ func TestNativeBatchRejectsIncompleteQuotaInEverySelectionHelper(t *testing.T) {
 	if available := fetcher.GetProfilesAboveThreshold(ctx, "cursor", credentials, 0.8); len(available) != 1 || available[0].ProfileName != "known" {
 		t.Fatalf("threshold selection included unknown capacity: %+v", available)
 	}
-	onlyUnknown := map[string]string{"incomplete": credentials["incomplete"]}
+	onlyUnknown := map[string]ProfileCredential{"incomplete": credentials["incomplete"]}
 	if best := fetcher.GetBestProfile(ctx, "cursor", onlyUnknown); best != nil {
 		t.Fatalf("only incomplete profile selected: %+v", best)
 	}
@@ -67,7 +67,7 @@ func TestNativeBatchRejectsIncompleteQuotaInEverySelectionHelper(t *testing.T) {
 func TestNativeBatchUnavailableFetchersStayUnavailable(t *testing.T) {
 	fetcher := &MultiProfileFetcher{}
 	for _, provider := range []string{"grok", "cursor", "agy"} {
-		credentials := map[string]string{"one": "unused", "two": "unused"}
+		credentials := map[string]ProfileCredential{"one": {AccessToken: "unused"}, "two": {AccessToken: "unused"}}
 		rows := fetcher.FetchAllProfiles(context.Background(), provider, credentials)
 		if len(rows) != 2 {
 			t.Fatalf("%s lost error rows: %+v", provider, rows)
@@ -89,7 +89,7 @@ func TestBatchSelectionRejectsFailedFetchesForEveryProvider(t *testing.T) {
 	fetcher := &MultiProfileFetcher{}
 	for _, provider := range []string{"claude", "codex", "grok", "cursor", "agy"} {
 		t.Run(provider, func(t *testing.T) {
-			credentials := map[string]string{"one": "unused", "two": "unused"}
+			credentials := map[string]ProfileCredential{"one": {AccessToken: "unused"}, "two": {AccessToken: "unused"}}
 			rows := fetcher.FetchAllProfiles(context.Background(), provider, credentials)
 			if len(rows) != 2 {
 				t.Fatal("diagnostic rows were dropped")

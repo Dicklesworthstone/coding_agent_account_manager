@@ -286,7 +286,9 @@ func runLimitsWithFetcher(cmd *cobra.Command, args []string, fetcher *usage.Mult
 			if cached {
 				results = []usage.ProfileUsage{cachedProfileUsage(provider, profileArg, res.Selected.ClaudeJSON, now)}
 			} else {
-				results = fetchLimitsUsage(ctx, fetcher, vaultDir, provider, res.Selected.Namespace, map[string]string{profileArg: res.Selected.Token})
+				results = fetchLimitsUsage(ctx, fetcher, vaultDir, provider, res.Selected.Namespace, map[string]usage.ProfileCredential{
+					profileArg: {AccessToken: res.Selected.Token, AccountID: res.Selected.AccountID},
+				})
 			}
 			report := res.report()
 			for i := range results {
@@ -310,7 +312,7 @@ func runLimitsWithFetcher(cmd *cobra.Command, args []string, fetcher *usage.Mult
 				}
 				continue
 			}
-			credentials := make(map[string]string, len(names))
+			credentials := make(map[string]usage.ProfileCredential, len(names))
 			for _, name := range names {
 				if cached {
 					// An offline read needs no credential at all — that is
@@ -322,7 +324,7 @@ func runLimitsWithFetcher(cmd *cobra.Command, args []string, fetcher *usage.Mult
 				if !c.Found() {
 					continue
 				}
-				credentials[name] = c.Token
+				credentials[name] = usage.ProfileCredential{AccessToken: c.Token, AccountID: c.AccountID}
 			}
 			if len(credentials) > 0 {
 				// Fetch the namespace as one batch so every profile shares the
@@ -487,7 +489,7 @@ func cachedProfileUsage(provider, name, claudeJSON string, now time.Time) usage.
 // auth.json. A backup taken by an older caam can hold only cli-config.json;
 // without this note such a profile vanishes from the table and the command
 // reports "No profiles found" (GH #109).
-func nativeProfilesWithoutCredentialNotes(vaultDir, provider string, loaded map[string]string) []string {
+func nativeProfilesWithoutCredentialNotes(vaultDir, provider string, loaded map[string]usage.ProfileCredential) []string {
 	if provider != "grok" && provider != "cursor" && provider != "agy" {
 		return nil
 	}
@@ -615,6 +617,9 @@ func claudeResetCreditNotes(results []usage.ProfileUsage) []string {
 }
 
 func getVaultDir() string {
+	if vault != nil {
+		return vault.BasePath()
+	}
 	return authfile.DefaultVaultPath()
 }
 
@@ -1246,26 +1251,27 @@ func generateForecasts(results []usage.ProfileUsage, model string) []Forecast {
 type codexUsageCredential struct {
 	data        []byte
 	accessToken string
+	accountID   string
 	fingerprint string
 	expiresAt   time.Time
 }
 
-func captureCodexUsageCredentials(vaultDir string, credentials map[string]string) map[string]codexUsageCredential {
+func captureCodexUsageCredentials(vaultDir string, credentials map[string]usage.ProfileCredential) map[string]codexUsageCredential {
 	captured := make(map[string]codexUsageCredential, len(credentials))
-	for name, requestedToken := range credentials {
+	for name, requested := range credentials {
 		data, err := os.ReadFile(filepath.Join(vaultDir, "codex", name, "auth.json"))
 		if err != nil {
 			continue
 		}
-		token, _, err := usage.ParseCodexCredentials(data)
-		if err != nil || token == "" || token != requestedToken {
+		token, accountID, err := usage.ParseCodexCredentials(data)
+		if err != nil || token == "" || token != requested.AccessToken || accountID != requested.AccountID {
 			continue // The namespace changed after credential selection.
 		}
 		fingerprint := health.CodexCredentialFingerprint(data)
 		if fingerprint == "" {
 			continue
 		}
-		snapshot := codexUsageCredential{data: data, accessToken: token, fingerprint: fingerprint}
+		snapshot := codexUsageCredential{data: data, accessToken: token, accountID: accountID, fingerprint: fingerprint}
 		if info, err := health.ParseCodexCredentialExpiry(data); err == nil && info != nil {
 			snapshot.expiresAt = info.ExpiresAt
 		}
@@ -1276,15 +1282,15 @@ func captureCodexUsageCredentials(vaultDir string, credentials map[string]string
 
 // Only a vault read may update vault health. Capture evidence before the batch
 // starts, including for a named profile or an explicit --source vault request.
-func fetchLimitsUsage(ctx context.Context, fetcher *usage.MultiProfileFetcher, vaultDir, provider, namespace string, credentials map[string]string) []usage.ProfileUsage {
+func fetchLimitsUsage(ctx context.Context, fetcher *usage.MultiProfileFetcher, vaultDir, provider, namespace string, credentials map[string]usage.ProfileCredential) []usage.ProfileUsage {
 	var captured map[string]codexUsageCredential
 	var changed []usage.ProfileUsage
 	if provider == "codex" && namespace == credNamespaceVault {
 		captured = captureCodexUsageCredentials(vaultDir, credentials)
-		bound := make(map[string]string, len(captured))
-		for name, token := range credentials {
+		bound := make(map[string]usage.ProfileCredential, len(captured))
+		for name, credential := range credentials {
 			if _, ok := captured[name]; ok {
-				bound[name] = token
+				bound[name] = credential
 				continue
 			}
 			// Do not present a token after discovering that the selected
@@ -1328,7 +1334,7 @@ func recordCodexUsageVerdicts(vaultDir string, results []usage.ProfileUsage, cap
 		}
 		authPath := filepath.Join(vaultDir, "codex", r.ProfileName, "auth.json")
 		data, err := os.ReadFile(authPath)
-		if !ok || r.AccessToken != snapshot.accessToken || err != nil || !bytes.Equal(data, snapshot.data) {
+		if !ok || r.AccessToken != snapshot.accessToken || r.Usage.AccountID != snapshot.accountID || err != nil || !bytes.Equal(data, snapshot.data) {
 			// The profile name now selects another generation. Keep the
 			// diagnostic row but do not route new work using its old quota.
 			r.Usage.QuotaStatus = usage.QuotaUnavailable

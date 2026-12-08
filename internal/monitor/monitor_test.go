@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
+	caamdb "github.com/Dicklesworthstone/coding_agent_account_manager/internal/db"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/usage"
 )
@@ -57,7 +58,7 @@ type fakeFetcher struct {
 	usages map[string]*usage.UsageInfo
 }
 
-func (f *fakeFetcher) FetchAllProfiles(ctx context.Context, provider string, profiles map[string]string) []usage.ProfileUsage {
+func (f *fakeFetcher) FetchAllProfiles(ctx context.Context, provider string, profiles map[string]usage.ProfileCredential) []usage.ProfileUsage {
 	results := make([]usage.ProfileUsage, 0, len(profiles))
 	for name := range profiles {
 		key := provider + "/" + name
@@ -138,6 +139,64 @@ func TestMonitorRefreshBuildsState(t *testing.T) {
 	}
 	if codex.Alert != nil {
 		t.Fatalf("codex alert = %v, want nil", codex.Alert)
+	}
+}
+
+func TestMonitorCodexWorkspaceQuotaAndCooldownFollowAccount(t *testing.T) {
+	v := authfile.NewVault(t.TempDir())
+	original := `{"access_token":"SYNTHETIC-SHARED","account_id":"workspace-a"}`
+	for _, name := range []string{"work", "alias"} {
+		writeProfileFile(t, v, "codex", name, "auth.json", original)
+	}
+	account, err := v.CaptureProfileIdentity(authfile.CodexAuthFiles(), "work")
+	if err != nil || account == nil {
+		t.Fatalf("capture account: %v", err)
+	}
+	db, err := caamdb.OpenAt(filepath.Join(t.TempDir(), "caam.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.SetAccountCooldown("codex", "work", time.Now(), time.Hour, "synthetic quota", account); err != nil {
+		t.Fatal(err)
+	}
+	// The token is shared by two workspaces; only the selected workspace changes.
+	writeProfileFile(t, v, "codex", "work", "auth.json", `{"access_token":"SYNTHETIC-SHARED","account_id":"workspace-b"}`)
+	previous := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	var requests, invalid atomic.Int32
+	http.DefaultTransport = monitorQuotaTransport(func(req *http.Request) (*http.Response, error) {
+		requests.Add(1)
+		percent := 10
+		switch req.Header.Get("ChatGPT-Account-Id") {
+		case "workspace-a":
+			percent = 85
+		case "workspace-b":
+		default:
+			invalid.Add(1)
+		}
+		if req.Header.Get("Authorization") != "Bearer SYNTHETIC-SHARED" {
+			invalid.Add(1)
+		}
+		body := fmt.Sprintf(`{"rate_limit":{"primary_window":{"used_percent":%d}}}`, percent)
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+	})
+	mon := NewMonitor(WithVault(v), WithDB(db), WithProviders([]string{"codex"}), WithHealthStore(nil))
+	if err := mon.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if requests.Load() != 2 || invalid.Load() != 0 {
+		t.Fatal("monitor dropped or mixed a selected workspace")
+	}
+	for _, tc := range []struct {
+		name, account string
+		percent       int
+		cooling       bool
+	}{{"work", "workspace-b", 10, false}, {"alias", "workspace-a", 85, true}} {
+		row := mon.GetProfile("codex", tc.name)
+		if row == nil || row.Usage == nil || !row.Usage.NumericQuotaKnown() || row.Usage.AccountID != tc.account || row.Usage.PrimaryWindow.UsedPercent != tc.percent || row.InCooldown != tc.cooling {
+			t.Fatalf("monitor attributed quota or cooldown to the wrong account: %+v", row)
+		}
 	}
 }
 

@@ -311,7 +311,7 @@ func TestClaudeBatchSelectionNeverQueriesIgnoredCredentials(t *testing.T) {
 	if best == nil || best.ProfileName != "available" {
 		t.Fatal("account selection used ignored credentials or lost the available account")
 	}
-	if len(credentials) != 2 || credentials["exhausted"] != "synthetic-selected-A" || credentials["available"] != "synthetic-selected-C" {
+	if len(credentials) != 2 || credentials["exhausted"].AccessToken != "synthetic-selected-A" || credentials["available"].AccessToken != "synthetic-selected-C" {
 		t.Fatal("batch loading disagreed with selected credential authority")
 	}
 	mu.Lock()

@@ -109,6 +109,7 @@ type credentialCandidate struct {
 	// where Claude Code caches usage. Empty for non-claude providers.
 	ClaudeJSON string
 	Token      string
+	AccountID  string
 	State      string
 	ExpiresAt  time.Time
 	// Err makes a present but unusable source different from an absent one.
@@ -302,13 +303,26 @@ func (l credentialLookup) inspect(namespace, provider, name string) credentialCa
 	out.ClaudeJSON = l.claudeJSONPath(namespace, provider, name)
 
 	for _, path := range paths {
-		var token string
+		var token, accountID string
 		var err error
 		switch provider {
 		case "claude":
-			token, _, err = usage.ReadClaudeCredentials(path)
+			token, accountID, err = usage.ReadClaudeCredentials(path)
 		case "codex":
-			token, _, err = usage.ReadCodexCredentials(path)
+			// A present selected login remains authoritative when parsing
+			// rejects it. Only absence permits another namespace to win.
+			_, statErr := os.Lstat(path)
+			if errors.Is(statErr, os.ErrNotExist) {
+				continue
+			}
+			if statErr == nil {
+				token, accountID, err = usage.ReadCodexCredentials(path)
+			}
+			if statErr != nil || err != nil || token == "" {
+				out.Path, out.State = path, credStateInvalid
+				out.Err = fmt.Errorf("selected %s Codex credential is invalid or unreadable; no other login was used", namespace)
+				return out
+			}
 		case "grok", "cursor", "agy":
 			token, err = usage.NativeCredentialLocator(provider, path)
 		default:
@@ -319,6 +333,7 @@ func (l credentialLookup) inspect(namespace, provider, name string) credentialCa
 		}
 		out.Path = path
 		out.Token = token
+		out.AccountID = accountID
 		out.State, out.ExpiresAt = l.credentialState(provider, path)
 		return out
 	}
@@ -344,6 +359,7 @@ func (l credentialLookup) inspectVaultClaude(name string) credentialCandidate {
 		return out
 	}
 	out.Token = selected.AccessToken
+	out.AccountID = selected.AccountID
 	out.State, out.ExpiresAt = l.credentialExpiryState(selected.ExpiresAt, selected.Renewable)
 	return out
 }
@@ -390,7 +406,7 @@ func (l credentialLookup) inspectIsolatedClaude(name string) credentialCandidate
 	}
 	out.Path, out.ClaudeJSON, err = isolatedClaudeQuotaPaths(prof)
 	if err == nil {
-		out.Token, _, err = usage.ReadClaudeCredentials(out.Path)
+		out.Token, out.AccountID, err = usage.ReadClaudeCredentials(out.Path)
 		if errors.Is(err, os.ErrNotExist) {
 			return out // No supported quota credential in the selected layout.
 		}
