@@ -596,7 +596,7 @@ func TestSmartRunnerRollbackDoesNotAdoptIndependentNamedAccount(t *testing.T) {
 }
 
 func TestSmartRunnerGeminiSelectsCompatibleBackupBeforeQuotaAndSwitch(t *testing.T) {
-	for _, scenario := range []string{"compatible fallback", "candidate changes during quota refresh", "post-login external auth"} {
+	for _, scenario := range []string{"compatible fallback", "candidate changes during quota refresh", "post-login external auth", "consumed before login"} {
 		t.Run(scenario, func(t *testing.T) {
 			opts, _, nativeDir := setupGeminiNativeRunner(t, "oauth-personal")
 			vault := authfile.NewVault(filepath.Join(t.TempDir(), "vault"))
@@ -616,7 +616,7 @@ func TestSmartRunnerGeminiSelectsCompatibleBackupBeforeQuotaAndSwitch(t *testing
 					dotenv = "GOOGLE_CLOUD_PROJECT=another-project\n"
 				}
 				writeSmartSwitchFile(t, vault.BackupPath("gemini", name, "settings.json"), []byte(`{"security":{"auth":{"selectedType":"`+mode+`","useExternal":false}}}`))
-				writeSmartSwitchFile(t, vault.BackupPath("gemini", name, "oauth_creds.json"), []byte(fmt.Sprintf(`{"access_token":%q,"refresh_token":%q,"expiry_date":4102444800000}`, "synthetic-"+name, "synthetic-refresh-"+name)))
+				writeSmartSwitchFile(t, vault.BackupPath("gemini", name, "oauth_creds.json"), []byte(fmt.Sprintf(`{"access_token":%q,"refresh_token":%q,"client_id":"synthetic-client","expiry_date":4102444800000}`, "synthetic-"+name, "synthetic-refresh-"+name)))
 				writeSmartSwitchFile(t, vault.BackupPath("gemini", name, ".env"), []byte(dotenv))
 			}
 			sr := NewSmartRunner(&Runner{}, SmartRunnerOptions{
@@ -658,7 +658,38 @@ func TestSmartRunnerGeminiSelectsCompatibleBackupBeforeQuotaAndSwitch(t *testing
 				sr.loginDone <- loginResult{success: true}
 				return nil
 			}}
-			sr.handleRateLimit(context.Background())
+			var ctx context.Context = context.Background()
+			consumed := false
+			if scenario == "consumed before login" {
+				ctx = &handoffCheckpointContext{Context: ctx, inspect: func() {
+					if consumed || !sr.mu.TryLock() {
+						return
+					}
+					installed := sr.state == SwappingAuth && sr.currentProfile == want
+					sr.mu.Unlock()
+					if !installed {
+						return
+					}
+					consumed = true
+					path, err := vault.RenewalReceiptPath("gemini", "synthetic-client", "synthetic-refresh-"+want)
+					if err != nil {
+						t.Fatal(err)
+					}
+					writeSmartSwitchFile(t, path, []byte(authfile.ConsumedRenewalReceipt))
+				}}
+			}
+			sr.handleRateLimit(ctx)
+			if scenario == "consumed before login" {
+				if !consumed || logins != 0 || sr.handoffAttempts != 1 || sr.handoffCount != 0 || sr.currentProfile != "active" {
+					t.Fatalf("known-consumed installed grant reached /auth: injected=%v logins=%d attempts=%d completed=%d profile=%s", consumed, logins, sr.handoffAttempts, sr.handoffCount, sr.currentProfile)
+				}
+				assertSmartSwitchFile(t, filepath.Join(nativeDir, "oauth_creds.json"), []byte(`{"access_token":"synthetic-selected-oauth","refresh_token":"synthetic-selected-refresh"}`))
+				data, err := os.ReadFile(vault.BackupPath("gemini", want, "oauth_creds.json"))
+				if err != nil || !strings.Contains(string(data), "synthetic-refresh-"+want) {
+					t.Fatal("refused handoff lost the saved recovery evidence")
+				}
+				return
+			}
 			if logins != 1 || sr.handoffAttempts != 1 || sr.triedProfiles["a-key"] || sr.triedProfiles["b-other-project"] {
 				t.Fatalf("incompatible profiles consumed attempts: logins=%d attempts=%d", logins, sr.handoffAttempts)
 			}
@@ -834,6 +865,18 @@ func TestSmartRunnerConfirmsNativeLoginBeforeCompletingHandoff(t *testing.T) {
 type smartSwitchLoginHandler struct {
 	handoff.LoginHandler
 	trigger func() error
+}
+
+// Inject at the existing post-switch cancellation checkpoint without replacing
+// the production handoff or relying on polling a transient state.
+type handoffCheckpointContext struct {
+	context.Context
+	inspect func()
+}
+
+func (ctx *handoffCheckpointContext) Err() error {
+	ctx.inspect()
+	return ctx.Context.Err()
 }
 
 // These transaction tests provide a synthetic in-session login protocol. The

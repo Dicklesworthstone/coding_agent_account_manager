@@ -1263,6 +1263,200 @@ func writeSwitchProfile(t *testing.T, v *Vault, tool, name string, files map[str
 	}
 }
 
+func writeConsumedRenewalFixture(t *testing.T, vault *Vault, tool, client, token string) {
+	t.Helper()
+	path, err := vault.RenewalReceiptPath(tool, client, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(ConsumedRenewalReceipt), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConsumedRenewalBlocksSelectionSwitchAndRestore(t *testing.T) {
+	for _, tool := range []string{"codex", "gemini"} {
+		for _, operation := range []string{"selection", "restore", "switch", "handoff"} {
+			t.Run(tool+"/"+operation, func(t *testing.T) {
+				filename, client := "auth.json", CodexOAuthClientID
+				incoming := `{"tokens":{"accessToken":"synthetic-saved-access","refreshToken":"synthetic-consumed"}}`
+				live := `{"access_token":"synthetic-independent-access","refresh_token":"synthetic-independent-renewal"}`
+				if tool == "gemini" {
+					filename, client = "oauth_creds.json", "synthetic-client"
+					incoming = `{"accessToken":"synthetic-saved-access","refreshToken":"synthetic-consumed","client_id":"synthetic-client","client_secret":"changed-secret"}`
+				}
+				v, fs, _ := discoveryFixture(t, tool, map[string]string{filename: live})
+				writeSwitchProfile(t, v, tool, "old-alias", map[string]string{filename: incoming})
+				writeConsumedRenewalFixture(t, v, tool, client, "synthetic-consumed")
+				before, err := CaptureLiveAuth(fs)
+				if err != nil {
+					t.Fatal(err)
+				}
+				switch operation {
+				case "selection":
+					err = v.ValidateProfileForSelection(fs, "old-alias")
+				case "restore":
+					err = v.Restore(fs, "old-alias")
+				default:
+					_, err = v.Switch(fs, "old-alias", SwitchOptions{PreserveOriginal: true, CaptureRecovery: operation == "handoff"})
+				}
+				if !errors.Is(err, ErrConsumedRenewalToken) {
+					t.Fatalf("consumed credential was admitted: %v", err)
+				}
+				if err := before.CheckUnchanged(fs); err != nil {
+					t.Fatalf("refused admission changed independent native login: %v", err)
+				}
+				if got := readFixtureFile(t, v.BackupPath(tool, "old-alias", filename)); got != incoming {
+					t.Fatal("refused admission rewrote the recoverable saved source")
+				}
+				profiles, err := v.List(tool)
+				if err != nil || len(profiles) != 1 || profiles[0] != "old-alias" {
+					t.Fatalf("refusal created preservation snapshots: %v, %v", profiles, err)
+				}
+				if _, _, _, err := v.ReadProfileCredential(fs, "old-alias"); err != nil {
+					t.Fatalf("receipt blocked passive recovery inspection: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestSelectedAPIKeyIgnoresConsumedUnusedRenewal(t *testing.T) {
+	for _, tool := range []string{"codex", "gemini"} {
+		t.Run(tool, func(t *testing.T) {
+			client := CodexOAuthClientID
+			files := map[string]string{"auth.json": `{"auth_mode":"apikey","OPENAI_API_KEY":"synthetic-selected-key","tokens":{"access_token":"synthetic-unused","refresh_token":"synthetic-consumed"}}`}
+			if tool == "gemini" {
+				client = "synthetic-client"
+				files = map[string]string{
+					"settings.json":    `{"selectedAuthType":"gemini-api-key"}`,
+					".env":             "GEMINI_API_KEY=synthetic-selected-key\n",
+					"oauth_creds.json": `{"access_token":"synthetic-unused","refresh_token":"synthetic-consumed","client_id":"synthetic-client","client_secret":"synthetic-secret"}`,
+				}
+			}
+			v, fs, _ := discoveryFixture(t, tool, nil)
+			writeSwitchProfile(t, v, tool, "selected", files)
+			writeConsumedRenewalFixture(t, v, tool, client, "synthetic-consumed")
+			if err := v.ValidateProfileForSelection(fs, "selected"); err != nil {
+				t.Fatalf("unused renewal blocked selection: %v", err)
+			}
+			if err := v.Restore(fs, "selected"); err != nil {
+				t.Fatalf("unused renewal blocked restore: %v", err)
+			}
+			current, err := CaptureLiveAuth(fs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := current.CheckRenewal(v); err != nil {
+				t.Fatalf("unused renewal blocked native key: %v", err)
+			}
+		})
+	}
+}
+
+func TestConsumedSavedRenewalKeepsOnlyAnUnconsumedNewerNativeGrant(t *testing.T) {
+	for _, operation := range []string{"restore", "switch"} {
+		t.Run(operation, func(t *testing.T) {
+			old := time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
+			newer := old.Add(time.Hour)
+			saved := codexAuthBytes(t, "synthetic@example.invalid", old, &old)
+			live := codexAuthBytes(t, "synthetic@example.invalid", newer, &newer)
+			vault, fileSet, livePath := setupCodexRestore(t, saved, live)
+			prior, err := ParseCodexCredential(saved)
+			if err != nil {
+				t.Fatal(err)
+			}
+			current, err := ParseCodexCredential(live)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeConsumedRenewalFixture(t, vault, "codex", CodexOAuthClientID, prior.RefreshToken)
+			activate := func() error {
+				if operation == "restore" {
+					return vault.Restore(fileSet, "acct")
+				}
+				result, err := vault.Switch(fileSet, "acct", SwitchOptions{})
+				if err == nil && !result.KeptLive {
+					t.Fatal("newer native grant was not retained")
+				}
+				return err
+			}
+			if err := activate(); err != nil {
+				t.Fatalf("spent saved predecessor blocked the usable native successor: %v", err)
+			}
+			if !bytes.Equal(readBytes(t, livePath), live) || !bytes.Equal(readBytes(t, vault.BackupPath("codex", "acct", "auth.json")), saved) {
+				t.Fatal("keep-newer-native activation changed either credential generation")
+			}
+			writeConsumedRenewalFixture(t, vault, "codex", CodexOAuthClientID, current.RefreshToken)
+			if err := activate(); !errors.Is(err, ErrConsumedRenewalToken) {
+				t.Fatalf("freshness overrode the native grant's own consumed receipt: %v", err)
+			}
+			if !bytes.Equal(readBytes(t, livePath), live) {
+				t.Fatal("refused native admission changed the current login")
+			}
+		})
+	}
+}
+
+func TestNativePublicationRechecksOnlyTheInstalledRenewal(t *testing.T) {
+	for _, tool := range []string{"codex", "gemini"} {
+		t.Run(tool, func(t *testing.T) {
+			filename, client := "auth.json", CodexOAuthClientID
+			incoming := `{"access_token":"synthetic-incoming","refresh_token":"synthetic-target-renewal"}`
+			live := `{"access_token":"synthetic-outgoing","refresh_token":"synthetic-prior-renewal"}`
+			if tool == "gemini" {
+				filename, client = "oauth_creds.json", "synthetic-client"
+				incoming = `{"access_token":"synthetic-incoming","refresh_token":"synthetic-target-renewal","client_id":"synthetic-client","client_secret":"synthetic-secret"}`
+				live = `{"access_token":"synthetic-outgoing","refresh_token":"synthetic-prior-renewal","client_id":"synthetic-client","client_secret":"synthetic-secret"}`
+			}
+			v, fs, _ := discoveryFixture(t, tool, map[string]string{filename: live})
+			writeSwitchProfile(t, v, tool, "target", map[string]string{filename: incoming})
+			writeSwitchProfile(t, v, tool, "outgoing", map[string]string{filename: live})
+			writeConsumedRenewalFixture(t, v, tool, client, "synthetic-prior-renewal")
+			// A consumed outgoing grant is still legitimate preservation evidence.
+			result, err := v.Switch(fs, "target", SwitchOptions{CaptureRecovery: true})
+			if err != nil || result.Recovery == nil {
+				t.Fatalf("outgoing receipt blocked a usable target: %v", err)
+			}
+			installed, err := CaptureLiveAuth(fs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := v.RecoverSwitch(fs, result.Recovery); !errors.Is(err, ErrConsumedRenewalToken) {
+				t.Fatalf("recovery reinstalled a consumed predecessor: %v", err)
+			}
+			if err := installed.CheckUnchanged(fs); err != nil {
+				t.Fatal("refused recovery changed the usable installed account")
+			}
+			// Receipt creation after capture must stop even a final guarded write.
+			// The target snapshot intentionally retains outgoing account metadata;
+			// admission must inspect its actual overlaid publication bytes.
+			later := switchState{files: map[string][]byte{filename: []byte(strings.ReplaceAll(incoming, "synthetic-target-renewal", "synthetic-later-renewal"))}}
+			later.identify(fs)
+			after, err := switchTargetSnapshot(fs, installed.state, later)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checks := 0
+			err = v.WithMutationLock(func() error {
+				return v.publishSelectedSwitch(fs, installed, after, func() error {
+					checks++
+					if checks == 3 {
+						writeConsumedRenewalFixture(t, v, tool, client, "synthetic-later-renewal")
+					}
+					return nil
+				})
+			})
+			if !errors.Is(err, ErrConsumedRenewalToken) || checks < 3 {
+				t.Fatalf("late receipt was ignored: checks=%d err=%v", checks, err)
+			}
+			if err := installed.CheckUnchanged(fs); err != nil {
+				t.Fatalf("late receipt refusal changed native files: %v", err)
+			}
+		})
+	}
+}
+
 func TestSwitchPreservesEveryCredentialSource(t *testing.T) {
 	for _, test := range []struct {
 		name     string

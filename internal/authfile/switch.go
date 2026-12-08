@@ -537,6 +537,16 @@ func (s *LiveAuthSnapshot) Validate() error {
 	return err
 }
 
+// CheckRenewal checks the captured native grant against this vault's local
+// consumed-token evidence. It never substitutes the named saved credential for
+// the current login, and it does not write health or provider-rejection state.
+func (s *LiveAuthSnapshot) CheckRenewal(vault *Vault) error {
+	if s == nil || vault == nil {
+		return fmt.Errorf("native renewal admission is unavailable")
+	}
+	return vault.checkSelectedRenewalState(s.state)
+}
+
 // HasFiles includes policy-only artifacts, so enrollment can avoid deleting
 // an existing configuration when no restorable login was captured.
 func (s *LiveAuthSnapshot) HasFiles() bool {
@@ -789,6 +799,9 @@ func (v *Vault) Switch(fileSet AuthFileSet, target string, opts SwitchOptions) (
 	// verified generations so offline activation still recognizes freshness.
 	if live.sameAccount(incoming) && live.complete && !live.freshness.IsZero() &&
 		!incoming.freshness.IsZero() && live.freshness.After(incoming.freshness) {
+		if err := v.checkSelectedRenewalState(live); err != nil {
+			return result, err
+		}
 		if opts.GeminiHandoff != nil {
 			if err := opts.GeminiHandoff.checkEnvironment(fileSet, live); err != nil {
 				return result, err
@@ -818,6 +831,9 @@ func (v *Vault) Switch(fileSet AuthFileSet, target string, opts SwitchOptions) (
 		return result, nil
 	}
 
+	if err := v.checkSelectedRenewalState(incoming); err != nil {
+		return result, err
+	}
 	outgoing, saved, err := v.switchOwner(fileSet, live)
 	if err != nil {
 		return result, err
@@ -828,6 +844,9 @@ func (v *Vault) Switch(fileSet AuthFileSet, target string, opts SwitchOptions) (
 		recoveryProfile = outgoing
 	}
 	if outgoing == target && preserved {
+		if err := v.checkSelectedRenewalState(live); err != nil {
+			return result, err
+		}
 		if opts.GeminiHandoff != nil {
 			if err := opts.GeminiHandoff.checkEnvironment(fileSet, live); err != nil {
 				return result, err
@@ -949,7 +968,7 @@ func (v *Vault) Switch(fileSet AuthFileSet, target string, opts SwitchOptions) (
 		// Publish the captured bytes while checking the captured native
 		// generation before every write. A late source replacement must not
 		// become either the installed account or our later recovery guard.
-		if err := publishGuardedSwitch(fileSet, recovery.previous, recovery.installed, func() error {
+		if err := v.publishSelectedSwitch(fileSet, recovery.previous, recovery.installed, func() error {
 			if err := recovery.checkProfiles(v, fileSet); err != nil {
 				return err
 			}
@@ -969,7 +988,7 @@ func (v *Vault) Switch(fileSet AuthFileSet, target string, opts SwitchOptions) (
 		if err != nil {
 			return result, err
 		}
-		if err := publishGuardedSwitch(fileSet, newLiveAuthSnapshot(fileSet, live), installed, func() error {
+		if err := v.publishSelectedSwitch(fileSet, newLiveAuthSnapshot(fileSet, live), installed, func() error {
 			return v.checkRecoveryProfile(fileSet, target, incoming)
 		}); err != nil {
 			return result, fmt.Errorf("restore target: %w", err)
@@ -1118,7 +1137,7 @@ func (v *Vault) RecoverGeminiEnrollment(fileSet AuthFileSet, previous, observed 
 			}
 			outgoingBackup = name
 		}
-		return publishGuardedSwitch(fileSet, observed, previous, checkSources)
+		return v.publishSelectedSwitch(fileSet, observed, previous, checkSources)
 	})
 	return outgoingBackup, err
 }
@@ -1143,8 +1162,23 @@ func (v *Vault) RecoverSwitch(fileSet AuthFileSet, recovery *SwitchRecovery) err
 	}
 	defer release()
 
-	return publishGuardedSwitch(fileSet, recovery.installed, recovery.previous, func() error {
+	return v.publishSelectedSwitch(fileSet, recovery.installed, recovery.previous, func() error {
 		return recovery.checkProfiles(v, fileSet)
+	})
+}
+
+// Only the credential being installed is subject to admission. Saved outgoing
+// evidence can legitimately contain a consumed predecessor and must remain
+// available for inspection or preservation while switching to another account.
+func (v *Vault) publishSelectedSwitch(fileSet AuthFileSet, before, after *LiveAuthSnapshot, checkSources func() error) error {
+	// switchTargetSnapshot can overlay captured files on an outgoing snapshot.
+	// Derive selection from the bytes actually being published, not its retained
+	// account metadata or the path of an earlier saved-file observation.
+	return publishGuardedSwitch(fileSet, before, after, func() error {
+		if err := checkSources(); err != nil {
+			return err
+		}
+		return v.CheckSelectedRenewal(fileSet.Tool, after.state.files)
 	})
 }
 

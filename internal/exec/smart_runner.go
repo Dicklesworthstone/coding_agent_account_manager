@@ -153,6 +153,9 @@ func NewSmartRunner(runner *Runner, opts SmartRunnerOptions) *SmartRunner {
 
 // Run executes the command with smart handoff capabilities.
 func (r *SmartRunner) Run(ctx context.Context, opts RunOptions) (err error) {
+	if opts.Vault == nil {
+		opts.Vault = r.vault
+	}
 	if err := checkNativeSelection(opts); err != nil {
 		return err
 	}
@@ -329,11 +332,17 @@ func (r *SmartRunner) Run(ctx context.Context, opts RunOptions) (err error) {
 		r.currentIdentity, r.identityError = captureHandoffIdentity(opts)
 	}
 
+	childEnv := provider.MergeEnvironment(os.Environ(), environment, opts.Env)
+	checkIsolatedRenewal, err := captureIsolatedRenewal(opts, childEnv)
+	if err != nil {
+		return fmt.Errorf("isolated credential cannot launch: %w", err)
+	}
+
 	// Build command
 	bin := opts.Provider.DefaultBin()
 	cmd := ExecCommand(ctx, bin, opts.Args...)
 
-	cmd.Env = provider.MergeEnvironment(os.Environ(), environment, opts.Env)
+	cmd.Env = childEnv
 	if opts.WorkDir != "" {
 		cmd.Dir = opts.WorkDir
 	}
@@ -365,6 +374,9 @@ func (r *SmartRunner) Run(ctx context.Context, opts RunOptions) (err error) {
 	}
 	if err := checkNativeSelection(opts); err != nil {
 		return err
+	}
+	if err := checkIsolatedRenewal(); err != nil {
+		return fmt.Errorf("isolated credential changed before launch: %w", err)
 	}
 	if err := ctrl.Start(); err != nil {
 		return fmt.Errorf("start pty: %w", err)
@@ -671,6 +683,14 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 		r.failWithManual("auth swap failed: %v", err)
 		return
 	}
+	var installedRenewal *authfile.LiveAuthSnapshot
+	if fileSet.Tool == "gemini" {
+		installedRenewal, err = authfile.CaptureLiveAuth(fileSet)
+		if err != nil {
+			r.failWithManual("capture installed Gemini authentication: %v", err)
+			return
+		}
+	}
 	r.mu.Lock()
 	r.currentProfile = nextProfile
 	r.currentIdentity = switchResult.InstalledIdentity
@@ -692,6 +712,16 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 
 	// 5. Start a fresh login observation before injecting the command.
 	r.setState(LoggingIn)
+	if installedRenewal != nil {
+		if err := installedRenewal.CheckUnchanged(fileSet); err != nil {
+			r.failWithManual("installed Gemini authentication changed before login: %v", err)
+			return
+		}
+		if err := installedRenewal.CheckRenewal(r.vault); err != nil {
+			r.failWithManual("installed Gemini renewal cannot login: %v", err)
+			return
+		}
+	}
 	if err := r.loginHandler.TriggerLogin(r.ptyController); err != nil {
 		r.failWithManual("login trigger failed: %v", err)
 		return

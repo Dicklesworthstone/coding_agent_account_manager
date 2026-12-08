@@ -161,6 +161,65 @@ func TestRefreshNativeCredentialsAreSkippedWithoutMutation(t *testing.T) {
 	}
 }
 
+func TestCodexNonrenewablePreflightDistinguishesInvalidCredentials(t *testing.T) {
+	var calls atomic.Int32
+	original := RefreshCodexToken
+	RefreshCodexToken = func(context.Context, string) (*TokenResponse, error) {
+		calls.Add(1)
+		return nil, errors.New("unexpected synthetic token exchange")
+	}
+	t.Cleanup(func() { RefreshCodexToken = original })
+	expired := "e30." + base64.RawURLEncoding.EncodeToString([]byte(`{"exp":1}`)) + ".synthetic"
+	for _, tc := range []struct {
+		name, body string
+		skipped    bool
+	}{
+		{"opaque access only", `{"access_token":"synthetic-access"}`, true},
+		{"nested alias access only", `{"tokens":{"accessToken":"synthetic-access"}}`, true},
+		{"expired access only", `{"tokens":{"access_token":"` + expired + `"}}`, true},
+		{"empty refresh", `{"access_token":"synthetic-access","refresh_token":""}`, false},
+		{"null refresh", `{"access_token":"synthetic-access","refresh_token":null}`, false},
+		{"nonstring refresh", `{"access_token":"synthetic-access","refresh_token":1}`, false},
+		{"conflicting renewal aliases", `{"access_token":"synthetic-access","refresh_token":"synthetic-a","refreshToken":"synthetic-b"}`, false},
+		{"conflicting selected access", `{"access_token":"synthetic-flat","tokens":{"access_token":"synthetic-nested"}}`, false},
+		{"refresh without access", `{"refresh_token":"synthetic-renewal"}`, false},
+		{"missing credentials", `{}`, false},
+		{"malformed document", `{"access_token":`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("CODEX_HOME", filepath.Join(root, "native"))
+			vault := authfile.NewVault(filepath.Join(root, "vault"))
+			path := vault.BackupPath("codex", "work", "auth.json")
+			writePreflightAuth(t, path, []byte(tc.body))
+			healthPath := filepath.Join(root, "health.json")
+			for range 2 {
+				for _, err := range []error{
+					Preflight("codex", "work", vault),
+					RefreshProfile(context.Background(), "codex", "work", vault, health.NewStorage(healthPath)),
+				} {
+					if err == nil || IsSkipped(err) != tc.skipped || errors.Is(err, ErrUnsupported) != tc.skipped || IsDeliveryIncomplete(err) {
+						t.Fatalf("refresh capability classification: skipped=%v, err=%v", tc.skipped, err)
+					}
+				}
+			}
+			if after, err := os.ReadFile(path); err != nil || string(after) != tc.body {
+				t.Fatal("refresh classification changed the captured credential")
+			}
+			if _, err := os.Stat(healthPath); !os.IsNotExist(err) {
+				t.Fatal("refresh capability check wrote provider health")
+			}
+			entries, err := os.ReadDir(filepath.Dir(filepath.Dir(path)))
+			if err != nil || len(entries) != 1 || entries[0].Name() != "work" {
+				t.Fatal("nonrenewable or invalid source created renewal lock/receipt files")
+			}
+		})
+	}
+	if calls.Load() != 0 {
+		t.Fatal("nonrenewable or invalid credentials reached token exchange")
+	}
+}
+
 func TestRefreshProfileCodexPreflightPreventsStaleTokenPosts(t *testing.T) {
 	base := time.Now().UTC().Truncate(time.Second).Add(-2 * time.Hour)
 	newer := base.Add(time.Hour)

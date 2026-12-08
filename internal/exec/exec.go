@@ -10,11 +10,14 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/codexconfig"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/passthrough"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
@@ -73,6 +76,11 @@ type RunOptions struct {
 	// that passed live health, quota and cooldown checks. Its snapshot must
 	// still match immediately before starting the child.
 	NativeSelection *rotation.NativeSelection
+
+	// Vault supplies this installation's consumed-renewal evidence for an
+	// isolated launch. Nil uses the ordinary default vault, independently of
+	// the child's redirected HOME. It never substitutes a named vault grant.
+	Vault *authfile.Vault
 }
 
 func checkNativeSelection(opts RunOptions) error {
@@ -88,10 +96,180 @@ func checkNativeSelection(opts RunOptions) error {
 	if !ok {
 		return fmt.Errorf("unknown native provider for current profile launch")
 	}
-	if err := selected.Snapshot.CheckUnchanged(fileSet); err != nil {
+	if err := selected.CheckUnchanged(fileSet); err != nil {
 		return fmt.Errorf("selected native authentication changed before launch: %w", err)
 	}
 	return nil
+}
+
+// captureIsolatedRenewal binds admission to the files the prepared child will
+// use. It neither renews credentials nor creates receipt/profile files. The
+// existing session lock remains the launcher's only lease; --no-lock still
+// receives this read-only admission check.
+func captureIsolatedRenewal(opts RunOptions, childEnv []string) (func() error, error) {
+	checkNothing := func() error { return nil }
+	if opts.UseGlobalEnv || opts.Provider == nil || opts.Profile == nil {
+		return checkNothing, nil
+	}
+	tool := opts.Provider.ID()
+	if tool != "codex" && tool != "gemini" {
+		return checkNothing, nil
+	}
+	value := func(name string) string {
+		for _, entry := range childEnv {
+			key, value, ok := strings.Cut(entry, "=")
+			if ok && (key == name || runtime.GOOS == "windows" && strings.EqualFold(key, name)) {
+				return value
+			}
+		}
+		return ""
+	}
+	home := value("HOME")
+	if runtime.GOOS == "windows" && value("USERPROFILE") != "" {
+		home = value("USERPROFILE")
+	}
+	selectedDir, expectedDir := value("CODEX_HOME"), opts.Profile.CodexHomePath()
+	names := []string{"auth.json", "config.toml"}
+	if tool == "codex" {
+		if value("OPENAI_API_KEY") != "" || value("CODEX_API_KEY") != "" ||
+			value("CODEX_ACCESS_TOKEN") != "" || value("OPENAI_IDENTITY_TOKEN_FILE") != "" {
+			return checkNothing, nil // An explicit key or external grant owns the child.
+		}
+		if selectedDir == "" && home != "" {
+			selectedDir = filepath.Join(home, ".codex")
+		}
+	} else {
+		if value("GOOGLE_GENAI_USE_GCA") != "true" && (value("GOOGLE_GENAI_USE_VERTEXAI") == "true" ||
+			value("GEMINI_API_KEY") != "" || value("GOOGLE_API_KEY") != "") {
+			return checkNothing, nil
+		}
+		selectedDir, expectedDir = value("GEMINI_HOME"), filepath.Join(opts.Profile.HomePath(), ".gemini")
+		if selectedDir == "" && value("GEMINI_CLI_HOME") != "" {
+			selectedDir = filepath.Join(value("GEMINI_CLI_HOME"), ".gemini")
+		}
+		if selectedDir == "" && home != "" {
+			selectedDir = filepath.Join(home, ".gemini")
+		}
+		names = []string{"settings.json", ".env", "oauth_creds.json", "oauth_credentials.json"}
+	}
+	selected, selectedErr := filepath.Abs(selectedDir)
+	expected, expectedErr := filepath.Abs(expectedDir)
+	if selectedDir == "" || selectedErr != nil || expectedErr != nil || selected != expected {
+		// A caller deliberately redirected the child outside this profile.
+		// Do not rediscover or misattribute the host/external credential.
+		return checkNothing, nil
+	}
+
+	var guards []func() error
+	metadata, checkMetadata, err := authfile.CaptureIsolatedFile(opts.Profile.MetaPath(), authfile.MaxDiscoveryFileBytes)
+	if err != nil {
+		return nil, err
+	}
+	// Match Profile.lockWithMutation's distinction between registered paths
+	// and deliberately transient in-memory profiles. First-login profiles
+	// have metadata even when no credential has been written yet.
+	if metadata == nil && filepath.Base(opts.Profile.BasePath) == opts.Profile.Name &&
+		filepath.Base(filepath.Dir(opts.Profile.BasePath)) == tool {
+		return nil, fmt.Errorf("isolated profile registration disappeared before launch")
+	}
+	if metadata != nil {
+		metadata, checkMetadata, err = authfile.CaptureIsolatedRegistration(opts.Profile.BasePath)
+		if err != nil {
+			return nil, err
+		}
+		var registered profile.Profile
+		if json.Unmarshal(metadata, &registered) != nil || registered.Name != opts.Profile.Name || registered.Provider != tool ||
+			registered.AuthMode != opts.Profile.AuthMode || !authfile.MatchesIsolatedRegistrationPath(opts.Profile.BasePath, registered.BasePath) {
+			return nil, fmt.Errorf("isolated profile selection changed before launch")
+		}
+	}
+	guards = append(guards, checkMetadata)
+	base, err := filepath.Abs(opts.Profile.BasePath)
+	if err != nil {
+		return nil, err
+	}
+	for dir := selected; ; dir = filepath.Dir(dir) {
+		info, err := os.Stat(dir)
+		if err != nil && !os.IsNotExist(err) || err == nil && !info.IsDir() {
+			return nil, fmt.Errorf("isolated credential directory is unavailable: %s", dir)
+		}
+		canonical := ""
+		if info != nil {
+			canonical, err = filepath.EvalSymlinks(dir)
+			if err != nil {
+				return nil, err
+			}
+		}
+		guards = append(guards, func() error {
+			current, err := os.Stat(dir)
+			if info == nil && os.IsNotExist(err) {
+				return nil
+			}
+			resolved, resolveErr := filepath.EvalSymlinks(dir)
+			if err != nil || resolveErr != nil || info == nil || !current.IsDir() || !os.SameFile(info, current) || resolved != canonical {
+				return fmt.Errorf("isolated credential directory changed before launch")
+			}
+			return nil
+		})
+		if dir == base || filepath.Dir(dir) == dir {
+			break
+		}
+	}
+	files := make(map[string][]byte)
+	for _, name := range names {
+		data, check, err := authfile.CaptureIsolatedFile(filepath.Join(selected, name), authfile.MaxDiscoveryFileBytes)
+		if err != nil {
+			return nil, err
+		}
+		guards = append(guards, check)
+		if data != nil {
+			files[name] = data
+		}
+	}
+	if tool == "codex" {
+		if err := codexconfig.CheckFileStoreData(files["config.toml"]); err != nil {
+			return nil, err
+		}
+	} else {
+		if _, exists := files["oauth_creds.json"]; !exists {
+			if legacy, exists := files["oauth_credentials.json"]; exists {
+				files["oauth_creds.json"] = legacy
+			} else {
+				embedded, err := authfile.GeminiEmbeddedOAuth(files["settings.json"])
+				if err != nil {
+					return nil, err
+				}
+				if embedded != nil {
+					files["oauth_creds.json"] = embedded
+				}
+			}
+		}
+		if value("GOOGLE_GENAI_USE_GCA") == "true" {
+			method, err := authfile.GeminiSelectedAuthType(files["settings.json"])
+			if err != nil || method != "" && method != "oauth-personal" {
+				return nil, fmt.Errorf("isolated Gemini settings conflict with the selected OAuth launch")
+			}
+			// The prepared environment pins OAuth and clears dotenv keys.
+			// Retain their source guards without treating them as selected.
+			files = map[string][]byte{"oauth_creds.json": files["oauth_creds.json"]}
+		}
+	}
+	vault := opts.Vault
+	if vault == nil {
+		vault = authfile.NewVault(authfile.DefaultVaultPath())
+	}
+	check := func() error {
+		for _, guard := range guards {
+			if err := guard(); err != nil {
+				return err
+			}
+		}
+		return vault.CheckSelectedRenewal(tool, files)
+	}
+	if err := check(); err != nil {
+		return nil, err
+	}
+	return check, nil
 }
 
 // ExitCodeError wraps a process exit code.
@@ -223,11 +401,17 @@ func (r *Runner) Run(ctx context.Context, opts RunOptions) error {
 		}
 	}
 
+	childEnv := provider.MergeEnvironment(os.Environ(), environment, opts.Env)
+	checkIsolatedRenewal, err := captureIsolatedRenewal(opts, childEnv)
+	if err != nil {
+		return fmt.Errorf("isolated credential cannot launch: %w", err)
+	}
+
 	// Build command
 	bin := opts.Provider.DefaultBin()
 	cmd := exec.CommandContext(ctx, bin, opts.Args...)
 
-	cmd.Env = provider.MergeEnvironment(os.Environ(), environment, opts.Env)
+	cmd.Env = childEnv
 
 	// Set working directory
 	if opts.WorkDir != "" {
@@ -340,6 +524,9 @@ func (r *Runner) Run(ctx context.Context, opts RunOptions) error {
 	}
 	if err := checkNativeSelection(opts); err != nil {
 		return err
+	}
+	if err := checkIsolatedRenewal(); err != nil {
+		return fmt.Errorf("isolated credential changed before launch: %w", err)
 	}
 	runErr := cmd.Start()
 	if runErr == nil {

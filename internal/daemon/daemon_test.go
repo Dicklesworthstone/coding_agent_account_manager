@@ -1759,11 +1759,14 @@ func writeDaemonCodexAuth(t *testing.T, path, token string, refreshed, expiry ti
 	if err != nil {
 		t.Fatal(err)
 	}
+	tokens := map[string]any{
+		"access_token": "e30." + base64.RawURLEncoding.EncodeToString(claims) + ".synthetic",
+	}
+	if token != "" {
+		tokens["refresh_token"] = token
+	}
 	writeDaemonAuthJSON(t, path, map[string]any{
-		"tokens": map[string]any{
-			"access_token":  "e30." + base64.RawURLEncoding.EncodeToString(claims) + ".synthetic",
-			"refresh_token": token,
-		},
+		"tokens":       tokens,
 		"last_refresh": refreshed.Format(time.RFC3339Nano),
 	})
 }
@@ -1898,6 +1901,14 @@ func TestClassicDaemonRecoversExpiredRenewableCredentials(t *testing.T) {
 			store := health.NewStorage(filepath.Join(t.TempDir(), "health.json"))
 			path := filepath.Join(vault.ProfilePath("codex", "work"), "auth.json")
 			writeDaemonCodexAuth(t, path, tc.refresh, time.Now().Add(-2*time.Hour), time.Now().Add(tc.ttl))
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			selected, err := authfile.ParseCodexCredential(data)
+			if err != nil || selected.HasRefresh != (tc.refresh != "") {
+				t.Fatalf("renewal fixture does not represent its intended credential: %v", err)
+			}
 			calls := 0
 			original := refresh.RefreshCodexToken
 			refresh.RefreshCodexToken = func(_ context.Context, token string) (*refresh.TokenResponse, error) {
@@ -1932,6 +1943,55 @@ func TestClassicDaemonRecoversExpiredRenewableCredentials(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestClassicDaemonReportsMalformedEmptyRefreshCredential(t *testing.T) {
+	t.Setenv("CAAM_HOME", t.TempDir())
+	t.Setenv("CODEX_HOME", t.TempDir())
+	vault := authfile.NewVault(t.TempDir())
+	healthPath := filepath.Join(t.TempDir(), "health.json")
+	store := health.NewStorage(healthPath)
+	path := vault.BackupPath("codex", "work", "auth.json")
+	expired := "e30." + base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"synthetic-account","exp":1}`)) + ".synthetic"
+	writeDaemonAuthJSON(t, path, map[string]any{
+		"tokens": map[string]any{"access_token": expired, "refresh_token": ""},
+	})
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authfile.ParseCodexCredential(before); err == nil || !strings.Contains(err.Error(), "refresh credential is empty") {
+		t.Fatalf("malformed fixture no longer exercises the existing parser contract: %v", err)
+	}
+	calls := 0
+	original := refresh.RefreshCodexToken
+	refresh.RefreshCodexToken = func(context.Context, string) (*refresh.TokenResponse, error) {
+		calls++
+		return nil, errors.New("unexpected synthetic token exchange")
+	}
+	t.Cleanup(func() { refresh.RefreshCodexToken = original })
+	d := New(vault, store, nil)
+	d.ctx = context.Background()
+	var output bytes.Buffer
+	d.logger = log.New(&output, "", 0)
+	d.checkProfile("codex", "work")
+	d.checkProfile("codex", "work")
+	if stats := d.GetStats(); calls != 0 || stats.RefreshCount != 0 || stats.RefreshErrors != 2 {
+		t.Fatalf("malformed credential was skipped or exchanged: calls=%d stats=%+v", calls, stats)
+	}
+	if strings.Count(output.String(), "refresh preflight failed:") != 2 || strings.Contains(output.String(), "refreshing token") {
+		t.Fatalf("malformed credential outcome was misreported: %s", output.String())
+	}
+	if after, err := os.ReadFile(path); err != nil || !bytes.Equal(before, after) {
+		t.Fatal("preflight failure changed the malformed credential")
+	}
+	if _, err := os.Stat(healthPath); !os.IsNotExist(err) {
+		t.Fatal("local parse failure wrote a provider verdict")
+	}
+	stored, err := store.Load()
+	if err != nil || len(stored.Profiles) != 0 {
+		t.Fatal("local parse failure created provider health evidence")
 	}
 }
 

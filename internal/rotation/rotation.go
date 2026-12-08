@@ -104,6 +104,20 @@ type NativeSelection struct {
 	Profile  string
 	Identity *authfile.AccountIdentity
 	Snapshot *authfile.LiveAuthSnapshot
+	vault    *authfile.Vault
+}
+
+// CheckUnchanged repeats admission for the captured native grant immediately
+// before launch. A refresh can consume its token without changing an undelivered
+// native copy, so unchanged credential bytes alone do not establish eligibility.
+func (selection *NativeSelection) CheckUnchanged(fileSet authfile.AuthFileSet) error {
+	if selection == nil || selection.Snapshot == nil || selection.vault == nil {
+		return fmt.Errorf("native selection is unavailable")
+	}
+	if err := selection.Snapshot.CheckUnchanged(fileSet); err != nil {
+		return err
+	}
+	return selection.Snapshot.CheckRenewal(selection.vault)
 }
 
 // UsageInfo represents validated real-time rate limit usage for a profile.
@@ -452,13 +466,14 @@ func (s *Selector) SelectNative(ctx context.Context, fileSet authfile.AuthFileSe
 	if _, err := s.selectEligible(fileSet.Tool, []string{name}, "", account); err != nil {
 		return nil, fmt.Errorf("active %s profile %q cannot launch: %w", fileSet.Tool, name, err)
 	}
-	if err := snapshot.CheckUnchanged(fileSet); err != nil {
-		return nil, fmt.Errorf("live %s credential changed while checking eligibility", fileSet.Tool)
+	selection := &NativeSelection{Profile: name, Identity: account, Snapshot: snapshot, vault: authfile.NewVault(s.vaultPath)}
+	if err := selection.CheckUnchanged(fileSet); err != nil {
+		return nil, fmt.Errorf("live %s credential cannot launch: %w", fileSet.Tool, err)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return &NativeSelection{Profile: name, Identity: account, Snapshot: snapshot}, nil
+	return selection, nil
 }
 
 func (s *Selector) selectExplicitAccount(tool, name string, account *authfile.AccountIdentity) (*Result, error) {
@@ -498,7 +513,11 @@ func (s *Selector) selectEligible(tool string, available []string, currentProfil
 	for _, name := range available {
 		if vault != nil {
 			if err := vault.ValidateProfileForSelection(fileSet, name); err != nil {
-				blocked = append(blocked, ProfileScore{Name: name, Score: -10000, Reasons: []Reason{{Text: "Saved credential unavailable: missing, invalid, or unreadable native authentication"}}})
+				reason := "Saved credential unavailable: missing, invalid, or unreadable native authentication"
+				if errors.Is(err, authfile.ErrConsumedRenewalToken) {
+					reason = "Saved renewal token was already replaced locally; recover the renewed login"
+				}
+				blocked = append(blocked, ProfileScore{Name: name, Score: -10000, Reasons: []Reason{{Text: reason}}})
 				unavailableNames = append(unavailableNames, name)
 				continue
 			}

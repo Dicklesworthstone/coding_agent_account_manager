@@ -25,6 +25,10 @@ import (
 // Watchers use the same limit while fingerprinting file changes.
 const MaxDiscoveryFileBytes int64 = 16 << 20
 
+// CodexOAuthClientID identifies the native OAuth renewal client. Refresh and
+// admission share it so both address the same persistent consumed-token receipt.
+const CodexOAuthClientID = "app_EMoamEEZ73f0CkXaXp7hrann"
+
 // MaxSettingsDocumentBytes bounds reads of Claude's settings and state
 // documents (~/.claude.json, settings.json). ~/.claude.json keeps per-project
 // state and grows with use; the credential limit above refused large but valid
@@ -334,7 +338,76 @@ func (v *Vault) ValidateProfileForSelection(fileSet AuthFileSet, profile string)
 	if err != nil {
 		return fmt.Errorf("%w: read saved %s authentication: %v", ErrInvalidCredentials, fileSet.Tool, err)
 	}
-	return validateSelectionState(fileSet, state)
+	if err := validateSelectionState(fileSet, state); err != nil {
+		return err
+	}
+	return v.checkSelectedRenewalState(state)
+}
+
+// CheckSelectedRenewal checks immutable, caller-captured native files for local
+// consumed-token evidence. Callers own source bounds, generation/registration
+// checks and the child environment that selects these files. Missing credential
+// material carries no renewal evidence and is allowed for an initial login;
+// ordinary selection must validate source completeness separately.
+func (v *Vault) CheckSelectedRenewal(tool string, files map[string][]byte) error {
+	state := switchState{files: files}
+	state.identify(AuthFileSet{Tool: tool})
+	return v.checkSelectedRenewalState(state)
+}
+
+// checkSelectedRenewalState applies local consumption evidence to the captured
+// source that will actually execute. Unused OAuth caches cannot disable a
+// selected API key or an external Vertex grant. An ordinary native Gemini cache
+// without a client ID cannot be attributed to an ADC renewal receipt.
+func (v *Vault) checkSelectedRenewalState(state switchState) error {
+	if (state.provider == "codex" || state.provider == "gemini") && state.identityConflict {
+		return fmt.Errorf("selected renewal identity is conflicting")
+	}
+	if state.selectedKey != "" || state.authMethod == "api-key" || state.authMethod == "vertex-ai" {
+		return nil
+	}
+	var clientID, token string
+	switch state.provider {
+	case "codex":
+		if len(bytes.TrimSpace(state.credential)) == 0 {
+			return nil
+		}
+		grant, err := ParseCodexCredential(state.credential)
+		if err != nil {
+			return fmt.Errorf("inspect selected renewal identity: %w", err)
+		}
+		if grant.Mode != "oauth" || grant.RefreshToken == "" {
+			return nil
+		}
+		clientID, token = CodexOAuthClientID, grant.RefreshToken
+	case "gemini":
+		if len(state.credential) == 0 {
+			return nil
+		}
+		fields, err := discoveryObject(state.credential)
+		if err != nil {
+			return fmt.Errorf("inspect selected renewal identity: invalid Gemini credential")
+		}
+		// ADC renewal sends client_id verbatim. Do not trim it here: even an
+		// accepted identifier with surrounding spaces has an existing receipt
+		// under those exact bytes. Secret changes do not affect that identity.
+		if raw := bytes.TrimSpace(fields["client_id"]); len(raw) > 0 && !bytes.Equal(raw, []byte("null")) {
+			err = json.Unmarshal(raw, &clientID)
+		}
+		if err != nil {
+			return fmt.Errorf("inspect selected renewal identity: invalid Gemini client")
+		}
+		token, err = codexCredentialAliases(fields, false, "refresh_token", "refreshToken")
+		if err != nil {
+			return fmt.Errorf("inspect selected renewal identity: conflicting Gemini renewal credentials")
+		}
+		if strings.TrimSpace(clientID) == "" || token == "" {
+			return nil
+		}
+	default:
+		return nil
+	}
+	return v.CheckRenewalReceipt(state.provider, clientID, token)
 }
 
 // validateSelectionState checks the captured generation so callers can derive

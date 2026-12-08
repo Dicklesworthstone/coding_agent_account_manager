@@ -1522,19 +1522,16 @@ func (v *Vault) restoreWithClaudeIdentity(fileSet AuthFileSet, profile string, s
 		liveClaude = &live
 	}
 
-	// Gemini's auth selection spans settings, the OAuth cache and dotenv.
-	// Publish the target's complete file set, including absences, so a
-	// leftover selector cannot keep the outgoing account active.
-	if fileSet.Tool == "gemini" {
-		if err := MigrateGeminiVaultDir(profileDir); err != nil {
-			return fmt.Errorf("vault migration (oauth_credentials.json -> oauth_creds.json): %w", err)
-		}
+	// Publish the captured grant while rechecking its local renewal receipt.
+	// Gemini also replaces the complete selected file set, including absences,
+	// so a leftover selector cannot keep the outgoing account active.
+	if fileSet.Tool == "gemini" || fileSet.Tool == "codex" {
 		incoming, err := readSwitchStateLimited(fileSet, profileDir, MaxDiscoveryFileBytes)
 		if err != nil {
 			return err
 		}
 		if selected != nil && !sameSwitchFiles(selected.files, incoming.files) {
-			return fmt.Errorf("incoming Gemini profile changed before activation")
+			return fmt.Errorf("incoming %s profile changed before activation", fileSet.Tool)
 		}
 		if expectedLive == nil {
 			expectedLive, err = CaptureLiveAuth(fileSet)
@@ -1542,11 +1539,29 @@ func (v *Vault) restoreWithClaudeIdentity(fileSet AuthFileSet, profile string, s
 				return err
 			}
 		}
+		if fileSet.Tool == "codex" {
+			live := expectedLive.state
+			if live.sameAccount(incoming) && !live.freshness.IsZero() &&
+				!incoming.freshness.IsZero() && live.freshness.After(incoming.freshness) {
+				if err := v.checkSelectedRenewalState(live); err != nil {
+					return err
+				}
+				return expectedLive.CheckUnchanged(fileSet)
+			}
+		}
+		if err := v.checkSelectedRenewalState(incoming); err != nil {
+			return err
+		}
+		if fileSet.Tool == "gemini" {
+			if err := MigrateGeminiVaultDir(profileDir); err != nil {
+				return fmt.Errorf("vault migration (oauth_credentials.json -> oauth_creds.json): %w", err)
+			}
+		}
 		target, err := switchTargetSnapshot(fileSet, expectedLive.state, incoming)
 		if err != nil {
 			return err
 		}
-		return publishGuardedSwitch(fileSet, expectedLive, target, func() error {
+		return v.publishSelectedSwitch(fileSet, expectedLive, target, func() error {
 			return v.checkRecoveryProfile(fileSet, profile, incoming)
 		})
 	}
@@ -1646,7 +1661,7 @@ func (v *Vault) restoreWithClaudeIdentity(fileSet AuthFileSet, profile string, s
 			return fmt.Errorf("create parent dir for %s: %w", spec.Path, err)
 		}
 
-		// Claude twin of the Codex freshness guard below (issue #73). Claude
+		// Claude twin of the captured Codex freshness guard above (issue #73). Claude
 		// Code rotates both tokens in place while a profile is active; if the
 		// LIVE credentials belong to the SAME account as this snapshot and are
 		// strictly fresher, restoring the snapshot would replace working tokens
@@ -1654,25 +1669,6 @@ func (v *Vault) restoreWithClaudeIdentity(fileSet AuthFileSet, profile string, s
 		// (Anthropic then forces an interactive /login). Keep the live file.
 		if fileSet.Tool == "claude" && filename == claudeCredentialsFile &&
 			v.claudeLiveIsNewer(spec.Path, srcPath) {
-			restored++
-			if spec.Required {
-				requiredFound = true
-			} else {
-				optionalFound = true
-			}
-			continue
-		}
-
-		// Freshness guard (Codex/ChatGPT refresh-token rotation safety):
-		// If the LIVE auth file is the SAME OpenAI identity as this snapshot but
-		// was refreshed more recently, the snapshot's refresh_token has already
-		// been rotated out (consumed). Restoring it verbatim would trip the
-		// IdP's reuse detection and revoke the whole token family, bricking the
-		// account. In that case, leave the live file untouched. Different
-		// identity / missing live file / older-or-equal live / unparseable
-		// timestamps all fall through to the normal verbatim copy, so genuine
-		// cross-account switches and non-codex restores are never blocked.
-		if fileSet.Tool == "codex" && CodexLiveIsNewer(spec.Path, srcPath) {
 			restored++
 			if spec.Required {
 				requiredFound = true

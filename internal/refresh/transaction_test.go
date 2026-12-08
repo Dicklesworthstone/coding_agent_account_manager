@@ -1601,6 +1601,23 @@ func TestRefreshSpentReceiptStopsUndeliveredCopies(t *testing.T) {
 			if !errors.As(err, &spent) || !IsSkipped(err) || requests.Load() != 1 {
 				t.Fatalf("spent copied token was replayed: err=%v requests=%d", err, requests.Load())
 			}
+			fileSet := authfile.CodexAuthFiles()
+			if err := freshVault.ValidateProfileForSelection(fileSet, "copy"); !errors.Is(err, authfile.ErrConsumedRenewalToken) {
+				t.Fatalf("actual exchange receipt did not exclude the undelivered alias: %v", err)
+			}
+			nativeBefore, err := os.ReadFile(f.live)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := freshVault.Restore(fileSet, "copy"); !errors.Is(err, authfile.ErrConsumedRenewalToken) {
+				t.Fatalf("actual exchange receipt did not stop direct restore: %v", err)
+			}
+			if _, err := freshVault.Switch(fileSet, "copy", authfile.SwitchOptions{PreserveOriginal: true}); !errors.Is(err, authfile.ErrConsumedRenewalToken) {
+				t.Fatalf("actual exchange receipt did not stop activation: %v", err)
+			}
+			if nativeAfter, err := os.ReadFile(f.live); err != nil || !bytes.Equal(nativeBefore, nativeAfter) {
+				t.Fatal("consumed alias admission changed the independent native login")
+			}
 			stored, err := freshHealth.Load()
 			if err != nil || stored.Profiles["codex/copy"] != nil {
 				t.Fatal("local spent-token receipt fabricated a provider verdict")
@@ -1943,25 +1960,43 @@ func TestRefreshReceiptFailureDoesNotReportUnpublishedSuccess(t *testing.T) {
 }
 
 func TestRefreshGeminiSpentTokenCannotChangeClientSecretToReplay(t *testing.T) {
-	f := newTransactionFixture(t, "gemini")
-	copyPath := filepath.Join(f.vault.ProfilePath("gemini", "copy"), "oauth_creds.json")
-	copyData := bytes.ReplaceAll(f.original, []byte("SYNTHETIC-SECRET"), []byte("SYNTHETIC-REPLACED-SECRET"))
-	writeTransactionFile(t, copyPath, copyData)
-	var calls atomic.Int32
-	transactionServer(t, "gemini", func(w http.ResponseWriter, _ *http.Request) {
-		calls.Add(1)
-		transactionResponse(w)
-	})
-	if err := RefreshProfile(context.Background(), "gemini", "work", f.vault, f.health, WithProfileStore(f.profiles)); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := os.ReadFile(copyPath); err != nil || !bytes.Equal(got, copyData) {
-		t.Fatal("delivery ignored a changed OAuth client secret")
-	}
-	err := RefreshProfile(context.Background(), "gemini", "copy", f.vault, f.health, WithProfileStore(f.profiles))
-	var spent *SpentCredentialError
-	if !errors.As(err, &spent) || !IsSkipped(err) || calls.Load() != 1 {
-		t.Fatalf("changing the client secret replayed a consumed renewal token: %v, calls=%d", err, calls.Load())
+	for _, rawClient := range []string{"SYNTHETIC-ID", " SYNTHETIC-ID "} {
+		t.Run(fmt.Sprintf("client_whitespace=%v", rawClient != strings.TrimSpace(rawClient)), func(t *testing.T) {
+			f := newTransactionFixture(t, "gemini")
+			f.original = bytes.ReplaceAll(f.original, []byte("SYNTHETIC-ID"), []byte(rawClient))
+			writeTransactionFile(t, f.source, f.original)
+			copyPath := filepath.Join(f.vault.ProfilePath("gemini", "copy"), "oauth_creds.json")
+			copyData := bytes.ReplaceAll(f.original, []byte("SYNTHETIC-SECRET"), []byte("SYNTHETIC-REPLACED-SECRET"))
+			writeTransactionFile(t, copyPath, copyData)
+			var calls atomic.Int32
+			transactionServer(t, "gemini", func(w http.ResponseWriter, request *http.Request) {
+				calls.Add(1)
+				if err := request.ParseForm(); err != nil || request.Form.Get("client_id") != rawClient {
+					t.Error("renewal request changed the captured client identity")
+					http.Error(w, "unexpected client identity", http.StatusBadRequest)
+					return
+				}
+				transactionResponse(w)
+			})
+			if err := RefreshProfile(context.Background(), "gemini", "work", f.vault, f.health, WithProfileStore(f.profiles)); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := os.ReadFile(copyPath); err != nil || !bytes.Equal(got, copyData) {
+				t.Fatal("delivery ignored a changed OAuth client secret")
+			}
+			err := RefreshProfile(context.Background(), "gemini", "copy", f.vault, f.health, WithProfileStore(f.profiles))
+			var spent *SpentCredentialError
+			if !errors.As(err, &spent) || !IsSkipped(err) || calls.Load() != 1 {
+				t.Fatalf("changing the client secret replayed a consumed renewal token: %v, calls=%d", err, calls.Load())
+			}
+			fileSet := authfile.GeminiAuthFiles()
+			if err := f.vault.ValidateProfileForSelection(fileSet, "copy"); !errors.Is(err, authfile.ErrConsumedRenewalToken) {
+				t.Fatalf("launch admission did not use the exchange's verbatim client identity: %v", err)
+			}
+			if err := f.vault.Restore(fileSet, "copy"); !errors.Is(err, authfile.ErrConsumedRenewalToken) {
+				t.Fatalf("direct restore ignored the exchange's client identity: %v", err)
+			}
+		})
 	}
 }
 

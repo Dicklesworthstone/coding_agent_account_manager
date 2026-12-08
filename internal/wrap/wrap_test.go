@@ -815,6 +815,55 @@ func TestWrapperPreparationFailuresDoNotActivate(t *testing.T) {
 	}
 }
 
+func TestWrapperRefusesConsumedCurrentRenewalBeforeChildStart(t *testing.T) {
+	for _, moment := range []string{"before selection", "during input", "during command preparation", "after activation"} {
+		t.Run(moment, func(t *testing.T) {
+			vault, cfg, livePath := newRetryFixture(t, "current")
+			grant := []byte(`{"access_token":"synthetic-current-access","refresh_token":"synthetic-current-renewal"}`)
+			writeWrapSwitchFile(t, livePath, grant)
+			writeWrapSwitchFile(t, vault.BackupPath("codex", "current", "auth.json"), grant)
+			cfg.UseCurrentProfile, cfg.MaxRetries = true, 0
+			if moment == "after activation" {
+				cfg.UseCurrentProfile = false
+			}
+			receipt, err := vault.RenewalReceiptPath("codex", authfile.CodexOAuthClientID, "synthetic-current-renewal")
+			if err != nil {
+				t.Fatal(err)
+			}
+			consume := func() { writeWrapSwitchFile(t, receipt, []byte(authfile.ConsumedRenewalReceipt)) }
+			if moment == "before selection" {
+				consume()
+			}
+			if moment == "during input" {
+				cfg.Stdin = retryReaderFunc(func([]byte) (int, error) {
+					consume()
+					return 0, io.EOF
+				})
+			}
+			var prepared *exec.Cmd
+			setRetryProcess(t, func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+				if moment == "during command preparation" || moment == "after activation" {
+					consume()
+				}
+				prepared = retryProcess(ctx, 0, "must-not-run", "", "")
+				return prepared
+			})
+			result := NewWrapper(vault, nil, nil, cfg).Run(context.Background())
+			if !errors.Is(result.Err, authfile.ErrConsumedRenewalToken) || len(result.ProfilesUsed) != 0 {
+				t.Fatalf("consumed native renewal was launched: %+v", result)
+			}
+			if prepared != nil && prepared.Process != nil {
+				t.Fatal("native child started after consumption was known")
+			}
+			if (moment == "during command preparation" || moment == "after activation") && prepared == nil {
+				t.Fatal("fixture did not reach the final launch guard")
+			}
+			assertWrapSwitchFile(t, livePath, grant)
+			assertWrapSwitchFile(t, vault.BackupPath("codex", "current", "auth.json"), grant)
+		})
+	}
+}
+
 func TestWrapperCancellationUnblocksInputBeforeActivation(t *testing.T) {
 	vault, cfg, livePath := newRetryFixture(t, "alpha", "beta")
 	cfg.InitialProfile = "beta"

@@ -2733,6 +2733,7 @@ Examples:
 			Provider: prov,
 			Args:     toolArgs,
 			NoLock:   noLock,
+			Vault:    vault,
 		})
 
 		// A non-zero exit from the wrapped tool is a runtime failure of that

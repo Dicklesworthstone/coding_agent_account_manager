@@ -208,6 +208,102 @@ func writeSelectionProfile(t *testing.T, root, tool, name string, files map[stri
 	return dir
 }
 
+func writeSelectionRenewalReceipt(t *testing.T, vault *authfile.Vault, tool, client, token string) {
+	t.Helper()
+	path, err := vault.RenewalReceiptPath(tool, client, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(authfile.ConsumedRenewalReceipt), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEverySelectionPolicyExcludesConsumedRenewalAliases(t *testing.T) {
+	for _, tool := range []string{"codex", "gemini"} {
+		t.Run(tool, func(t *testing.T) {
+			root := t.TempDir()
+			vault := authfile.NewVault(filepath.Join(root, "vault"))
+			filename, client := "auth.json", authfile.CodexOAuthClientID
+			if tool == "gemini" {
+				filename, client = "oauth_creds.json", "synthetic-client"
+			}
+			for _, name := range []string{"consumed", "available"} {
+				data := fmt.Sprintf(`{"access_token":%q,"refresh_token":%q,"client_id":%q,"client_secret":"synthetic-secret"}`, "synthetic-access-"+name, "synthetic-renewal-"+name, client)
+				writeSelectionProfile(t, vault.BasePath(), tool, name, map[string]string{filename: data})
+			}
+			writeSelectionRenewalReceipt(t, vault, tool, client, "synthetic-renewal-consumed")
+			for _, algorithm := range []Algorithm{AlgorithmSmart, AlgorithmRoundRobin, AlgorithmRandom} {
+				for _, policy := range []Policy{PolicyAvailability, PolicyDrain} {
+					t.Run(string(algorithm)+"/"+string(policy), func(t *testing.T) {
+						selector := NewSelector(algorithm, nil, nil)
+						selector.SetVaultPath(vault.BasePath())
+						selector.SetPolicy(policy)
+						selector.SetIgnoreCooldown(true)
+						selected, err := selector.Select(tool, []string{"consumed", "available"}, "")
+						if err != nil || selected == nil || selected.Selected != "available" {
+							t.Fatalf("selection admitted consumed grant: selected=%+v err=%v", selected, err)
+						}
+						if err := selector.CheckExplicit(tool, "consumed"); err == nil || strings.Contains(err.Error(), "provider rejected") {
+							t.Fatalf("explicit consumed selection was not a local refusal: %v", err)
+						}
+					})
+				}
+			}
+			storePath := filepath.Join(root, "health.json")
+			store := health.NewStorage(storePath)
+			store.SetVaultPath(vault.BasePath())
+			h, err := store.GetProfile(tool, "consumed")
+			if err != nil || h == nil || h.ProviderRejected() || !h.ProviderRejectedAt.IsZero() || h.ProviderRejection != "" {
+				t.Fatalf("local receipt fabricated provider rejection: %+v, %v", h, err)
+			}
+			if _, err := os.Stat(storePath); !os.IsNotExist(err) {
+				t.Fatal("read-only receipt selection wrote health metadata")
+			}
+		})
+	}
+}
+
+func TestNativeSelectionFencesItsLiveRenewalInsteadOfTheSavedAlias(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("CODEX_HOME", filepath.Join(root, "native"))
+	fileSet := authfile.CodexAuthFiles()
+	vault := authfile.NewVault(filepath.Join(root, "vault"))
+	saved := `{"tokens":{"access_token":"synthetic-old-access","refresh_token":"synthetic-old-renewal","account_id":"synthetic-workspace"}}`
+	live := `{"tokens":{"access_token":"synthetic-current-access","refresh_token":"synthetic-current-renewal","account_id":"synthetic-workspace"}}`
+	writeSelectionProfile(t, vault.BasePath(), "codex", "work", map[string]string{"auth.json": saved})
+	if err := os.MkdirAll(os.Getenv("CODEX_HOME"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fileSet.Files[0].Path, []byte(live), 0600); err != nil {
+		t.Fatal(err)
+	}
+	writeSelectionRenewalReceipt(t, vault, "codex", authfile.CodexOAuthClientID, "synthetic-old-renewal")
+	selector := NewSelector(AlgorithmRoundRobin, nil, nil)
+	selector.SetVaultPath(vault.BasePath())
+	if err := selector.CheckExplicit("codex", "work"); err == nil {
+		t.Fatal("saved consumed alias remained eligible")
+	}
+	selected, err := selector.SelectNative(context.Background(), fileSet, "work")
+	if err != nil || selected == nil {
+		t.Fatalf("saved predecessor receipt blocked the actual native successor: %v", err)
+	}
+	writeSelectionRenewalReceipt(t, vault, "codex", authfile.CodexOAuthClientID, "synthetic-current-renewal")
+	if err := selected.Snapshot.CheckUnchanged(fileSet); err != nil {
+		t.Fatalf("receipt fixture unexpectedly changed credential bytes: %v", err)
+	}
+	if err := selected.CheckUnchanged(fileSet); !errors.Is(err, authfile.ErrConsumedRenewalToken) {
+		t.Fatalf("final native launch guard ignored a new receipt: %v", err)
+	}
+	if selected, err := selector.SelectNative(context.Background(), fileSet, "work"); selected != nil || !errors.Is(err, authfile.ErrConsumedRenewalToken) {
+		t.Fatalf("native initial selection admitted the consumed grant: %+v, %v", selected, err)
+	}
+	data, err := os.ReadFile(fileSet.Files[0].Path)
+	if err != nil || string(data) != live {
+		t.Fatal("native refusal rewrote the observed credential")
+	}
+}
+
 func TestBoundVaultSelectionRejectsUnavailableSnapshots(t *testing.T) {
 	root := t.TempDir()
 	vaultPath := filepath.Join(root, "vault")

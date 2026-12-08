@@ -2087,6 +2087,21 @@ token remains reusable. Published aliases receive accepted health evidence and
 automatic-sync queue entries; a response accepted by the provider but not saved
 locally is reported separately and does not mark the current login refreshed.
 
+Consumed-token receipts also exclude the affected grant from automatic account
+selection, activation, restore, and managed launch. CAAM checks the credential
+it will actually install or execute, including a final check before native
+startup or Gemini's in-session account handoff. A demonstrably newer,
+unconsumed native login can still be kept when its saved copy is stale. Stopped
+isolated profiles check their selected OAuth files when launched with `caam exec`
+or `caam resume`, including adopted profile homes. Environment overrides that
+select other credential paths are outside this managed-profile check.
+
+These checks are read-only. They do not mark an account rejected by its provider,
+create a failure cooldown, or prevent preserving outgoing credentials for
+inspection. Selected API keys and external authentication modes do not inherit
+receipts from unused OAuth caches. Gemini caches without a captured OAuth
+client ID cannot be matched to an ADC renewal receipt by account hints alone.
+
 This coordinates CAAM renewals sharing the same vault and the managed isolated
 profiles it reserves. Unmanaged native clients and other machines do not share
 those locks. It cannot resolve an uncertain token-endpoint request or a crash

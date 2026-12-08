@@ -349,7 +349,7 @@ func (w *Wrapper) Run(ctx context.Context) *Result {
 		} else if initialNative != nil {
 			// Input preparation can take time. Keep the exact originally
 			// selected login, while rechecking its current health and holds.
-			eligibilityErr = initialNative.Snapshot.CheckUnchanged(fileSet)
+			eligibilityErr = initialNative.CheckUnchanged(fileSet)
 			if eligibilityErr == nil {
 				native, eligibilityErr = selector.SelectNative(ctx, fileSet, currentProfile)
 			}
@@ -459,7 +459,7 @@ func (w *Wrapper) runOnce(ctx context.Context, profile string, stdin io.Reader, 
 			attempt.err = fmt.Errorf("native current account has no captured authentication source")
 			return attempt
 		}
-		if err := native.Snapshot.CheckUnchanged(fileSet); err != nil {
+		if err := native.CheckUnchanged(fileSet); err != nil {
 			attempt.err = fmt.Errorf("native current account changed before launch: %w", err)
 			return attempt
 		}
@@ -473,6 +473,15 @@ func (w *Wrapper) runOnce(ctx context.Context, profile string, stdin io.Reader, 
 		attempt.identity = result.InstalledIdentity
 		for _, warning := range result.Warnings {
 			fmt.Fprintf(w.config.Stderr, "Warning: %s\n", warning)
+		}
+	}
+	var installed *authfile.LiveAuthSnapshot
+	if native == nil && (fileSet.Tool == "codex" || fileSet.Tool == "gemini") {
+		var err error
+		installed, err = authfile.CaptureLiveAuth(fileSet)
+		if err != nil {
+			attempt.err = fmt.Errorf("capture installed native renewal source: %w", err)
+			return attempt
 		}
 	}
 	nativePlan, err := provider.NativeEnvironment(ctx, w.config.Provider, w.config.WorkDir, attempt.identity, nil)
@@ -521,8 +530,17 @@ func (w *Wrapper) runOnce(ctx context.Context, profile string, stdin io.Reader, 
 		return attempt
 	}
 	if native != nil {
-		if err := native.Snapshot.CheckUnchanged(fileSet); err != nil {
+		if err := native.CheckUnchanged(fileSet); err != nil {
 			attempt.err = fmt.Errorf("native current account changed before launch: %w", err)
+			return attempt
+		}
+	} else if installed != nil {
+		if err := installed.CheckUnchanged(fileSet); err != nil {
+			attempt.err = fmt.Errorf("installed native account changed before launch: %w", err)
+			return attempt
+		}
+		if err := installed.CheckRenewal(w.vault); err != nil {
+			attempt.err = fmt.Errorf("installed native renewal cannot launch: %w", err)
 			return attempt
 		}
 	}

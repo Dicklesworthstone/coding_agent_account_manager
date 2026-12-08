@@ -21,7 +21,7 @@ var (
 )
 
 const (
-	CodexClientID = "app_EMoamEEZ73f0CkXaXp7hrann"
+	CodexClientID = authfile.CodexOAuthClientID
 	CodexScopes   = "openid profile email"
 )
 

@@ -407,8 +407,14 @@ func exchangeRefresh(ctx context.Context, provider string, data []byte) (func([]
 // must not refresh one grant and then be merged into another nested grant.
 func codexRefreshToken(data []byte) (string, error) {
 	selected, err := authfile.ParseCodexCredential(data)
-	if err != nil || selected.Mode != "oauth" || !selected.HasRefresh {
-		return "", fmt.Errorf("selected Codex credential has no usable OAuth refresh token")
+	if err != nil {
+		return "", fmt.Errorf("invalid selected Codex credential: %w", err)
+	}
+	if selected.Mode != "oauth" {
+		return "", &UnsupportedError{Provider: "codex", Reason: "the selected API key does not use OAuth token refresh"}
+	}
+	if !selected.HasRefresh {
+		return "", &UnsupportedError{Provider: "codex", Reason: "the selected OAuth access token has no refresh token; authenticate again when it expires"}
 	}
 	var auth map[string]json.RawMessage
 	if err := json.Unmarshal(data, &auth); err != nil {

@@ -3,7 +3,6 @@ package refresh
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -310,64 +309,56 @@ func (lock *heldRefreshLock) release() {
 	})
 }
 
-const spentRefreshReceipt = "{\"version\":1,\"consumed\":true}\n"
+const spentRefreshReceipt = authfile.ConsumedRenewalReceipt
 
 // A nonsecret, persistent receipt fences a selected renewal token once CAAM
 // has observed its replacement. The digest groups copied grants even when
 // their access tokens, JSON layout, or profile names differ. It does not prove
 // ownership or authorize delivery; credentialGeneration is stricter.
 func refreshGrantDigest(provider string, data []byte) (string, error) {
-	var renewal map[string]string
+	client, token, err := refreshRenewalIdentity(provider, data)
+	if err != nil {
+		return "", err
+	}
+	return authfile.RenewalTokenDigest(provider, client, token)
+}
+
+// Retain the exchange's strict source validation while sharing receipt identity
+// and format with read-only launch admission. A receipt never authorizes delivery.
+func refreshRenewalIdentity(provider string, data []byte) (string, string, error) {
 	switch provider {
 	case "codex":
 		token, err := codexRefreshToken(data)
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
-		renewal = map[string]string{"provider": provider, "client_id": CodexClientID, "refresh_token": token}
+		return CodexClientID, token, nil
 	case "gemini":
 		adc, err := parseADC(data)
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
 		// Client-secret changes do not create a new renewal token. They
 		// remain an exact-delivery exclusion in credentialGeneration, but
 		// must not evade serialization or a consumed-token receipt.
-		renewal = map[string]string{"provider": provider, "client_id": adc.ClientID, "refresh_token": adc.RefreshToken}
+		return adc.ClientID, adc.RefreshToken, nil
 	default:
-		return "", fmt.Errorf("unsupported refresh provider")
+		return "", "", fmt.Errorf("unsupported refresh provider")
 	}
-	encoded, _ := json.Marshal(renewal)
-	digest := sha256.Sum256(encoded)
-	return fmt.Sprintf("%x", digest), nil
 }
 
 func refreshGrantLockPath(vault *authfile.Vault, provider string, data []byte) (string, error) {
-	digest, err := refreshGrantDigest(provider, data)
-	if err != nil {
-		return "", err
-	}
-	parent, err := filepath.EvalSymlinks(filepath.Join(vault.BasePath(), provider))
+	client, token, err := refreshRenewalIdentity(provider, data)
 	if err != nil {
 		return "", err
 	}
 	// A regular file, rather than another profile directory, keeps the receipt
 	// out of vault inventories, backup candidates, transfer, and discovery.
-	return filepath.Join(parent, ".caam-refresh-"+digest+".lock"), nil
+	return vault.RenewalReceiptPath(provider, client, token)
 }
 
 func readSpentRefreshReceipt(file *os.File) (bool, error) {
-	data, err := io.ReadAll(io.NewSectionReader(file, 0, int64(len(spentRefreshReceipt)+1)))
-	if err != nil {
-		return false, fmt.Errorf("read refresh receipt: %w", err)
-	}
-	if len(data) == 0 {
-		return false, nil
-	}
-	if string(data) != spentRefreshReceipt {
-		return false, fmt.Errorf("refresh receipt is invalid; refusing an uncertain renewal token")
-	}
-	return true, nil
+	return authfile.ReadRenewalReceipt(file)
 }
 
 func (lock *heldRefreshLock) markRefreshSpent() error {
@@ -401,39 +392,15 @@ func (lock *heldRefreshLock) markRefreshSpent() error {
 // Preflight reads existing receipts without creating files or waiting on a
 // running exchange. RefreshProfile repeats this under the actual grant lock.
 func checkSpentRefresh(vault *authfile.Vault, provider, profile string, data []byte) error {
-	path, err := refreshGrantLockPath(vault, provider, data)
+	client, token, err := refreshRenewalIdentity(provider, data)
 	if err != nil {
 		return err
 	}
-	before, err := os.Lstat(path)
-	if os.IsNotExist(err) {
-		return nil
-	}
-	if err != nil || !before.Mode().IsRegular() {
-		return fmt.Errorf("refresh receipt is not a private regular file")
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	opened, err := file.Stat()
-	current, statErr := os.Lstat(path)
-	if err != nil || statErr != nil || !current.Mode().IsRegular() || !os.SameFile(before, opened) || !os.SameFile(opened, current) {
-		return fmt.Errorf("refresh receipt changed while opening")
-	}
-	links, err := refreshFileLinkCount(file, opened)
-	if err != nil || links != 1 {
-		return fmt.Errorf("refresh receipt must be a private regular file")
-	}
-	spent, err := readSpentRefreshReceipt(file)
-	if err != nil {
-		return err
-	}
-	if spent {
+	err = vault.CheckRenewalReceipt(provider, client, token)
+	if errors.Is(err, authfile.ErrConsumedRenewalToken) {
 		return &SpentCredentialError{Provider: provider, Profile: profile}
 	}
-	return nil
+	return err
 }
 
 // credentialGeneration ignores unrelated configuration and JSON formatting,

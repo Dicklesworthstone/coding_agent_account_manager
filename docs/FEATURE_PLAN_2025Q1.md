@@ -513,6 +513,16 @@ login ready. Unmanaged native clients, other vault roots, and transport/crash
 ambiguity before a successful response is recorded remain outside this
 coordination guarantee.
 
+Consumed-token admission now also covers automatic selection, native activation
+and restore, managed native or isolated launch, and Gemini's in-session handoff.
+Checks follow the actual selected credential and run again before publication
+or process startup. They retain a demonstrably fresher unconsumed native login,
+preserve outgoing evidence, and leave selected API-key/external modes independent
+of unused OAuth caches. The receipt reader shares renewal's exact digest and
+format, creates no files, refuses malformed or unsafe existing evidence, and
+never turns local consumption into a provider rejection or cooldown. Gemini
+native caches without a client ID remain outside ADC receipt matching.
+
 Codex renewal publishes the complete native token generation, including a
 returned ID token and one shared `last_refresh` timestamp across the vault,
 live store, and matching isolated home. Omitted ID tokens retain their prior
