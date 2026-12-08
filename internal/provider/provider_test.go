@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 )
 
@@ -128,6 +129,96 @@ func TestNativeGeminiEnvironmentPreservesExplicitCallerPriority(t *testing.T) {
 	cancel()
 	if _, err := NativeEnvironment(ctx, "gemini", root, nil, nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled launch resolved credentials: %v", err)
+	}
+}
+
+func TestNativeManagedLaunchRetainsSelectedCredentialAuthority(t *testing.T) {
+	for _, providerID := range []string{"claude", "codex"} {
+		for _, change := range []string{"unchanged", "renewed credential", "missing credential", "changed home", "changed store"} {
+			if change == "changed store" && providerID != "codex" {
+				continue
+			}
+			t.Run(providerID+"/"+change, func(t *testing.T) {
+				root := t.TempDir()
+				t.Setenv("HOME", root)
+				t.Setenv("CAAM_KEYCHAIN", "0")
+				variable, filename := "CODEX_HOME", "auth.json"
+				credential := []byte(`{"tokens":{"access_token":"synthetic-old","refresh_token":"synthetic-family","account_id":"workspace"}}`)
+				renewed := []byte(`{"tokens":{"access_token":"synthetic-new","refresh_token":"synthetic-family","account_id":"workspace"}}`)
+				if providerID == "claude" {
+					variable, filename = "CLAUDE_CONFIG_DIR", ".credentials.json"
+					credential = []byte(`{"claudeAiOauth":{"accessToken":"synthetic-old","refreshToken":"synthetic-family","expiresAt":2000000000000}}`)
+					renewed = []byte(`{"claudeAiOauth":{"accessToken":"synthetic-new","refreshToken":"synthetic-family","expiresAt":2000003600000}}`)
+				}
+				t.Setenv(variable, root)
+				path := filepath.Join(root, filename)
+				if err := os.WriteFile(path, credential, 0600); err != nil {
+					t.Fatal(err)
+				}
+				fileSet, _ := authfile.GetAuthFileSet(providerID)
+				selected, err := authfile.CaptureLiveIdentity(fileSet)
+				if err != nil || selected == nil {
+					t.Fatalf("capture selected credential: %v", err)
+				}
+				plan, err := NativeEnvironment(context.Background(), providerID, root, selected, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !selected.SameCredential(plan.Identity) {
+					t.Fatal("launch plan did not retain the selected grant")
+				}
+				switch change {
+				case "renewed credential":
+					if err := os.WriteFile(path, renewed, 0600); err != nil {
+						t.Fatal(err)
+					}
+				case "missing credential":
+					if err := os.Rename(path, path+".previous"); err != nil {
+						t.Fatal(err)
+					}
+				case "changed home":
+					other := t.TempDir()
+					if err := os.WriteFile(filepath.Join(other, filename), credential, 0600); err != nil {
+						t.Fatal(err)
+					}
+					t.Setenv(variable, other)
+				case "changed store":
+					if err := os.WriteFile(filepath.Join(root, "config.toml"), []byte("cli_auth_credentials_store = 'keyring'\n"), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				err = plan.CheckUnchanged(context.Background())
+				if change == "unchanged" {
+					if err != nil {
+						t.Fatalf("unchanged native launch refused: %v", err)
+					}
+					return
+				}
+				if err == nil {
+					t.Fatal("changed selected authority remained launchable")
+				}
+				if change == "renewed credential" {
+					if _, err := NativeEnvironment(context.Background(), providerID, root, selected, nil); err == nil {
+						t.Fatal("pre-capture grant replacement inherited the prior eligibility")
+					}
+					current, err := os.ReadFile(path)
+					if err != nil || string(current) != string(renewed) {
+						t.Fatal("launch refusal overwrote the independent native credential")
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestNativeUnmanagedLaunchDoesNotRequireSavedAuthentication(t *testing.T) {
+	t.Setenv("CODEX_HOME", t.TempDir())
+	plan, err := NativeEnvironment(context.Background(), "codex", "", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Identity != nil || plan.CheckUnchanged(context.Background()) != nil {
+		t.Fatal("unmanaged native launch was attributed to a saved account")
 	}
 }
 

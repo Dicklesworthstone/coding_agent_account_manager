@@ -35,14 +35,16 @@ type EnvironmentChanges struct {
 	Unset []string          `json:"unset"`
 }
 
-// NativeLaunchPlan keeps native-file execution separate from isolated profile
-// setup. Gemini needs an actual captured grant in its process environment so
+// NativeLaunchPlan binds a managed native launch to its captured credential
+// source. Gemini also needs the selected grant in its process environment so
 // a project's dotenv cannot replace the account selected by CAAM.
 type NativeLaunchPlan struct {
 	Environment      EnvironmentChanges
 	Identity         *authfile.AccountIdentity
 	Gemini           *authfile.GeminiLaunchPlan
 	ExplicitOverride bool
+	nativeProvider   string
+	nativeSnapshot   *authfile.LiveAuthSnapshot
 }
 
 func (p *NativeLaunchPlan) String() string   { return "<native launch plan>" }
@@ -57,6 +59,36 @@ func NativeEnvironment(ctx context.Context, providerID, workDir string, expected
 	}
 	plan := &NativeLaunchPlan{Environment: CredentialEnvironment(providerID, AuthModeOAuth, nil)}
 	if providerID != "gemini" {
+		// A plain global-environment execution has no selected vault grant.
+		// When a caller did select one, capture its actual native authority
+		// after activation and retain it through command construction. Matching
+		// account labels or renewed tokens do not preserve grant-specific quota
+		// and health evidence; require the exact selected credential.
+		if expected == nil {
+			return plan, nil
+		}
+		fileSet, ok := authfile.GetAuthFileSet(providerID)
+		if !ok {
+			return nil, fmt.Errorf("unknown native provider for managed launch")
+		}
+		snapshot, err := authfile.CaptureLiveAuth(fileSet)
+		if err != nil {
+			return nil, fmt.Errorf("capture native %s authentication before launch: %w", providerID, err)
+		}
+		observed, err := authfile.CaptureLiveIdentity(fileSet)
+		if err != nil {
+			return nil, fmt.Errorf("read native %s credential before launch: %w", providerID, err)
+		}
+		if !expected.SameCredential(observed) {
+			return nil, fmt.Errorf("native %s credential no longer matches the selected grant", providerID)
+		}
+		if err := snapshot.CheckUnchanged(fileSet); err != nil {
+			return nil, fmt.Errorf("native %s authentication changed while preparing launch: %w", providerID, err)
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		plan.Identity, plan.nativeProvider, plan.nativeSnapshot = observed, providerID, snapshot
 		return plan, nil
 	}
 	if GeminiExplicitAuthOverride(explicit) {
@@ -84,6 +116,18 @@ func (p *NativeLaunchPlan) CheckUnchanged(ctx context.Context) error {
 	if p != nil && p.Gemini != nil {
 		if err := p.Gemini.CheckUnchanged(authfile.GeminiAuthFiles()); err != nil {
 			return err
+		}
+	}
+	if p != nil && p.nativeSnapshot != nil {
+		// Re-resolve native paths as well as bytes: a changed HOME/config-dir
+		// or credential-store selection can redirect an otherwise unchanged
+		// auth file to another login.
+		fileSet, ok := authfile.GetAuthFileSet(p.nativeProvider)
+		if !ok {
+			return fmt.Errorf("native authentication provider changed before launch")
+		}
+		if err := p.nativeSnapshot.CheckUnchanged(fileSet); err != nil {
+			return fmt.Errorf("native %s authentication changed before launch: %w", p.nativeProvider, err)
 		}
 	}
 	return ctx.Err()

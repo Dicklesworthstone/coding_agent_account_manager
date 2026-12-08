@@ -562,6 +562,85 @@ func TestWrapperReplaysInputAndClearsAmbientCredentials(t *testing.T) {
 	assertNoRetrySpool(t)
 }
 
+func TestWrapperStopsBeforeStartingChangedNativeAccount(t *testing.T) {
+	for _, stage := range []string{"initial activation", "retry activation"} {
+		for _, change := range []string{"credentials", "missing credential", "credential store", "native home"} {
+			t.Run(stage+"/"+change, func(t *testing.T) {
+				vault, cfg, livePath := newRetryFixture(t, "alpha", "beta")
+				cfg.CooldownDuration = time.Hour
+				db, err := caamdb.OpenAt(filepath.Join(t.TempDir(), "usage.db"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = db.Close() })
+				calls, wantStarted := 0, 0
+				if stage == "retry activation" {
+					wantStarted = 1
+				}
+				var preservedPath string
+				var preserved []byte
+				setRetryProcess(t, func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+					calls++
+					if calls <= wantStarted {
+						return retryProcess(ctx, 42, "child started\n", "rate limit exceeded\n", "")
+					}
+					if calls != wantStarted+1 {
+						t.Fatal("launch refusal consumed another account")
+					}
+					selected := "alpha"
+					if wantStarted != 0 {
+						selected = "beta"
+					}
+					assertWrapSwitchFile(t, livePath, retryCredentials(selected))
+					// The switch has completed, but the selected child has not
+					// started. A concurrent login or configuration change must
+					// survive and cannot inherit this attempt's account attribution.
+					switch change {
+					case "credentials":
+						preservedPath, preserved = livePath, retryCredentials("independent-login")
+						writeWrapSwitchFile(t, preservedPath, preserved)
+					case "missing credential":
+						preservedPath, preserved = livePath+".previous", retryCredentials(selected)
+						if err := os.Rename(livePath, preservedPath); err != nil {
+							t.Fatal(err)
+						}
+					case "credential store":
+						preservedPath = filepath.Join(filepath.Dir(livePath), "config.toml")
+						preserved = []byte("cli_auth_credentials_store = 'keyring'\n")
+						writeWrapSwitchFile(t, preservedPath, preserved)
+					case "native home":
+						dir := t.TempDir()
+						preservedPath, preserved = filepath.Join(dir, "auth.json"), retryCredentials("independent-login")
+						writeWrapSwitchFile(t, preservedPath, preserved)
+						t.Setenv("CODEX_HOME", dir)
+					}
+					return retryProcess(ctx, 42, "child started\n", "rate limit exceeded\n", "")
+				})
+				result := NewWrapper(vault, db, nil, cfg).Run(context.Background())
+				if result.Err == nil || calls != wantStarted+1 || len(result.ProfilesUsed) != wantStarted || result.RetryCount != 0 {
+					t.Fatalf("changed native account reached execution: %+v; constructed=%d", result, calls)
+				}
+				if got := cfg.Stdout.(*bytes.Buffer).String(); got != strings.Repeat("child started\n", wantStarted) {
+					t.Fatalf("unexpected child execution: %q", got)
+				}
+				if result.RateLimitHit != (wantStarted != 0) {
+					t.Fatal("launch refusal was recorded as a provider rate limit")
+				}
+				assertWrapSwitchFile(t, preservedPath, preserved)
+				for _, name := range []string{"alpha", "beta", "independent-login"} {
+					cooldown, err := db.ActiveCooldown("codex", name, time.Now())
+					if err != nil || (cooldown != nil) != (name == "alpha" && wantStarted != 0) {
+						t.Fatalf("cooldown was attributed to an unstarted account %s: %v", name, err)
+					}
+					if name != "independent-login" {
+						assertWrapSwitchFile(t, vault.BackupPath("codex", name, "auth.json"), retryCredentials(name))
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestWrapperExcludesAliasesOfTheAttemptedCredential(t *testing.T) {
 	for _, mutation := range []string{"replaced", "removed"} {
 		for _, haveBackup := range []bool{false, true} {
@@ -1412,16 +1491,21 @@ func TestWrapperRateLimitPreservesLatestLiveCredentials(t *testing.T) {
 				mode := "success"
 				if calls == 1 {
 					assertWrapSwitchFile(t, livePath, oldAlice)
-					// Simulate the native CLI rotating tokens, or another login
-					// replacing the account, before it reports the rate limit.
-					writeWrapSwitchFile(t, livePath, rotated)
-					writeWrapSwitchFile(t, identityPath, identity(tc.liveOwner))
 					mode = "limited"
 				} else {
 					assertWrapSwitchFile(t, livePath, bob)
 				}
 				cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestWrapSwitchProcess$", "--")
 				cmd.Env = append(os.Environ(), "CAAM_WRAP_SWITCH_PROCESS="+mode)
+				if calls == 1 {
+					// The native process changes its grant after startup. A
+					// preparation-time replacement must instead refuse to start.
+					cmd.Env = append(cmd.Env,
+						"CAAM_WRAP_SWITCH_AUTH_PATH="+livePath,
+						"CAAM_WRAP_SWITCH_AUTH_DATA="+base64.StdEncoding.EncodeToString(rotated),
+						"CAAM_WRAP_SWITCH_IDENTITY_PATH="+identityPath,
+						"CAAM_WRAP_SWITCH_IDENTITY_DATA="+base64.StdEncoding.EncodeToString(identity(tc.liveOwner)))
+				}
 				return cmd
 			}
 			cfg := DefaultConfig()
@@ -1491,6 +1575,19 @@ func TestWrapperRateLimitPreservesLatestLiveCredentials(t *testing.T) {
 func TestWrapSwitchProcess(t *testing.T) {
 	switch os.Getenv("CAAM_WRAP_SWITCH_PROCESS") {
 	case "limited":
+		for _, kind := range []string{"AUTH", "IDENTITY"} {
+			path := os.Getenv("CAAM_WRAP_SWITCH_" + kind + "_PATH")
+			if path == "" {
+				continue
+			}
+			data, err := base64.StdEncoding.DecodeString(os.Getenv("CAAM_WRAP_SWITCH_" + kind + "_DATA"))
+			if err != nil {
+				os.Exit(92)
+			}
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				os.Exit(93)
+			}
+		}
 		fmt.Fprintln(os.Stderr, "Error: rate limit exceeded")
 		os.Exit(1)
 	case "success":
