@@ -171,68 +171,94 @@ func Detect() (procs []Process, supported bool) {
 	return procs, true
 }
 
-// daemonSubcommands maps a recognized first token of a codex daemon subcommand
-// to a friendly label. Order matters only for display; matching is exact on the
-// token. `app-server` is the primary culprit behind issue #21.
-var daemonSubcommands = map[string]string{
-	"app-server": "app-server",
-	"app_server": "app-server",
-	"mcp-server": "mcp-server",
-	"mcp_server": "mcp-server",
-	"proto":      "proto", // `codex proto` is the older persistent protocol stream
+// Option arities for unambiguous server invocations. Unknown options (including
+// future CLI modes) stop classification because a match can lead to SIGTERM.
+var rootOptions = map[string]int{
+	"-C": 1, "--cd": 1, "-m": 1, "--model": 1, "-p": 1, "--profile": 1,
+	"-s": 1, "--sandbox": 1, "-a": 1, "--ask-for-approval": 1, "--add-dir": 1,
+	"--local-provider": 1, "--strict-config": 0, "--oss": 0, "--search": 0,
+	"--approve-for-me": 0, "--dangerously-bypass-approvals-and-sandbox": 0,
+	"--dangerously-bypass-hook-trust": 0, "--full-auto": 0,
+	"--no-alt-screen": 0, "--no-daemon": 0,
 }
 
-// classifyCodexDaemon decides whether a command line belongs to a persistent
-// Codex daemon and, if so, which kind. It deliberately requires BOTH that the
-// executable is codex AND that a known daemon subcommand is present, so it does
-// not flag ordinary interactive `codex` TUI sessions (which re-read auth.json
-// on every launch and are therefore unaffected by an on-disk swap).
-func classifyCodexDaemon(cmdline string) (subcommand string, match bool) {
-	fields := splitCmdline(cmdline)
-	if len(fields) == 0 {
-		return "", false
-	}
-	if !execIsCodex(fields[0]) {
-		return "", false
-	}
+var appServerOptions = map[string]int{
+	"--listen": 1, "--port": 1, "--startup-client-info": 1, "--cloud-skills-snapshot": 1,
+	"--code-mode-host": 1, "--ws-auth": 1, "--ws-token-file": 1, "--ws-token-sha256": 1,
+	"--ws-shared-secret-file": 1, "--ws-issuer": 1, "--ws-audience": 1,
+	"--ws-max-clock-skew-seconds": 1, "--stdio": 0, "--managed-daemon": 0,
+	"--remote-control": 0, "--strict-config": 0, "--analytics-default-enabled": 0,
+}
 
-	// Walk the remaining tokens looking for a known daemon subcommand. We scan
-	// all tokens (not just fields[1]) so we tolerate global flags appearing
-	// before the subcommand, e.g. `codex --cd /x app-server`, and the
-	// `codex mcp serve` two-word form.
-	for i := 1; i < len(fields); i++ {
-		tok := strings.ToLower(strings.TrimSpace(fields[i]))
-		if tok == "" || strings.HasPrefix(tok, "-") {
-			continue
+// classifyCodexDaemon requires the actual server command. A server name in an
+// exec prompt, a flag value, or an app-server management command is not a daemon.
+func classifyCodexDaemon(cmdline string) (subcommand string, match bool) {
+	args := splitCmdline(cmdline)
+	if len(args) == 0 || !execIsCodex(args[0]) {
+		return "", false
+	}
+	args = skipCodexOptions(args[1:], rootOptions)
+	if len(args) == 0 {
+		return "", false
+	}
+	command, args := args[0], args[1:]
+	var options map[string]int
+	switch command {
+	case "app-server", "app_server":
+		subcommand, options = "app-server", appServerOptions
+	case "mcp":
+		args = skipCodexOptions(args, nil)
+		if len(args) == 0 || (args[0] != "serve" && args[0] != "server") {
+			return "", false
 		}
-		if label, ok := daemonSubcommands[tok]; ok {
-			return label, true
+		args = args[1:]
+		subcommand = "mcp-server"
+	case "mcp-server", "mcp_server":
+		subcommand = "mcp-server"
+	case "proto":
+		subcommand = "proto"
+	default:
+		return "", false
+	}
+	if len(skipCodexOptions(args, options)) != 0 {
+		return "", false
+	}
+	return subcommand, true
+}
+
+// skipCodexOptions returns the suffix beginning at the first positional
+// argument or unrecognized/malformed option. The shared configuration flags
+// are global and may appear on either side of a command.
+func skipCodexOptions(args []string, options map[string]int) []string {
+	for len(args) > 0 {
+		name, value, attached := strings.Cut(args[0], "=")
+		if len(name) > 2 && name[0] == '-' && name[1] != '-' {
+			name, value, attached = args[0][:2], args[0][2:], true
 		}
-		// Two-word form: `codex mcp serve` / `codex mcp-server`.
-		if tok == "mcp" {
-			for j := i + 1; j < len(fields); j++ {
-				next := strings.ToLower(strings.TrimSpace(fields[j]))
-				if next == "" || strings.HasPrefix(next, "-") {
-					continue
-				}
-				if next == "serve" || next == "server" {
-					return "mcp-server", true
-				}
-				break
+		arity, known := options[name]
+		switch name {
+		case "-c", "--config", "--enable", "--disable":
+			arity, known = 1, true
+		}
+		switch {
+		case !known || (attached && (arity == 0 || value == "")):
+			return args
+		case arity == 1 && !attached:
+			if len(args) < 2 || args[1] == "" || strings.HasPrefix(args[1], "-") {
+				return args
 			}
+			args = args[2:]
+		default:
+			args = args[1:]
 		}
 	}
-	return "", false
+	return args
 }
 
 // execIsCodex reports whether the argv[0] of a process is the codex binary.
 // It tolerates absolute paths (/usr/local/bin/codex), version-manager shims,
 // and a `.exe` suffix on Windows.
-func execIsCodex(arg0 string) bool {
-	a := strings.TrimSpace(arg0)
-	if a == "" {
-		return false
-	}
+func execIsCodex(a string) bool {
 	// Take the basename.
 	if idx := strings.LastIndexAny(a, "/\\"); idx >= 0 {
 		a = a[idx+1:]
@@ -242,12 +268,11 @@ func execIsCodex(arg0 string) bool {
 	return a == "codex"
 }
 
-// splitCmdline splits a command line into fields. Process scanners on
-// /proc/<pid>/cmdline yield NUL-separated argv which the unix scanner converts
-// to spaces; the ps-based scanner yields a space-joined command. Either way a
-// simple whitespace split is sufficient for our matching purposes (we only look
-// at the executable basename and bare subcommand tokens).
+// Linux provides the exact argv, including spaces and empty arguments. Only the
+// ps-based scanners need the best-effort whitespace split.
 func splitCmdline(cmdline string) []string {
-	cmdline = strings.ReplaceAll(cmdline, "\x00", " ")
+	if strings.ContainsRune(cmdline, '\x00') {
+		return strings.Split(strings.TrimSuffix(cmdline, "\x00"), "\x00")
+	}
 	return strings.Fields(cmdline)
 }

@@ -59,8 +59,7 @@ func scanProcLinux() ([]rawProc, bool) {
 			// Process may have exited, or we lack permission; skip it.
 			continue
 		}
-		// /proc/<pid>/cmdline is NUL-separated argv; splitCmdline handles the
-		// NULs. Trim a trailing NUL to avoid an empty final field.
+		// Keep the NUL-delimited argv intact for classification.
 		procs = append(procs, rawProc{pid: pid, cmdline: string(data)})
 	}
 	return procs, true
