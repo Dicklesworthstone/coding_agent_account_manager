@@ -317,10 +317,10 @@ func TestEnvCmdJSONIsDataOnlyAndReadOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantUnset := []string{"CODEX_ACCESS_TOKEN", "CODEX_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_FEDERATION_RULE_ID", "OPENAI_IDENTITY_TOKEN_FILE", "OPENAI_WORKLOAD_IDENTITY_CONTEXT"}
+	wantUnset := []string{"CODEX_ACCESS_TOKEN", "CODEX_API_KEY", "CODEX_SQLITE_HOME", "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_FEDERATION_RULE_ID", "OPENAI_IDENTITY_TOKEN_FILE", "OPENAI_WORKLOAD_IDENTITY_CONTEXT"}
 	if runtime.GOOS == "windows" {
 		wantSet["USERPROFILE"] = prof.HomePath()
-		wantUnset = []string{"CODEX_ACCESS_TOKEN", "CODEX_API_KEY", "HOMEDRIVE", "HOMEPATH", "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_FEDERATION_RULE_ID", "OPENAI_IDENTITY_TOKEN_FILE", "OPENAI_WORKLOAD_IDENTITY_CONTEXT"}
+		wantUnset = []string{"CODEX_ACCESS_TOKEN", "CODEX_API_KEY", "CODEX_SQLITE_HOME", "HOMEDRIVE", "HOMEPATH", "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_FEDERATION_RULE_ID", "OPENAI_IDENTITY_TOKEN_FILE", "OPENAI_WORKLOAD_IDENTITY_CONTEXT"}
 	}
 	originalPaths := observeEnvironmentPaths()
 	for _, unset := range []bool{false, true, false} {
@@ -669,6 +669,7 @@ func newEnvironmentRootFixture(t *testing.T, layout string) environmentRootFixtu
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CACHE_HOME", "")
 	t.Setenv("CODEX_HOME", filepath.Join(root, "original-codex"))
+	t.Setenv("CODEX_SQLITE_HOME", "relative host database")
 	t.Setenv("CURSOR_CONFIG_DIR", "")
 	firstTool, nextTool := "codex", "opencode"
 	switch layout {
@@ -832,6 +833,10 @@ eval "$leave"; or exit 39
 						if !observation.Context || observation.Paths["HOME"].Value != prof.HomePath() {
 							t.Fatalf("%s did not activate its selected profile", step)
 						}
+						sqlite := observation.Paths["CODEX_SQLITE_HOME"]
+						if prof.Provider == "codex" && sqlite.Present || prof.Provider != "codex" && sqlite != fixture.Original["CODEX_SQLITE_HOME"] {
+							t.Fatalf("%s selected the wrong SQLite home for %s: %+v", step, prof.Provider, sqlite)
+						}
 					} else if observation.Context || !reflect.DeepEqual(observation.Paths, fixture.Original) || observation.OpenAIKey || !observation.OtherKey {
 						t.Fatal("cleanup lost original path presence/values or mishandled credentials")
 					}
@@ -969,6 +974,40 @@ func TestEnvContextFailuresAreSecretFree(t *testing.T) {
 			}
 			assertEnvironmentFilesUnchanged(t, fixture.Root, before)
 		})
+	}
+}
+
+func TestEnvLegacyContextPreservesSQLiteHome(t *testing.T) {
+	fixture := newEnvironmentRootFixture(t, "default")
+	scope := environmentContext{
+		Version: 1, Tool: "codex", Profile: "work", Store: profile.DefaultStorePath(), Directory: fixture.Root,
+		Paths: observeEnvironmentPaths(), Keys: []string{"CODEX_HOME", "HOME"},
+	}
+	delete(scope.Paths, "CODEX_SQLITE_HOME")
+	raw, err := json.Marshal(scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(environmentContextKey, string(raw))
+	t.Setenv("HOME", fixture.First.HomePath())
+	t.Setenv("CODEX_HOME", fixture.First.CodexHomePath())
+	env := os.Environ()
+	for _, args := range [][]string{{"env", "codex", "work", "--json"}, {"env", "codex", "work", "--unset", "--json"}} {
+		out, diagnostics, err := runEnvironmentRoot(env, args...)
+		if err != nil || diagnostics != "" {
+			t.Fatalf("%v with an active legacy shell: %v, %s", args, err, diagnostics)
+		}
+		var changes provider.EnvironmentChanges
+		if err := json.Unmarshal([]byte(out), &changes); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(args, "--unset") && !slices.Contains(changes.Unset, "CODEX_SQLITE_HOME") {
+			t.Fatal("selecting Codex in a legacy shell retained the host SQLite home")
+		}
+		env = provider.MergeEnvironment(env, changes, nil)
+	}
+	if !slices.Contains(env, "CODEX_SQLITE_HOME="+fixture.Original["CODEX_SQLITE_HOME"].Value) {
+		t.Fatal("leaving the profile lost the original SQLite home")
 	}
 }
 

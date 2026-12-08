@@ -103,6 +103,11 @@ func credentialEnvironmentForOS(providerID string, mode AuthMode, set map[string
 			unset = append(unset, "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS")
 		}
 	case "codex":
+		// Codex stores thread state and daemon enrollment in SQLite. Let an
+		// isolated CODEX_HOME select its database as well as its credentials.
+		if changes.Set["CODEX_HOME"] != "" {
+			unset = append(unset, "CODEX_SQLITE_HOME")
+		}
 		// A selected profile must not inherit an access token or workload
 		// identity from another account. Clear workload audit context too;
 		// explicit caller overrides are still applied by MergeEnvironment.

@@ -10,7 +10,7 @@ import (
 )
 
 func TestIsolatedCodexRejectsSharedStateBeforeWriting(t *testing.T) {
-	for _, name := range []string{"codex_home", "app-server-control", "app-server-daemon", "ipc", "mcp-oauth-locks", "secrets", ".credentials.json", "auth.json", "config.toml"} {
+	for _, name := range []string{"codex_home", "app-server-control", "app-server-daemon", "ipc", "mcp-oauth-locks", "db-backups", "secrets", ".credentials.json", "auth.json", "config.toml", "state_5.sqlite", "goals_1.sqlite-wal"} {
 		t.Run(name, func(t *testing.T) {
 			prof := &profile.Profile{Provider: "codex", Name: "work", BasePath: t.TempDir()}
 			host := t.TempDir()
@@ -29,9 +29,9 @@ func TestIsolatedCodexRejectsSharedStateBeforeWriting(t *testing.T) {
 			}
 			var err error
 			switch name {
-			case "auth.json", ".credentials.json":
+			case "auth.json", ".credentials.json", "goals_1.sqlite-wal":
 				err = os.Link(hostConfig, path)
-			case "config.toml":
+			case "config.toml", "state_5.sqlite":
 				err = os.Symlink(hostConfig, path)
 			default:
 				err = os.Symlink(host, path)

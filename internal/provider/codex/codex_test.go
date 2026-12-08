@@ -454,6 +454,7 @@ func TestLoginNativeEnvironmentHonorsSelectedProfile(t *testing.T) {
 			script := `#!/bin/sh
 test "$HOME" = "$CAAM_TEST_SELECTED_HOME" || exit 11
 test "$CODEX_HOME" = "$CAAM_TEST_SELECTED_CODEX_HOME" || exit 12
+test -z "${CODEX_SQLITE_HOME+present}" || exit 16
 test "$ANTHROPIC_API_KEY" = unrelated || exit 13
 if [ "$2" = --with-api-key ]; then
   test "$(cat)" = synthetic-api-input || exit 14
@@ -470,6 +471,7 @@ printf success > "$CAAM_TEST_LOGIN_MARKER"
 			t.Setenv("CODEX_API_KEY", "synthetic-other-input")
 			t.Setenv("ANTHROPIC_API_KEY", "unrelated")
 			t.Setenv("CODEX_HOME", filepath.Join(root, "ignored-host"))
+			t.Setenv("CODEX_SQLITE_HOME", filepath.Join(root, "host-state"))
 			t.Setenv("CAAM_TEST_SELECTED_HOME", prof.HomePath())
 			t.Setenv("CAAM_TEST_SELECTED_CODEX_HOME", prof.CodexHomePath())
 			marker := filepath.Join(root, "login-ran")

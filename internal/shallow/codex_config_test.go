@@ -614,3 +614,37 @@ func TestSyncCodexConfigHandlesMissingTrailingNewlines(t *testing.T) {
 		t.Errorf("second sync: changed=%v err=%v, want a no-op", changed, err)
 	}
 }
+
+func TestShallowCodexSQLiteHomeUsesProfileDefault(t *testing.T) {
+	const hostSetting = "\"sqlite_ho\\u006de\" = '''\n/shared/host''' # operator note\n"
+	const otherSettings = "model = 'shared'\n[profiles.demo]\nsqlite_home = '/named-profile'\n"
+	const hostContents = hostSetting + otherSettings
+	mgr, home, realHome := codexFixture(t, hostContents)
+	path := filepath.Join(home, ".codex", "config.toml")
+	clean := readFile(t, path)
+	if strings.Contains(clean, "/shared/host") || !strings.Contains(clean, "# operator note\n") || !strings.Contains(clean, otherSettings) {
+		t.Fatalf("wrong seeded config: %q", clean)
+	}
+	const drift = "'sqlite_home' = '/external'\n"
+	legacy := drift + clean
+	writeFile(t, path, legacy)
+	if err := mgr.PrepareCodexLaunch("cx", true); err == nil || readFile(t, path) != legacy {
+		t.Fatalf("expected a read-only migration refusal: %v", err)
+	}
+	if err := mgr.PrepareCodexLaunch("cx", false); err != nil || readFile(t, path) != clean {
+		t.Fatalf("no-sync launch left inherited storage: %v", err)
+	}
+	writeFile(t, path, legacy)
+	if changed, err := mgr.SyncCodexConfig("cx"); err != nil || !containsString(changed, "sqlite_home") || readFile(t, path) != clean {
+		t.Fatalf("sync failed to restore the private default: %v, %v", changed, err)
+	}
+	if changed, err := mgr.SyncCodexConfig("cx"); err != nil || len(changed) != 0 {
+		t.Fatalf("sync rewrote a clean config: %v, %v", changed, err)
+	}
+	if err := mgr.PrepareCodexLaunch("cx", true); err != nil {
+		t.Fatalf("cannot export the cleaned profile: %v", err)
+	}
+	if got := readFile(t, filepath.Join(realHome, ".codex", "config.toml")); got != hostContents {
+		t.Fatal("host config changed")
+	}
+}

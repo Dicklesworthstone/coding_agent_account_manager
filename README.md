@@ -206,7 +206,10 @@ needed, run `caam exec codex <profile> -- --version` once.
 Older adopted profiles can have a `codex_home` symlink to the host.
 Use `caam profile clone codex <source> <target> --with-auth` to make an
 independent copy with the selected credentials. The clone starts with fresh
-daemon sockets, PID files, and locks.
+daemon sockets, PID files, locks, and Codex runtime databases. An isolated
+launch clears an inherited `CODEX_SQLITE_HOME`, so the default database
+location is the selected profile's Codex home. A full profile can still
+configure its own `sqlite_home` explicitly.
 
 **What is and isn't isolated inside a profile:**
 
@@ -332,8 +335,16 @@ Codex's own `--profile` settings and CLI overrides can supersede the base
 configuration. Even in file mode, `codex mcp logout <server>` can also
 attempt to delete the matching entry from the operating system's keyring.
 
+Shallow profiles also keep Codex's SQLite state and journals private. This
+includes the database where the daemon records remote-control enrollment.
+The host's root `sqlite_home` setting is omitted when creating or refreshing
+the profile. Session transcripts under `sessions/` still pass through. A
+separately configured `log_dir` can direct Codex logs outside the profile.
+
 On the first spawn after upgrading, CAAM detaches legacy links to the host's
-MCP credentials and daemon directories, including with `--no-sync-config`.
+MCP credentials, daemon directories, and SQLite state, including with
+`--no-sync-config`. Close any processes still using the old links before
+relaunching that profile.
 If `--print-env` reports that the profile needs repair, run
 `caam shallow-spawn <name> -- true` once, then export again. Existing
 connections use their original daemon until you relaunch them.

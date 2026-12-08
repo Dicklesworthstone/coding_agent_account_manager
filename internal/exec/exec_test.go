@@ -834,6 +834,7 @@ func TestRunReloadsImportedAuthModeAfterLock(t *testing.T) {
 			t.Setenv("OPENAI_API_KEY", "synthetic-ambient-key")
 			t.Setenv("CODEX_API_KEY", "synthetic-ambient-key")
 			t.Setenv("OPENAI_BASE_URL", "https://synthetic.invalid")
+			t.Setenv("CODEX_SQLITE_HOME", "host-state")
 			t.Setenv("CODEX_ACCESS_TOKEN", "synthetic-ambient-token")
 			t.Setenv("OPENAI_FEDERATION_RULE_ID", "synthetic-ambient-rule")
 			t.Setenv("OPENAI_IDENTITY_TOKEN_FILE", filepath.Join(t.TempDir(), "missing-identity-token"))
@@ -850,6 +851,7 @@ func TestRunReloadsImportedAuthModeAfterLock(t *testing.T) {
 				},
 			}
 			script := `test -z "$OPENAI_API_KEY$CODEX_API_KEY$OPENAI_BASE_URL" || exit 8
+test -z "${CODEX_SQLITE_HOME+present}" || exit 11
 test -z "${CODEX_ACCESS_TOKEN+present}${OPENAI_FEDERATION_RULE_ID+present}${OPENAI_IDENTITY_TOKEN_FILE+present}${OPENAI_WORKLOAD_IDENTITY_CONTEXT+present}" || exit 9
 test "$GEMINI_API_KEY" = unrelated-synthetic || exit 10
 cat "$CODEX_HOME/auth.json" > "$CAAM_TEST_ACCOUNT_CAPTURE"`
@@ -1050,7 +1052,9 @@ func TestRunGlobalEnvironmentDoesNotOwnIsolatedProfile(t *testing.T) {
 						}
 					}
 					marker := filepath.Join(t.TempDir(), "native-child")
-					script := `printf 'launched' > "$CAAM_TEST_GLOBAL_CHILD"
+					t.Setenv("CODEX_SQLITE_HOME", "native-state")
+					script := `test "$CODEX_SQLITE_HOME" = native-state || exit 24
+printf 'launched' > "$CAAM_TEST_GLOBAL_CHILD"
 printf '%s\n' 'To continue this session, run codex resume 12345678-1234-1234-1234-123456789abc'`
 					if state == "command fails" {
 						script += "\nexit 23"

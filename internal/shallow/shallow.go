@@ -1178,7 +1178,8 @@ func (m *Manager) populateInnerSymlinks(home, dirName string, layout *providerLa
 		// Reserve these names regardless of case: the shallow home can
 		// reside on a case-insensitive volume.
 		if layout.provider == "codex" && dirName == ".codex" {
-			if strings.EqualFold(name, codexMCPCredentialsFile) || slices.Contains(codexPrivateDirs, strings.ToLower(name)) {
+			if strings.EqualFold(name, codexMCPCredentialsFile) || codexconfig.IsSQLiteStateFile(name) ||
+				codexconfig.IsSQLiteMigrationDir(name) || slices.Contains(codexPrivateDirs, strings.ToLower(name)) {
 				continue
 			}
 		}

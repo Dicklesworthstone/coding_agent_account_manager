@@ -1573,7 +1573,8 @@ func copyDir(src, dst, root string) error {
 		}
 		// An adopted home may be serving live sessions during a clone. Leave
 		// their endpoints and process state entirely in the source home.
-		if root == "codex_home" && slices.Contains(codexconfig.RuntimeDirs(), strings.ToLower(rel)) {
+		if root == "codex_home" && (codexconfig.IsSQLiteStateFile(rel) || codexconfig.IsSQLiteMigrationDir(rel) ||
+			slices.Contains(codexconfig.RuntimeDirs(), strings.ToLower(rel))) {
 			if entry.IsDir() {
 				return filepath.SkipDir
 			}
@@ -1608,7 +1609,25 @@ func copyDir(src, dst, root string) error {
 		}
 
 		// Copy file
-		data, err := os.ReadFile(path)
+		var data []byte
+		if root == "codex_home" && strings.EqualFold(rel, "config.toml") {
+			// A clone must not reopen its source's SQLite home via a copied
+			// config override. Capture the same bounded file that Codex reads.
+			resolved, err := filepath.EvalSymlinks(path)
+			if err != nil {
+				return err
+			}
+			raw, _, err := codexconfig.ReadRegularFile(resolved, codexconfig.MaxConfigBytes)
+			if err != nil {
+				return err
+			}
+			data, err = codexconfig.WithoutSQLiteHome(raw)
+			if err != nil {
+				return fmt.Errorf("prepare cloned Codex config: %w", err)
+			}
+		} else {
+			data, err = os.ReadFile(path)
+		}
 		if err != nil {
 			return fmt.Errorf("read %s: %w", path, err)
 		}

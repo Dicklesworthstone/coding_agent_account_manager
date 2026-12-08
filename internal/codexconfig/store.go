@@ -14,13 +14,39 @@ import (
 const MaxConfigBytes = 16 << 20
 const cliStoreKey = "cli_auth_credentials_store"
 const MCPStoreKey = "mcp_oauth_credentials_store"
+const SQLiteHomeKey = "sqlite_home"
+
+// WithoutSQLiteHome removes the top-level SQLite location from inherited
+// settings so Codex uses the selected profile's default. It preserves nested
+// assignments and occurrences inside other values.
+func WithoutSQLiteHome(data []byte) ([]byte, error) {
+	text := string(data)
+	start, end, err := rootValueRange(text, SQLiteHomeKey)
+	if err != nil {
+		return nil, err
+	}
+	if start < 0 {
+		return data, nil
+	}
+	// TOML keys and their opening value delimiter must occupy the same line.
+	// end also spans any subsequent lines belonging to a multiline value.
+	lineStart := strings.LastIndexByte(text[:start], '\n') + 1
+	tail := strings.TrimLeft(text[end:], " \t")
+	if strings.HasPrefix(tail, "#") {
+		// Retain an inline comment as its own line, with the key's indentation.
+		indent := len(text[lineStart:]) - len(strings.TrimLeft(text[lineStart:], " \t"))
+		return []byte(text[:lineStart+indent] + tail), nil
+	}
+	tail = strings.TrimPrefix(strings.TrimPrefix(tail, "\r"), "\n")
+	return []byte(text[:lineStart] + tail), nil
+}
 
 // WithFileStore selects file storage without rewriting unrelated TOML.
 func WithFileStore(data []byte, exists bool) ([]byte, error) {
 	if !exists {
 		return []byte("# Managed by caam to ensure file-based auth storage\n" + cliStoreKey + " = \"file\"\n"), nil
 	}
-	start, end, err := codexCredentialStoreValue(string(data), cliStoreKey)
+	start, end, err := rootStringValue(string(data), cliStoreKey)
 	if err != nil {
 		return nil, fmt.Errorf("inspect config.toml credential store: %w", err)
 	}
@@ -31,7 +57,7 @@ func WithFileStore(data []byte, exists bool) ([]byte, error) {
 // file. An explicit disabled setting in either policy still forbids local OAuth.
 // host is optional and is read only when synchronizing shared policy.
 func WithPrivateMCPStore(data, host []byte) ([]byte, error) {
-	start, end, err := codexCredentialStoreValue(string(data), MCPStoreKey)
+	start, end, err := rootStringValue(string(data), MCPStoreKey)
 	if err != nil {
 		return nil, fmt.Errorf("inspect profile MCP OAuth store: %w", err)
 	}
@@ -40,7 +66,7 @@ func WithPrivateMCPStore(data, host []byte) ([]byte, error) {
 		want = "disabled"
 	}
 	if len(host) != 0 {
-		hStart, hEnd, err := codexCredentialStoreValue(string(host), MCPStoreKey)
+		hStart, hEnd, err := rootStringValue(string(host), MCPStoreKey)
 		if err != nil {
 			return nil, fmt.Errorf("inspect host MCP OAuth store: %w", err)
 		}
@@ -149,7 +175,7 @@ func CheckFileStore(home string) error {
 // CheckFileStoreData checks an already captured config without reopening its
 // path. An absent config selects the native default file store.
 func CheckFileStoreData(data []byte) error {
-	start, end, err := codexCredentialStoreValue(string(data), cliStoreKey)
+	start, end, err := rootStringValue(string(data), cliStoreKey)
 	if err != nil {
 		return fmt.Errorf("inspect Codex credential store: %w", err)
 	}
@@ -159,11 +185,27 @@ func CheckFileStoreData(data []byte) error {
 	return nil
 }
 
-// codexCredentialStoreValue finds the root setting's value without re-emitting
+func rootStringValue(data, key string) (int, int, error) {
+	start, end, err := rootValueRange(data, key)
+	if err != nil || start < 0 {
+		return start, end, err
+	}
+	value := data[start:end]
+	if value[0] != '\'' && value[0] != '"' {
+		return -1, -1, fmt.Errorf("%s must be a string", key)
+	}
+	next, err := codexConfigStringEnd(value, 0)
+	if err != nil || next != len(value) {
+		return -1, -1, fmt.Errorf("malformed string for %s", key)
+	}
+	return start, end, nil
+}
+
+// rootValueRange finds the root setting's value without re-emitting
 // unrelated TOML. This is a bounded source editor, not a general TOML validator:
 // it rejects malformed structure and ambiguous target assignments before any
 // write, while leaving unrelated settings and string contents verbatim.
-func codexCredentialStoreValue(data, key string) (int, int, error) {
+func rootValueRange(data, key string) (int, int, error) {
 	start, end := -1, -1
 	root := true
 	for pos := 0; pos < len(data); {
@@ -235,7 +277,7 @@ func codexCredentialStoreValue(data, key string) (int, int, error) {
 				return -1, -1, err
 			}
 			if path[0] == key {
-				return -1, -1, fmt.Errorf("credential store must be a root string, not a table")
+				return -1, -1, fmt.Errorf("%s must be a root value, not a table", key)
 			}
 			root = false
 			continue
@@ -255,14 +297,7 @@ func codexCredentialStoreValue(data, key string) (int, int, error) {
 			continue
 		}
 		if len(path) != 1 || start >= 0 {
-			return -1, -1, fmt.Errorf("ambiguous root credential store assignment")
-		}
-		if value[0] != '\'' && value[0] != '"' {
-			return -1, -1, fmt.Errorf("credential store must be a string")
-		}
-		next, err := codexConfigStringEnd(value, 0)
-		if err != nil || next != len(value) {
-			return -1, -1, fmt.Errorf("malformed credential store string")
+			return -1, -1, fmt.Errorf("ambiguous root %s assignment", key)
 		}
 		start = equals + 1 + strings.Index(data[equals+1:limit], value)
 		end = start + len(value)

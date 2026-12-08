@@ -428,6 +428,8 @@ func TestShallowCodexSharedStoreRefused(t *testing.T) {
 		{".codex/auth.json", false},
 		{".codex/config.toml", true},
 		{".codex/auth.json", true},
+		{".codex/state_5.sqlite", true},
+		{".codex/queue_1.sqlite-wal", false},
 	} {
 		t.Run(fmt.Sprintf("%s/hardlink=%t", tc.relative, tc.hardlink), func(t *testing.T) {
 			base, _ := shallowEnv(t)
@@ -436,7 +438,9 @@ func TestShallowCodexSharedStoreRefused(t *testing.T) {
 			}
 			path := filepath.Join(base, "seat", filepath.FromSlash(tc.relative))
 			target := filepath.Join(t.TempDir(), "shared")
-			if err := os.Rename(path, target); err != nil {
+			if _, err := os.Lstat(path); os.IsNotExist(err) {
+				require.NoError(t, os.WriteFile(target, []byte("other profile"), 0600))
+			} else if err := os.Rename(path, target); err != nil {
 				t.Fatal(err)
 			}
 			link := os.Symlink
@@ -832,7 +836,7 @@ func TestShallowPrintEnvMatchesLaunchWithoutMutation(t *testing.T) {
 			case "claude":
 				polluted = append(polluted, "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_SESSION_ACCESS_TOKEN")
 			case "codex":
-				polluted = append(polluted, "OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL")
+				polluted = append(polluted, "OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", "CODEX_SQLITE_HOME")
 			}
 			for _, key := range polluted {
 				t.Setenv(key, "synthetic-export-secret-"+key)

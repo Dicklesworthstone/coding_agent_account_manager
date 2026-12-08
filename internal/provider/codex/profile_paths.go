@@ -22,6 +22,7 @@ func checkProfileMCPPaths(prof *profile.Profile) error {
 	for _, name := range codexconfig.PrivateDirs() {
 		dirs = append(dirs, filepath.Join(home, name))
 	}
+	names := []string{"config.toml", "auth.json", ".credentials.json"}
 	for _, dir := range dirs {
 		info, err := os.Lstat(dir)
 		if errors.Is(err, os.ErrNotExist) {
@@ -34,7 +35,19 @@ func checkProfileMCPPaths(prof *profile.Profile) error {
 			return fmt.Errorf("isolated Codex profile requires a private directory at %s", dir)
 		}
 	}
-	for _, name := range []string{"config.toml", "auth.json", ".credentials.json"} {
+	entries, err := os.ReadDir(home)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	for _, entry := range entries {
+		if codexconfig.IsSQLiteMigrationDir(entry.Name()) && !entry.IsDir() {
+			return fmt.Errorf("isolated Codex profile requires a private directory at %s", filepath.Join(home, entry.Name()))
+		}
+		if codexconfig.IsSQLiteStateFile(entry.Name()) {
+			names = append(names, entry.Name())
+		}
+	}
+	for _, name := range names {
 		path := filepath.Join(home, name)
 		info, err := os.Lstat(path)
 		if errors.Is(err, os.ErrNotExist) {
@@ -44,6 +57,9 @@ func checkProfileMCPPaths(prof *profile.Profile) error {
 			return err
 		}
 		if err := authfile.CheckSingleFileLink(path, info); err != nil {
+			if codexconfig.IsSQLiteStateFile(name) && errors.Is(err, os.ErrNotExist) {
+				continue // A running SQLite connection can retire its own sidecar.
+			}
 			return err
 		}
 	}

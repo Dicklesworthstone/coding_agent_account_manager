@@ -141,7 +141,7 @@ func TestCodexSavedKeyEnvironmentRemovesInheritedRoutes(t *testing.T) {
 }
 
 func TestCodexCredentialEnvironmentExplicitOverrides(t *testing.T) {
-	keys := []string{"CODEX_ACCESS_TOKEN", "OPENAI_FEDERATION_RULE_ID", "OPENAI_IDENTITY_TOKEN_FILE", "OPENAI_WORKLOAD_IDENTITY_CONTEXT"}
+	keys := []string{"CODEX_ACCESS_TOKEN", "CODEX_SQLITE_HOME", "OPENAI_FEDERATION_RULE_ID", "OPENAI_IDENTITY_TOKEN_FILE", "OPENAI_WORKLOAD_IDENTITY_CONTEXT"}
 	for _, goos := range []string{"linux", "darwin", "windows"} {
 		for _, mode := range []AuthMode{AuthModeOAuth, AuthModeDeviceCode, AuthModeAPIKey} {
 			t.Run(goos+"/"+string(mode), func(t *testing.T) {

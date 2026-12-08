@@ -152,6 +152,7 @@ Use --export-prefix to change the export syntax (default: "export").`,
 }
 
 const environmentContextKey = "CAAM_ENV_CONTEXT"
+const environmentContextVersion = 2
 const maxEnvironmentContextBytes = 32 << 10
 
 // This allowlist contains paths, never API keys, tokens, headers, or arbitrary
@@ -159,7 +160,7 @@ const maxEnvironmentContextBytes = 32 << 10
 var environmentPathKeys = []string{
 	"HOME", "USERPROFILE", "CAAM_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
 	"XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "APPDATA", "LOCALAPPDATA",
-	"HOMEDRIVE", "HOMEPATH", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
+	"HOMEDRIVE", "HOMEPATH", "CODEX_HOME", "CODEX_SQLITE_HOME", "CLAUDE_CONFIG_DIR",
 	"CLAUDE_SECURESTORAGE_CONFIG_DIR", "GEMINI_HOME", "GEMINI_CLI_HOME",
 	"CURSOR_CONFIG_DIR", "GROK_HOME", "CLOUDSDK_CONFIG", "GOOGLE_APPLICATION_CREDENTIALS",
 }
@@ -195,7 +196,7 @@ func environmentAssignmentKey(key string) bool {
 }
 
 func validEnvironmentContext(scope *environmentContext) bool {
-	if scope.Version != 1 || !filepath.IsAbs(scope.Store) || !filepath.IsAbs(scope.Directory) ||
+	if scope.Version != environmentContextVersion || !filepath.IsAbs(scope.Store) || !filepath.IsAbs(scope.Directory) ||
 		strings.ContainsRune(scope.Store+scope.Directory, '\x00') || len(scope.Paths) != len(environmentPathKeys) ||
 		scope.Profile == "" || scope.Profile == "." || scope.Profile == ".." {
 		return false
@@ -238,8 +239,18 @@ func readEnvironmentContext() (*environmentContext, error) {
 	var scope environmentContext
 	decoder := json.NewDecoder(strings.NewReader(raw))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&scope); err != nil || !validEnvironmentContext(&scope) {
+	if err := decoder.Decode(&scope); err != nil {
 		return nil, invalid // Decoder errors can include untrusted secret values.
+	}
+	// Version 1 selections left the SQLite home untouched. Capture its live
+	// value before a new selection can clear it in an already active shell.
+	if scope.Version == 1 && len(scope.Paths) == len(environmentPathKeys)-1 && !slices.Contains(scope.Keys, "CODEX_SQLITE_HOME") {
+		value, present := os.LookupEnv("CODEX_SQLITE_HOME")
+		scope.Paths["CODEX_SQLITE_HOME"] = environmentPathValue{Present: present, Value: value}
+		scope.Version = 2
+	}
+	if !validEnvironmentContext(&scope) {
+		return nil, invalid
 	}
 	if err := decoder.Decode(new(any)); err != io.EOF {
 		return nil, invalid
@@ -256,7 +267,7 @@ func captureEnvironmentContext() (*environmentContext, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cannot resolve the original working directory")
 	}
-	scope := &environmentContext{Version: 1, Store: store, Directory: directory, Paths: make(map[string]environmentPathValue)}
+	scope := &environmentContext{Version: environmentContextVersion, Store: store, Directory: directory, Paths: make(map[string]environmentPathValue)}
 	for _, key := range environmentPathKeys {
 		value, present := os.LookupEnv(key)
 		scope.Paths[key] = environmentPathValue{Present: present, Value: value}

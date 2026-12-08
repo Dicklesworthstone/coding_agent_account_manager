@@ -34,7 +34,8 @@ import (
 //     shallow profile's credentials in its own HOME rather than a shared
 //     keychain. It is forced on every sync and is never taken from the real
 //     config, whatever the real config says. MCP OAuth also uses file storage
-//     unless explicitly disabled by the profile or shared policy.
+//     unless explicitly disabled by the profile or shared policy. The root
+//     sqlite_home setting is omitted so the selected profile owns its state.
 //
 //  2. Profile-local mutable. Runtime state, hook trust and project trust are
 //     decisions made inside THIS profile's home, about this profile. They are
@@ -71,7 +72,7 @@ const (
 	codexCredentialStoreLine = `cli_auth_credentials_store = "file"`
 )
 
-// prepareCodexCredentialStores validates or publishes both settings together,
+// prepareCodexCredentialStores keeps credentials and the SQLite state in the profile,
 // including for a legacy profile launched with --no-sync-config.
 func prepareCodexCredentialStores(dir string, readOnly bool) error {
 	path := filepath.Join(dir, "config.toml")
@@ -83,12 +84,16 @@ func prepareCodexCredentialStores(dir string, readOnly bool) error {
 	if err != nil {
 		return err
 	}
-	updated, err := codexconfig.WithPrivateMCPStore(cli, nil)
+	stores, err := codexconfig.WithPrivateMCPStore(cli, nil)
+	if err != nil {
+		return err
+	}
+	updated, err := codexconfig.WithoutSQLiteHome(stores)
 	if err != nil || bytes.Equal(data, updated) {
 		return err
 	}
 	if readOnly {
-		return errors.New("Codex profile must select private credential storage; run shallow-spawn without --print-env to prepare it")
+		return errors.New("Codex profile must select private credential and SQLite storage; run shallow-spawn without --print-env to prepare it")
 	}
 	return writeFileAtomic(path, updated, 0o600)
 }
@@ -184,14 +189,26 @@ func (m *Manager) prepareCodexPrivatePaths(dir string, readOnly bool) error {
 	if err != nil {
 		return err
 	}
+	privateDirs := append([]string(nil), codexPrivateDirs...)
 	for _, entry := range entries {
-		if strings.EqualFold(entry.Name(), codexMCPCredentialsFile) {
-			if err := m.prepareCodexMCPFile(root, entry.Name(), readOnly); err != nil {
-				return err
-			}
+		name := entry.Name()
+		var label string
+		switch {
+		case strings.EqualFold(name, codexMCPCredentialsFile):
+			label = "MCP credentials"
+		case codexconfig.IsSQLiteStateFile(name):
+			label = "SQLite state"
+		case codexconfig.IsSQLiteMigrationDir(name):
+			privateDirs = append(privateDirs, name)
+			continue
+		default:
+			continue
+		}
+		if err := m.prepareCodexPrivateFile(root, name, label, readOnly); err != nil {
+			return err
 		}
 	}
-	for _, name := range codexPrivateDirs {
+	for _, name := range privateDirs {
 		path := filepath.Join(root.Name(), name)
 		info, err := root.Lstat(name)
 		if errors.Is(err, os.ErrNotExist) {
@@ -228,9 +245,9 @@ func (m *Manager) prepareCodexPrivatePaths(dir string, readOnly bool) error {
 	return nil
 }
 
-// Older profiles can contain a direct mirror of the host's MCP OAuth file.
-// Retire that link without ever opening its target or importing its grants.
-func (m *Manager) prepareCodexMCPFile(root *os.Root, name string, readOnly bool) error {
+// Older profiles can mirror host credentials, databases, and journals. Retire
+// only the link created by the shallow layout, without opening its target.
+func (m *Manager) prepareCodexPrivateFile(root *os.Root, name, label string, readOnly bool) error {
 	path := filepath.Join(root.Name(), name)
 	info, err := root.Lstat(name)
 	if errors.Is(err, os.ErrNotExist) {
@@ -240,20 +257,24 @@ func (m *Manager) prepareCodexMCPFile(root *os.Root, name string, readOnly bool)
 		return err
 	}
 	if info.Mode().IsRegular() {
-		return authfile.CheckSingleFileLink(path, info)
+		err := authfile.CheckSingleFileLink(path, info)
+		if codexconfig.IsSQLiteStateFile(name) && errors.Is(err, os.ErrNotExist) {
+			return nil // SQLite may remove its journal between inspection and open.
+		}
+		return err
 	}
 	if info.Mode()&os.ModeSymlink == 0 {
-		return fmt.Errorf("Codex MCP credentials at %s must be a private regular file", path)
+		return fmt.Errorf("Codex %s at %s must be a private regular file", label, path)
 	}
 	target, err := root.Readlink(name)
 	if err != nil {
 		return err
 	}
 	if target != filepath.Join(m.realHome, ".codex", name) {
-		return fmt.Errorf("Codex MCP credentials at %s use a custom link; move the profile's credentials into a private file", path)
+		return fmt.Errorf("Codex %s at %s use a custom link; this profile requires a private file", label, path)
 	}
 	if readOnly {
-		return fmt.Errorf("Codex MCP credentials at %s are shared; run shallow-spawn without --print-env to detach the link", path)
+		return fmt.Errorf("Codex %s at %s are shared; run shallow-spawn without --print-env to detach the link", label, path)
 	}
 	if err := retireInheritedAuth(root, name, info, nil); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -321,16 +342,27 @@ func (m *Manager) SyncCodexConfig(name string) ([]string, error) {
 // mergeCodexConfig splices the shared parts of realRaw into profileRaw and
 // returns the result plus the names of what changed.
 func mergeCodexConfig(realRaw, profileRaw []byte) ([]byte, []string, error) {
-	real, err := parseTOMLBlocks(realRaw)
+	sharedSettings, err := codexconfig.WithoutSQLiteHome(realRaw)
 	if err != nil {
 		return nil, nil, fmt.Errorf("real .codex/config.toml: %w", err)
 	}
-	profile, err := parseTOMLBlocks(profileRaw)
+	profileSettings, err := codexconfig.WithoutSQLiteHome(profileRaw)
+	if err != nil {
+		return nil, nil, fmt.Errorf("profile .codex/config.toml: %w", err)
+	}
+	real, err := parseTOMLBlocks(sharedSettings)
+	if err != nil {
+		return nil, nil, fmt.Errorf("real .codex/config.toml: %w", err)
+	}
+	profile, err := parseTOMLBlocks(profileSettings)
 	if err != nil {
 		return nil, nil, fmt.Errorf("profile .codex/config.toml: %w", err)
 	}
 
 	changedSet := map[string]bool{}
+	if !bytes.Equal(profileRaw, profileSettings) {
+		changedSet[codexconfig.SQLiteHomeKey] = true
+	}
 	mergeCodexRoot(real, profile, changedSet)
 	mergeCodexSections(real, profile, changedSet)
 

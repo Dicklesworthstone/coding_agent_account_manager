@@ -1,10 +1,13 @@
 package shallow
 
 import (
+	"database/sql"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	_ "modernc.org/sqlite"
 )
 
 // multiHome lays down a real HOME that already contains identity-bearing files
@@ -209,6 +212,76 @@ func TestCodexRuntimeUnlinkPreservesConcurrentPrivateDirectory(t *testing.T) {
 	}
 	if st, err := os.Lstat(path); err != nil || !st.IsDir() {
 		t.Fatalf("private directory was lost: %v", err)
+	}
+}
+
+func TestCodexProfilesUseIndependentLiveDatabases(t *testing.T) {
+	host := multiHome(t)
+	openState := func(home string) *sql.DB {
+		t.Helper()
+		db, err := sql.Open("sqlite", filepath.Join(home, ".codex", "state_5.sqlite"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil {
+			t.Fatal(err)
+		}
+		return db
+	}
+	recordAccount := func(db *sql.DB, account string) {
+		t.Helper()
+		if _, err := db.Exec("CREATE TABLE enrollment (account TEXT)"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec("INSERT INTO enrollment VALUES (?)", account); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	hostDB := openState(host)
+	recordAccount(hostDB, "host")
+	mgr, err := NewManager(t.TempDir(), host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := map[string]*sql.DB{"host": hostDB}
+	for _, name := range []string{"new", "legacy"} {
+		home, err := mgr.Create(name, CreateOptions{Provider: "codex"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, file := range []string{"state_5.sqlite", "state_5.sqlite-shm", "state_5.sqlite-wal"} {
+			local := filepath.Join(home, ".codex", file)
+			if _, err := os.Lstat(local); !os.IsNotExist(err) {
+				t.Fatalf("new profile inherited %s: %v", file, err)
+			}
+			if name == "legacy" {
+				if err := os.Symlink(filepath.Join(host, ".codex", file), local); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if name == "legacy" {
+			if err := mgr.PrepareCodexLaunch(name, true); err == nil {
+				t.Fatal("read-only export accepted host database links")
+			}
+			mustSymlink(t, filepath.Join(home, ".codex", "state_5.sqlite"), "legacy database")
+		}
+		if err := mgr.PrepareCodexLaunch(name, false); err != nil {
+			t.Fatal(err)
+		}
+		open[name] = openState(home)
+		recordAccount(open[name], name)
+		if err := mgr.PrepareCodexLaunch(name, true); err != nil {
+			t.Fatalf("export with an active private database: %v", err)
+		}
+	}
+	for name, db := range open {
+		var account string
+		if err := db.QueryRow("SELECT account FROM enrollment").Scan(&account); err != nil || account != name {
+			t.Errorf("database for %s returned %q: %v", name, account, err)
+		}
 	}
 }
 

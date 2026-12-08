@@ -1606,7 +1606,18 @@ func TestStoreCloneWithAuthSymlinkedCodexHome(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(realCodex, "auth.json"), authContent, 0600); err != nil {
 		t.Fatalf("WriteFile() error = %v", err)
 	}
-	for _, name := range []string{"app-server-control", "app-server-daemon", "MCP-OAUTH-LOCKS"} {
+	const sourceConfig = "sqlite_home = '/source/database'\nmodel = 'codex'\n"
+	if err := os.WriteFile(filepath.Join(realCodex, "config.toml"), []byte(sourceConfig), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runtimeFiles := []string{"state_5.sqlite", "memories_v2_1.sqlite-wal", "thread_history_1.sqlite-journal", "LOGS_42.sqlite-SHM", ".codex-nfs-migration.lock"}
+	for _, name := range append(runtimeFiles, "plugin.sqlite") {
+		if err := os.WriteFile(filepath.Join(realCodex, name), []byte("source"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runtimeDirs := []string{"app-server-control", "app-server-daemon", "MCP-OAUTH-LOCKS", "db-backups", "state_5.sqlite_wal_migration_backup"}
+	for _, name := range runtimeDirs {
 		dir := filepath.Join(realCodex, name)
 		if err := os.Mkdir(dir, 0700); err != nil {
 			t.Fatal(err)
@@ -1638,7 +1649,17 @@ func TestStoreCloneWithAuthSymlinkedCodexHome(t *testing.T) {
 	if string(got) != string(authContent) {
 		t.Errorf("cloned auth content = %q, want %q", string(got), string(authContent))
 	}
-	for _, name := range []string{"app-server-control", "app-server-daemon", "MCP-OAUTH-LOCKS", "ipc"} {
+	cfg, err := os.ReadFile(filepath.Join(cloned.CodexHomePath(), "config.toml"))
+	if err != nil || !strings.Contains(string(cfg), "model = 'codex'") || strings.Contains(string(cfg), "sqlite_home") {
+		t.Fatalf("cloned config = %q: %v", cfg, err)
+	}
+	if cfg, err := os.ReadFile(filepath.Join(realCodex, "config.toml")); err != nil || string(cfg) != sourceConfig {
+		t.Fatal("clone changed the source database location")
+	}
+	if data, err := os.ReadFile(filepath.Join(cloned.CodexHomePath(), "plugin.sqlite")); err != nil || string(data) != "source" {
+		t.Fatal("clone lost an unrelated plugin file")
+	}
+	for _, name := range append(append(runtimeDirs, "ipc"), runtimeFiles...) {
 		if _, err := os.Lstat(filepath.Join(cloned.CodexHomePath(), name)); !os.IsNotExist(err) {
 			t.Errorf("cloned source runtime entry %q: %v", name, err)
 		}
