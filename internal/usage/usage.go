@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 )
 
 // UsageWindow represents a rate limit window with utilization data.
@@ -80,6 +82,10 @@ type UsageInfo struct {
 
 	// ProfileName is the CAAM profile name (if known).
 	ProfileName string `json:"profile_name,omitempty"`
+
+	// CredentialIdentity binds an in-memory saved-profile measurement to the
+	// exact grant that was checked. Serialized quota cannot authorize a switch.
+	CredentialIdentity *authfile.AccountIdentity `json:"-"`
 
 	// HTTPStatus is the provider's HTTP status for a failed usage request,
 	// when there was one. Not serialized; it lets callers tell a credential

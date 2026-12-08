@@ -347,6 +347,59 @@ func TestSwitchExcludesAccountBeforePreservingOrInstalling(t *testing.T) {
 	}
 }
 
+func TestSwitchExpectedIncomingRejectsChangedGrantBeforeMutation(t *testing.T) {
+	for _, tool := range []string{"codex", "gemini"} {
+		for _, mutation := range []string{"replacement", "renewal"} {
+			t.Run(tool+"/"+mutation, func(t *testing.T) {
+				v, fs, liveDir, prior, target := switchRecoveryFixture(t, tool)
+				measured, err := v.CaptureProfileIdentity(fs, "target")
+				if err != nil || measured == nil {
+					t.Fatalf("capture measured target: %v", err)
+				}
+				changed := prior
+				if mutation == "renewal" {
+					changed = make(map[string]string, len(target))
+					for name, data := range target {
+						changed[name] = strings.ReplaceAll(data, "synthetic-target", "synthetic-renewed")
+					}
+				}
+				writeSwitchProfile(t, v, tool, "target", changed)
+				current, err := v.CaptureProfileIdentity(fs, "target")
+				if err != nil || current == nil || measured.SameCredential(current) || measured.SameAccount(current) != (mutation == "renewal") {
+					t.Fatalf("fixture did not change the expected account or grant: %v", err)
+				}
+				result, err := v.Switch(fs, "target", SwitchOptions{
+					BackupMode: "always", PreserveOriginal: true, ExpectedIncoming: measured,
+				})
+				if err == nil || !strings.Contains(err.Error(), "incoming credential changed") || result == nil {
+					t.Fatalf("changed grant inherited measured eligibility: %+v, %v", result, err)
+				}
+				if result.RestoreStarted || result.KeptLive || result.AutoBackup != "" || result.OriginalBackup || result.ResnapshottedProfile != "" || result.InstalledIdentity != nil {
+					t.Fatalf("stale quota caused a preservation or activation mutation: %+v", result)
+				}
+				for name, want := range prior {
+					if readFixtureFile(t, filepath.Join(liveDir, name)) != want || readFixtureFile(t, v.BackupPath(tool, "original", name)) != want {
+						t.Fatalf("rejected switch changed the outgoing %s", name)
+					}
+				}
+				for name, want := range changed {
+					if readFixtureFile(t, v.BackupPath(tool, "target", name)) != want {
+						t.Fatalf("rejected switch changed the incoming %s", name)
+					}
+				}
+				if profiles, err := v.List(tool); err != nil || !reflect.DeepEqual(profiles, []string{"original", "target"}) {
+					t.Fatalf("rejected switch created recovery profiles: %v, %v", profiles, err)
+				}
+				// A fresh measurement of the actual saved grant can authorize it.
+				result, err = v.Switch(fs, "target", SwitchOptions{ExpectedIncoming: current})
+				if err != nil || result == nil || !result.InstalledIdentity.SameCredential(current) {
+					t.Fatalf("current measured grant could not activate: %+v, %v", result, err)
+				}
+			})
+		}
+	}
+}
+
 func TestSwitchInstalledIdentityDescribesKeptLiveGrant(t *testing.T) {
 	old := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
 	saved := selectedSwitchFiles(t, "codex", "", "same@example.com", old)
@@ -370,6 +423,13 @@ func TestSwitchInstalledIdentityDescribesKeptLiveGrant(t *testing.T) {
 	}
 	if readFixtureFile(t, livePath) != live["auth.json"] {
 		t.Fatal("refused kept-live account changed")
+	}
+	result, err = v.Switch(fs, "acct", SwitchOptions{BackupMode: "always", PreserveOriginal: true, ExpectedIncoming: incoming})
+	if err == nil || !strings.Contains(err.Error(), "measured incoming account") || result.RestoreStarted || result.KeptLive || result.InstalledIdentity != nil || result.AutoBackup != "" || result.OriginalBackup {
+		t.Fatalf("same display email lent quota to an unproven kept-live account: %+v, %v", result, err)
+	}
+	if readFixtureFile(t, livePath) != live["auth.json"] || readFixtureFile(t, v.BackupPath("codex", "acct", "auth.json")) != saved["auth.json"] {
+		t.Fatal("refusing an unproven kept-live account changed credentials")
 	}
 	result, err = v.Switch(fs, "acct", SwitchOptions{})
 	if err != nil || !result.KeptLive || !result.InstalledIdentity.SameAccount(actual) || result.InstalledIdentity.SameAccount(incoming) {
@@ -910,9 +970,16 @@ func TestSwitchKeepsNewerSameAccountBeforeAnyWrites(t *testing.T) {
 	f := newClaudeRotationFixture(t)
 	f.writeProfile("alice", aliceGen1, aliceSettings(1))
 	f.writeLive(aliceGen2, aliceSettings(9))
-	result, err := f.vault.Switch(f.fileSet, "alice", SwitchOptions{BackupMode: "always", PreserveOriginal: true})
+	measured, err := f.vault.CaptureProfileIdentity(f.fileSet, "alice")
+	if err != nil || measured == nil {
+		t.Fatalf("capture measured Claude account: %v", err)
+	}
+	result, err := f.vault.Switch(f.fileSet, "alice", SwitchOptions{BackupMode: "always", PreserveOriginal: true, ExpectedIncoming: measured})
 	if err != nil || !result.KeptLive || result.RestoreStarted || result.AutoBackup != "" || result.OriginalBackup {
 		t.Fatalf("same-account stale target should be an untouched success: %+v, %v", result, err)
+	}
+	if !measured.SameAccount(result.InstalledIdentity) || measured.SameCredential(result.InstalledIdentity) {
+		t.Fatal("kept-live result did not describe the proven renewed account")
 	}
 	if got := readFixtureFile(t, f.liveCreds); got != aliceGen2 {
 		t.Fatal("stale activation rolled back native Claude credentials")

@@ -245,8 +245,8 @@ func TestBoundVaultSelectionRejectsUnavailableSnapshots(t *testing.T) {
 					t.Fatalf("invalid snapshot outranked a usable backup: %+v, %v", result, err)
 				}
 				backup, err := s.SelectBackup(context.Background(), authfile.NewVault(vaultPath), "cursor", nil, nil, "seed", nil)
-				if err != nil || backup != "usable" {
-					t.Fatalf("backup recheck kept an unusable preferred snapshot: %q, %v", backup, err)
+				if err != nil || backup == nil || backup.Selected != "usable" {
+					t.Fatalf("backup recheck kept an unusable preferred snapshot: %+v, %v", backup, err)
 				}
 				blocked := make(map[string]bool)
 				for _, alternative := range result.Alternatives {
@@ -484,19 +484,19 @@ func TestBackupSelectionExcludesCapturedAccountAliases(t *testing.T) {
 					excluded := []*authfile.AccountIdentity{captured}
 					tried := map[string]bool{"limited": true}
 					selected, err := s.SelectBackup(context.Background(), vault, "codex", tried, excluded, "alias", refresh)
-					if err != nil || selected != "available" || !reflect.DeepEqual(probes, [][]string{{"available"}}) {
-						t.Fatalf("alias reached selection or quota refresh: selected=%q probes=%v err=%v", selected, probes, err)
+					if err != nil || selected == nil || selected.Selected != "available" || !reflect.DeepEqual(probes, [][]string{{"available"}}) {
+						t.Fatalf("alias reached selection or quota refresh: selected=%+v probes=%v err=%v", selected, probes, err)
 					}
 					tried["available"] = true
 					probes = nil
 					selected, err = s.SelectBackup(context.Background(), vault, "codex", tried, excluded, "alias", refresh)
-					if err == nil || selected != "" || len(probes) != 0 || !strings.Contains(err.Error(), "broken") {
-						t.Fatalf("invalid-only backup lost its failure: selected=%q probes=%v err=%v", selected, probes, err)
+					if err == nil || selected != nil || len(probes) != 0 || !strings.Contains(err.Error(), "broken") {
+						t.Fatalf("invalid-only backup lost its failure: selected=%+v probes=%v err=%v", selected, probes, err)
 					}
 					tried["broken"] = true
 					selected, err = s.SelectBackup(context.Background(), vault, "codex", tried, excluded, "alias", refresh)
-					if err != nil || selected != "" || len(probes) != 0 {
-						t.Fatalf("alias-only inventory consumed another attempt: selected=%q probes=%v err=%v", selected, probes, err)
+					if err != nil || selected != nil || len(probes) != 0 {
+						t.Fatalf("alias-only inventory consumed another attempt: selected=%+v probes=%v err=%v", selected, probes, err)
 					}
 				})
 			}
@@ -528,8 +528,8 @@ func TestBackupSelectionRechecksIdentityAfterRefresh(t *testing.T) {
 			if preferred != "" {
 				wantProbes = [][]string{{"preferred"}, {"replacement"}}
 			}
-			if err != nil || selected != "replacement" || !reflect.DeepEqual(probes, wantProbes) {
-				t.Fatalf("refreshed alias was accepted: selected=%q probes=%v err=%v", selected, probes, err)
+			if err != nil || selected == nil || selected.Selected != "replacement" || !reflect.DeepEqual(probes, wantProbes) {
+				t.Fatalf("refreshed alias was accepted: selected=%+v probes=%v err=%v", selected, probes, err)
 			}
 		})
 	}
@@ -664,5 +664,165 @@ func TestCheckExplicitAccountUsesOnlyTheSuppliedAttempt(t *testing.T) {
 	}
 	if err := s.CheckExplicitAccount("codex", "limited", live); !errors.Is(err, ErrAllProfilesCooling) {
 		t.Fatalf("live identity bypassed manual restriction: %v", err)
+	}
+}
+
+func TestMeasuredQuotaRejectsChangedSavedCredentialForEverySelection(t *testing.T) {
+	const original = `{"access_token":"SYNTHETIC-ORIGINAL","refresh_token":"SYNTHETIC-REFRESH","account_id":"workspace"}`
+	for _, mutation := range []struct{ name, credential string }{
+		{"renewal", `{"access_token":"SYNTHETIC-RENEWED","refresh_token":"SYNTHETIC-REFRESH","account_id":"workspace"}`},
+		{"replacement", `{"access_token":"SYNTHETIC-OTHER","refresh_token":"SYNTHETIC-OTHER-REFRESH","account_id":"other-workspace"}`},
+	} {
+		for _, algorithm := range []Algorithm{AlgorithmSmart, AlgorithmRandom, AlgorithmRoundRobin} {
+			for _, policy := range []Policy{PolicyAvailability, PolicyDrain} {
+				for _, force := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s/%s/%s/force=%t", mutation.name, algorithm, policy, force), func(t *testing.T) {
+						vault := authfile.NewVault(t.TempDir())
+						for _, name := range []string{"changed", ".hidden"} {
+							writeSelectionProfile(t, vault.BasePath(), "codex", name, map[string]string{"auth.json": original})
+						}
+						writeSelectionProfile(t, vault.BasePath(), "codex", "ready", map[string]string{"auth.json": `{"auth_mode":"apikey","OPENAI_API_KEY":"SYNTHETIC-READY"}`})
+						measured, err := vault.CaptureProfileIdentity(authfile.CodexAuthFiles(), "changed")
+						if err != nil || measured == nil {
+							t.Fatalf("capture measured account: %v", err)
+						}
+						ready, err := vault.CaptureProfileIdentity(authfile.CodexAuthFiles(), "ready")
+						if err != nil || ready == nil {
+							t.Fatalf("capture ready account: %v", err)
+						}
+						s := NewSelector(algorithm, nil, nil)
+						s.SetVaultPath(vault.BasePath())
+						s.SetPolicy(policy)
+						s.SetIgnoreCooldown(force)
+						s.SetUsageData(map[string]*UsageInfo{
+							"changed": {AvailScore: 100, CredentialIdentity: measured},
+							".hidden": {AvailScore: 100, CredentialIdentity: measured},
+							"ready":   {AvailScore: 50, PrimaryPercent: 50, CredentialIdentity: ready},
+						})
+						for _, name := range []string{"changed", ".hidden"} {
+							writeSelectionProfile(t, vault.BasePath(), "codex", name, map[string]string{"auth.json": mutation.credential})
+						}
+						if err := s.CheckExplicit("codex", "changed"); err == nil || !strings.Contains(err.Error(), "credential changed since quota measurement") {
+							t.Fatalf("explicit selection reused old quota: %v", err)
+						}
+						if result, err := s.SelectExplicit("codex", ".hidden"); err == nil || result != nil || !strings.Contains(err.Error(), "credential changed since quota measurement") {
+							t.Fatalf("hidden explicit selection reused old quota: %+v, %v", result, err)
+						}
+						if result, err := s.Select("codex", []string{"changed"}, ""); err == nil || result != nil {
+							t.Fatalf("singleton selection reused old quota: %+v, %v", result, err)
+						}
+						result, err := s.Select("codex", []string{"changed", "ready"}, "")
+						if err != nil || result == nil || result.Selected != "ready" || !result.QuotaIdentity.SameCredential(ready) {
+							t.Fatalf("changed account displaced measured backup: %+v, %v", result, err)
+						}
+						if !strings.Contains(FormatResult(result), "credential changed since quota measurement") {
+							t.Fatal("selection explanation hid the changed quota credential")
+						}
+						backup, err := s.SelectBackup(context.Background(), vault, "codex", nil, nil, "changed", nil)
+						if err != nil || backup == nil || backup.Selected != "ready" || !backup.QuotaIdentity.SameCredential(ready) {
+							t.Fatalf("preferred backup reused old quota: %+v, %v", backup, err)
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+func TestSelectedQuotaIdentitySurvivesRefreshAndGuardsActivation(t *testing.T) {
+	for _, selection := range []string{"automatic", "explicit-hidden", "backup", "preferred-backup"} {
+		t.Run(selection, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("CODEX_HOME", filepath.Join(root, "native"))
+			vault := authfile.NewVault(filepath.Join(root, "vault"))
+			name := "work"
+			if selection == "explicit-hidden" {
+				name = ".work"
+			}
+			const original = `{"auth_mode":"apikey","OPENAI_API_KEY":"SYNTHETIC-MEASURED"}`
+			const replacement = `{"auth_mode":"apikey","OPENAI_API_KEY":"SYNTHETIC-REPLACEMENT"}`
+			const outgoing = `{"auth_mode":"apikey","OPENAI_API_KEY":"SYNTHETIC-OUTGOING"}`
+			writeSelectionProfile(t, vault.BasePath(), "codex", name, map[string]string{"auth.json": original})
+			live := filepath.Join(os.Getenv("CODEX_HOME"), "auth.json")
+			if err := os.MkdirAll(filepath.Dir(live), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(live, []byte(outgoing), 0600); err != nil {
+				t.Fatal(err)
+			}
+			files := authfile.CodexAuthFiles()
+			measured, err := vault.CaptureProfileIdentity(files, name)
+			if err != nil || measured == nil {
+				t.Fatalf("capture measured account: %v", err)
+			}
+			s := NewSelector(AlgorithmSmart, nil, nil)
+			s.SetVaultPath(vault.BasePath())
+			s.SetUsageData(map[string]*UsageInfo{name: {AvailScore: 100, CredentialIdentity: measured}})
+			var selected *Result
+			switch selection {
+			case "automatic":
+				selected, err = s.Select("codex", []string{name}, "")
+			case "explicit-hidden":
+				selected, err = s.SelectExplicit("codex", name)
+			case "backup":
+				selected, err = s.SelectBackup(context.Background(), vault, "codex", nil, nil, "", nil)
+			case "preferred-backup":
+				selected, err = s.SelectBackup(context.Background(), vault, "codex", nil, nil, name, nil)
+			}
+			if err != nil || selected == nil || selected.Selected != name || !selected.QuotaIdentity.SameCredential(measured) {
+				t.Fatalf("selection lost measured credential identity: %+v, %v", selected, err)
+			}
+			// A concurrent next quota refresh may clear eligibility. It cannot
+			// clear the already returned activation's required observation.
+			s.SetUsageData(map[string]*UsageInfo{})
+			writeSelectionProfile(t, vault.BasePath(), "codex", name, map[string]string{"auth.json": replacement})
+			result, err := vault.Switch(files, selected.Selected, authfile.SwitchOptions{
+				ExpectedIncoming: selected.QuotaIdentity, BackupMode: "always", PreserveOriginal: true,
+			})
+			if err == nil || !strings.Contains(err.Error(), "incoming credential changed") || result == nil || result.RestoreStarted || result.KeptLive || result.AutoBackup != "" || result.OriginalBackup {
+				t.Fatalf("replacement inherited selected quota or caused mutation: %+v, %v", result, err)
+			}
+			for path, want := range map[string]string{live: outgoing, vault.BackupPath("codex", name, "auth.json"): replacement} {
+				data, err := os.ReadFile(path)
+				if err != nil || string(data) != want {
+					t.Fatalf("rejected quota-bound activation changed credentials: %v", err)
+				}
+			}
+			if profiles, err := vault.List("codex"); err != nil || !reflect.DeepEqual(profiles, []string{name}) {
+				t.Fatalf("rejected quota-bound activation created backups: %v, %v", profiles, err)
+			}
+		})
+	}
+}
+
+func TestBoundQuotaChecksOnlyTheSuppliedLiveCredential(t *testing.T) {
+	vault := authfile.NewVault(t.TempDir())
+	for _, name := range []string{"measured", "other"} {
+		writeSelectionProfile(t, vault.BasePath(), "codex", name, map[string]string{"auth.json": fmt.Sprintf(`{"auth_mode":"apikey","OPENAI_API_KEY":%q}`, "SYNTHETIC-"+name)})
+	}
+	measured, err := vault.CaptureProfileIdentity(authfile.CodexAuthFiles(), "measured")
+	if err != nil || measured == nil {
+		t.Fatalf("capture measured credential: %v", err)
+	}
+	other, err := vault.CaptureProfileIdentity(authfile.CodexAuthFiles(), "other")
+	if err != nil || other == nil {
+		t.Fatalf("capture another credential: %v", err)
+	}
+	s := NewSelector(AlgorithmSmart, nil, nil)
+	s.SetVaultPath(vault.BasePath())
+	s.SetProfileHealth(map[string]*health.ProfileHealth{"measured": {}})
+	s.SetUsageData(map[string]*UsageInfo{"measured": {AvailScore: 100, CredentialIdentity: measured}})
+	if err := s.CheckExplicitAccount("codex", "measured", measured); err != nil {
+		t.Fatalf("actual measured live account was rejected: %v", err)
+	}
+	if err := s.CheckExplicitAccount("codex", "measured", other); err == nil || !strings.Contains(err.Error(), "credential changed since quota measurement") {
+		t.Fatalf("live replacement borrowed the saved account's quota: %v", err)
+	}
+	if err := s.CheckExplicit("codex", "measured"); err == nil {
+		t.Fatal("unknown isolated identity borrowed a previous live observation or same-named vault identity")
+	}
+	s.SetUsageData(map[string]*UsageInfo{"measured": {AvailScore: 100}})
+	if err := s.CheckExplicitAccount("codex", "measured", other); err != nil {
+		t.Fatalf("unbound internal quota caller lost compatibility: %v", err)
 	}
 }

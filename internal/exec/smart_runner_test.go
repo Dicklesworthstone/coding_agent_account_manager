@@ -1295,6 +1295,113 @@ func TestSmartRunnerCancellationDuringSwapOrLoginRestoresOutgoingAccount(t *test
 	}
 }
 
+func TestSmartRunnerPreservesMeasuredGenerationThroughPendingSwap(t *testing.T) {
+	for _, clearUsage := range []bool{false, true} {
+		t.Run(fmt.Sprintf("clear usage after selection=%t", clearUsage), func(t *testing.T) {
+			sr, livePath, credentials := newSmartRetryRunner(t, []string{"alice", "bob"}, smartRetryPolicy(3, 0))
+			sr.rotation.SetVaultPath(sr.vault.BasePath())
+			originalIdentity := sr.currentIdentity
+			liveBefore, err := os.Stat(livePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The access and renewal tokens are identical across these two
+			// grants; only the selected workspace changes after measurement.
+			credentials["bob"] = []byte(`{"tokens":{"access_token":"synthetic-backup","refresh_token":"synthetic-renewal","account_id":"workspace-a"}}`)
+			replacement := []byte(`{"tokens":{"access_token":"synthetic-backup","refresh_token":"synthetic-renewal","account_id":"workspace-b"}}`)
+			targetPath := sr.vault.BackupPath("codex", "bob", "auth.json")
+			writeSmartSwitchFile(t, targetPath, credentials["bob"])
+			measured, err := sr.vault.CaptureProfileIdentity(authfile.CodexAuthFiles(), "bob")
+			if err != nil || measured == nil {
+				t.Fatalf("capture measured backup: %v", err)
+			}
+			refreshes := 0
+			sr.beforeSelection = func(ctx context.Context, names []string) error {
+				refreshes++
+				if !reflect.DeepEqual(names, []string{"bob"}) {
+					return fmt.Errorf("unexpected quota candidates: %v", names)
+				}
+				sr.rotation.SetUsageData(map[string]*rotation.UsageInfo{
+					"bob": {
+						ProfileName:        "bob",
+						SecondaryPercent:   20,
+						AvailScore:         80,
+						CredentialIdentity: measured,
+					},
+				})
+				return ctx.Err()
+			}
+			logins := 0
+			sr.loginHandler = &smartSwitchLoginHandler{LoginHandler: handoff.GetHandler("codex"), trigger: func() error {
+				logins++
+				sr.loginDone <- loginResult{success: true}
+				return nil
+			}}
+
+			locked, release := make(chan struct{}), make(chan struct{})
+			lockDone, replaced := make(chan error, 1), make(chan error, 1)
+			go func() {
+				lockDone <- sr.vault.WithMutationLock(func() error {
+					close(locked)
+					<-release
+					return nil
+				})
+			}()
+			select {
+			case <-locked:
+			case err := <-lockDone:
+				t.Fatalf("hold mutation lock: %v", err)
+			}
+			go func() {
+				defer close(release)
+				ticker := time.NewTicker(time.Millisecond)
+				defer ticker.Stop()
+				deadline := time.NewTimer(5 * time.Second)
+				defer deadline.Stop()
+				for {
+					if sr.getState() == SwappingAuth {
+						// Both selections have completed, but Switch cannot
+						// inspect or publish its incoming grant until release.
+						if clearUsage {
+							sr.rotation.SetUsageData(nil)
+						}
+						replaced <- os.WriteFile(targetPath, replacement, 0600)
+						return
+					}
+					select {
+					case <-ticker.C:
+					case <-deadline.C:
+						replaced <- fmt.Errorf("handoff did not reach the pending swap")
+						return
+					}
+				}
+			}()
+			sr.handleRateLimit(context.Background())
+			if replaceErr, lockErr := <-replaced, <-lockDone; replaceErr != nil || lockErr != nil {
+				t.Fatalf("replace selected grant before activation: replacement=%v lock=%v", replaceErr, lockErr)
+			}
+			if refreshes != 2 || logins != 0 || sr.handoffAttempts != 1 || sr.handoffCount != 0 || sr.currentProfile != "alice" || sr.getState() != HandoffFailed || !sr.currentIdentity.SameCredential(originalIdentity) {
+				t.Fatalf("replacement borrowed earlier quota or advanced handoff: refreshes=%d logins=%d attempts=%d successes=%d current=%s state=%s", refreshes, logins, sr.handoffAttempts, sr.handoffCount, sr.currentProfile, sr.getState())
+			}
+			alerts := sr.notifier.(*mockNotifier).alerts
+			if len(alerts) == 0 || !strings.Contains(alerts[len(alerts)-1].Message, "incoming credential changed since eligibility was checked") {
+				t.Fatalf("handoff did not report the changed measured grant: %+v", alerts)
+			}
+			assertSmartSwitchFile(t, livePath, credentials["alice"])
+			assertSmartSwitchFile(t, sr.vault.BackupPath("codex", "alice", "auth.json"), credentials["alice"])
+			assertSmartSwitchFile(t, targetPath, replacement)
+			liveAfter, err := os.Stat(livePath)
+			if err != nil || !os.SameFile(liveBefore, liveAfter) || liveBefore.Mode() != liveAfter.Mode() || !liveBefore.ModTime().Equal(liveAfter.ModTime()) {
+				t.Fatalf("refused handoff rewrote native credentials: %v", err)
+			}
+			profiles, err := sr.vault.List("codex")
+			if err != nil || !reflect.DeepEqual(profiles, []string{"alice", "bob"}) {
+				t.Fatalf("refused handoff changed vault inventory: profiles=%v error=%v", profiles, err)
+			}
+		})
+	}
+}
+
 func TestSmartRunner_RechecksEligibilityAfterBackoff(t *testing.T) {
 	for _, tc := range []struct {
 		name       string

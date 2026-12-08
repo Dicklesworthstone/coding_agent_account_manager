@@ -328,7 +328,9 @@ func runWrap(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("no profile selected for %s", tool)
 		}
 		activeProfileName = res.Selected
-		switched, err := vault.Switch(fileSet, activeProfileName, switchOptionsFromConfig(spmCfg))
+		switchOptions := switchOptionsFromConfig(spmCfg)
+		switchOptions.ExpectedIncoming = res.QuotaIdentity
+		switched, err := vault.Switch(fileSet, activeProfileName, switchOptions)
 		if err != nil {
 			return fmt.Errorf("activate profile: %w", err)
 		}
@@ -712,7 +714,9 @@ func runPrecheck(ctx context.Context, stderr io.Writer, tool string, threshold f
 	if ctx.Err() != nil {
 		return false
 	}
-	switched, err := vaultInst.Switch(fileSet, result.Selected, switchOptionsFromConfig(spmCfg))
+	switchOptions := switchOptionsFromConfig(spmCfg)
+	switchOptions.ExpectedIncoming = result.QuotaIdentity
+	switched, err := vaultInst.Switch(fileSet, result.Selected, switchOptions)
 	if err != nil {
 		fmt.Fprintf(stderr, "caam: precheck could not switch %s to %s: %v\n", tool, result.Selected, err)
 		return false

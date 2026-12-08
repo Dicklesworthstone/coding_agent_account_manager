@@ -428,6 +428,8 @@ func fetchSavedProfileUsage(ctx context.Context, v *authfile.Vault, provider str
 		current, err := captureSavedQuotaCredential(v, provider, result.ProfileName)
 		if err != nil || !captured[result.ProfileName].matches(current) {
 			result = unavailable(result.ProfileName, "saved credential changed during quota fetch")
+		} else if result.Usage != nil {
+			result.Usage.CredentialIdentity = captured[result.ProfileName].identity
 		}
 		result.AccessToken = ""
 		results = append(results, result)

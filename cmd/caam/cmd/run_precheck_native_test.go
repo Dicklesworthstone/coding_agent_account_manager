@@ -203,6 +203,50 @@ func TestRunQuotaRefresherClearsCanceledAndChangedCredentialEvidence(t *testing.
 	}
 }
 
+func TestRunQuotaRefresherBindsCompletedMeasurementThroughActivation(t *testing.T) {
+	for _, change := range []string{"token", "workspace"} {
+		t.Run(change, func(t *testing.T) {
+			files, live := setupSubscriptionQuotaProfiles(t, "codex", map[string]string{
+				"current": subscriptionQuotaResponse("codex", 20),
+				"backup":  subscriptionQuotaResponse("codex", 20),
+			})
+			if err := vault.Restore(files, "current"); err != nil {
+				t.Fatal(err)
+			}
+			selector := rotation.NewSelector(rotation.AlgorithmRoundRobin, nil, nil)
+			selector.SetVaultPath(vault.BasePath())
+			refresh := newRunQuotaRefresher(vault.BasePath(), "codex", "", selector)
+			if err := refresh(context.Background(), []string{"backup"}); err != nil {
+				t.Fatal(err)
+			}
+			selected, err := selector.Select("codex", []string{"backup"}, "")
+			if err != nil || selected == nil || selected.QuotaIdentity == nil {
+				t.Fatalf("completed measurement lost its credential binding: %v", err)
+			}
+			replacement := `{"access_token":"synthetic-replacement"}`
+			if change == "workspace" {
+				replacement = `{"access_token":"backup","account_id":"synthetic-replacement-workspace"}`
+			}
+			path := vault.BackupPath("codex", "backup", "auth.json")
+			writeNativeTestCredential(t, path, replacement)
+			if next, err := selector.Select("codex", []string{"backup"}, ""); err == nil || next != nil {
+				t.Fatalf("replacement inherited completed quota: selected=%+v error=%v", next, err)
+			}
+			// A subsequent refresh can clear the selector's mutable map. The
+			// decision already returned to an activation must keep its guard.
+			selector.SetUsageData(nil)
+			switched, err := vault.Switch(files, "backup", authfile.SwitchOptions{
+				BackupMode: "never", ExpectedIncoming: selected.QuotaIdentity,
+			})
+			if err == nil || !strings.Contains(err.Error(), "incoming credential changed") || switched != nil && switched.RestoreStarted {
+				t.Fatalf("replacement was not refused before activation: %+v, %v", switched, err)
+			}
+			requireSwitchCredential(t, live, `{"access_token":"current"}`)
+			requireSwitchCredential(t, path, replacement)
+		})
+	}
+}
+
 func TestClaudePrecheckRespectsModelQuotaDuringActivation(t *testing.T) {
 	for _, model := range []string{"fable", "sonnet"} {
 		t.Run(model, func(t *testing.T) {

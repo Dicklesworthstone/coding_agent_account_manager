@@ -545,15 +545,16 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 	r.mu.Unlock()
 	switchOptions.ExcludedIdentities = excluded
 
-	nextProfile, err := r.rotation.SelectBackup(ctx, r.vault, r.loginHandler.Provider(), tried, excluded, "", r.beforeSelection)
+	selection, err := r.rotation.SelectBackup(ctx, r.vault, r.loginHandler.Provider(), tried, excluded, "", r.beforeSelection)
 	if err != nil {
 		r.failWithManual("no backup available: %v", err)
 		return
 	}
-	if nextProfile == "" {
+	if selection == nil {
 		r.failWithManual("no other profiles available")
 		return
 	}
+	nextProfile := selection.Selected
 
 	backoff := r.retryConfig.NextDelay(attempt)
 	delay := ratelimit.RetryDelay(backoff, r.retryAfter(), time.Now())
@@ -565,15 +566,17 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 	}
 	// Expiry, quota, provider verdicts, and cooldowns can change during the wait.
 	// Recheck the chosen target before consuming a retry or changing live auth.
-	nextProfile, err = r.rotation.SelectBackup(ctx, r.vault, r.loginHandler.Provider(), tried, excluded, nextProfile, r.beforeSelection)
+	selection, err = r.rotation.SelectBackup(ctx, r.vault, r.loginHandler.Provider(), tried, excluded, nextProfile, r.beforeSelection)
 	if err != nil {
 		r.failWithManual("selected profile is no longer launchable: %v", err)
 		return
 	}
-	if nextProfile == "" {
+	if selection == nil {
 		r.failWithManual("no other profiles available after backoff")
 		return
 	}
+	nextProfile = selection.Selected
+	switchOptions.ExpectedIncoming = selection.QuotaIdentity
 	if err := ctx.Err(); err != nil {
 		r.failWithManual("context cancelled before handoff: %v", err)
 		return

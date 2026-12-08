@@ -328,19 +328,25 @@ func (w *Wrapper) Run(ctx context.Context) *Result {
 		// immediately before Switch, which validates the actual file bytes.
 		var eligibilityErr error
 		if result.RateLimitHit {
-			currentProfile, eligibilityErr = selector.SelectBackup(ctx, w.vault, w.config.Provider, exhausted, excluded, currentProfile, w.config.BeforeSelection)
-			if eligibilityErr == nil && currentProfile == "" {
+			selection, eligibilityErr = selector.SelectBackup(ctx, w.vault, w.config.Provider, exhausted, excluded, currentProfile, w.config.BeforeSelection)
+			if eligibilityErr == nil && selection == nil {
 				return result // The remaining accounts disappeared during backoff.
 			}
 		} else if w.config.InitialProfile != "" {
-			eligibilityErr = selector.CheckExplicit(w.config.Provider, currentProfile)
+			selection, eligibilityErr = selector.SelectExplicit(w.config.Provider, currentProfile)
 		} else {
-			_, eligibilityErr = selector.Select(w.config.Provider, []string{currentProfile}, "")
+			selection, eligibilityErr = selector.Select(w.config.Provider, []string{currentProfile}, "")
 		}
 		if eligibilityErr != nil {
 			result.Err = fmt.Errorf("profile is no longer launchable: %w", eligibilityErr)
 			return result
 		}
+		if selection == nil || selection.Selected == "" {
+			result.Err = fmt.Errorf("no launchable profile selected for %s", w.config.Provider)
+			return result
+		}
+		currentProfile = selection.Selected
+		switchOptions.ExpectedIncoming = selection.QuotaIdentity
 		if err := input.Rewind(); err != nil {
 			result.Err = fmt.Errorf("rewind stdin: %w", err)
 			return result
@@ -389,12 +395,12 @@ func (w *Wrapper) Run(ctx context.Context) *Result {
 			result.Err = fmt.Errorf("select unused backup profile: %w", err)
 			return result
 		}
-		if backup == "" {
+		if backup == nil {
 			return result // Preserve the last child status after exhausting accounts.
 		}
 		delay := ratelimit.RetryDelay(w.config.NextDelay(result.RetryCount), attempt.retryAfter, time.Now())
 		if w.config.NotifyOnSwitch {
-			fmt.Fprintf(w.config.Stderr, "Rate limit reached; waiting %v before retry with '%s'...\n", delay.Round(time.Millisecond), backup)
+			fmt.Fprintf(w.config.Stderr, "Rate limit reached; waiting %v before retry with '%s'...\n", delay.Round(time.Millisecond), backup.Selected)
 		}
 		timer := time.NewTimer(delay)
 		select {
@@ -404,7 +410,7 @@ func (w *Wrapper) Run(ctx context.Context) *Result {
 			return result
 		case <-timer.C:
 		}
-		currentProfile = backup
+		currentProfile = backup.Selected
 	}
 }
 

@@ -205,8 +205,9 @@ func runNext(cmd *cobra.Command, args []string) error {
 	// Preserve the live grant before switching, including unnamed credentials
 	// and tokens rotated since the outgoing profile's last snapshot.
 	switched, err := vault.Switch(fileSet, selection.Selected, authfile.SwitchOptions{
-		BackupMode:     spmCfg.Safety.AutoBackupBeforeSwitch,
-		MaxAutoBackups: spmCfg.Safety.MaxAutoBackups,
+		BackupMode:       spmCfg.Safety.AutoBackupBeforeSwitch,
+		MaxAutoBackups:   spmCfg.Safety.MaxAutoBackups,
+		ExpectedIncoming: selection.QuotaIdentity,
 	})
 	if err != nil {
 		return fmt.Errorf("activate failed: %w", err)

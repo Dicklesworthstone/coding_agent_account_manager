@@ -23,9 +23,10 @@ func toRotationUsageInfo(name string, u *usage.UsageInfo, model string) *rotatio
 	}
 
 	info := &rotation.UsageInfo{
-		ProfileName: name,
-		AvailScore:  u.AvailabilityScoreForModel(model),
-		Error:       u.Error,
+		ProfileName:        name,
+		AvailScore:         u.AvailabilityScoreForModel(model),
+		Error:              u.Error,
+		CredentialIdentity: u.CredentialIdentity,
 	}
 
 	// Mark incomplete measurements before converting their zero-valued fields.

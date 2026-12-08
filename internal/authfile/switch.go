@@ -38,6 +38,12 @@ type SwitchOptions struct {
 	// lock, before preservation or publication. Nil keeps ordinary switching.
 	ExpectedLive *LiveAuthSnapshot
 
+	// ExpectedIncoming binds quota or other credential-specific eligibility
+	// to the saved generation inspected by the caller. Check it under the
+	// mutation lock before preserving or installing any credentials. Nil
+	// retains ordinary switching without a measured-generation constraint.
+	ExpectedIncoming *AccountIdentity
+
 	// ExcludedIdentities are immutable account observations from exhausted
 	// attempts. Check them under the mutation lock before preserving or
 	// installing credentials, including when keeping a fresher live grant.
@@ -692,6 +698,9 @@ func (v *Vault) Switch(fileSet AuthFileSet, target string, opts SwitchOptions) (
 		result.Identity = &confirmed
 	}
 	incomingIdentity := accountIdentity(incoming)
+	if opts.ExpectedIncoming != nil && !opts.ExpectedIncoming.SameCredential(incomingIdentity) {
+		return result, fmt.Errorf("incoming credential changed since eligibility was checked; refusing activation")
+	}
 	if err := checkExcludedIdentity(incomingIdentity, opts.ExcludedIdentities); err != nil {
 		return result, err
 	}
@@ -701,6 +710,9 @@ func (v *Vault) Switch(fileSet AuthFileSet, target string, opts SwitchOptions) (
 	if live.sameAccount(incoming) && live.complete && !live.freshness.IsZero() &&
 		!incoming.freshness.IsZero() && live.freshness.After(incoming.freshness) {
 		installed := accountIdentity(live)
+		if opts.ExpectedIncoming != nil && !opts.ExpectedIncoming.SameAccount(installed) {
+			return result, fmt.Errorf("live credential does not belong to the measured incoming account; refusing activation")
+		}
 		if err := checkExcludedIdentity(installed, opts.ExcludedIdentities); err != nil {
 			return result, err
 		}
@@ -732,6 +744,9 @@ func (v *Vault) Switch(fileSet AuthFileSet, target string, opts SwitchOptions) (
 	}
 	if outgoing == target && preserved {
 		installed := accountIdentity(live)
+		if opts.ExpectedIncoming != nil && !opts.ExpectedIncoming.SameAccount(installed) {
+			return result, fmt.Errorf("live credential does not belong to the measured incoming account; refusing activation")
+		}
 		if err := checkExcludedIdentity(installed, opts.ExcludedIdentities); err != nil {
 			return result, err
 		}

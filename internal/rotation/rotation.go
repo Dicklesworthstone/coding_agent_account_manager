@@ -91,6 +91,10 @@ type Result struct {
 	Alternatives []ProfileScore // Other profiles with their scores, sorted by score desc
 	Algorithm    Algorithm      // Which algorithm was used
 	Explanation  string         // One-line explanation of the choice (drain policy only)
+	// QuotaIdentity is the immutable credential observation that authorized
+	// this choice. Carry it into SwitchOptions.ExpectedIncoming; a later
+	// usage refresh must not rebind an already selected activation.
+	QuotaIdentity *authfile.AccountIdentity `json:"-"`
 }
 
 // UsageInfo represents validated real-time rate limit usage for a profile.
@@ -106,6 +110,9 @@ type UsageInfo struct {
 	AvailScore       int        // Availability score (0-100, higher is better)
 	ResetsAt         *time.Time // Earliest known quota reset time (nil if unknown)
 	Error            string     // Error message if fetch failed
+	// CredentialIdentity binds this measurement to the selected grant.
+	// Nil means the caller supplied no credential binding.
+	CredentialIdentity *authfile.AccountIdentity `json:"-"`
 }
 
 // scopedQuotaLabel names the model a scoped quota belongs to, for providers
@@ -273,14 +280,15 @@ func (s *Selector) Select(tool string, profiles []string, currentProfile string)
 // After backoff, pass the previously selected account as preferred. Recheck it
 // first, then measure and select the other candidates only if it disappeared
 // or became ineligible. Refresh errors and cancellation abort the operation.
-// An empty name with no error means there are no untried accounts.
-func (s *Selector) SelectBackup(ctx context.Context, vault *authfile.Vault, tool string, tried map[string]bool, excluded []*authfile.AccountIdentity, preferred string, refresh func(context.Context, []string) error) (string, error) {
+// A nil result with no error means there are no untried accounts. The result
+// freezes the quota identity for activation even if later usage is refreshed.
+func (s *Selector) SelectBackup(ctx context.Context, vault *authfile.Vault, tool string, tried map[string]bool, excluded []*authfile.AccountIdentity, preferred string, refresh func(context.Context, []string) error) (*Result, error) {
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return nil, err
 	}
 	candidates, err := vault.ListCandidates(tool)
 	if err != nil {
-		return "", fmt.Errorf("list backup profiles: %w", err)
+		return nil, fmt.Errorf("list backup profiles: %w", err)
 	}
 	candidates = slices.DeleteFunc(candidates, func(name string) bool { return tried[name] })
 	var fileSet authfile.AuthFileSet
@@ -288,7 +296,7 @@ func (s *Selector) SelectBackup(ctx context.Context, vault *authfile.Vault, tool
 		var ok bool
 		fileSet, ok = authfile.GetAuthFileSet(tool)
 		if !ok {
-			return "", fmt.Errorf("unknown provider file set: %s", tool)
+			return nil, fmt.Errorf("unknown provider file set: %s", tool)
 		}
 	}
 	var invalidCandidate error
@@ -324,37 +332,39 @@ func (s *Selector) SelectBackup(ctx context.Context, vault *authfile.Vault, tool
 	}
 	if i := slices.Index(candidates, preferred); i >= 0 {
 		if err := check([]string{preferred}); err != nil {
-			return "", err
+			return nil, err
 		}
 		// Refresh may replace credentials. Recheck the actual selected account
 		// before accepting the preferred profile after backoff.
 		if len(withoutExcluded([]string{preferred})) > 0 {
-			_, err := s.Select(tool, []string{preferred}, "")
+			selected, err := s.Select(tool, []string{preferred}, "")
 			if err == nil {
-				return preferred, nil
+				return selected, nil
 			}
 			if len(candidates) == 1 {
-				return "", err
+				return nil, err
 			}
 		}
 		candidates = slices.Delete(candidates, i, i+1)
 	}
 	candidates = withoutExcluded(candidates)
 	if len(candidates) == 0 {
-		return "", invalidCandidate
+		return nil, invalidCandidate
 	}
 	if err := check(candidates); err != nil {
-		return "", err
+		return nil, err
 	}
 	candidates = withoutExcluded(candidates)
 	if len(candidates) == 0 {
-		return "", invalidCandidate
+		return nil, invalidCandidate
 	}
-	selected, err := s.Select(tool, candidates, "")
-	if err != nil {
-		return "", err
-	}
-	return selected.Selected, nil
+	return s.Select(tool, candidates, "")
+}
+
+// SelectExplicit checks a caller-selected account, including an ordinary
+// hidden profile, and freezes the evidence needed for its guarded activation.
+func (s *Selector) SelectExplicit(tool, name string) (*Result, error) {
+	return s.selectExplicitAccount(tool, name, nil)
 }
 
 // CheckExplicit checks one caller-selected account without selecting a
@@ -365,17 +375,21 @@ func (s *Selector) CheckExplicit(tool, name string) error {
 	return s.CheckExplicitAccount(tool, name, nil)
 }
 
-// CheckExplicitAccount uses a caller-observed live account for cooldown
-// ownership. The observation applies only to this check; subsequent saved or
+// CheckExplicitAccount uses a caller-observed live account for quota binding
+// and cooldown ownership. The observation applies only to this check; saved or
 // isolated selections keep their own credentials and lookup semantics.
 func (s *Selector) CheckExplicitAccount(tool, name string, account *authfile.AccountIdentity) error {
+	_, err := s.selectExplicitAccount(tool, name, account)
+	return err
+}
+
+func (s *Selector) selectExplicitAccount(tool, name string, account *authfile.AccountIdentity) (*Result, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !authfile.IsUserProfile(name) {
-		return fmt.Errorf("profile %q is not a user account for %s", name, tool)
+		return nil, fmt.Errorf("profile %q is not a user account for %s", name, tool)
 	}
-	_, err := s.selectEligible(tool, []string{name}, "", account)
-	return err
+	return s.selectEligible(tool, []string{name}, "", account)
 }
 
 // selectEligible applies shared launch eligibility and ranking after the
@@ -441,9 +455,10 @@ func (s *Selector) selectEligible(tool string, available []string, currentProfil
 		return nil, fmt.Errorf("no launchable profiles for %s: login required for %s; log in again and save the replacement credentials before rotating", tool, strings.Join(blockedNames, ", "))
 	}
 
-	// Keep the credential verdicts and their survivors for a complete
-	// explanation if later quota and cooldown checks eliminate the rest.
+	// Keep credential failures separate from quota display reasons, whose
+	// model labels are deliberately omitted from returned error diagnostics.
 	credentialBlocked, credentialEligible := blocked, eligible
+	var quotaChanges map[string]string
 
 	// Quota is an eligibility condition whenever it was requested, not a
 	// scoring hint. Apply it centrally so random/round-robin choices, drain
@@ -452,7 +467,27 @@ func (s *Selector) selectEligible(tool string, available []string, currentProfil
 		measured := make([]string, 0, len(eligible))
 		for _, name := range eligible {
 			u := s.usageData[name]
-			if reason := quotaIneligibilityReason(u, scopedQuotaLabel(u)); reason != "" {
+			reason := quotaIneligibilityReason(u, scopedQuotaLabel(u))
+			if reason == "" && u.CredentialIdentity != nil {
+				observed := account
+				if observed == nil && vault != nil {
+					// A valid replacement account must not inherit quota from
+					// the previous grant saved under this profile name.
+					var captureErr error
+					observed, captureErr = vault.CaptureProfileIdentity(fileSet, name)
+					if captureErr != nil {
+						observed = nil
+					}
+				}
+				if !u.CredentialIdentity.SameCredential(observed) {
+					reason = "Usage data unavailable: credential changed since quota measurement"
+					if quotaChanges == nil {
+						quotaChanges = make(map[string]string)
+					}
+					quotaChanges[name] = reason
+				}
+			}
+			if reason != "" {
 				blocked = append(blocked, ProfileScore{Name: name, Score: -10000, Reasons: []Reason{{Text: reason}}})
 			} else {
 				measured = append(measured, name)
@@ -460,7 +495,7 @@ func (s *Selector) selectEligible(tool string, available []string, currentProfil
 		}
 		if len(measured) == 0 {
 			err := fmt.Errorf("no %s profiles with measured available quota; refusing usage-aware activation", tool)
-			return nil, selectionFailure(err, credentialBlocked, credentialEligible, s.usageData, nil)
+			return nil, selectionFailure(err, credentialBlocked, credentialEligible, s.usageData, nil, quotaChanges)
 		}
 		eligible = measured
 	}
@@ -505,9 +540,12 @@ func (s *Selector) selectEligible(tool string, available []string, currentProfil
 		}
 	}
 	if errors.Is(err, ErrAllProfilesCooling) {
-		return nil, selectionFailure(err, credentialBlocked, credentialEligible, s.usageData, cooldowns)
+		return nil, selectionFailure(err, credentialBlocked, credentialEligible, s.usageData, cooldowns, quotaChanges)
 	}
 	if result != nil {
+		if u := s.usageData[result.Selected]; u != nil {
+			result.QuotaIdentity = u.CredentialIdentity
+		}
 		result.Alternatives = append(result.Alternatives, blocked...)
 	}
 	return result, err
@@ -536,13 +574,16 @@ func ActiveProfileCooldown(db *caamdb.DB, vault *authfile.Vault, tool, name stri
 
 // selectionFailure reports why each candidate was excluded, using the same
 // snapshots that decided eligibility. The wrapped error retains its identity.
-func selectionFailure(cause error, credentialBlocked []ProfileScore, credentialEligible []string, usageData map[string]*UsageInfo, cooldowns map[string]time.Duration) error {
+func selectionFailure(cause error, credentialBlocked []ProfileScore, credentialEligible []string, usageData map[string]*UsageInfo, cooldowns map[string]time.Duration, quotaChanges map[string]string) error {
 	details := make([]string, 0, len(credentialBlocked)+len(credentialEligible))
 	for _, profile := range credentialBlocked {
 		details = append(details, fmt.Sprintf("%q: %s", profile.Name, profile.Reasons[0].Text))
 	}
 	for _, name := range credentialEligible {
 		reason := QuotaIneligibilityReason(usageData[name])
+		if changed := quotaChanges[name]; changed != "" {
+			reason = changed
+		}
 		if remaining, ok := cooldowns[name]; ok {
 			reason = fmt.Sprintf("in cooldown (%s remaining)", formatDuration(remaining))
 		}

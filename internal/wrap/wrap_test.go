@@ -1025,6 +1025,65 @@ func TestWrapperRefreshesAutomaticInitialSelection(t *testing.T) {
 	}
 }
 
+func TestWrapperBindsMeasuredCredentialUntilChildActivation(t *testing.T) {
+	for _, recovery := range []bool{false, true} {
+		t.Run(fmt.Sprintf("recovery=%t", recovery), func(t *testing.T) {
+			vault, cfg, livePath := newRetryFixture(t, "alpha", "beta")
+			cfg.MaxRetries, cfg.NotifyOnSwitch = 1, true
+			if !recovery {
+				cfg.InitialProfile = ""
+			}
+			cfg.Selector = rotation.NewSelector(rotation.AlgorithmRoundRobin, nil, nil)
+			cfg.BeforeSelection = func(_ context.Context, candidates []string) error {
+				measured := make(map[string]*rotation.UsageInfo)
+				for _, name := range candidates {
+					account, err := vault.CaptureProfileIdentity(authfile.CodexAuthFiles(), name)
+					if err != nil || account == nil {
+						return fmt.Errorf("capture measured fixture: %v", err)
+					}
+					percent := 20
+					if name == "alpha" {
+						percent = 100
+					}
+					measured[name] = &rotation.UsageInfo{
+						ProfileName: name, SecondaryPercent: percent,
+						AvailScore: 100 - percent, CredentialIdentity: account,
+					}
+				}
+				cfg.Selector.SetUsageData(measured)
+				return nil
+			}
+			replaced := false
+			cfg.Stderr = retryWriterFunc(func(p []byte) (int, error) {
+				if bytes.Contains(p, []byte("Using profile 'beta'")) {
+					// This runs after the final eligibility check and immediately
+					// before runOnce enters the guarded credential switch.
+					writeWrapSwitchFile(t, vault.BackupPath("codex", "beta", "auth.json"), retryCredentials("replacement"))
+					cfg.Selector.SetUsageData(nil)
+					replaced = true
+				}
+				return len(p), nil
+			})
+			calls := 0
+			setRetryProcess(t, func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+				calls++
+				return retryProcess(ctx, 42, "", "rate limit exceeded\n", "")
+			})
+			result := NewWrapper(vault, nil, nil, cfg).Run(context.Background())
+			wantCalls := 0
+			if recovery {
+				wantCalls = 1
+			}
+			if !replaced || result.Err == nil || !strings.Contains(result.Err.Error(), "incoming credential changed") || calls != wantCalls || result.RetryCount != 0 {
+				t.Fatalf("replacement launched with predecessor quota: replaced=%t calls=%d result=%+v", replaced, calls, result)
+			}
+			assertWrapSwitchFile(t, livePath, retryCredentials("alpha"))
+			assertWrapSwitchFile(t, vault.BackupPath("codex", "alpha", "auth.json"), retryCredentials("alpha"))
+			assertWrapSwitchFile(t, vault.BackupPath("codex", "beta", "auth.json"), retryCredentials("replacement"))
+		})
+	}
+}
+
 func TestWrapperReplacesBackupThatEnteredCooldown(t *testing.T) {
 	vault, cfg, livePath := newRetryFixture(t, "alpha", "beta", "gamma")
 	cfg.MaxRetries, cfg.NotifyOnSwitch = 1, true
