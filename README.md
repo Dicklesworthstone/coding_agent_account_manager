@@ -1850,6 +1850,14 @@ recovery is reported. Profile and machine errors appear in the results and cause
 a failing exit status. Recovery handles returned errors per profile; it does not
 provide a transaction across machines or a crash-recovery guarantee.
 
+Sync settings, pending retries and history are saved under a cross-process lock.
+A long-running sync command preserves newer machine edits, disabled sync,
+acknowledged retries and independently appended history when it exits.
+Conflicting configuration edits require a reload and retry. Queue capacity
+errors preserve existing pending work, and malformed state is reported instead
+of being replaced with empty defaults. Each state file is published atomically;
+the files do not form a single crash-atomic transaction.
+
 ### Uninstall Notes
 
 `caam uninstall` restores auth from any available `_original` backups first, then removes caam’s data/config. Useful flags:

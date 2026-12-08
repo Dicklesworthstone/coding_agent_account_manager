@@ -33,6 +33,33 @@ func (v *Vault) WithMutationLock(operation func() error) error {
 	return operation()
 }
 
+// WithMutationLockContext also makes waiting for another managed operation
+// cancellable. The callback must observe ctx while performing blocking work.
+func (v *Vault) WithMutationLockContext(ctx context.Context, operation func() error) error {
+	if operation == nil {
+		return errors.New("vault operation is required")
+	}
+	for !switchMu.TryLock() {
+		timer := time.NewTimer(10 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	defer switchMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	release, err := v.lockMutationContext(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return operation()
+}
+
 // lockMutation serializes managed mutations of the same vault across processes.
 // Native clients do not take this lock, so callers must retain their captured
 // credential and settings generation checks. Callers must not nest this lock.
@@ -43,14 +70,27 @@ func (v *Vault) lockMutation() (func(), error) {
 }
 
 func (v *Vault) lockMutationContext(ctx context.Context) (func(), error) {
+	if v == nil {
+		return func() {}, errors.New("vault base path is empty")
+	}
+	return AcquireDirectoryMutationLock(ctx, v.basePath)
+}
+
+// AcquireDirectoryMutationLock owns the existing cross-process filesystem
+// lease for one directory, without taking the process-wide vault switch lock.
+// Independent state stores can use a separate directory for short transactions
+// without blocking or recursively locking credential publication. The returned
+// release is always non-nil and safe to call more than once. A lease for the
+// actual vault still requires the caller's usual vault mutation coordination.
+func AcquireDirectoryMutationLock(ctx context.Context, basePath string) (func(), error) {
 	noop := func() {}
 	if err := ctx.Err(); err != nil {
 		return noop, err
 	}
-	if v == nil || strings.TrimSpace(v.basePath) == "" {
+	if strings.TrimSpace(basePath) == "" {
 		return noop, errors.New("vault base path is empty")
 	}
-	lock, err := openVaultMutationLock(v.basePath)
+	lock, err := openVaultMutationLock(basePath)
 	if err != nil {
 		return noop, err
 	}

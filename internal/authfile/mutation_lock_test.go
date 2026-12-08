@@ -39,6 +39,59 @@ func TestVaultWithMutationLockReleasesAfterOperationFailure(t *testing.T) {
 	}
 }
 
+func TestIndependentDirectoryLeaseDoesNotRecursivelyLockVaultPublication(t *testing.T) {
+	root := t.TempDir()
+	vault := NewVault(filepath.Join(root, "vault"))
+	stateDir := filepath.Join(root, "sync")
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := vault.WithMutationLock(func() error {
+		release, err := AcquireDirectoryMutationLock(ctx, stateDir)
+		if err != nil {
+			return err
+		}
+		defer release()
+		waiting, stop := context.WithTimeout(ctx, 30*time.Millisecond)
+		defer stop()
+		other, err := AcquireDirectoryMutationLock(waiting, stateDir)
+		other()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("independent state lease did not serialize another writer: %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("state lease recursively locked credential publication: %v", err)
+	}
+	release, err := AcquireDirectoryMutationLock(ctx, stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	release()
+}
+
+func TestVaultMutationContextCancelsBeforeEnteringBusyOperation(t *testing.T) {
+	vault := NewVault(t.TempDir())
+	if err := vault.WithMutationLock(func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+		called := false
+		err := vault.WithMutationLockContext(ctx, func() error {
+			called = true
+			return nil
+		})
+		if called || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("busy operation ignored cancellation: called=%v, err=%v", called, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := vault.WithMutationLockContext(context.Background(), func() error { return nil }); err != nil {
+		t.Fatalf("canceled waiter retained a lock: %v", err)
+	}
+}
+
 func TestVaultMutationLockCreatesPrivatePersistentLock(t *testing.T) {
 	base := filepath.Join(t.TempDir(), "nested", "vault")
 	vault := NewVault(base)

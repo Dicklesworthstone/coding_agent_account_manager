@@ -1,6 +1,7 @@
 package sync
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -9,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 )
 
 // poolFileName is the name of the pool configuration file.
@@ -36,17 +39,20 @@ type SyncPool struct {
 	// If empty, uses the global SyncDataDir().
 	basePath string
 
-	mu sync.RWMutex
+	mu       sync.RWMutex
+	baseline *SyncPool
 }
 
 // NewSyncPool creates a new empty SyncPool.
 // Both Enabled and AutoSync default to false for safety.
 func NewSyncPool() *SyncPool {
-	return &SyncPool{
+	pool := &SyncPool{
 		Machines: make(map[string]*Machine),
 		Enabled:  false,
 		AutoSync: false,
 	}
+	pool.baseline = cloneSyncPoolLocked(pool)
+	return pool
 }
 
 // poolPath returns the path to the pool configuration file.
@@ -206,53 +212,36 @@ func (p *SyncPool) RecordFullSync() {
 	p.LastFullSync = time.Now()
 }
 
-// Save writes the pool configuration to disk atomically.
+// Save merges pool edits with the current persisted configuration. SyncState
+// uses the same directory lease for its pool, queue and history transaction.
 func (p *SyncPool) Save() error {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	path := p.getPoolPath()
-
-	// Ensure directory exists
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return fmt.Errorf("create directory: %w", err)
-	}
-
-	data, err := json.MarshalIndent(p, "", "  ")
+	ctx, cancel := context.WithTimeout(context.Background(), syncStateLockTimeout)
+	defer cancel()
+	release, err := authfile.AcquireDirectoryMutationLock(ctx, filepath.Dir(path))
 	if err != nil {
-		return fmt.Errorf("marshal pool: %w", err)
+		return fmt.Errorf("lock sync pool: %w", err)
 	}
-
-	// Atomic write: write to temp file then rename
-	tmpPath := path + ".tmp"
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	defer release()
+	latest := NewSyncPool()
+	latest.SetBasePath(filepath.Dir(path))
+	if err := latest.Load(); err != nil {
+		return err
+	}
+	base := p.baseline
+	if base == nil {
+		base = NewSyncPool()
+	}
+	merged, err := mergeSyncPool(base, cloneSyncPoolLocked(p), latest)
 	if err != nil {
-		return fmt.Errorf("create temp file: %w", err)
+		return err
 	}
-
-	if _, err := f.Write(data); err != nil {
-		f.Close()
-		os.Remove(tmpPath)
-		return fmt.Errorf("write temp file: %w", err)
+	if err := writeSyncJSON(filepath.Dir(path), poolFileName, merged); err != nil {
+		return err
 	}
-
-	if err := f.Sync(); err != nil {
-		f.Close()
-		os.Remove(tmpPath)
-		return fmt.Errorf("sync temp file: %w", err)
-	}
-
-	if err := f.Close(); err != nil {
-		os.Remove(tmpPath)
-		return fmt.Errorf("close temp file: %w", err)
-	}
-
-	if err := os.Rename(tmpPath, path); err != nil {
-		os.Remove(tmpPath)
-		return fmt.Errorf("rename temp file: %w", err)
-	}
-
+	assignSyncPoolLocked(p, merged)
 	return nil
 }
 
@@ -271,29 +260,197 @@ func (p *SyncPool) Load() error {
 			p.Machines = make(map[string]*Machine)
 			p.Enabled = false
 			p.AutoSync = false
+			p.LocalMachineID = ""
+			p.LastFullSync = time.Time{}
+			p.baseline = cloneSyncPoolLocked(p)
 			return nil
 		}
 		return fmt.Errorf("read pool: %w", err)
 	}
 
 	// Unmarshal into a temporary struct to preserve the lock
-	var loaded SyncPool
+	var loaded *SyncPool
 	if err := json.Unmarshal(data, &loaded); err != nil {
 		return fmt.Errorf("parse pool: %w", err)
 	}
-
-	// Copy fields
-	p.LocalMachineID = loaded.LocalMachineID
-	p.Machines = loaded.Machines
-	p.Enabled = loaded.Enabled
-	p.AutoSync = loaded.AutoSync
-	p.LastFullSync = loaded.LastFullSync
-
-	// Ensure map is initialized
-	if p.Machines == nil {
-		p.Machines = make(map[string]*Machine)
+	if loaded == nil {
+		return fmt.Errorf("sync pool must be an object")
 	}
+	if err := validateSyncMachines(loaded.Machines); err != nil {
+		return err
+	}
+	assignSyncPoolLocked(p, loaded)
+	return nil
+}
 
+func cloneSyncPool(pool *SyncPool) *SyncPool {
+	if pool == nil {
+		return nil
+	}
+	pool.mu.RLock()
+	defer pool.mu.RUnlock()
+	return cloneSyncPoolLocked(pool)
+}
+
+func cloneSyncPoolLocked(pool *SyncPool) *SyncPool {
+	if pool == nil {
+		return nil
+	}
+	copy := &SyncPool{
+		LocalMachineID: pool.LocalMachineID, Enabled: pool.Enabled, AutoSync: pool.AutoSync,
+		LastFullSync: pool.LastFullSync, basePath: pool.basePath, Machines: make(map[string]*Machine, len(pool.Machines)),
+	}
+	for id, machine := range pool.Machines {
+		if machine != nil {
+			value := *machine
+			copy.Machines[id] = &value
+		} else {
+			copy.Machines[id] = nil
+		}
+	}
+	return copy
+}
+
+func assignSyncPoolLocked(pool, source *SyncPool) {
+	copy := cloneSyncPoolLocked(source)
+	pool.LocalMachineID, pool.Enabled, pool.AutoSync = copy.LocalMachineID, copy.Enabled, copy.AutoSync
+	pool.LastFullSync, pool.Machines = copy.LastFullSync, copy.Machines
+	pool.baseline = cloneSyncPoolLocked(pool)
+}
+
+func mergeSyncPool(base, wanted, latest *SyncPool) (*SyncPool, error) {
+	merged := cloneSyncPool(latest)
+	if wanted == nil {
+		return merged, nil
+	}
+	if err := validateSyncMachines(wanted.Machines); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrSyncStateConflict, err)
+	}
+	if base == nil {
+		base = NewSyncPool()
+	}
+	if err := mergeSyncField("local machine identity", base.LocalMachineID, wanted.LocalMachineID, &merged.LocalMachineID); err != nil {
+		return nil, err
+	}
+	if err := mergeSyncField("sync enabled", base.Enabled, wanted.Enabled, &merged.Enabled); err != nil {
+		return nil, err
+	}
+	if err := mergeSyncField("automatic sync enabled", base.AutoSync, wanted.AutoSync, &merged.AutoSync); err != nil {
+		return nil, err
+	}
+	if wanted.LastFullSync.After(base.LastFullSync) && wanted.LastFullSync.After(merged.LastFullSync) {
+		merged.LastFullSync = wanted.LastFullSync
+	}
+	for id, previous := range base.Machines {
+		if _, present := wanted.Machines[id]; present {
+			continue
+		}
+		current := merged.Machines[id]
+		if current != nil && !sameMachineConfiguration(previous, current) {
+			return nil, fmt.Errorf("%w: machine configuration", ErrSyncStateConflict)
+		}
+		delete(merged.Machines, id)
+	}
+	for id, desired := range wanted.Machines {
+		previous, current := base.Machines[id], merged.Machines[id]
+		if previous == nil {
+			if current != nil && !sameMachineConfiguration(current, desired) {
+				return nil, fmt.Errorf("%w: machine already exists", ErrSyncStateConflict)
+			}
+			if current == nil {
+				value := *desired
+				merged.Machines[id] = &value
+			}
+			continue
+		}
+		if current == nil {
+			// A stale runtime observation must not recreate a removed host.
+			if !sameMachineConfiguration(previous, desired) {
+				return nil, fmt.Errorf("%w: machine was removed", ErrSyncStateConflict)
+			}
+			continue
+		}
+		if err := mergeSyncMachine(previous, desired, current); err != nil {
+			return nil, err
+		}
+	}
+	if err := validateSyncMachines(merged.Machines); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrSyncStateConflict, err)
+	}
+	return merged, nil
+}
+
+func validateSyncMachines(machines map[string]*Machine) error {
+	var names []string
+	for id, machine := range machines {
+		if machine == nil {
+			return fmt.Errorf("sync pool contains a null machine")
+		}
+		if id != machine.ID {
+			return fmt.Errorf("sync pool machine key differs from its ID")
+		}
+		for _, name := range names {
+			if strings.EqualFold(name, machine.Name) {
+				return fmt.Errorf("sync pool contains duplicate machine names")
+			}
+		}
+		names = append(names, machine.Name)
+	}
+	return nil
+}
+
+func sameMachineConfiguration(a, b *Machine) bool {
+	return a != nil && b != nil && a.ID == b.ID && a.Name == b.Name && a.Address == b.Address &&
+		a.Port == b.Port && a.SSHUser == b.SSHUser && a.SSHKeyPath == b.SSHKeyPath &&
+		a.RemotePath == b.RemotePath && a.Source == b.Source && a.AddedAt.Equal(b.AddedAt)
+}
+
+func sameMachineObservation(a, b *Machine) bool {
+	return a.Status == b.Status && a.LastError == b.LastError &&
+		a.LastSync.Equal(b.LastSync) && a.LastErrorAt.Equal(b.LastErrorAt)
+}
+
+func mergeSyncMachine(base, wanted, latest *Machine) error {
+	for _, field := range []struct {
+		name          string
+		before, after string
+		target        *string
+	}{
+		{"machine name", base.Name, wanted.Name, &latest.Name},
+		{"machine address", base.Address, wanted.Address, &latest.Address},
+		{"SSH user", base.SSHUser, wanted.SSHUser, &latest.SSHUser},
+		{"SSH key path", base.SSHKeyPath, wanted.SSHKeyPath, &latest.SSHKeyPath},
+		{"remote path", base.RemotePath, wanted.RemotePath, &latest.RemotePath},
+		{"machine source", base.Source, wanted.Source, &latest.Source},
+	} {
+		if err := mergeSyncField(field.name, field.before, field.after, field.target); err != nil {
+			return err
+		}
+	}
+	if err := mergeSyncField("SSH port", base.Port, wanted.Port, &latest.Port); err != nil {
+		return err
+	}
+	if !wanted.AddedAt.Equal(base.AddedAt) {
+		if !latest.AddedAt.Equal(base.AddedAt) && !latest.AddedAt.Equal(wanted.AddedAt) {
+			return fmt.Errorf("%w: machine creation time", ErrSyncStateConflict)
+		}
+		latest.AddedAt = wanted.AddedAt
+	}
+	// A completion observed against an older destination must not mark a
+	// concurrently edited host, key, port or vault path as synchronized.
+	if !sameMachineConfiguration(wanted, latest) || sameMachineObservation(base, wanted) {
+		return nil
+	}
+	observedAt := func(machine *Machine) time.Time {
+		if machine.LastErrorAt.After(machine.LastSync) {
+			return machine.LastErrorAt
+		}
+		return machine.LastSync
+	}
+	if sameMachineObservation(base, latest) || observedAt(wanted).After(observedAt(latest)) {
+		latest.Status, latest.LastError = wanted.Status, wanted.LastError
+		latest.LastSync, latest.LastErrorAt = wanted.LastSync, wanted.LastErrorAt
+	}
 	return nil
 }
 
