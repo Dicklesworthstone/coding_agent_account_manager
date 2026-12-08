@@ -826,7 +826,7 @@ func (s *Syncer) executeOperation(client *SSHClient, op *SyncOperation) *SyncRes
 	return result
 }
 
-// pushProfile retains SFTP replication for other providers. Claude, Gemini and every
+// pushProfile retains SFTP replication for other providers. Claude, Gemini, Codex and every
 // metadata-only seed must use the guarded peer protocol.
 func (s *Syncer) pushProfile(client *SSHClient, machine *Machine, provider, profile string, metadataOnly bool) error {
 	if err := validateSyncProfileRef(ProfileRef{Provider: provider, Profile: profile}); err != nil {
@@ -856,7 +856,7 @@ func (s *Syncer) pushProfile(client *SSHClient, machine *Machine, provider, prof
 	return nil
 }
 
-// pullProfile retains SFTP replication for other providers. Claude, Gemini and every
+// pullProfile retains SFTP replication for other providers. Claude, Gemini, Codex and every
 // metadata-only seed must use the guarded peer protocol.
 func (s *Syncer) pullProfile(client *SSHClient, machine *Machine, provider, profile string, metadataOnly bool) error {
 	if err := validateSyncProfileRef(ProfileRef{Provider: provider, Profile: profile}); err != nil {

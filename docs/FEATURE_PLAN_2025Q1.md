@@ -522,6 +522,15 @@ saved grant. Its complete captured source is checked after input preparation
 and immediately before process start; later retries use normal saved-account
 activation. Interactive launch carries the same capture through process start.
 
+Managed launches also capture the selected native authority after activation
+and require the exact installed credential through command construction. The
+final startup check includes credential bytes, native home paths and storage
+selection. A changed login, removed file or changed credential store refuses
+the launch without overwriting the independent native change, attributing a
+cooldown to the unstarted account or consuming an actual retry. This binds
+grant-specific eligibility through the prestart check; native clients do not
+share CAAM's mutation lock after process startup.
+
 Gemini native launch captures one selected grant, pins its canonical home and
 credential environment, and blocks project dotenv from substituting another
 account or cloud project. It validates captured project and system policies
@@ -663,7 +672,7 @@ profile: a later failure can leave earlier profiles imported, with the completed
 count and recovery paths reported. There is no archive-wide transaction or
 crash-recovery promise.
 
-SSH Claude and Gemini transfers and all metadata-only seeds require guarded sync protocol 1
+SSH Claude, Codex and Gemini transfers and all metadata-only seeds require guarded sync protocol 1
 on both hosts and stop with an update error if the peer is unavailable or too old;
 there is no unguarded file-copy fallback. Claude replication compares exact token
 pairs or verified account and organization UUIDs before comparing selected-token
@@ -672,6 +681,18 @@ identity checks stay offline. Complete profile exchanges hold both managed vault
 locks and recheck source and destination generations through publication.
 Replacing a profile retains its full predecessor, while recovery preserves an
 independently changed login.
+
+Explicit Codex replication now uses that complete guarded exchange for both
+manual and automatic sync. Inspection binds the selected native `auth.json` to
+its saved file-store policy; external keychain, automatic and ephemeral stores
+are rejected. Replacement requires the same selected grant or an unchanged
+refresh token scoped to the same workspace, no conflicting user claims, and a
+strictly later known selected access-token expiry. Unsigned token claims can
+reject conflicting ownership but cannot authorize a new refresh-token family.
+Equal or unknown expiry preserves existing profiles. Selected API keys can seed
+missing profiles, while different keys or methods are conflicts. Both peers
+repeat these checks without inspecting remote paths as local files or falling
+back to per-file copying. Codex retains its host-local default.
 
 Gemini replication now uses that complete guarded exchange on both hosts. Its
 captured settings and dotenv select the credential before native and legacy
@@ -694,6 +715,16 @@ root; discovery and transfer both use its `vault` subdirectory. These operations
 provide per-profile returned-error recovery, not a transaction across machines
 or a guarantee after a crash.
 
+Explicit replication can populate a previously created host-local logical seed.
+The guarded handshake recognizes only the exact metadata-only seed shape, with
+the expected provider/name/type and writer-supported description/tags; extra
+artifacts, unknown metadata and partial credentials remain invalid. Planning
+can use a seed as an empty destination or a candidate for pulling a real login,
+while actual credential publication still requires a valid selected source.
+Two seeds do not create a login. Existing source/destination generation checks
+and predecessor retention apply, and automatic work digests detect the policy
+change even when the source credential itself did not change.
+
 Automatic sync now connects accepted credential publication to the existing
 daemon. Successful native/isolated backups, accepted refreshes (including
 incomplete live delivery), and discovery durably enqueue work with its canonical
@@ -705,7 +736,7 @@ source, and acknowledges only its queued generation. Newer publications survive
 older completions. Pending work survives restarts and failures with persisted
 backoff and no age eviction; full or malformed state is reported. Legacy retries
 without a vault namespace require explicit manual resolution. Automatic
-credential transfer uses only the guarded Claude/Gemini exchange; other providers
+credential transfer uses only the guarded Claude/Codex/Gemini exchange; other providers
 require host-local metadata policy or an explicit direct manual sync.
 
 Configuration, queue and history saves merge against current state under a

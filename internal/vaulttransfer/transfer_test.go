@@ -306,6 +306,268 @@ func TestGeminiTransferRejectsChangedAndOversizedSelectedFiles(t *testing.T) {
 	}
 }
 
+func codexTransferID(subject, workspace string, expiry time.Time) string {
+	claims := map[string]any{"sub": subject, "email": "shared@example.invalid"}
+	if workspace != "" {
+		claims["https://api.openai.com/auth"] = map[string]string{"chatgpt_account_id": workspace}
+	}
+	if !expiry.IsZero() {
+		claims["exp"] = expiry.Unix()
+	}
+	data, _ := json.Marshal(claims)
+	return "e30." + base64.RawURLEncoding.EncodeToString(data) + ".synthetic"
+}
+
+func codexTransferGrant(access, refresh, workspace, subject string, expiry time.Time) string {
+	tokens := map[string]any{"access_token": access}
+	if refresh != "" {
+		tokens["refresh_token"] = refresh
+	}
+	if workspace != "" {
+		tokens["account_id"] = workspace
+	}
+	if subject != "" {
+		tokens["id_token"] = codexTransferID(subject, workspace, time.Time{})
+	}
+	if !expiry.IsZero() {
+		tokens["expires_at"] = expiry.Unix()
+	}
+	data, _ := json.Marshal(map[string]any{"auth_mode": "chatgpt", "tokens": tokens})
+	return string(data)
+}
+
+func TestCodexTransferInspectsOnlySelectedCapturedCredentials(t *testing.T) {
+	expiry := time.Date(2027, 1, 2, 3, 4, 5, 0, time.UTC)
+	selected := codexTransferGrant("synthetic-selected", "synthetic-refresh", "workspace", "owner", expiry)
+	selectedJWT := codexTransferID("owner", "workspace", expiry)
+	ignoredJWT := codexTransferID("other-owner", "other-workspace", expiry.Add(24*time.Hour))
+	withIgnoredRoot, _ := json.Marshal(map[string]any{
+		"auth_mode": "chatgpt", "account_id": "unused-workspace", "id_token": ignoredJWT,
+		"expires_at": expiry.Add(48 * time.Hour).Unix(),
+		"tokens":     map[string]any{"access_token": selectedJWT, "refresh_token": "synthetic-refresh"},
+	})
+	// Saved transfer must never borrow the current machine's selected native
+	// store or environment key when inspecting another saved login.
+	native := t.TempDir()
+	writeProfileFile(t, native, "config.toml", "cli_auth_credentials_store = \"keyring\"\n")
+	t.Setenv("CODEX_HOME", native)
+	t.Setenv("OPENAI_API_KEY", "synthetic-ambient-key")
+	t.Setenv("CODEX_API_KEY", "synthetic-ambient-exec-key")
+	for _, tc := range []struct {
+		name   string
+		files  map[string]string
+		method string
+		fail   bool
+	}{
+		{"native nested grant", map[string]string{"auth.json": selected}, "oauth", false},
+		{"file store explicitly selected", map[string]string{"auth.json": selected, "config.toml": "cli_auth_credentials_store = \"file\"\n"}, "oauth", false},
+		{"selected nested identity and access expiry", map[string]string{"auth.json": string(withIgnoredRoot)}, "oauth", false},
+		{"explicit key ignores malformed OAuth", map[string]string{"auth.json": `{"auth_mode":"apikey","OPENAI_API_KEY":"synthetic-selected-key","tokens":"malformed-unused-cache","last_refresh":false}`}, "api-key", false},
+		{"implicit key without OAuth", map[string]string{"auth.json": `{"OPENAI_API_KEY":"synthetic-selected-key","tokens":null}`}, "api-key", false},
+		{"OAuth ignores unused API key", map[string]string{"auth.json": `{"auth_mode":"chatgpt","OPENAI_API_KEY":"synthetic-unused-key","access_token":"selected","expires_at":1798859045}`}, "oauth", false},
+		{"keychain selection", map[string]string{"auth.json": selected, "config.toml": "cli_auth_credentials_store = \"keyring\"\n"}, "", true},
+		{"automatic store selection", map[string]string{"auth.json": selected, "config.toml": "cli_auth_credentials_store = \"auto\"\n"}, "", true},
+		{"ephemeral store selection", map[string]string{"auth.json": selected, "config.toml": "cli_auth_credentials_store = \"ephemeral\"\n"}, "", true},
+		{"malformed store selector", map[string]string{"auth.json": selected, "config.toml": "cli_auth_credentials_store = false\n"}, "", true},
+		{"missing selected auth", map[string]string{"config.toml": "cli_auth_credentials_store = \"file\"\n"}, "", true},
+		{"empty selected auth", map[string]string{"auth.json": ""}, "", true},
+		{"conflicting key aliases", map[string]string{"auth.json": `{"auth_mode":"apikey","OPENAI_API_KEY":"first","apiKey":"second"}`}, "", true},
+		{"missing selected key", map[string]string{"auth.json": `{"auth_mode":"apikey","tokens":{"access_token":"unused"}}`}, "", true},
+		{"ambiguous selected method", map[string]string{"auth.json": `{"OPENAI_API_KEY":"key","tokens":{"access_token":"oauth"}}`}, "", true},
+		{"conflicting OAuth aliases", map[string]string{"auth.json": `{"tokens":{"access_token":"first","accessToken":"second"}}`}, "", true},
+		{"conflicting credential generations", map[string]string{"auth.json": `{"access_token":"stale","tokens":{"access_token":"selected"}}`}, "", true},
+		{"empty refresh generation", map[string]string{"auth.json": `{"tokens":{"access_token":"selected","refresh_token":""}}`}, "", true},
+		{"unsupported native mode", map[string]string{"auth.json": `{"auth_mode":"external","access_token":"selected"}`}, "", true},
+		{"auth filename case alias", map[string]string{"AUTH.JSON": selected}, "", true},
+		{"config filename case alias", map[string]string{"auth.json": selected, "CONFIG.TOML": "cli_auth_credentials_store = \"keyring\"\n"}, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for name, data := range tc.files {
+				writeProfileFile(t, dir, name, data)
+			}
+			source := captureTestProfile(t, dir)
+			observed, err := InspectCodex(source)
+			if (err != nil) != tc.fail {
+				t.Fatalf("selected-source inspection error = %v, want failure %v", err, tc.fail)
+			}
+			if !tc.fail {
+				if observed.Method != tc.method {
+					t.Fatalf("method = %q, want %q", observed.Method, tc.method)
+				}
+				if tc.method == "oauth" && !observed.ExpiresAt.Equal(expiry) {
+					t.Fatal("expiry came from an ignored credential source")
+				}
+				if tc.method == "api-key" && (!observed.ExpiresAt.IsZero() || observed.fingerprint != codexDigest("synthetic-selected-key")) {
+					t.Fatal("selected API key inherited an ignored OAuth identity or expiry")
+				}
+			}
+			if err != nil && strings.Contains(err.Error(), "synthetic-") {
+				t.Fatal("inspection exposed credential material")
+			}
+			if err := source.Check(); err != nil {
+				t.Fatalf("read-only transfer inspection changed the source: %v", err)
+			}
+		})
+	}
+}
+
+func TestCodexTransferReplacementRequiresGrantAndWorkspaceContinuity(t *testing.T) {
+	expiry := time.Now().Add(time.Hour)
+	for _, tc := range []struct {
+		name, access, refresh, workspace, subject string
+		fail                                      bool
+	}{
+		{"exact grant", "current", "family", "workspace", "owner", false},
+		{"stable refresh renewal", "renewed", "family", "workspace", "owner", false},
+		{"matching unsigned claims cannot prove rotated family", "renewed", "rotated", "workspace", "owner", true},
+		{"shared refresh cannot change workspace", "renewed", "family", "other-workspace", "owner", true},
+		{"exact grant cannot change workspace", "current", "family", "other-workspace", "owner", true},
+		{"unscoped grant cannot inherit workspace", "current", "family", "", "owner", true},
+		{"shared refresh cannot change subject", "renewed", "family", "workspace", "other-owner", true},
+		{"exact grant cannot change subject", "current", "family", "workspace", "other-owner", true},
+		{"missing refresh cannot inherit ownership", "renewed", "", "workspace", "owner", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inspect := func(access, refresh, workspace, subject string) *CodexIdentity {
+				dir := t.TempDir()
+				writeProfileFile(t, dir, "auth.json", codexTransferGrant(access, refresh, workspace, subject, expiry))
+				observed, err := InspectCodex(captureTestProfile(t, dir))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return observed
+			}
+			current := inspect("current", "family", "workspace", "owner")
+			incoming := inspect(tc.access, tc.refresh, tc.workspace, tc.subject)
+			if err := CheckCodexReplacement(current, incoming); (err != nil) != tc.fail {
+				t.Fatalf("selected grant continuity error = %v, want failure %v", err, tc.fail)
+			}
+		})
+	}
+	for _, otherKey := range []string{"same", "different"} {
+		t.Run("API key/"+otherKey, func(t *testing.T) {
+			inspect := func(key string) *CodexIdentity {
+				dir := t.TempDir()
+				data, _ := json.Marshal(map[string]any{"auth_mode": "apikey", "OPENAI_API_KEY": key, "tokens": "ignored"})
+				writeProfileFile(t, dir, "auth.json", string(data))
+				observed, err := InspectCodex(captureTestProfile(t, dir))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return observed
+			}
+			if err := CheckCodexReplacement(inspect("same"), inspect(otherKey)); (err != nil) != (otherKey == "different") {
+				t.Fatalf("selected key continuity error = %v", err)
+			}
+		})
+	}
+}
+
+func TestCodexTransferRejectsMixedWorkspaceClaimsAndUnselectedFreshness(t *testing.T) {
+	expiry := time.Now().Add(time.Hour).Truncate(time.Second)
+	for _, tc := range []struct {
+		name, access, id, workspace string
+		fail                        bool
+	}{
+		{"contradictory selected workspace", codexTransferID("owner", "different", expiry), "", "workspace", true},
+		{"contradictory selected user", codexTransferID("owner", "workspace", expiry), codexTransferID("other", "workspace", expiry), "workspace", true},
+		{"unused ID token expiry", "opaque-selected-access", codexTransferID("owner", "workspace", expiry), "workspace", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			data, _ := json.Marshal(map[string]any{"tokens": map[string]any{"access_token": tc.access, "refresh_token": "family", "id_token": tc.id, "account_id": tc.workspace}, "last_refresh": expiry.Format(time.RFC3339)})
+			writeProfileFile(t, dir, "auth.json", string(data))
+			observed, err := InspectCodex(captureTestProfile(t, dir))
+			if (err != nil) != tc.fail {
+				t.Fatalf("mixed selected claims error = %v, want failure %v", err, tc.fail)
+			}
+			if !tc.fail && !observed.ExpiresAt.IsZero() {
+				t.Fatal("ID-token expiry or last_refresh substituted for selected access expiry")
+			}
+		})
+	}
+}
+
+func TestCodexTransferFreshnessBelongsToSelectedAccessGeneration(t *testing.T) {
+	expiry := time.Date(2027, 1, 2, 3, 4, 5, 0, time.UTC)
+	access := codexTransferID("owner", "workspace", expiry)
+	for _, tc := range []struct {
+		name string
+		root map[string]any
+		want time.Time
+	}{
+		{"outer expiry cannot override selected JWT", map[string]any{"tokens": map[string]any{"access_token": access}, "expires_at": expiry.Add(24 * time.Hour).Unix()}, expiry},
+		{"selected JWT precedes selected expiry hint", map[string]any{"tokens": map[string]any{"access_token": access, "expires_at": expiry.Add(24 * time.Hour).Unix()}}, expiry},
+		{"opaque nested token cannot borrow root expiry", map[string]any{"tokens": map[string]any{"access_token": "opaque"}, "expires_at": expiry.Unix()}, time.Time{}},
+		{"opaque nested token has selected deadline", map[string]any{"tokens": map[string]any{"access_token": "opaque", "expires_at": expiry.Unix()}}, expiry},
+		{"legacy flat token has selected deadline", map[string]any{"access_token": "opaque", "expires_at": expiry.Unix()}, expiry},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			data, _ := json.Marshal(tc.root)
+			writeProfileFile(t, dir, "auth.json", string(data))
+			observed, err := InspectCodex(captureTestProfile(t, dir))
+			if err != nil || !observed.ExpiresAt.Equal(tc.want) {
+				t.Fatalf("selected access deadline did not preserve its generation: %v", err)
+			}
+		})
+	}
+}
+
+func TestCodexTransferUnusableJWTExpiryCannotBorrowSelectedHints(t *testing.T) {
+	hint := time.Date(2027, 1, 2, 3, 4, 5, 0, time.UTC)
+	for _, tc := range []struct {
+		name string
+		exp  any
+		want time.Time
+	}{
+		{"before Unix epoch", int64(-1), time.Time{}},
+		{"Unix epoch remains a known expired deadline", int64(0), time.Unix(0, 0).UTC()},
+		{"after supported year", int64(253402300800), time.Time{}},
+		{"malformed string", "not-a-deadline", time.Time{}},
+		{"null claim", nil, time.Time{}},
+		{"fractional seconds", 1.5, time.Time{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			claims, _ := json.Marshal(map[string]any{"sub": "owner", "exp": tc.exp})
+			access := "e30." + base64.RawURLEncoding.EncodeToString(claims) + ".synthetic"
+			data, _ := json.Marshal(map[string]any{"tokens": map[string]any{"access_token": access, "expires_at": hint.Unix()}})
+			dir := t.TempDir()
+			writeProfileFile(t, dir, "auth.json", string(data))
+			observed, err := InspectCodex(captureTestProfile(t, dir))
+			if err != nil || !observed.ExpiresAt.Equal(tc.want) {
+				t.Fatalf("unusable or expired JWT claim inherited a newer deadline: %v", err)
+			}
+		})
+	}
+}
+
+func TestCodexTransferRejectsChangedAndOversizedSelectedFiles(t *testing.T) {
+	for _, name := range []string{"auth.json", "config.toml"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeProfileFile(t, dir, "auth.json", `{"api_key":"synthetic-selected"}`)
+			writeProfileFile(t, dir, name, strings.Repeat(" ", int(authfile.MaxDiscoveryFileBytes)+1))
+			if _, err := InspectCodex(captureTestProfile(t, dir)); err == nil || !strings.Contains(err.Error(), "supported size") {
+				t.Fatal("oversized captured artifact reached credential decoding")
+			}
+		})
+	}
+	for _, name := range []string{"auth.json", "config.toml"} {
+		t.Run("changed/"+name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeProfileFile(t, dir, "auth.json", `{"api_key":"synthetic-selected"}`)
+			writeProfileFile(t, dir, "config.toml", "cli_auth_credentials_store = \"file\"\n")
+			source := captureTestProfile(t, dir)
+			writeProfileFile(t, dir, name, "changed after capture")
+			if _, err := InspectCodex(source); err == nil {
+				t.Fatal("changed captured selection was accepted")
+			}
+		})
+	}
+}
+
 func TestPublicationSourceCheckRollsBackCompleteProfile(t *testing.T) {
 	for _, existing := range []bool{false, true} {
 		t.Run(map[bool]string{false: "new", true: "replacement"}[existing], func(t *testing.T) {
@@ -741,6 +1003,40 @@ func TestClaudeSettingsAuthorityDoesNotInheritIgnoredLegacyIdentity(t *testing.T
 			}
 			if err := sources[1].Check(); err != nil {
 				t.Fatalf("inspection or preparation modified the source: %v", err)
+			}
+		})
+	}
+}
+
+func TestClaudeTransferObservationDistinguishesSelectedAuthFromEmptyProfiles(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		files    map[string]string
+		selected bool
+		fail     bool
+	}{
+		{"metadata alone", map[string]string{"meta.json": `{"tool":"claude","profile":"work","type":"user"}`}, false, false},
+		{"policy alone", map[string]string{"settings.json": `{"theme":"dark"}`}, false, false},
+		{"empty primary suppresses helper", map[string]string{"auth.json": `{}`, "settings.json": `{"apiKeyHelper":"ignored-helper"}`}, false, false},
+		{"empty primary suppresses legacy", map[string]string{"auth.json": `{}`, ".claude.json": `{"oauthToken":"ignored-token"}`}, false, false},
+		{"malformed primary suppresses helper", map[string]string{"auth.json": "malformed", "settings.json": `{"apiKeyHelper":"ignored-helper"}`}, false, true},
+		{"selected helper route", map[string]string{"settings.json": `{"apiKeyHelper":"synthetic-configured-helper"}`}, true, false},
+		{"selected environment key route", map[string]string{"settings.json": `{"env":{"ANTHROPIC_API_KEY":"synthetic-key"}}`}, true, false},
+		{"selected legacy API key", map[string]string{"auth.json": `{"apiKey":"synthetic-key"}`}, true, false},
+		{"selected legacy token", map[string]string{".claude.json": `{"oauthToken":"synthetic-token"}`}, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for name, contents := range tc.files {
+				writeProfileFile(t, dir, name, contents)
+			}
+			before := captureTestProfile(t, dir)
+			observed, err := InspectClaude(before)
+			if (err != nil) != tc.fail || err == nil && observed.HasSelectedAuth != tc.selected {
+				t.Fatalf("selected authentication observation did not respect its primary source: %v", err)
+			}
+			if before.Check() != nil {
+				t.Fatal("selected authentication observation changed captured files")
 			}
 		})
 	}

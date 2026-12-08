@@ -66,12 +66,18 @@ var ErrUnsupportedCodexAuthMode = errors.New("unsupported Codex auth_mode")
 // CodexCredential describes the selected native login after structural checks.
 // Mode is "oauth" or "api-key"; unused native credential slots are ignored.
 type CodexCredential struct {
-	Mode        string
-	APIKey      string
-	AccessToken string
-	AccountID   string
-	ExpiresAt   time.Time
-	HasRefresh  bool
+	Mode         string
+	APIKey       string
+	AccessToken  string
+	RefreshToken string
+	AccountID    string
+	// Subject is an offline token claim, not verified ownership evidence.
+	Subject   string
+	ExpiresAt time.Time
+	// AccessExpiresAt belongs to the selected access token, never an ignored
+	// root or ID-token sibling. Its JWT deadline takes precedence when known.
+	AccessExpiresAt time.Time
+	HasRefresh      bool
 }
 
 // ParseCodexCredential checks one captured native credential without changing
@@ -203,8 +209,10 @@ func ParseCodexCredential(data []byte) (CodexCredential, error) {
 		}
 	}
 	result.AccountID = account.account
+	result.Subject = account.subject
+	result.RefreshToken = refresh
 	result.HasRefresh = refresh != ""
-	for _, obj := range []map[string]json.RawMessage{root, entry} {
+	for index, obj := range []map[string]json.RawMessage{root, entry} {
 		for _, key := range []string{"expires_at", "expiresAt", "expires"} {
 			if raw, exists := obj[key]; exists {
 				var value any
@@ -225,12 +233,32 @@ func ParseCodexCredential(data []byte) (CodexCredential, error) {
 					return result, fmt.Errorf("credential expiry fields conflict")
 				}
 				result.ExpiresAt = expiry
+				if index == 1 {
+					result.AccessExpiresAt = expiry
+				}
 			}
 		}
 	}
-	if result.ExpiresAt.IsZero() {
-		if id, err := identity.ExtractFromJWT(access); err == nil {
+	if id, err := identity.ExtractFromJWT(access); err == nil {
+		if result.ExpiresAt.IsZero() {
 			result.ExpiresAt = id.ExpiresAt
+		}
+		if !id.ExpiresAt.IsZero() {
+			result.AccessExpiresAt = time.Time{}
+			if id.ExpiresAt.Year() >= 1970 && id.ExpiresAt.Year() <= 9999 {
+				result.AccessExpiresAt = id.ExpiresAt
+			}
+		} else {
+			// The shared JWT reader reports both missing and malformed exp
+			// as zero. A present unusable claim must not borrow a later hint.
+			parts := strings.Split(access, ".")
+			payload, err := decodeBase64Segment(parts[1]) // The reader checked three parts.
+			var claims map[string]json.RawMessage
+			if err != nil || json.Unmarshal(payload, &claims) != nil || claims == nil {
+				result.AccessExpiresAt = time.Time{}
+			} else if _, present := claims["exp"]; present {
+				result.AccessExpiresAt = time.Time{}
+			}
 		}
 	}
 	return result, nil

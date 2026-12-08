@@ -428,7 +428,7 @@ func TestAccountIdentityUsesSelectedNestedCodexIdentity(t *testing.T) {
 			t.Fatal("unused root identity hid an exhausted selected-account alias")
 		}
 		parsed, err := ParseCodexCredential([]byte(nested))
-		if err != nil || parsed.AccountID != "selected-workspace" {
+		if err != nil || parsed.AccountID != "selected-workspace" || parsed.Subject != "selected-user" || parsed.RefreshToken != "synthetic-selected-refresh" {
 			t.Fatalf("selected scope = %q, %v", parsed.AccountID, err)
 		}
 	}

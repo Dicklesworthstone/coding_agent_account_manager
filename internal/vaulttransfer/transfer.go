@@ -14,6 +14,7 @@ import (
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/claudesettings"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/codexconfig"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 )
 
@@ -23,6 +24,9 @@ type ClaudeIdentity struct {
 	Fingerprint string
 	Binding     *identity.ClaudeIdentityBinding
 	BindingFile string
+	// HasSelectedAuth records selected credential material or a helper/key
+	// route, not provider verification or proof that a helper will succeed.
+	HasSelectedAuth bool
 }
 
 // InspectClaude selects the same credential authority as the native runtime.
@@ -48,6 +52,7 @@ func InspectClaude(snapshot *Snapshot) (*ClaudeIdentity, error) {
 		if err := authfile.ValidateCredentialData("claude", ".credentials.json", credentials); err != nil {
 			return nil, fmt.Errorf("invalid primary Claude credentials")
 		}
+		result.HasSelectedAuth = true
 	} else {
 		for _, name := range []string{"auth.json", "settings.json", ".claude.json"} {
 			data, exists, err := readClaudeFile(snapshot, name)
@@ -66,6 +71,7 @@ func InspectClaude(snapshot *Snapshot) (*ClaudeIdentity, error) {
 					// Helpers, API keys and environment grants own this login,
 					// but do not supply a verifiable OAuth account/org pair.
 					// Never inherit ownership from ignored legacy credentials.
+					result.HasSelectedAuth = true
 					break
 				}
 				continue // Policy alone does not replace the legacy authority.
@@ -92,6 +98,11 @@ func InspectClaude(snapshot *Snapshot) (*ClaudeIdentity, error) {
 				legacy.RefreshToken = legacy.CamelRefresh
 			}
 			if strings.TrimSpace(legacy.AccessToken) == "" {
+				hasAuth, materialErr := authfile.ClaudeCredentialMaterial(data, name)
+				result.HasSelectedAuth = materialErr == nil && hasAuth
+				if result.HasSelectedAuth && name == "auth.json" {
+					result.HasSelectedAuth = authfile.ValidateCredentialData("claude", name, data) == nil
+				}
 				if name == "auth.json" {
 					break // A present selected primary never falls back to legacy.
 				}
@@ -103,6 +114,7 @@ func InspectClaude(snapshot *Snapshot) (*ClaudeIdentity, error) {
 			if err != nil {
 				return nil, fmt.Errorf("cannot inspect legacy Claude credentials")
 			}
+			result.HasSelectedAuth = name != "auth.json" || authfile.ValidateCredentialData("claude", name, data) == nil
 			break
 		}
 	}
@@ -360,6 +372,109 @@ func CheckGeminiReplacement(current, incoming *GeminiIdentity) error {
 		return nil
 	}
 	return fmt.Errorf("gemini ownership is unverified for different credentials")
+}
+
+// CodexIdentity describes the credential selected by a captured auth.json.
+// Offline account and subject claims can reject a conflict, but cannot prove
+// ownership of a different refresh family. Private digests retain no tokens.
+type CodexIdentity struct {
+	Method    string
+	ExpiresAt time.Time
+
+	fingerprint string
+	refresh     string
+	workspace   string
+	subject     string
+}
+
+func (c *CodexIdentity) String() string   { return "<Codex transfer identity>" }
+func (c *CodexIdentity) GoString() string { return c.String() }
+
+// InspectCodex reads only the captured saved profile. A saved keychain, auto
+// or ephemeral store cannot lend its identity to an unused auth.json file;
+// missing config selects the native file-store default. Host config and
+// environment variables never participate in inspecting a peer's snapshot.
+func InspectCodex(snapshot *Snapshot) (*CodexIdentity, error) {
+	for name := range snapshot.entries {
+		for _, canonical := range []string{"auth.json", "config.toml"} {
+			if name != canonical && strings.EqualFold(name, canonical) {
+				return nil, fmt.Errorf("codex account file has noncanonical filename casing")
+			}
+		}
+	}
+	config, _, err := readCodexFile(snapshot, "config.toml")
+	if err != nil {
+		return nil, err
+	}
+	if err := codexconfig.CheckFileStoreData(config); err != nil {
+		return nil, fmt.Errorf("selected Codex credential store is not a captured file store")
+	}
+	data, present, err := readCodexFile(snapshot, "auth.json")
+	if err != nil {
+		return nil, err
+	}
+	if !present {
+		return nil, fmt.Errorf("selected Codex auth.json is missing")
+	}
+	credential, err := authfile.ParseCodexCredential(data)
+	if err != nil {
+		return nil, fmt.Errorf("invalid selected Codex credentials")
+	}
+	result := &CodexIdentity{Method: credential.Mode}
+	if credential.Mode == "api-key" {
+		result.fingerprint = codexDigest(credential.APIKey)
+		return result, nil
+	}
+	result.fingerprint = codexDigest(credential.AccessToken, credential.RefreshToken)
+	result.workspace = codexDigest(credential.AccountID)
+	result.ExpiresAt = credential.AccessExpiresAt
+	if credential.RefreshToken != "" {
+		result.refresh = codexDigest(credential.RefreshToken)
+	}
+	if credential.Subject != "" {
+		result.subject = codexDigest(credential.Subject)
+	}
+	return result, nil
+}
+
+func readCodexFile(snapshot *Snapshot, name string) ([]byte, bool, error) {
+	limit := authfile.MaxDiscoveryFileBytes
+	if name == "config.toml" {
+		limit = codexconfig.MaxConfigBytes
+	}
+	if captured, exists := snapshot.entries[name]; exists && captured.info.Size() > limit {
+		return nil, true, fmt.Errorf("codex account file exceeds its supported size: %s", name)
+	}
+	return snapshot.ReadFile(name)
+}
+
+func codexDigest(parts ...string) string {
+	data, _ := json.Marshal(parts)
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// CheckCodexReplacement requires the same selected key or OAuth grant, or an
+// unchanged refresh credential scoped to the same workspace. Unsigned JWT
+// claims and email labels cannot authorize a new refresh family. Callers must
+// separately require a strictly later, known selected access-token expiry.
+func CheckCodexReplacement(current, incoming *CodexIdentity) error {
+	if current == nil || incoming == nil || current.Method != incoming.Method {
+		return fmt.Errorf("codex authentication methods differ")
+	}
+	if current.workspace != incoming.workspace {
+		return fmt.Errorf("codex account or workspace differs; use a separate profile name")
+	}
+	if current.subject != "" && incoming.subject != "" && current.subject != incoming.subject {
+		return fmt.Errorf("codex account subjects differ; use a separate profile name")
+	}
+	if current.fingerprint != "" && current.fingerprint == incoming.fingerprint {
+		return nil
+	}
+	if current.Method == "oauth" && current.refresh != "" && current.refresh == incoming.refresh {
+		return nil
+	}
+	return fmt.Errorf("codex ownership is unverified for different credentials")
 }
 
 // Prepare copies a captured profile into an empty private directory and binds

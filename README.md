@@ -1807,10 +1807,10 @@ caam sync log --errors
 `--remote-path` specifies the remote CAAM **data directory**. Both discovery and
 transfer append `vault`, so `/srv/caam` selects `/srv/caam/vault`.
 
-Claude and Gemini credential transfers, and all metadata-only transfers,
+Claude, Codex and Gemini credential transfers, and all metadata-only transfers,
 require CAAM with **sync protocol 1 on both hosts**, with `caam` available to
-the remote SSH session. Gemini also requires a peer build that supports
-Gemini credential exchange.
+the remote SSH session. Codex and Gemini also require a peer build that supports
+the corresponding provider's credential exchange.
 An older or unavailable peer produces an update error; these transfers never
 fall back to unguarded file copying.
 
@@ -1821,6 +1821,14 @@ proof or other arbitrary metadata, and it never replaces an existing profile.
 Each machine keeps its independently obtained login. See the [FAQ's sync policy
 example](#faq) for explicit policy overrides.
 
+After replication is explicitly enabled, a guarded transfer can populate the
+logical profile created by an earlier host-local sync. CAAM recognizes only its
+strict metadata-only seed layout and retains that seed as the predecessor.
+Unknown metadata, extra artifacts, malformed files and partial credentials do
+not qualify. A seed cannot overwrite a real login, and two seeds remain
+credentialless until one machine obtains a login. Automatic sync rechecks this
+transition when the policy changes.
+
 With Claude credential replication explicitly enabled, replacing an existing
 profile requires the exact access/refresh pair or matching verified account
 **and organization UUIDs** before freshness is considered. Shared email addresses
@@ -1828,6 +1836,19 @@ and names cannot authorize replacement. Unknown ownership across different
 grants, a conflicting organization or unavailable selected-token expiry preserves
 existing profiles. These checks use captured files and cached proof offline;
 they do not refresh tokens or establish that an expired token is still usable.
+
+Explicit Codex replication uses the same guarded exchange. It captures the
+selected `auth.json` and saved file-store policy without consulting either
+machine's ambient login. Existing OAuth profiles must share the exact grant or
+an unchanged refresh token in the same workspace, with no conflicting user
+claims. Only a strictly later known selected access-token expiry can replace a
+profile. A matching email or decoded JWT subject cannot authorize a different
+refresh-token family. Unknown or equal expiry preserves both profiles. A saved
+API key can seed a missing profile; a different key or authentication method is
+a conflict. Keychain, automatic and ephemeral credential stores are refused.
+This does not make sharing a rotating refresh-token family safe: Codex remains
+host-local by default, and independently rotated grants require separate
+profiles or a new native login.
 
 Gemini defaults to replication through the same guarded exchange. It reads the
 selected saved authentication method and OAuth cache, including native
@@ -1877,8 +1898,8 @@ A full or damaged queue produces a warning while preserving the accepted backup
 or renewal; existing pending jobs are never evicted to make room.
 
 Automatic transfers retain the provider policies above. Claude and Codex default
-to host-local metadata; credential replication uses the guarded Claude/Gemini
-exchange. Cursor and OpenCode require explicit host-local policy for automatic
+to host-local metadata; credential replication uses the guarded
+Claude/Codex/Gemini exchange. Cursor and OpenCode require explicit host-local policy for automatic
 sync; their existing credential transfers remain available through explicit
 `caam sync`. Both hosts need the corresponding guarded peer support.
 
@@ -2510,6 +2531,13 @@ checks still apply. The first attempt preserves the captured native files and
 checks them again immediately before starting the child. Later headless retries
 activate the selected saved account normally.
 
+Every managed headless launch checks the activated native credential, home and
+credential-store selection again after command construction. If a native login
+or configuration changes before startup, CAAM refuses the launch and preserves
+that independent change. An account whose child never started is not charged a
+cooldown or counted as a completed retry. This prestart check does not lock a
+native client against later credential changes while it is running.
+
 Native Gemini launches pin the selected OAuth login or saved API key and cloud
 project context in the child environment, so a project `.env` cannot replace
 them. Headless retries rebuild that environment for each selected account.
@@ -3006,7 +3034,7 @@ With care — and `caam sync` is now provider-aware about what is safe to move. 
 
 Forcing `replicate` for a rotating provider prints a loud warning whenever both machines already hold diverged copies, because converging them is exactly the revocation hazard. `caam sync status` shows the resolved policy per provider.
 
-Claude and Gemini replication and metadata-only transfers require the guarded protocol on
+Claude, Codex and Gemini replication and metadata-only transfers require the guarded protocol on
 both hosts. See [Synchronizing Profiles over SSH](#synchronizing-profiles-over-ssh)
 for compatibility, account ownership checks and recovery reporting.
 
