@@ -1125,6 +1125,35 @@ func (v *Vault) ValidateProfileCredentials(fileSet AuthFileSet, profile string) 
 	return nil
 }
 
+// ReadProfileCredential reads the selected, bounded source from a saved
+// vault profile. It never consults native files, keychains, isolated profiles or
+// ambient credentials, and does not migrate legacy filenames. The returned
+// filename is canonical; data contains the captured saved bytes. Method is the
+// effective authentication method established from those files, when known.
+// Vertex returns its selected method even without settings bytes, because its
+// ADC grant is external. Reading for display does not establish activation
+// eligibility and never reads that external grant.
+func (v *Vault) ReadProfileCredential(fileSet AuthFileSet, profile string) (name, method string, data []byte, err error) {
+	profileDir, err := v.safeProfileDir(fileSet.Tool, profile)
+	if err != nil {
+		return "", "", nil, err
+	}
+	state, err := readSwitchStateLimited(fileSet, profileDir, MaxDiscoveryFileBytes)
+	if err != nil {
+		return "", "", nil, err
+	}
+	if fileSet.Tool == "gemini" && state.authMethod == "vertex-ai" {
+		return state.credentialName, state.authMethod, state.credential, nil
+	}
+	if err := validateSelectionState(fileSet, state); err != nil {
+		return "", "", nil, err
+	}
+	if state.credentialName == "" || len(state.credential) == 0 {
+		return "", "", nil, ErrNoCredentials
+	}
+	return state.credentialName, state.authMethod, state.credential, nil
+}
+
 // validateCredentialFiles applies file-set completeness before restore can
 // mutate anything. An empty profileDir checks live files (after a caller has
 // explicitly handled any keychain mirror). Other providers keep their existing

@@ -14,7 +14,12 @@ func ExtractFromGenericAuth(path string) (*Identity, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read auth file: %w", err)
 	}
+	return ParseGenericAuth(data)
+}
 
+// ParseGenericAuth extracts display identity from captured auth bytes without
+// consulting another file or credential generation.
+func ParseGenericAuth(data []byte) (*Identity, error) {
 	var auth map[string]interface{}
 	if err := json.Unmarshal(data, &auth); err != nil {
 		return nil, fmt.Errorf("parse auth file: %w", err)

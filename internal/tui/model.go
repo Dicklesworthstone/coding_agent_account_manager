@@ -116,6 +116,7 @@ type vaultProfileMeta struct {
 	Description string
 	Tags        []string
 	Account     string
+	AuthMode    string
 }
 
 // Model is the main Bubble Tea model for the caam TUI.
@@ -128,8 +129,6 @@ type Model struct {
 	profiles            map[string][]Profile // Profiles by provider
 	selected            int                  // Currently selected profile index
 	selectedProfileName string               // Selected profile name (source of truth for actions)
-	profileStore        *profile.Store
-	profileMeta         map[string]map[string]*profile.Profile
 	vaultMeta           map[string]map[string]vaultProfileMeta
 
 	// View state
@@ -204,7 +203,7 @@ type Model struct {
 
 // DefaultProviders returns the default list of provider names.
 func DefaultProviders() []string {
-	return []string{"claude", "codex", "gemini", "grok", "opencode", "cursor"}
+	return []string{"claude", "codex", "gemini", "grok", "opencode", "cursor", "agy"}
 }
 
 // New creates a new TUI model with default settings.
@@ -275,8 +274,6 @@ func NewWithProvidersAndConfig(providers []string, cfg *config.SPMConfig) Model 
 		runtime:         runtime,
 		safety:          safety,
 		cwd:             cwd,
-		profileStore:    profile.NewStore(profile.DefaultStorePath()),
-		profileMeta:     make(map[string]map[string]*profile.Profile),
 		vaultMeta:       make(map[string]map[string]vaultProfileMeta),
 		projectStore:    project.NewStore(""),
 		healthStorage:   health.NewStorage(""),
@@ -455,13 +452,7 @@ func (m *Model) clearActivitySpinner() {
 func (m Model) loadProfiles() tea.Msg {
 	vault := authfile.NewVault(m.vaultPath)
 	profiles := make(map[string][]Profile)
-	meta := make(map[string]map[string]*profile.Profile)
 	vaultMeta := make(map[string]map[string]vaultProfileMeta)
-
-	store := m.profileStore
-	if store == nil {
-		store = profile.NewStore(profile.DefaultStorePath())
-	}
 
 	for _, name := range m.providers {
 		names, err := vault.List(name)
@@ -480,7 +471,6 @@ func (m Model) loadProfiles() tea.Msg {
 
 		sort.Strings(names)
 		ps := make([]Profile, 0, len(names))
-		meta[name] = make(map[string]*profile.Profile)
 		vaultMeta[name] = make(map[string]vaultProfileMeta)
 		for _, prof := range names {
 			ps = append(ps, Profile{
@@ -488,17 +478,12 @@ func (m Model) loadProfiles() tea.Msg {
 				Provider: name,
 				IsActive: prof == active,
 			})
-			if store != nil {
-				if loaded, err := store.Load(name, prof); err == nil && loaded != nil {
-					meta[name][prof] = loaded
-				}
-			}
 			vaultMeta[name][prof] = loadVaultProfileMeta(vault, name, prof)
 		}
 		profiles[name] = ps
 	}
 
-	return profilesLoadedMsg{profiles: profiles, meta: meta, vaultMeta: vaultMeta}
+	return profilesLoadedMsg{profiles: profiles, vaultMeta: vaultMeta}
 }
 
 func authFileSetForProvider(provider string) (authfile.AuthFileSet, bool) {
@@ -508,7 +493,6 @@ func authFileSetForProvider(provider string) (authfile.AuthFileSet, bool) {
 // profilesLoadedMsg is sent when profiles are loaded.
 type profilesLoadedMsg struct {
 	profiles  map[string][]Profile
-	meta      map[string]map[string]*profile.Profile
 	vaultMeta map[string]map[string]vaultProfileMeta
 }
 
@@ -805,11 +789,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case profilesLoadedMsg:
 		m.profiles = msg.profiles
-		if msg.meta != nil {
-			m.profileMeta = msg.meta
-		} else {
-			m.profileMeta = make(map[string]map[string]*profile.Profile)
-		}
 		if msg.vaultMeta != nil {
 			m.vaultMeta = msg.vaultMeta
 		} else {
@@ -833,9 +812,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.profiles = msg.profiles
-		if msg.meta != nil {
-			m.profileMeta = msg.meta
-		}
 		if msg.vaultMeta != nil {
 			m.vaultMeta = msg.vaultMeta
 		}
@@ -1596,18 +1572,29 @@ func (m Model) handleEditProfile() (tea.Model, tea.Cmd) {
 	}
 	provider := m.currentProvider()
 
-	meta := m.profileMetaFor(provider, info.Name)
-	if meta == nil {
-		m.statusMsg = fmt.Sprintf("Profile metadata not found. Create with: caam profile add %s %s", provider, info.Name)
+	if authfile.IsSystemProfile(info.Name) {
+		m.statusMsg = "Recovery snapshot labels cannot be edited"
+		return m, nil
+	}
+	vault := authfile.NewVault(m.vaultPath)
+	labels, err := vault.Labels(provider, info.Name)
+	if err != nil {
+		m.statusMsg = fmt.Sprintf("Cannot edit saved profile: %v", err)
 		return m, nil
 	}
 
 	fields := []FieldDefinition{
-		{Label: "Description", Placeholder: "Notes about this profile", Value: meta.Description, Required: false},
-		{Label: "Account Label", Placeholder: "user@example.com", Value: meta.AccountLabel, Required: false},
-		{Label: "Browser Command", Placeholder: "chrome / firefox", Value: meta.BrowserCommand, Required: false},
-		{Label: "Browser Profile", Placeholder: "Profile 1", Value: meta.BrowserProfileDir, Required: false},
-		{Label: "Browser Name", Placeholder: "Work Chrome", Value: meta.BrowserProfileName, Required: false},
+		{Label: "Description", Placeholder: "Notes about this profile", Value: labels.Description},
+		{
+			Label: "Tags", Placeholder: "work, client-a", Value: strings.Join(labels.Tags, ", "),
+			Hint: "Comma-separated tags; up to 10, using letters, numbers and hyphens",
+			Validate: func(value string) string {
+				if _, err := parseVaultProfileTags(value); err != nil {
+					return err.Error()
+				}
+				return ""
+			},
+		},
 	}
 
 	m.editDialog = NewMultiFieldDialog("Edit Profile", fields)
@@ -1633,29 +1620,34 @@ func (m Model) handleEditProfileKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case DialogResultSubmit:
 		provider := m.pendingEditProvider
 		name := m.pendingEditProfile
-		meta := m.profileMetaFor(provider, name)
-		if meta == nil {
-			m.editDialog = nil
-			m.state = stateList
-			m.pendingEditProvider = ""
-			m.pendingEditProfile = ""
-			m.statusMsg = "Profile metadata not found"
-			return m, nil
+		// The last field can submit directly; validate before any metadata write.
+		if !m.editDialog.Validate() {
+			m.editDialog.result = DialogResultNone
+			return m, cmd
 		}
 
 		values := m.editDialog.ValueMap()
-		meta.Description = strings.TrimSpace(values["Description"])
-		meta.AccountLabel = strings.TrimSpace(values["Account Label"])
-		meta.BrowserCommand = strings.TrimSpace(values["Browser Command"])
-		meta.BrowserProfileDir = strings.TrimSpace(values["Browser Profile"])
-		meta.BrowserProfileName = strings.TrimSpace(values["Browser Name"])
-
-		if err := meta.Save(); err != nil {
-			m.editDialog = nil
-			m.state = stateList
-			m.statusMsg = fmt.Sprintf("Failed to save profile: %v", err)
-			return m, nil
+		tags, err := parseVaultProfileTags(values["Tags"])
+		if err != nil {
+			m.editDialog.result = DialogResultNone
+			m.statusMsg = err.Error()
+			return m, cmd
 		}
+		labels := authfile.ProfileLabels{Description: strings.TrimSpace(values["Description"]), Tags: tags}
+
+		vault := authfile.NewVault(m.vaultPath)
+		if err := vault.SetLabels(provider, name, labels); err != nil {
+			m.editDialog.result = DialogResultNone
+			m.statusMsg = fmt.Sprintf("Failed to save profile: %v", err)
+			return m, cmd
+		}
+		if m.vaultMeta == nil {
+			m.vaultMeta = make(map[string]map[string]vaultProfileMeta)
+		}
+		if m.vaultMeta[provider] == nil {
+			m.vaultMeta[provider] = make(map[string]vaultProfileMeta)
+		}
+		m.vaultMeta[provider][name] = loadVaultProfileMeta(vault, provider, name)
 
 		m.editDialog = nil
 		m.state = stateList
@@ -1676,6 +1668,19 @@ func (m Model) handleEditProfileKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 
 	return m, cmd
+}
+
+func parseVaultProfileTags(value string) ([]string, error) {
+	tags := mergeTags(strings.Split(value, ","))
+	for _, tag := range tags {
+		if err := profile.ValidateTag(tag); err != nil {
+			return nil, err
+		}
+	}
+	if len(tags) > profile.MaxTagCount {
+		return nil, fmt.Errorf("maximum of %d tags allowed", profile.MaxTagCount)
+	}
+	return tags, nil
 }
 
 type syncMachineDialogValues struct {
@@ -2023,17 +2028,6 @@ func (m Model) selectedProfileNameValue() string {
 	return ""
 }
 
-func (m Model) profileMetaFor(provider, name string) *profile.Profile {
-	if m.profileMeta == nil {
-		return nil
-	}
-	byProvider, ok := m.profileMeta[provider]
-	if !ok {
-		return nil
-	}
-	return byProvider[name]
-}
-
 func (m Model) vaultMetaFor(provider, name string) vaultProfileMeta {
 	if m.vaultMeta == nil {
 		return vaultProfileMeta{}
@@ -2046,69 +2040,104 @@ func (m Model) vaultMetaFor(provider, name string) vaultProfileMeta {
 }
 
 func loadVaultProfileMeta(vault *authfile.Vault, provider, name string) vaultProfileMeta {
-	meta := vaultProfileMeta{}
+	meta := vaultProfileMeta{AuthMode: "unknown"}
 	if vault == nil || provider == "" || name == "" {
 		return meta
 	}
 
-	profileDir := vault.ProfilePath(provider, name)
-	metaPath := filepath.Join(profileDir, "meta.json")
-	if raw, err := os.ReadFile(metaPath); err == nil {
-		var stored struct {
-			Description string   `json:"description"`
-			Tags        []string `json:"tags"`
-		}
-		if err := json.Unmarshal(raw, &stored); err == nil {
-			meta.Description = strings.TrimSpace(stored.Description)
-			meta.Tags = stored.Tags
-		}
+	if labels, err := vault.Labels(provider, name); err == nil {
+		meta.Description = strings.TrimSpace(labels.Description)
+		meta.Tags = labels.Tags
 	}
 
-	meta.Account = vaultIdentityEmail(provider, profileDir)
+	meta.AuthMode, meta.Account = vaultCredentialDisplay(vault, provider, name)
 	return meta
 }
 
-func vaultIdentityEmail(provider, profileDir string) string {
+// vaultCredentialDisplay reads only the saved source selected by the native
+// provider. A same-named isolated profile and unused credential slots cannot
+// supply an account label or authentication mode for this vault inventory.
+func vaultCredentialDisplay(vault *authfile.Vault, provider, profileName string) (string, string) {
+	fileSet, ok := authFileSetForProvider(provider)
+	if !ok {
+		return "unknown", ""
+	}
+	profileDir := vault.ProfilePath(provider, profileName)
+	name, method, data, err := vault.ReadProfileCredential(fileSet, profileName)
+	if err != nil {
+		return "unknown", ""
+	}
+	mode := "unknown"
 	var id *identity.Identity
 	switch provider {
 	case "codex":
-		id, _ = identity.ExtractFromCodexAuth(filepath.Join(profileDir, "auth.json"))
+		credential, err := authfile.ParseCodexCredential(data)
+		if err != nil {
+			return "unknown", ""
+		}
+		mode = credential.Mode
+		if mode == "api-key" {
+			return mode, ""
+		}
+		// Nested native tokens own identity; an old top-level mirror does not.
+		var fields map[string]json.RawMessage
+		_ = json.Unmarshal(data, &fields)
+		var tokens map[string]json.RawMessage
+		if json.Unmarshal(fields["tokens"], &tokens) == nil && tokens != nil {
+			fields = tokens
+		}
+		for _, key := range []string{"id_token", "idToken", "access_token", "accessToken", "token"} {
+			var token string
+			if json.Unmarshal(fields[key], &token) == nil {
+				if candidate, err := identity.ExtractFromJWT(token); err == nil && candidate.Email != "" {
+					id = candidate
+					break
+				}
+			}
+		}
 	case "claude":
-		id, _ = identity.ExtractFromClaudeCredentials(filepath.Join(profileDir, ".credentials.json"))
+		if name == ".credentials.json" {
+			mode = "oauth"
+			// Resolve only saved, token-bound evidence for the captured grant.
+			// Mutable settings labels cannot establish this opaque token's owner.
+			binding, err := identity.ReadClaudeIdentityBindingForCredentials(filepath.Join(profileDir, name), data)
+			if err == nil && binding != nil {
+				id = &binding.Identity
+			}
+		}
 	case "gemini":
-		// Migrate legacy vault filename before reading.
-		_ = authfile.MigrateGeminiVaultDir(profileDir)
-		id, _ = identity.ExtractFromGeminiConfig(filepath.Join(profileDir, "settings.json"))
-		if id == nil {
-			id, _ = identity.ExtractFromGeminiConfig(filepath.Join(profileDir, "oauth_creds.json"))
+		// The captured settings and dotenv select the method together. A
+		// settings-only inference could borrow an ignored OAuth account.
+		switch method {
+		case "api-key", "vertex-ai":
+			return method, ""
+		case "oauth":
+			mode = method
+			id, _ = identity.ParseGeminiConfig(data)
 		}
 	case "grok":
-		id, _ = identity.ExtractFromGrokAuth(filepath.Join(profileDir, "auth.json"))
+		id, _ = identity.ParseGrokAuth(data)
 	case "opencode":
-		id, _ = identity.ExtractFromGenericAuth(filepath.Join(profileDir, "auth.json"))
+		id, _ = identity.ParseGenericAuth(data)
 	case "cursor":
-		id, _ = identity.ExtractFromGenericAuth(filepath.Join(profileDir, "auth.json"))
-		if id == nil {
-			id, _ = identity.ExtractFromGenericAuth(filepath.Join(profileDir, "settings.json"))
+		if name == "auth.json" {
+			var credential struct {
+				APIKey string `json:"apiKey"`
+			}
+			if json.Unmarshal(data, &credential) == nil && credential.APIKey != "" {
+				return "api-key", ""
+			}
+			mode = "session"
 		}
+		id, _ = identity.ParseGenericAuth(data)
+	case "agy":
+		mode = "oauth"
+		id, _ = identity.ParseGenericAuth(data)
 	}
 	if id == nil {
-		return ""
+		return mode, ""
 	}
-	return strings.TrimSpace(id.Email)
-}
-
-func profileAccountLabel(meta *profile.Profile) string {
-	if meta == nil {
-		return ""
-	}
-	if meta.AccountLabel != "" {
-		return meta.AccountLabel
-	}
-	if meta.Identity != nil && meta.Identity.Email != "" {
-		return meta.Identity.Email
-	}
-	return ""
+	return mode, strings.TrimSpace(id.Email)
 }
 
 func profileMatchesQuery(info ProfileInfo, query string) bool {
@@ -2149,33 +2178,10 @@ func mergeTags(lists ...[]string) []string {
 }
 
 func (m Model) buildProfileInfo(provider string, p Profile, projectDefault string) ProfileInfo {
-	authMode := "oauth"
-	account := ""
-	description := ""
-	lastUsed := time.Time{}
-	locked := false
-	var tags []string
-
-	meta := m.profileMetaFor(provider, p.Name)
-	if meta != nil {
-		if meta.AuthMode != "" {
-			authMode = meta.AuthMode
-		}
-		account = profileAccountLabel(meta)
-		description = meta.Description
-		lastUsed = meta.LastUsedAt
-		locked = meta.IsLocked()
-		tags = meta.Tags
-	}
-
 	vmeta := m.vaultMetaFor(provider, p.Name)
-	if account == "" {
-		account = vmeta.Account
+	if vmeta.AuthMode == "" {
+		vmeta.AuthMode = "unknown"
 	}
-	if description == "" {
-		description = vmeta.Description
-	}
-	tags = mergeTags(vmeta.Tags, tags)
 
 	healthStatus := health.StatusUnknown
 	errorCount := 0
@@ -2202,13 +2208,11 @@ func (m Model) buildProfileInfo(provider string, p Profile, projectDefault strin
 		Name:               p.Name,
 		Badge:              m.badgeFor(provider, p.Name),
 		ProjectDefault:     projectDefault != "" && p.Name == projectDefault,
-		AuthMode:           authMode,
+		AuthMode:           vmeta.AuthMode,
 		LoggedIn:           !loginRequired,
-		Locked:             locked,
-		LastUsed:           lastUsed,
-		Account:            account,
-		Description:        description,
-		Tags:               tags,
+		Account:            vmeta.Account,
+		Description:        vmeta.Description,
+		Tags:               vmeta.Tags,
 		IsActive:           p.IsActive,
 		HealthStatus:       healthStatus,
 		TokenExpiry:        tokenExpiry,
@@ -2321,65 +2325,21 @@ func (m Model) syncDetailPanel() {
 		}
 	}
 
-	authMode := "oauth"
-	account := ""
-	description := ""
-	path := ""
-	createdAt := time.Time{}
-	lastUsedAt := time.Time{}
-	browserCmd := ""
-	browserProf := ""
-	locked := false
-	var tags []string
-
-	meta := m.profileMetaFor(provider, profileName)
-	if meta != nil {
-		if meta.AuthMode != "" {
-			authMode = meta.AuthMode
-		}
-		account = profileAccountLabel(meta)
-		description = meta.Description
-		tags = meta.Tags
-		createdAt = meta.CreatedAt
-		lastUsedAt = meta.LastUsedAt
-		browserCmd = meta.BrowserCommand
-		if meta.BrowserProfileName != "" {
-			browserProf = meta.BrowserProfileName
-		} else {
-			browserProf = meta.BrowserProfileDir
-		}
-		path = meta.BasePath
-		locked = meta.IsLocked()
-	}
-
 	vmeta := m.vaultMetaFor(provider, profileName)
-	if account == "" {
-		account = vmeta.Account
+	if vmeta.AuthMode == "" {
+		vmeta.AuthMode = "unknown"
 	}
-	if description == "" {
-		description = vmeta.Description
-	}
-	tags = mergeTags(vmeta.Tags, tags)
-
-	if path == "" {
-		vault := authfile.NewVault(m.vaultPath)
-		path = vault.ProfilePath(provider, profileName)
-	}
+	vault := authfile.NewVault(m.vaultPath)
 
 	detail := &DetailInfo{
 		Name:               profileName,
 		Provider:           provider,
-		AuthMode:           authMode,
+		AuthMode:           vmeta.AuthMode,
 		LoggedIn:           !loginRequired,
-		Locked:             locked,
-		Path:               path,
-		CreatedAt:          createdAt,
-		LastUsedAt:         lastUsedAt,
-		Account:            account,
-		Description:        description,
-		Tags:               tags,
-		BrowserCmd:         browserCmd,
-		BrowserProf:        browserProf,
+		Path:               vault.ProfilePath(provider, profileName),
+		Account:            vmeta.Account,
+		Description:        vmeta.Description,
+		Tags:               vmeta.Tags,
 		HealthStatus:       healthStatus,
 		TokenExpiry:        tokenExpiry,
 		TokenRenewable:     tokenRenewable,
@@ -3494,7 +3454,6 @@ type refreshContext struct {
 // profilesRefreshedMsg is sent when profiles are reloaded after a mutation.
 type profilesRefreshedMsg struct {
 	profiles  map[string][]Profile
-	meta      map[string]map[string]*profile.Profile
 	vaultMeta map[string]map[string]vaultProfileMeta
 	ctx       refreshContext
 	err       error
@@ -3506,13 +3465,7 @@ func (m Model) refreshProfiles(ctx refreshContext) tea.Cmd {
 	return func() tea.Msg {
 		vault := authfile.NewVault(m.vaultPath)
 		profiles := make(map[string][]Profile)
-		meta := make(map[string]map[string]*profile.Profile)
 		vaultMeta := make(map[string]map[string]vaultProfileMeta)
-
-		store := m.profileStore
-		if store == nil {
-			store = profile.NewStore(profile.DefaultStorePath())
-		}
 
 		for _, name := range m.providers {
 			names, err := vault.List(name)
@@ -3534,7 +3487,6 @@ func (m Model) refreshProfiles(ctx refreshContext) tea.Cmd {
 
 			sort.Strings(names)
 			ps := make([]Profile, 0, len(names))
-			meta[name] = make(map[string]*profile.Profile)
 			vaultMeta[name] = make(map[string]vaultProfileMeta)
 			for _, prof := range names {
 				ps = append(ps, Profile{
@@ -3542,17 +3494,12 @@ func (m Model) refreshProfiles(ctx refreshContext) tea.Cmd {
 					Provider: name,
 					IsActive: prof == active,
 				})
-				if store != nil {
-					if loaded, err := store.Load(name, prof); err == nil && loaded != nil {
-						meta[name][prof] = loaded
-					}
-				}
 				vaultMeta[name][prof] = loadVaultProfileMeta(vault, name, prof)
 			}
 			profiles[name] = ps
 		}
 
-		return profilesRefreshedMsg{profiles: profiles, meta: meta, vaultMeta: vaultMeta, ctx: ctx}
+		return profilesRefreshedMsg{profiles: profiles, vaultMeta: vaultMeta, ctx: ctx}
 	}
 }
 

@@ -93,8 +93,8 @@ func TestCursorTUIHealthUsesCurrentCredential(t *testing.T) {
 
 func TestNew(t *testing.T) {
 	m := New()
-	if len(m.providers) != 6 {
-		t.Errorf("expected 6 providers, got %d", len(m.providers))
+	if len(m.providers) != 7 {
+		t.Errorf("expected 7 providers, got %d", len(m.providers))
 	}
 	if m.activeProvider != 0 {
 		t.Errorf("expected activeProvider 0, got %d", m.activeProvider)
@@ -249,9 +249,9 @@ func assertTUIActivationFile(t *testing.T, path string, want []byte) {
 
 func TestDefaultProviders(t *testing.T) {
 	providers := DefaultProviders()
-	expected := []string{"claude", "codex", "gemini", "grok", "opencode", "cursor"}
+	expected := []string{"claude", "codex", "gemini", "grok", "opencode", "cursor", "agy"}
 	if len(providers) != len(expected) {
-		t.Errorf("expected %d providers, got %d", len(expected), len(providers))
+		t.Fatalf("expected %d providers, got %d", len(expected), len(providers))
 	}
 	for i, p := range providers {
 		if p != expected[i] {
@@ -1602,18 +1602,14 @@ func TestRenderSearchBar(t *testing.T) {
 
 // TestHandleEditProfile tests the handleEditProfile method.
 func TestHandleEditProfile(t *testing.T) {
+	root := t.TempDir()
 	m := New()
+	m.vaultPath = filepath.Join(root, "vault")
 	m.profiles = map[string][]Profile{
 		"claude": {{Name: "test@example.com"}},
 	}
-	m.profileMeta = map[string]map[string]*profile.Profile{
-		"claude": {
-			"test@example.com": {
-				Name:     "test@example.com",
-				Provider: "claude",
-			},
-		},
-	}
+	writeTUIActivationFile(t, filepath.Join(m.vaultPath, "claude", "test@example.com", "meta.json"),
+		[]byte(`{"description":"Saved login","tags":["work"]}`))
 
 	result, _ := m.handleEditProfile()
 	updated := result.(Model)
@@ -1622,7 +1618,291 @@ func TestHandleEditProfile(t *testing.T) {
 		t.Errorf("expected stateEditProfile, got %v", updated.state)
 	}
 	if updated.editDialog == nil {
-		t.Error("expected editDialog to be initialized")
+		t.Fatal("expected editDialog to be initialized")
+	}
+	if fields := updated.editDialog.ValueMap(); len(fields) != 2 || fields["Description"] != "Saved login" || fields["Tags"] != "work" {
+		t.Fatalf("edit fields = %v", fields)
+	}
+}
+
+func TestVaultProfileEditorKeepsIsolatedNamespaceUnchanged(t *testing.T) {
+	for _, withIsolated := range []bool{false, true} {
+		t.Run(fmt.Sprintf("same_named_isolated_%t", withIsolated), func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("HOME", filepath.Join(root, "home"))
+			t.Setenv("CAAM_HOME", root)
+			m := NewWithProviders([]string{"codex"})
+			m.vaultPath = filepath.Join(root, "vault")
+			m.healthStorage = health.NewStorage(filepath.Join(root, "health.json"))
+			vault := authfile.NewVault(m.vaultPath)
+			credential := []byte(`{"auth_mode":"apikey","OPENAI_API_KEY":"synthetic-vault-key"}`)
+			authPath := vault.BackupPath("codex", "work", "auth.json")
+			metaPath := vault.BackupPath("codex", "work", "meta.json")
+			writeTUIActivationFile(t, authPath, credential)
+			writeTUIActivationFile(t, metaPath, []byte(`{"description":"Saved account","tags":["vault"],"original_paths":["synthetic-source"],"custom":{"keep":true}}`))
+
+			type snapshot struct {
+				data []byte
+				info os.FileInfo
+			}
+			unchanged := map[string]snapshot{}
+			capture := func(path string) {
+				t.Helper()
+				data, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				info, err := os.Stat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				unchanged[path] = snapshot{data: data, info: info}
+			}
+			capture(authPath)
+			if withIsolated {
+				isolated, err := profile.NewStore(profile.DefaultStorePath()).Create("codex", "work", "oauth")
+				if err != nil {
+					t.Fatal(err)
+				}
+				isolated.AccountLabel = "different-isolated@example.com"
+				isolated.Description = "Unrelated isolated account"
+				isolated.Tags = []string{"isolated"}
+				isolated.BrowserCommand = "synthetic-browser"
+				isolated.LastUsedAt = time.Now().Add(-time.Hour)
+				if err := isolated.Save(); err != nil {
+					t.Fatal(err)
+				}
+				if err := isolated.Lock(); err != nil {
+					t.Fatal(err)
+				}
+				isolatedAuth := filepath.Join(isolated.CodexHomePath(), "auth.json")
+				writeTUIActivationFile(t, isolatedAuth, []byte(`{"access_token":"synthetic-isolated-token"}`))
+				capture(isolated.MetaPath())
+				capture(isolated.LockPath())
+				capture(isolatedAuth)
+			}
+
+			loaded, _ := m.Update(m.loadProfiles())
+			m = loaded.(Model)
+			assertDisplay := func(description, tags string) {
+				t.Helper()
+				info := m.selectedProfileInfo()
+				if info == nil || info.AuthMode != "api-key" || info.Account != "" || info.Locked || !info.LastUsed.IsZero() ||
+					info.Description != description || strings.Join(info.Tags, ",") != tags {
+					t.Fatalf("vault display borrowed isolated facts: %+v", info)
+				}
+				m.syncDetailPanel()
+				detail := m.detailPanel.profile
+				if detail == nil || detail.Path != vault.ProfilePath("codex", "work") || detail.AuthMode != "api-key" || detail.Account != "" ||
+					detail.Locked || detail.BrowserCmd != "" || detail.BrowserProf != "" || !detail.CreatedAt.IsZero() || !detail.LastUsedAt.IsZero() ||
+					detail.Description != description || strings.Join(detail.Tags, ",") != tags {
+					t.Fatalf("vault details borrowed isolated facts: %+v", detail)
+				}
+			}
+			assertDisplay("Saved account", "vault")
+			opened, _ := m.handleEditProfile()
+			m = opened.(Model)
+			if m.state != stateEditProfile || m.editDialog == nil || len(m.editDialog.fields) != 2 {
+				t.Fatalf("vault profile editor unavailable: state=%v message=%q", m.state, m.statusMsg)
+			}
+			m.editDialog.inputs[0].SetValue("  Updated saved account  ")
+			m.editDialog.inputs[1].SetValue("WORK, client-a, work")
+			m.editDialog.focusField(1)
+			submitted, _ := m.handleEditProfileKeys(tea.KeyMsg{Type: tea.KeyEnter})
+			m = submitted.(Model)
+			if m.state != stateList || m.editDialog != nil || m.statusMsg != "Profile updated" {
+				t.Fatalf("submit failed: state=%v message=%q", m.state, m.statusMsg)
+			}
+			labels, err := vault.Labels("codex", "work")
+			if err != nil || labels.Description != "Updated saved account" || strings.Join(labels.Tags, ",") != "work,client-a" {
+				t.Fatalf("saved labels = %+v, err=%v", labels, err)
+			}
+			assertDisplay("Updated saved account", "work,client-a")
+			refreshed, _ := m.Update(m.refreshProfilesSimple()())
+			m = refreshed.(Model)
+			assertDisplay("Updated saved account", "work,client-a")
+			metadata, err := os.ReadFile(metaPath)
+			if err != nil || !bytes.Contains(metadata, []byte(`"keep":true`)) || !bytes.Contains(metadata, []byte(`"synthetic-source"`)) {
+				t.Fatalf("unrelated vault metadata was lost: %s, err=%v", metadata, err)
+			}
+			for path, before := range unchanged {
+				assertTUIActivationFile(t, path, before.data)
+				after, err := os.Stat(path)
+				if err != nil || !os.SameFile(before.info, after) || before.info.Mode() != after.Mode() || !before.info.ModTime().Equal(after.ModTime()) {
+					t.Fatalf("editor changed protected file %s: %v", path, err)
+				}
+			}
+		})
+	}
+}
+
+func TestVaultProfileEditorRejectsInvalidTagsAndCanCancel(t *testing.T) {
+	root := t.TempDir()
+	m := NewWithProviders([]string{"codex"})
+	m.vaultPath = filepath.Join(root, "vault")
+	m.profiles["codex"] = []Profile{{Name: "work"}}
+	metaPath := filepath.Join(m.vaultPath, "codex", "work", "meta.json")
+	metadata := []byte(`{"description":"Original","tags":["saved"]}`)
+	writeTUIActivationFile(t, metaPath, metadata)
+	opened, _ := m.handleEditProfile()
+	m = opened.(Model)
+	if m.editDialog == nil {
+		t.Fatalf("editor unavailable: %s", m.statusMsg)
+	}
+	m.editDialog.inputs[0].SetValue("Pending description")
+	for _, invalid := range []string{"invalid/tag", "a,b,c,d,e,f,g,h,i,j,k", strings.Repeat("x", 33)} {
+		m.editDialog.inputs[1].SetValue(invalid)
+		m.editDialog.focusField(1)
+		submitted, _ := m.handleEditProfileKeys(tea.KeyMsg{Type: tea.KeyEnter})
+		m = submitted.(Model)
+		if m.state != stateEditProfile || m.editDialog == nil || m.editDialog.GetError(1) == "" ||
+			m.editDialog.ValueMap()["Description"] != "Pending description" {
+			t.Fatalf("invalid tags did not remain editable: state=%v message=%q", m.state, m.statusMsg)
+		}
+		assertTUIActivationFile(t, metaPath, metadata)
+	}
+	cancelled, _ := m.handleEditProfileKeys(tea.KeyMsg{Type: tea.KeyEsc})
+	m = cancelled.(Model)
+	if m.state != stateList || m.editDialog != nil || m.pendingEditProfile != "" {
+		t.Fatalf("cancel retained editor state: %+v", m)
+	}
+	assertTUIActivationFile(t, metaPath, metadata)
+}
+
+func TestVaultProfileDisplayUsesSelectedNativeCredential(t *testing.T) {
+	jwt := func(email string) string {
+		payload := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"email":%q,"exp":%d}`, email, time.Now().Add(time.Hour).Unix())))
+		return "e30." + payload + ".synthetic"
+	}
+	for _, tc := range []struct {
+		name, provider, mode, account string
+		files                         map[string]string
+		claudeBinding                 bool
+	}{
+		{
+			name: "Codex nested login owns the account label", provider: "codex", mode: "oauth", account: "saved@example.com",
+			files: map[string]string{"auth.json": fmt.Sprintf(`{"id_token":%q,"tokens":{"id_token":%q,"access_token":%q,"refresh_token":"synthetic-renewal"}}`, jwt("ignored@example.com"), jwt("saved@example.com"), jwt("saved@example.com"))},
+		},
+		{
+			name: "Codex key does not borrow ignored OAuth identity", provider: "codex", mode: "api-key",
+			files: map[string]string{"auth.json": fmt.Sprintf(`{"auth_mode":"apikey","OPENAI_API_KEY":"synthetic-key","tokens":{"id_token":%q,"access_token":%q}}`, jwt("ignored@example.com"), jwt("ignored@example.com"))},
+		},
+		{
+			name: "Claude proven saved account", provider: "claude", mode: "oauth", account: "saved@example.com", claudeBinding: true,
+			files: map[string]string{".credentials.json": `{"claudeAiOauth":{"accessToken":"synthetic-claude-access","refreshToken":"synthetic-claude-renewal"}}`},
+		},
+		{
+			name: "Gemini selected cache ignores settings account", provider: "gemini", mode: "oauth", account: "saved@example.com",
+			files: map[string]string{
+				"settings.json":    `{"security":{"auth":{"selectedType":"oauth-personal"}},"email":"ignored@example.com"}`,
+				"oauth_creds.json": `{"access_token":"synthetic-gemini-access","refresh_token":"synthetic-renewal","email":"saved@example.com"}`,
+			},
+		},
+		{
+			name: "Gemini legacy cache remains read only", provider: "gemini", mode: "oauth", account: "saved@example.com",
+			files: map[string]string{
+				"settings.json":          `{"security":{"auth":{"selectedType":"oauth-personal"}}}`,
+				"oauth_credentials.json": `{"access_token":"synthetic-gemini-access","refresh_token":"synthetic-renewal","email":"saved@example.com"}`,
+			},
+		},
+		{
+			name: "Gemini selected key ignores cache account", provider: "gemini", mode: "api-key",
+			files: map[string]string{
+				"settings.json":    `{"security":{"auth":{"selectedType":"gemini-api-key"}}}`,
+				".env":             "GEMINI_API_KEY=synthetic-gemini-key\n",
+				"oauth_creds.json": `{"access_token":"synthetic-ignored-access","email":"ignored@example.com"}`,
+			},
+		},
+		{
+			name: "Gemini Vertex selection ignores OAuth account", provider: "gemini", mode: "vertex-ai",
+			files: map[string]string{
+				"settings.json":    `{"security":{"auth":{"selectedType":"vertex-ai"}},"email":"ignored-settings@example.com"}`,
+				"oauth_creds.json": `{"access_token":"synthetic-ignored-access","email":"ignored-cache@example.com"}`,
+			},
+		},
+		{
+			name: "Gemini dotenv selects Vertex without borrowing settings identity", provider: "gemini", mode: "vertex-ai",
+			files: map[string]string{
+				"settings.json":    `{"email":"ignored-settings@example.com"}`,
+				".env":             "GOOGLE_GENAI_USE_VERTEXAI=true\n",
+				"oauth_creds.json": `{"access_token":"synthetic-ignored-access","email":"ignored-cache@example.com"}`,
+			},
+		},
+		{
+			name: "Gemini dotenv selects Vertex without settings", provider: "gemini", mode: "vertex-ai",
+			files: map[string]string{
+				".env":             "GOOGLE_CLOUD_PROJECT=synthetic-project\nGOOGLE_CLOUD_LOCATION=us-central1\n",
+				"oauth_creds.json": `{"access_token":"synthetic-ignored-access","email":"ignored-cache@example.com"}`,
+			},
+		},
+		{
+			name: "Gemini saved ADC reference does not read external credentials", provider: "gemini", mode: "vertex-ai",
+			files: map[string]string{
+				".env":             "GOOGLE_APPLICATION_CREDENTIALS=/caam/synthetic-missing-adc.json\n",
+				"oauth_creds.json": `{"access_token":"synthetic-ignored-access","email":"ignored-cache@example.com"}`,
+			},
+		},
+		{
+			name: "Cursor key does not borrow cached session account", provider: "cursor", mode: "api-key",
+			files: map[string]string{"auth.json": fmt.Sprintf(`{"apiKey":"synthetic-cursor-key","accessToken":%q}`, jwt("ignored@example.com"))},
+		},
+		{
+			name: "Antigravity is available in the default inventory", provider: "agy", mode: "oauth", account: "saved@example.com",
+			files: map[string]string{"antigravity-oauth-token": `{"access_token":"synthetic-agy-access","email":"saved@example.com"}`},
+		},
+		{
+			name: "Missing credential does not become OAuth", provider: "codex", mode: "unknown",
+			files: map[string]string{"meta.json": `{"identity":{"email":"unproven@example.com"}}`},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("HOME", filepath.Join(root, "home"))
+			t.Setenv("CAAM_HOME", root)
+			m := New()
+			m.vaultPath = filepath.Join(root, "vault")
+			m.healthStorage = health.NewStorage(filepath.Join(root, "health.json"))
+			vault := authfile.NewVault(m.vaultPath)
+			for name, data := range tc.files {
+				writeTUIActivationFile(t, vault.BackupPath(tc.provider, "work", name), []byte(data))
+			}
+			if tc.claudeBinding {
+				writeTUIActivationBinding(t, vault.BackupPath(tc.provider, "work", "meta.json"), []byte(tc.files[".credentials.json"]), "saved")
+			}
+			before := make(map[string]os.FileInfo)
+			for name := range tc.files {
+				info, err := os.Stat(vault.BackupPath(tc.provider, "work", name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				before[name] = info
+			}
+			for i, provider := range m.providers {
+				if provider == tc.provider {
+					m.activeProvider = i
+				}
+			}
+			loaded, _ := m.Update(m.loadProfiles())
+			m = loaded.(Model)
+			info := m.selectedProfileInfo()
+			if info == nil || info.Name != "work" || info.AuthMode != tc.mode || info.Account != tc.account {
+				t.Fatalf("display = %+v, want mode=%q account=%q", info, tc.mode, tc.account)
+			}
+			refreshed, _ := m.Update(m.refreshProfilesSimple()())
+			m = refreshed.(Model)
+			info = m.selectedProfileInfo()
+			if info == nil || info.AuthMode != tc.mode || info.Account != tc.account {
+				t.Fatalf("refresh changed source authority: %+v", info)
+			}
+			for name, data := range tc.files {
+				path := vault.BackupPath(tc.provider, "work", name)
+				assertTUIActivationFile(t, path, []byte(data))
+				after, err := os.Stat(path)
+				if err != nil || !os.SameFile(before[name], after) || before[name].Mode() != after.Mode() || !before[name].ModTime().Equal(after.ModTime()) {
+					t.Fatalf("display changed %s: %v", path, err)
+				}
+			}
+		})
 	}
 }
 
