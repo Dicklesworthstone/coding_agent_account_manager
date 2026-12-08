@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -226,6 +227,161 @@ func TestAccountIdentityUsesBoundClaudeAccountAndOrganization(t *testing.T) {
 	writeFixtureFile(t, f.profileFile("candidate", claudeCredentialsFile), aliceGen2)
 	if _, err := f.vault.CaptureProfileIdentity(f.fileSet, "candidate"); err == nil {
 		t.Fatal("stale binding identified a substituted credential")
+	}
+}
+
+func TestConfirmLiveAccountChecksSelectedGrantWithoutMutation(t *testing.T) {
+	const original = `{"access_token":"synthetic-first","refresh_token":"synthetic-refresh","account_id":"workspace-a"}`
+	for _, tc := range []struct {
+		name, credential string
+		accepted         bool
+	}{
+		{"unchanged", original, true},
+		{"access renewed", `{"access_token":"synthetic-renewed","refresh_token":"synthetic-refresh","account_id":"workspace-a"}`, true},
+		{"same tokens different workspace", `{"access_token":"synthetic-first","refresh_token":"synthetic-refresh","account_id":"workspace-b"}`, false},
+		{"unknown replacement", `{"access_token":"synthetic-other","refresh_token":"synthetic-other-refresh","account_id":"workspace-a"}`, false},
+		{"no credential", `{}`, false},
+		{"malformed credential", `{"access_token":`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, fs, liveDir := discoveryFixture(t, "codex", map[string]string{"auth.json": original})
+			expected, err := CaptureLiveIdentity(fs)
+			if err != nil || expected == nil {
+				t.Fatalf("capture initial account: %v", err)
+			}
+			path := filepath.Join(liveDir, "auth.json")
+			writeFixtureFile(t, path, tc.credential)
+			before, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			observed, err := v.ConfirmLiveAccount(context.Background(), fs, expected)
+			if (err == nil) != tc.accepted || (observed != nil) != tc.accepted {
+				t.Fatalf("confirmation accepted=%v, identity present=%v; want %v", err == nil, observed != nil, tc.accepted)
+			}
+			if tc.accepted {
+				current, captureErr := CaptureLiveIdentity(fs)
+				if captureErr != nil || !observed.SameCredential(current) || !expected.SameAccount(observed) {
+					t.Fatalf("confirmed identity did not describe the current same-account grant: %v", captureErr)
+				}
+			}
+			after, statErr := os.Stat(path)
+			if statErr != nil || readFixtureFile(t, path) != tc.credential || !os.SameFile(before, after) || before.Mode() != after.Mode() || !before.ModTime().Equal(after.ModTime()) {
+				t.Fatalf("confirmation changed native authentication: %v", statErr)
+			}
+			if observed, err := v.ConfirmLiveAccount(context.Background(), fs, nil); err == nil || observed != nil {
+				t.Fatal("unknown selected account authorized completion")
+			}
+		})
+	}
+}
+
+func TestConfirmLiveAccountVerifiesRotatedClaudeOwnership(t *testing.T) {
+	for _, scenario := range []string{
+		"unchanged", "renewed", "cached renewal", "different account", "different organization",
+		"unavailable", "wrong token proof", "cancelled", "source replaced", "proof replaced",
+	} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newClaudeRotationFixture(t)
+			f.writeLive(aliceGen1, aliceSettings(1))
+			expected, err := CaptureLiveIdentity(f.fileSet)
+			if err != nil || expected == nil {
+				t.Fatalf("capture original Claude account: %v", err)
+			}
+			next := aliceGen2
+			switch scenario {
+			case "unchanged":
+				next = aliceGen1
+			case "different account":
+				next = bobGen1
+			case "different organization":
+				next = aliceTeamGen1
+			}
+			writeFixtureFile(t, f.liveCreds, next)
+			if scenario == "cached renewal" {
+				f.writeProfile("renewed-copy", next, "")
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			verify := f.vault.ClaudeIdentityVerifier
+			calls := 0
+			cachePath := filepath.Join(filepath.Dir(f.liveCreds), identity.ClaudeIdentityCacheFile)
+			paths := []string{f.liveCreds, f.liveSettings, cachePath}
+			type capturedFile struct {
+				data string
+				info os.FileInfo
+			}
+			capture := func() map[string]capturedFile {
+				files := make(map[string]capturedFile)
+				for _, path := range paths {
+					info, err := os.Stat(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					files[path] = capturedFile{data: readFixtureFile(t, path), info: info}
+				}
+				return files
+			}
+			before := capture()
+			f.vault.ClaudeIdentityVerifier = func(ctx context.Context, credential []byte) (*identity.ClaudeIdentityBinding, error) {
+				calls++
+				if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > 5*time.Second {
+					t.Fatal("verification did not have a bounded deadline")
+				}
+				if string(credential) != next {
+					t.Fatal("verification did not use the captured new grant")
+				}
+				binding, err := verify(ctx, credential)
+				switch scenario {
+				case "unavailable":
+					return nil, fmt.Errorf("synthetic-private-token-must-not-escape")
+				case "wrong token proof":
+					return verify(ctx, []byte(aliceGen1))
+				case "cancelled":
+					cancel()
+				case "source replaced":
+					writeFixtureFile(t, f.liveCreds, bobGen1)
+					before = capture()
+				case "proof replaced":
+					changed := *binding
+					changed.Identity.OrganizationID = rotTeamOrg
+					metadata, marshalErr := json.Marshal(map[string]any{"claude_identity": &changed})
+					if marshalErr != nil {
+						t.Fatal(marshalErr)
+					}
+					writeFixtureFile(t, cachePath, string(metadata))
+					before = capture()
+				}
+				return binding, err
+			}
+			observed, err := f.vault.ConfirmLiveAccount(ctx, f.fileSet, expected)
+			accepted := scenario == "unchanged" || scenario == "renewed" || scenario == "cached renewal"
+			if (err == nil) != accepted || (observed != nil) != accepted {
+				t.Fatalf("confirmation accepted=%v identity present=%v; want %v: %v", err == nil, observed != nil, accepted, err)
+			}
+			wantCalls := 1
+			if scenario == "unchanged" || scenario == "cached renewal" {
+				wantCalls = 0
+			}
+			if calls != wantCalls {
+				t.Fatalf("provider calls=%d, want %d", calls, wantCalls)
+			}
+			if accepted && (!expected.SameAccount(observed) || scenario != "unchanged" && expected.SameCredential(observed)) {
+				t.Fatal("confirmation lost the stable account or retained the old token generation")
+			}
+			if scenario == "cancelled" && !errors.Is(err, context.Canceled) {
+				t.Fatalf("caller cancellation lost: %v", err)
+			}
+			if err != nil && strings.Contains(err.Error(), "synthetic-private-token") {
+				t.Fatal("verifier error exposed credential diagnostics")
+			}
+			for path, want := range before {
+				info, statErr := os.Stat(path)
+				if statErr != nil || readFixtureFile(t, path) != want.data || !os.SameFile(info, want.info) || info.Mode() != want.info.Mode() || !info.ModTime().Equal(want.info.ModTime()) {
+					t.Fatalf("confirmation rewrote credential or identity state at %s: %v", path, statErr)
+				}
+			}
+		})
 	}
 }
 

@@ -2,6 +2,7 @@ package authfile
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -198,6 +199,72 @@ func CaptureLiveIdentity(fileSet AuthFileSet) (*AccountIdentity, error) {
 		return nil, err
 	}
 	return accountIdentity(state), nil
+}
+
+// ConfirmLiveAccount checks the native credential after a reported login. An
+// unchanged grant or known stable owner can be confirmed offline. A new opaque
+// Claude grant requires token-bound account and organization proof; terminal
+// success text and mutable account labels cannot supply that proof. The result
+// describes the captured native files, not credentials held inside a process.
+// No credentials, settings, or identity cache are written by this check.
+func (v *Vault) ConfirmLiveAccount(ctx context.Context, fileSet AuthFileSet, expected *AccountIdentity) (*AccountIdentity, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if expected == nil || expected.provider != fileSet.Tool || !expected.SameCredential(expected) {
+		return nil, fmt.Errorf("selected account identity is unavailable after login")
+	}
+	live, err := CaptureLiveAuth(fileSet)
+	if err != nil || validateSelectionState(fileSet, live.state) != nil {
+		return nil, fmt.Errorf("native authentication cannot be confirmed after login")
+	}
+	observed := accountIdentity(live.state)
+	if !expected.SameAccount(observed) && fileSet.Tool == "claude" &&
+		live.state.credentialName == claudeCredentialsFile && live.state.claudeIdentity == nil && expected.principal != "" {
+		binding, err := v.findClaudeCredentialBinding(live.state.credential, nil, nil)
+		if err != nil {
+			return nil, fmt.Errorf("native Claude ownership conflicts with saved identity evidence")
+		}
+		if binding == nil {
+			verify := v.ClaudeIdentityVerifier
+			if verify == nil {
+				verify = func(ctx context.Context, data []byte) (*identity.ClaudeIdentityBinding, error) {
+					return identity.VerifyClaudeCredentials(ctx, data, nil)
+				}
+			}
+			verificationContext, cancel := context.WithTimeout(ctx, 5*time.Second)
+			binding, err = verify(verificationContext, bytes.Clone(live.state.credential))
+			verificationErr := verificationContext.Err()
+			cancel()
+			if verificationErr != nil {
+				return nil, verificationErr
+			}
+			if err != nil || binding == nil || !binding.MatchesCredentials(live.state.credential) {
+				return nil, identity.ErrClaudeIdentityUnavailable
+			}
+		}
+		if _, err := v.findClaudeCredentialBinding(live.state.credential, nil, binding); err != nil {
+			return nil, fmt.Errorf("native Claude ownership conflicts with saved identity evidence")
+		}
+		// Enrich only a copy. The original snapshot still records the exact
+		// native cache observed before verification for the generation check.
+		confirmed := live.state
+		confirmed.setClaudeIdentity(binding)
+		observed = accountIdentity(confirmed)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !expected.SameAccount(observed) {
+		return nil, fmt.Errorf("native login does not match the selected account")
+	}
+	if err := live.CheckUnchanged(fileSet); err != nil {
+		return nil, fmt.Errorf("native authentication changed while confirming login")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return observed, nil
 }
 
 // CaptureProfileIdentity reads one bounded saved credential generation. A nil

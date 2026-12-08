@@ -595,6 +595,160 @@ func TestSmartRunnerRollbackDoesNotAdoptIndependentNamedAccount(t *testing.T) {
 	}
 }
 
+func TestSmartRunnerConfirmsNativeLoginBeforeCompletingHandoff(t *testing.T) {
+	for _, scenario := range []string{"unchanged", "renewed", "different account", "kept live different account", "kept live cancelled renewal", "kept live login failure", "no credential", "malformed", "cancelled renewal"} {
+		t.Run(scenario, func(t *testing.T) {
+			keptLive := strings.HasPrefix(scenario, "kept live ")
+			root := t.TempDir()
+			t.Setenv("CAAM_HOME", filepath.Join(root, "caam"))
+			t.Setenv("GEMINI_HOME", filepath.Join(root, "gemini"))
+			vault := authfile.NewVault(filepath.Join(root, "vault"))
+			settings := []byte(`{"security":{"auth":{"selectedType":"oauth-personal"}}}`)
+			credentials := map[string][]byte{
+				"alice": []byte(`{"access_token":"synthetic-alice","refresh_token":"synthetic-alice-refresh","expiry_date":1900000000000}`),
+				"bob":   []byte(`{"access_token":"synthetic-bob","refresh_token":"synthetic-bob-refresh","expiry_date":1900000000000}`),
+				"carol": []byte(`{"access_token":"synthetic-carol","refresh_token":"synthetic-carol-refresh","expiry_date":1900000000000}`),
+			}
+			bobIDToken := "e30." + base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"synthetic-bob-user","email":"bob@example.com"}`)) + ".synthetic"
+			if keptLive {
+				credentials["bob"] = []byte(fmt.Sprintf(`{"access_token":"synthetic-bob","refresh_token":"synthetic-bob-refresh","id_token":%q,"expiry_date":1900000000000}`, bobIDToken))
+			}
+			for name, data := range credentials {
+				writeSmartSwitchFile(t, vault.BackupPath("gemini", name, "settings.json"), settings)
+				writeSmartSwitchFile(t, vault.BackupPath("gemini", name, "oauth_creds.json"), data)
+			}
+			livePath := filepath.Join(root, "gemini", "oauth_creds.json")
+			writeSmartSwitchFile(t, filepath.Join(root, "gemini", "settings.json"), settings)
+			writeSmartSwitchFile(t, livePath, credentials["alice"])
+			db, err := caamdb.OpenAt(filepath.Join(root, "events.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			sr := NewSmartRunner(&Runner{}, SmartRunnerOptions{
+				Vault: vault, DB: db, Notifier: &mockNotifier{}, RetryConfig: smartRetryPolicy(3, 0),
+				Rotation: rotation.NewSelector(rotation.AlgorithmRoundRobin, nil, db),
+			})
+			sr.currentProfile = "alice"
+			sr.currentIdentity, err = authfile.CaptureLiveIdentity(authfile.GeminiAuthFiles())
+			if err != nil || sr.currentIdentity == nil {
+				t.Fatalf("capture initial Gemini account: %v", err)
+			}
+			sr.detector, err = ratelimit.NewDetector(ratelimit.ProviderGemini, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			completed := credentials["bob"]
+			installed := credentials["bob"]
+			switch scenario {
+			case "renewed", "cancelled renewal":
+				completed = []byte(`{"access_token":"synthetic-bob-renewed","refresh_token":"synthetic-bob-refresh","expiry_date":1900003600000}`)
+			case "different account", "kept live different account":
+				completed = credentials["carol"]
+			case "no credential":
+				completed = []byte(`{}`)
+			case "malformed":
+				completed = []byte(`{"access_token":`)
+			}
+			if keptLive {
+				installed = []byte(fmt.Sprintf(`{"access_token":"synthetic-bob-renewed","refresh_token":"synthetic-bob-refresh","id_token":%q,"expiry_date":1900003600000}`, bobIDToken))
+				if scenario == "kept live cancelled renewal" {
+					completed = []byte(fmt.Sprintf(`{"access_token":"synthetic-bob-login-renewed","refresh_token":"synthetic-bob-refresh","id_token":%q,"expiry_date":1900007200000}`, bobIDToken))
+				} else if scenario == "kept live login failure" {
+					completed = installed
+				}
+				selections := 0
+				sr.beforeSelection = func(context.Context, []string) error {
+					selections++
+					if selections == 2 {
+						// Another native login installed a fresher selected
+						// account during backoff. Switch keeps it without a
+						// recovery capture, so failure must clear attribution
+						// independently of the rollback path.
+						writeSmartSwitchFile(t, livePath, installed)
+					}
+					return nil
+				}
+			}
+			var completedInfo os.FileInfo
+			logins := 0
+			sr.loginHandler = &smartSwitchLoginHandler{LoginHandler: handoff.GetHandler("gemini"), trigger: func() error {
+				logins++
+				assertSmartSwitchFile(t, livePath, installed)
+				if scenario == "kept live login failure" {
+					completedInfo, err = os.Stat(livePath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return fmt.Errorf("synthetic login failure")
+				}
+				if scenario != "unchanged" {
+					writeSmartSwitchFile(t, livePath, completed)
+				}
+				completedInfo, err = os.Stat(livePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if scenario == "cancelled renewal" || scenario == "kept live cancelled renewal" {
+					cancel()
+				}
+				sr.loginDone <- loginResult{success: true}
+				return nil
+			}}
+			sr.handleRateLimit(ctx)
+			accepted := scenario == "unchanged" || scenario == "renewed"
+			if logins != 1 || sr.handoffAttempts != 1 {
+				t.Fatalf("handoff did not reach the native login: logins=%d attempts=%d", logins, sr.handoffAttempts)
+			}
+			if accepted {
+				observed, captureErr := authfile.CaptureLiveIdentity(authfile.GeminiAuthFiles())
+				if captureErr != nil || sr.currentProfile != "bob" || sr.handoffCount != 1 || sr.getState() != Running || !sr.currentIdentity.SameCredential(observed) {
+					t.Fatalf("confirmed login did not complete with its new grant: state=%s profile=%q successes=%d error=%v", sr.getState(), sr.currentProfile, sr.handoffCount, captureErr)
+				}
+			} else if sr.currentProfile != "" || sr.currentIdentity != nil || sr.handoffCount != 0 || sr.getState() != HandoffFailed {
+				t.Fatalf("unconfirmed login was attributed or completed: state=%s profile=%q successes=%d", sr.getState(), sr.currentProfile, sr.handoffCount)
+			}
+			// Failed confirmation must not roll back a new native grant, even
+			// when another known saved account now owns it or it is incomplete.
+			assertSmartSwitchFile(t, livePath, completed)
+			after, statErr := os.Stat(livePath)
+			if statErr != nil || !os.SameFile(completedInfo, after) || completedInfo.Mode() != after.Mode() || !completedInfo.ModTime().Equal(after.ModTime()) {
+				t.Fatalf("confirmation or recovery rewrote the post-login credential: %v", statErr)
+			}
+			events, err := db.GetEvents("gemini", "bob", time.Time{}, 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switches := 0
+			for _, event := range events {
+				if event.Type == caamdb.EventSwitch {
+					switches++
+				}
+			}
+			if (switches == 1) != accepted || switches > 1 {
+				t.Fatalf("recorded switches=%d, accepted=%v", switches, accepted)
+			}
+			if !accepted {
+				alerts := len(sr.notifier.(*mockNotifier).alerts)
+				sr.handleRateLimit(context.Background())
+				if logins != 1 || len(sr.notifier.(*mockNotifier).alerts) != alerts {
+					t.Fatal("uncertain login resumed automatic handoff")
+				}
+				for _, name := range []string{"bob", "carol"} {
+					if cooldown, err := db.ActiveCooldown("gemini", name, time.Now()); err != nil || cooldown != nil {
+						t.Fatalf("unconfirmed account %s received the running process's cooldown: %v", name, err)
+					}
+				}
+			}
+			for name, data := range credentials {
+				assertSmartSwitchFile(t, vault.BackupPath("gemini", name, "oauth_creds.json"), data)
+			}
+		})
+	}
+}
+
 type smartSwitchLoginHandler struct {
 	handoff.LoginHandler
 	trigger func() error

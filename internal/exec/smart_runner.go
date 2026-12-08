@@ -605,8 +605,19 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 		}
 	}
 	defer func() {
-		if r.getState() == HandoffFailed && switchResult != nil && switchResult.RestoreStarted {
+		if r.getState() != HandoffFailed || switchResult == nil {
+			return
+		}
+		if switchResult.RestoreStarted {
 			r.rollback(fileSet, switchResult, currentIdentity)
+		} else if switchResult.KeptLive {
+			// A native login may have installed the selected account during
+			// backoff. Keeping its files does not establish which account the
+			// running process uses when the in-session transition fails.
+			r.mu.Lock()
+			r.currentProfile = ""
+			r.currentIdentity = nil
+			r.mu.Unlock()
 		}
 	}()
 	if err != nil {
@@ -661,11 +672,25 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 		r.failWithManual("context cancelled during login: %v", err)
 		return
 	}
+	// Login output cannot establish which account the native login selected.
+	// Confirm its current credential against the immutable installed account
+	// before recording success or attributing another limit to that account.
+	completedIdentity, err := r.vault.ConfirmLiveAccount(ctx, fileSet, switchResult.InstalledIdentity)
+	if err != nil {
+		r.mu.Lock()
+		r.currentProfile = ""
+		r.currentIdentity = nil
+		r.mu.Unlock()
+		r.failWithManual("login account could not be confirmed: %v", err)
+		return
+	}
 
 	// 7. Success!
 	r.setState(LoginComplete)
 	r.mu.Lock()
 	r.currentProfile = nextProfile
+	r.currentIdentity = completedIdentity
+	r.triedIdentities = append(r.triedIdentities, completedIdentity)
 	r.handoffCount++
 	r.mu.Unlock()
 
