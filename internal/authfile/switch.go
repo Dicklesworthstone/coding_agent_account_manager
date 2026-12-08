@@ -75,11 +75,111 @@ func (a *AccountIdentity) SameAccount(b *AccountIdentity) bool {
 		a.principal != "" && a.principal == b.principal
 }
 
+// SameCredential requires the same selected grant, not only a renewed login
+// for the same owner. It binds read-only evidence to an observed generation.
+func (a *AccountIdentity) SameCredential(b *AccountIdentity) bool {
+	return a.SameAccount(b) && a.credential != "" && a.credential == b.credential
+}
+
 // String keeps account observations out of diagnostics, including fmt's
 // default rendering of a switch result or options containing these values.
 func (a *AccountIdentity) String() string { return "<account identity>" }
 
 func (a *AccountIdentity) GoString() string { return a.String() }
+
+// accountIdentityRecord is a private persistence format. Only provider/method
+// names and SHA-256 digests enter a cooldown row, never credentials or labels.
+type accountIdentityRecord struct {
+	Version    int    `json:"version"`
+	Provider   string `json:"provider"`
+	Method     string `json:"method"`
+	Scope      string `json:"scope,omitempty"`
+	Credential string `json:"credential"`
+	Refresh    string `json:"refresh,omitempty"`
+	Principal  string `json:"principal,omitempty"`
+	Subject    string `json:"subject,omitempty"`
+}
+
+// MarshalBinary persists an observation for cooldown comparison only. It does
+// not authorize credential publication or expose a raw account identifier.
+func (a *AccountIdentity) MarshalBinary() ([]byte, error) {
+	if a == nil {
+		return nil, fmt.Errorf("account identity is unavailable")
+	}
+	record := accountIdentityRecord{1, a.provider, a.method, a.scope, a.credential, a.refresh, a.principal, a.subject}
+	if err := record.validate(a.provider); err != nil {
+		return nil, err
+	}
+	return json.Marshal(record)
+}
+
+// ParseAccountIdentity validates a bounded, versioned cooldown observation.
+// Errors deliberately exclude persisted contents, even for corrupted records.
+func ParseAccountIdentity(provider string, data []byte) (*AccountIdentity, error) {
+	if len(data) == 0 || len(data) > 1024 {
+		return nil, fmt.Errorf("invalid persisted account identity")
+	}
+	var record accountIdentityRecord
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&record); err != nil {
+		return nil, fmt.Errorf("invalid persisted account identity")
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		return nil, fmt.Errorf("invalid persisted account identity")
+	}
+	if err := record.validate(provider); err != nil {
+		return nil, err
+	}
+	// Accept only the representation written above. Besides disallowing
+	// unknown fields, this rejects duplicate keys hidden by JSON decoding.
+	canonical, err := json.Marshal(record)
+	if err != nil || !bytes.Equal(bytes.TrimSpace(data), canonical) {
+		return nil, fmt.Errorf("invalid persisted account identity")
+	}
+	return &AccountIdentity{record.Provider, record.Method, record.Scope, record.Credential, record.Refresh, record.Principal, record.Subject}, nil
+}
+
+func (r accountIdentityRecord) validate(provider string) error {
+	invalid := fmt.Errorf("invalid persisted account identity")
+	if r.Version != 1 || r.Provider != provider {
+		return invalid
+	}
+	var methods []string
+	switch r.Provider {
+	case "claude":
+		methods = []string{"oauth", "api-key", "auth.json", "settings.json", claudeSettingsFile, "config.json"}
+	case "codex", "gemini":
+		methods = []string{"oauth", "api-key"}
+	case "cursor":
+		methods = []string{"api-key", "session"}
+	case "agy":
+		methods = []string{"antigravity-oauth-token"}
+	case "grok", "opencode":
+		methods = []string{"auth.json"}
+	default:
+		return invalid
+	}
+	methodOK := false
+	for _, method := range methods {
+		methodOK = methodOK || r.Method == method
+	}
+	if !methodOK || r.Credential == "" {
+		return invalid
+	}
+	for _, digest := range []string{r.Scope, r.Credential, r.Refresh, r.Principal, r.Subject} {
+		if digest == "" {
+			continue
+		}
+		if len(digest) != 64 || strings.ToLower(digest) != digest {
+			return invalid
+		}
+		if _, err := hex.DecodeString(digest); err != nil {
+			return invalid
+		}
+	}
+	return nil
+}
 
 // CaptureLiveIdentity observes the selected native credential without creating
 // mirrors, changing health, or consulting a same-named saved profile.

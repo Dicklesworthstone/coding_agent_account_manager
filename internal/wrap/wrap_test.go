@@ -508,6 +508,53 @@ func TestWrapperExcludesAliasesOfTheAttemptedCredential(t *testing.T) {
 	}
 }
 
+func TestWrapperPersistsTheDeniedChildAccountAfterProfileReplacement(t *testing.T) {
+	vault, cfg, livePath := newRetryFixture(t, "original", "renamed")
+	cfg.MaxRetries = 0
+	cfg.CooldownDuration = time.Hour
+	writeWrapSwitchFile(t, vault.BackupPath("codex", "renamed", "auth.json"), retryCredentials("original"))
+	attempted, err := vault.CaptureProfileIdentity(authfile.CodexAuthFiles(), "original")
+	if err != nil || attempted == nil {
+		t.Fatalf("capture attempted child account: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "caam.db")
+	db, err := caamdb.OpenAt(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setRetryProcess(t, func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+		assertWrapSwitchFile(t, livePath, retryCredentials("original"))
+		writeWrapSwitchFile(t, vault.BackupPath("codex", "original", "auth.json"), retryCredentials("replacement"))
+		return retryProcess(ctx, 42, "", "rate limit exceeded\nRetry-After: 7200\n", "")
+	})
+	start := time.Now()
+	result := NewWrapper(vault, db, nil, cfg).Run(context.Background())
+	if result.Err != nil || result.ExitCode != 42 || !result.RateLimitHit || result.RetryCount != 0 || strings.Join(result.ProfilesUsed, ",") != "original" {
+		t.Fatalf("unexpected denied child result: %+v", result)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = caamdb.OpenAt(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	event, err := db.ActiveCooldownForAccount("codex", "renamed", attempted, time.Now())
+	if err != nil || event == nil || event.CooldownUntil.Before(start.Add(2*time.Hour).Truncate(time.Second)) {
+		t.Fatalf("denied child deadline lost after reopen: %+v, %v", event, err)
+	}
+	selector := rotation.NewSelector(rotation.AlgorithmRoundRobin, nil, db)
+	selector.SetVaultPath(vault.BasePath())
+	if err := selector.CheckExplicit("codex", "renamed"); !errors.Is(err, rotation.ErrAllProfilesCooling) {
+		t.Fatalf("new process admitted renamed denied account: %v", err)
+	}
+	if err := selector.CheckExplicit("codex", "original"); err != nil {
+		t.Fatalf("denied child cooldown attached to saved replacement: %v", err)
+	}
+	assertWrapSwitchFile(t, livePath, retryCredentials("original"))
+}
+
 func TestWrapperRejectsAliasIntroducedDuringRetryRecheck(t *testing.T) {
 	vault, cfg, livePath := newRetryFixture(t, "beta", "alpha", "gamma")
 	checks := 0

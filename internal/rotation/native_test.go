@@ -3,6 +3,7 @@ package rotation
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -531,5 +532,137 @@ func TestBackupSelectionRechecksIdentityAfterRefresh(t *testing.T) {
 				t.Fatalf("refreshed alias was accepted: selected=%q probes=%v err=%v", selected, probes, err)
 			}
 		})
+	}
+}
+
+func TestSelectionAccountCooldownFollowsSelectedNativeGrant(t *testing.T) {
+	for _, tc := range []struct {
+		tool  string
+		files func(string, string) map[string]string
+	}{
+		{"codex", func(key, unused string) map[string]string {
+			return map[string]string{"auth.json": fmt.Sprintf(`{"auth_mode":"apikey","OPENAI_API_KEY":%q,"tokens":{"access_token":%q}}`, key, unused)}
+		}},
+		{"gemini", func(key, unused string) map[string]string {
+			return map[string]string{"settings.json": `{"security":{"auth":{"selectedType":"gemini-api-key"}}}`, ".env": "GEMINI_API_KEY=" + key + "\n", "oauth_creds.json": fmt.Sprintf(`{"access_token":%q}`, unused)}
+		}},
+		{"cursor", func(key, unused string) map[string]string {
+			return map[string]string{"auth.json": fmt.Sprintf(`{"apiKey":%q,"accessToken":%q}`, key, unused)}
+		}},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			root := t.TempDir()
+			vault := authfile.NewVault(filepath.Join(root, "vault"))
+			writeSelectionProfile(t, vault.BasePath(), tc.tool, "original", tc.files("synthetic-limited", "unused-one"))
+			for _, name := range []string{"alias", ".hidden"} {
+				writeSelectionProfile(t, vault.BasePath(), tc.tool, name, tc.files("synthetic-limited", "unused-two"))
+			}
+			writeSelectionProfile(t, vault.BasePath(), tc.tool, "spare", tc.files("synthetic-spare", "unused-one"))
+			files, _ := authfile.GetAuthFileSet(tc.tool)
+			account, err := vault.CaptureProfileIdentity(files, "original")
+			if err != nil || account == nil {
+				t.Fatalf("capture selected native grant: %v", err)
+			}
+			path := filepath.Join(root, "caam.db")
+			db, err := caamdb.OpenAt(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.SetAccountCooldown(tc.tool, "original", time.Now(), time.Hour, "attempted account", account); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			db, err = caamdb.OpenAt(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			// Replacing the selected key must release this name, even if its
+			// unused OAuth cache still resembles the denied account.
+			writeSelectionProfile(t, vault.BasePath(), tc.tool, "original", tc.files("synthetic-replacement", "unused-one"))
+			reset := time.Now().Add(2 * time.Hour)
+			usage := map[string]*UsageInfo{}
+			for _, name := range []string{"original", "alias", ".hidden", "spare"} {
+				usage[name] = &UsageInfo{AvailScore: 50, PrimaryPercent: 50, ResetsAt: &reset}
+			}
+			for _, algorithm := range []Algorithm{AlgorithmSmart, AlgorithmRandom, AlgorithmRoundRobin} {
+				for _, policy := range []Policy{PolicyAvailability, PolicyDrain} {
+					s := NewSelector(algorithm, nil, db)
+					s.SetVaultPath(vault.BasePath())
+					s.SetPolicy(policy)
+					s.SetUsageData(usage)
+					for _, name := range []string{"alias", ".hidden"} {
+						if err := s.CheckExplicit(tc.tool, name); !errors.Is(err, ErrAllProfilesCooling) {
+							t.Fatalf("%s/%s admitted account alias %q after reopen: %v", algorithm, policy, name, err)
+						}
+					}
+					if result, err := s.Select(tc.tool, []string{"alias", "original", "spare"}, ""); err != nil || result == nil || result.Selected == "alias" {
+						t.Fatalf("%s/%s selected a limited alias: %+v, %v", algorithm, policy, result, err)
+					}
+					if err := s.CheckExplicit(tc.tool, "original"); err != nil {
+						t.Fatalf("%s/%s blocked replacement account: %v", algorithm, policy, err)
+					}
+				}
+			}
+			if _, err := db.SetCooldown(tc.tool, "original", time.Now(), time.Hour, "manual restriction"); err != nil {
+				t.Fatal(err)
+			}
+			s := NewSelector(AlgorithmSmart, nil, db)
+			s.SetVaultPath(vault.BasePath())
+			if err := s.CheckExplicit(tc.tool, "original"); !errors.Is(err, ErrAllProfilesCooling) {
+				t.Fatalf("replacement bypassed manual name restriction: %v", err)
+			}
+			s.SetIgnoreCooldown(true)
+			if err := s.CheckExplicit(tc.tool, "original"); err != nil {
+				t.Fatalf("explicit cooldown override failed: %v", err)
+			}
+		})
+	}
+}
+
+func TestCheckExplicitAccountUsesOnlyTheSuppliedAttempt(t *testing.T) {
+	vault := authfile.NewVault(t.TempDir())
+	for _, name := range []string{"limited", "live"} {
+		writeSelectionProfile(t, vault.BasePath(), "codex", name, map[string]string{"auth.json": fmt.Sprintf(`{"auth_mode":"apikey","OPENAI_API_KEY":%q}`, "synthetic-"+name)})
+	}
+	limited, err := vault.CaptureProfileIdentity(authfile.CodexAuthFiles(), "limited")
+	if err != nil || limited == nil {
+		t.Fatalf("capture limited account: %v", err)
+	}
+	live, err := vault.CaptureProfileIdentity(authfile.CodexAuthFiles(), "live")
+	if err != nil || live == nil {
+		t.Fatalf("capture live account: %v", err)
+	}
+	db, err := caamdb.OpenAt(filepath.Join(t.TempDir(), "caam.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.SetAccountCooldown("codex", "limited", time.Now(), time.Hour, "", limited); err != nil {
+		t.Fatal(err)
+	}
+	s := NewSelector(AlgorithmSmart, nil, db)
+	s.SetVaultPath(vault.BasePath())
+	s.SetProfileHealth(map[string]*health.ProfileHealth{})
+	if err := s.CheckExplicitAccount("codex", "limited", live); err != nil {
+		t.Fatalf("live replacement inherited saved account deadline: %v", err)
+	}
+	if err := s.CheckExplicitAccount("codex", "renamed", limited); !errors.Is(err, ErrAllProfilesCooling) {
+		t.Fatalf("live denied account escaped under another name: %v", err)
+	}
+	// A one-call live identity must not alter subsequent isolated checks.
+	if err := s.CheckExplicit("codex", "renamed"); err != nil {
+		t.Fatalf("live identity leaked into later isolated check: %v", err)
+	}
+	if err := s.CheckExplicit("codex", "limited"); !errors.Is(err, ErrAllProfilesCooling) {
+		t.Fatalf("isolated legacy name deadline was lost: %v", err)
+	}
+	if _, err := db.SetCooldown("codex", "limited", time.Now(), time.Hour, "manual"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CheckExplicitAccount("codex", "limited", live); !errors.Is(err, ErrAllProfilesCooling) {
+		t.Fatalf("live identity bypassed manual restriction: %v", err)
 	}
 }

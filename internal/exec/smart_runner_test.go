@@ -1084,6 +1084,63 @@ func TestSmartRunner_CooldownHonorsRetryAfter(t *testing.T) {
 	}
 }
 
+func TestSmartRunnerAccountCooldownKeepsCapturedIdentityForLateHeaders(t *testing.T) {
+	cfg := smartRetryPolicy(0, 0)
+	cfg.CooldownDuration = config.Duration(time.Minute)
+	sr, _, credentials := newSmartRetryRunner(t, []string{"alice", "bob"}, cfg)
+	attempted := sr.currentIdentity
+	writeSmartSwitchFile(t, sr.vault.BackupPath("codex", "renamed", "auth.json"), credentials["alice"])
+	path := filepath.Join(t.TempDir(), "caam.db")
+	db, err := caamdb.OpenAt(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sr.db = db
+	sr.authPool = authpool.NewAuthPool()
+	sr.authPool.AddProfile("codex", "alice")
+	// This name-based entry may belong to a previously saved account. It
+	// must remain conservative in the legacy pool without contaminating the
+	// new account's durable deadline.
+	sr.authPool.SetCooldown("codex", "alice", 24*time.Hour)
+	sr.loginHandler = handoff.GetHandler("codex")
+	sr.handleRateLimit(context.Background())
+	now := time.Now()
+	initial, err := db.ActiveCooldownForAccount("codex", "renamed", attempted, now)
+	if err != nil || initial == nil || initial.CooldownUntil.After(now.Add(2*time.Minute)) {
+		t.Fatalf("legacy pool deadline contaminated actual account: %+v, %v", initial, err)
+	}
+	// A saved replacement and a new current identity after the limit must
+	// not reattribute a fragmented header from the original child.
+	writeSmartSwitchFile(t, sr.vault.BackupPath("codex", "alice", "auth.json"), credentials["bob"])
+	replacement, err := sr.vault.CaptureProfileIdentity(authfile.CodexAuthFiles(), "alice")
+	if err != nil || replacement == nil {
+		t.Fatalf("capture replacement: %v", err)
+	}
+	sr.currentIdentity = replacement
+	start := time.Now()
+	sr.detector.Check("Retry-After: 10800")
+	sr.extendRateLimitCooldown()
+	end := time.Now()
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = caamdb.OpenAt(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	extended, err := db.ActiveCooldownForAccount("codex", "renamed", attempted, end)
+	if err != nil || extended == nil || extended.CooldownUntil.Before(start.Add(3*time.Hour).Truncate(time.Second)) || extended.CooldownUntil.After(end.Add(3*time.Hour)) {
+		t.Fatalf("late header lost attempted account or deadline after reopen: %+v, %v", extended, err)
+	}
+	if event, err := db.ActiveCooldownForAccount("codex", "alice", replacement, end); err != nil || event != nil {
+		t.Fatalf("late header restricted replacement: %+v, %v", event, err)
+	}
+	if until := sr.authPool.GetProfile("codex", "alice").CooldownUntil; until.Before(end.Add(23 * time.Hour)) {
+		t.Fatalf("legacy pool deadline was shortened: %s", until)
+	}
+}
+
 func TestSmartRunner_ServerCooldownPreventsEarlyReselection(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := smartRetryPolicy(0, 0)

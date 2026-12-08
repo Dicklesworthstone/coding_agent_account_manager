@@ -62,6 +62,7 @@ type SmartRunner struct {
 	// cooldown without restarting its configured duration on every output packet.
 	cooldownMu       sync.Mutex
 	limitedProfile   string
+	limitedIdentity  *authfile.AccountIdentity
 	limitedAt        time.Time
 	cooldownUntil    time.Time
 	cooldownWatching bool
@@ -472,7 +473,7 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 	attempt := r.handoffAttempts
 	// Bind later headers before the monitor can observe RateLimited. A
 	// previous episode may have belonged to a different account.
-	r.startRateLimitCooldown(currentProfile)
+	r.startRateLimitCooldown(currentProfile, currentIdentity)
 	r.mu.Unlock()
 
 	if r.db != nil {
@@ -693,10 +694,11 @@ func (r *SmartRunner) retryAfter() time.Time {
 	return r.detector.RetryAfter()
 }
 
-func (r *SmartRunner) startRateLimitCooldown(profile string) {
+func (r *SmartRunner) startRateLimitCooldown(profile string, account *authfile.AccountIdentity) {
 	r.cooldownMu.Lock()
 	defer r.cooldownMu.Unlock()
 	r.limitedProfile = profile
+	r.limitedIdentity = account
 	r.limitedAt = time.Now()
 	r.cooldownUntil = time.Time{}
 	r.cooldownWatching = true
@@ -736,15 +738,18 @@ func (r *SmartRunner) recordRateLimitCooldownLocked() {
 	}
 	providerID := r.loginHandler.Provider()
 	if r.authPool != nil {
-		if previous := r.authPool.GetProfile(providerID, r.limitedProfile); previous != nil && previous.CooldownUntil.After(until) {
-			until = previous.CooldownUntil
+		// The pool is indexed by a mutable name. Preserve its old deadline
+		// without attributing another account's restriction to this attempt.
+		poolUntil := until
+		if previous := r.authPool.GetProfile(providerID, r.limitedProfile); previous != nil && previous.CooldownUntil.After(poolUntil) {
+			poolUntil = previous.CooldownUntil
 		}
-		r.authPool.SetCooldown(providerID, r.limitedProfile, until.Sub(now))
+		r.authPool.SetCooldown(providerID, r.limitedProfile, poolUntil.Sub(now))
 	}
 	if r.db != nil {
-		// SetCooldown retains history; ActiveCooldown selects the longest
-		// active deadline, including one recorded by another CAAM process.
-		if _, err := r.db.SetCooldown(providerID, r.limitedProfile, r.limitedAt, until.Sub(r.limitedAt), "auto-detected via SmartRunner"); err != nil {
+		// Account lookup retains the longest matching history, including
+		// restrictions recorded by another CAAM process.
+		if _, err := r.db.SetAccountCooldown(providerID, r.limitedProfile, r.limitedAt, until.Sub(r.limitedAt), "auto-detected via SmartRunner", r.limitedIdentity); err != nil {
 			fmt.Fprintf(os.Stderr, "Warning: failed to record rate limit cooldown: %v\n", err)
 		}
 	}

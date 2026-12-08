@@ -96,7 +96,71 @@ func TestAccountIdentityUsesSelectedCredential(t *testing.T) {
 			if first.SameAccount(next) != tc.match || next.SameAccount(first) != tc.match {
 				t.Fatalf("selected credential alias match = %v; want %v", first.SameAccount(next), tc.match)
 			}
+			if first != nil {
+				data, err := first.MarshalBinary()
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, private := range []string{"synthetic", "unused", "example.com", "workspace"} {
+					if bytes.Contains(data, []byte(private)) {
+						t.Fatalf("persisted identity exposed private material %q", private)
+					}
+				}
+				reopened, err := ParseAccountIdentity(tc.tool, data)
+				if err != nil || !reopened.SameCredential(first) || reopened.SameAccount(next) != tc.match {
+					t.Fatalf("persisted identity changed account comparison: %v", err)
+				}
+			}
 		})
+	}
+}
+
+func TestPersistedAccountIdentityRejectsMalformedRecords(t *testing.T) {
+	_, fs, _ := discoveryFixture(t, "codex", map[string]string{"auth.json": `{"access_token":"SYNTHETIC-PRIVATE-TOKEN","refresh_token":"SYNTHETIC-REFRESH","account_id":"SYNTHETIC-WORKSPACE"}`})
+	account, err := CaptureLiveIdentity(fs)
+	if err != nil || account == nil {
+		t.Fatalf("capture fixture account: %v", err)
+	}
+	data, err := account.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := string(data)
+	for _, invalid := range []string{
+		"", "null", "{}", strings.Repeat("x", 1025),
+		valid + `{}`, valid[:len(valid)-1] + `,"token":"SYNTHETIC-PRIVATE-TOKEN"}`,
+		strings.Replace(valid, `"version":1`, `"version":2`, 1),
+		strings.Replace(valid, `"version":1`, `"version":1,"version":1`, 1),
+		strings.Replace(valid, `"method":"oauth"`, `"method":"unknown"`, 1),
+		strings.Replace(valid, account.credential, "SYNTHETIC-PRIVATE-TOKEN", 1),
+		strings.Replace(valid, account.credential, strings.ToUpper(account.credential), 1),
+		strings.Replace(valid, account.credential, "", 1),
+	} {
+		if got, err := ParseAccountIdentity("codex", []byte(invalid)); err == nil || got != nil || strings.Contains(err.Error(), "SYNTHETIC") {
+			t.Fatalf("malformed record accepted or disclosed: identity=%v err=%v", got, err)
+		}
+	}
+	if _, err := ParseAccountIdentity("claude", data); err == nil {
+		t.Fatal("persisted identity crossed providers")
+	}
+	if _, err := (*AccountIdentity)(nil).MarshalBinary(); err == nil {
+		t.Fatal("unknown identity was persisted as a known account")
+	}
+}
+
+func TestSameCredentialDistinguishesAccountRenewal(t *testing.T) {
+	v, fs, _ := discoveryFixture(t, "codex", map[string]string{"auth.json": `{"access_token":"synthetic-before","refresh_token":"synthetic-refresh","account_id":"workspace"}`})
+	first, err := CaptureLiveIdentity(fs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeSwitchProfile(t, v, "codex", "renewed", map[string]string{"auth.json": `{"access_token":"synthetic-after","refresh_token":"synthetic-refresh","account_id":"workspace"}`})
+	renewed, err := v.CaptureProfileIdentity(fs, "renewed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !first.SameAccount(renewed) || first.SameCredential(renewed) || renewed.SameCredential(first) || first.SameCredential(nil) || (*AccountIdentity)(nil).SameCredential(first) {
+		t.Fatal("quota evidence outlived its selected credential generation")
 	}
 }
 

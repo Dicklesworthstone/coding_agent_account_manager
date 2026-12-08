@@ -264,7 +264,7 @@ func (s *Selector) Select(tool string, profiles []string, currentProfile string)
 	if len(available) == 0 {
 		return nil, fmt.Errorf("no user profiles available for %s (only system or hidden entries found)", tool)
 	}
-	return s.selectEligible(tool, available, currentProfile)
+	return s.selectEligible(tool, available, currentProfile, nil)
 }
 
 // SelectBackup selects an untried account from the current vault inventory.
@@ -362,18 +362,25 @@ func (s *Selector) SelectBackup(ctx context.Context, vault *authfile.Vault, tool
 // private transaction entries are not. Credential, requested quota, and
 // cooldown eligibility are identical to automatic selection.
 func (s *Selector) CheckExplicit(tool, name string) error {
+	return s.CheckExplicitAccount(tool, name, nil)
+}
+
+// CheckExplicitAccount uses a caller-observed live account for cooldown
+// ownership. The observation applies only to this check; subsequent saved or
+// isolated selections keep their own credentials and lookup semantics.
+func (s *Selector) CheckExplicitAccount(tool, name string, account *authfile.AccountIdentity) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !authfile.IsUserProfile(name) {
 		return fmt.Errorf("profile %q is not a user account for %s", name, tool)
 	}
-	_, err := s.selectEligible(tool, []string{name}, "")
+	_, err := s.selectEligible(tool, []string{name}, "", account)
 	return err
 }
 
 // selectEligible applies shared launch eligibility and ranking after the
 // caller has classified profile names. The caller must hold s.mu.
-func (s *Selector) selectEligible(tool string, available []string, currentProfile string) (*Result, error) {
+func (s *Selector) selectEligible(tool string, available []string, currentProfile string, account *authfile.AccountIdentity) (*Result, error) {
 	var vault *authfile.Vault
 	var fileSet authfile.AuthFileSet
 	if s.vaultPath != "" && s.profileHealth == nil {
@@ -465,7 +472,13 @@ func (s *Selector) selectEligible(tool string, available []string, currentProfil
 		cooldowns = make(map[string]time.Duration)
 		now := time.Now()
 		for _, name := range eligible {
-			ev, err := s.db.ActiveCooldown(tool, name, now)
+			var ev *caamdb.CooldownEvent
+			var err error
+			if account != nil {
+				ev, err = s.db.ActiveCooldownForAccount(tool, name, account, now)
+			} else {
+				ev, err = ActiveProfileCooldown(s.db, vault, tool, name, now)
+			}
 			if err != nil {
 				return nil, fmt.Errorf("read cooldown for %s/%s: %w", tool, name, err)
 			}
@@ -498,6 +511,27 @@ func (s *Selector) selectEligible(tool string, available []string, currentProfil
 		result.Alternatives = append(result.Alternatives, blocked...)
 	}
 	return result, err
+}
+
+// ActiveProfileCooldown combines manual name restrictions with automatic
+// account restrictions for the selected saved grant. Nil vault preserves
+// name-only semantics for inventories backed by isolated profile health.
+func ActiveProfileCooldown(db *caamdb.DB, vault *authfile.Vault, tool, name string, now time.Time) (*caamdb.CooldownEvent, error) {
+	if db == nil {
+		return nil, nil
+	}
+	if vault == nil {
+		return db.ActiveCooldown(tool, name, now)
+	}
+	files, ok := authfile.GetAuthFileSet(tool)
+	if !ok {
+		return nil, fmt.Errorf("unknown provider file set: %s", tool)
+	}
+	account, err := vault.CaptureProfileIdentity(files, name)
+	if err != nil {
+		return nil, fmt.Errorf("inspect cooldown account for %s/%s: %w", tool, name, err)
+	}
+	return db.ActiveCooldownForAccount(tool, name, account, now)
 }
 
 // selectionFailure reports why each candidate was excluded, using the same
