@@ -826,3 +826,66 @@ func TestBoundQuotaChecksOnlyTheSuppliedLiveCredential(t *testing.T) {
 		t.Fatalf("unbound internal quota caller lost compatibility: %v", err)
 	}
 }
+
+func TestNativeSelectionKeepsQuotaAndSavedEligibilitySeparate(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("CODEX_HOME", filepath.Join(root, "native"))
+	if err := os.MkdirAll(os.Getenv("CODEX_HOME"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	vault := authfile.NewVault(filepath.Join(root, "vault"))
+	for _, name := range []string{"current", "other"} {
+		writeSelectionProfile(t, vault.BasePath(), "codex", name, map[string]string{
+			"auth.json": fmt.Sprintf(`{"auth_mode":"apikey","OPENAI_API_KEY":%q}`, "SYNTHETIC-"+name),
+		})
+	}
+	fileSet := authfile.CodexAuthFiles()
+	current, err := vault.CaptureProfileIdentity(fileSet, "current")
+	if err != nil || current == nil {
+		t.Fatalf("capture current credential: %v", err)
+	}
+	other, err := vault.CaptureProfileIdentity(fileSet, "other")
+	if err != nil || other == nil {
+		t.Fatalf("capture other credential: %v", err)
+	}
+	nativePath := filepath.Join(os.Getenv("CODEX_HOME"), "auth.json")
+	if err := os.WriteFile(nativePath, []byte(`{"auth_mode":"apikey","OPENAI_API_KEY":"SYNTHETIC-current"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, algorithm := range []Algorithm{AlgorithmSmart, AlgorithmRoundRobin, AlgorithmRandom} {
+		for _, policy := range []Policy{PolicyAvailability, PolicyDrain} {
+			s := NewSelector(algorithm, nil, nil)
+			s.SetVaultPath(vault.BasePath())
+			s.SetPolicy(policy)
+			s.SetUsageData(map[string]*UsageInfo{"current": {AvailScore: 100, CredentialIdentity: other}})
+			if selected, err := s.SelectNative(context.Background(), fileSet, "current"); selected != nil || err == nil || !strings.Contains(err.Error(), "credential changed since quota measurement") {
+				t.Fatalf("%s/%s accepted another credential's quota: selected=%+v err=%v", algorithm, policy, selected, err)
+			}
+			s.SetUsageData(map[string]*UsageInfo{"current": {AvailScore: 100, CredentialIdentity: current}})
+			selected, err := s.SelectNative(context.Background(), fileSet, "current")
+			if err != nil || selected == nil || !current.SameCredential(selected.Identity) {
+				t.Fatalf("%s/%s rejected measured native login: selected=%+v err=%v", algorithm, policy, selected, err)
+			}
+			if err := selected.Snapshot.CheckUnchanged(fileSet); err != nil {
+				t.Fatal(err)
+			}
+			if s.profileHealth != nil {
+				t.Fatal("native health escaped into later saved-profile checks")
+			}
+			if selected, err := s.SelectNative(context.Background(), fileSet, "other"); selected != nil || err == nil || !strings.Contains(err.Error(), "profile changed") {
+				t.Fatalf("native login was attributed to another saved name: selected=%+v err=%v", selected, err)
+			}
+		}
+	}
+	s := NewSelector(AlgorithmSmart, nil, nil)
+	s.SetVaultPath(vault.BasePath())
+	if _, err := s.SelectNative(context.Background(), fileSet, "current"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(vault.BackupPath("codex", "current", "auth.json"), []byte(`{"auth_mode":"apikey"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CheckExplicit("codex", "current"); err == nil {
+		t.Fatal("a prior native selection bypassed saved credential validation")
+	}
+}

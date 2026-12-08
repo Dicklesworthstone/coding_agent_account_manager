@@ -515,6 +515,25 @@ locking, registering, or saving a same-named isolated profile. Both basic and
 PTY execution retain normal locking and resume metadata for isolated launches;
 vault session accounting and handoff remain attached to the vault account.
 
+Both native run modes now select the already active login using its live expiry,
+grant-bound provider verdict, account cooldown and requested measured quota.
+The first headless attempt preserves that login instead of restoring an older
+saved grant. Its complete captured source is checked after input preparation
+and immediately before process start; later retries use normal saved-account
+activation. Interactive launch carries the same capture through process start.
+
+Gemini native launch captures one selected grant, pins its canonical home and
+credential environment, and blocks project dotenv from substituting another
+account or cloud project. It validates captured project and system policies
+with and without the workspace layer, preserving native trust behavior. Native
+OAuth caches and saved API keys are supported; uncaptured ADC, encrypted stores,
+legacy-only OAuth caches and noncanonical home aliases are refused. Explicit
+caller authentication overrides retain priority and disable managed attribution
+and handoff. Headless retries resolve a new environment for each selected grant.
+Interactive OAuth handoff filters incompatible fixed environments before quota
+selection, binds the chosen saved generation under the switch lock, and checks
+the prepared and installed authentication policy before accepting native login.
+
 Shallow `--print-env` exports the complete policy as quoted unset/export
 commands or a JSON set/unset object. Export validates existing Claude settings
 and state without repairing or refreshing them, and skips startup migration

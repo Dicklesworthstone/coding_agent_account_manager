@@ -4,13 +4,510 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 )
 
 // ErrGeminiExternalADC indicates that the selected Vertex credential lies
 // outside Gemini's captured files. Local expiry and renewal are unknown.
 var ErrGeminiExternalADC = fmt.Errorf("%w: selected Vertex ADC is outside the captured Gemini files", ErrNoCredentials)
+
+// GeminiLaunchPlan binds a native child environment to one captured login.
+// It contains credentials and must never be logged. In particular, removing an
+// inherited variable is insufficient: Gemini loads the first project dotenv
+// before its home dotenv, and only already-defined variables resist that load.
+type GeminiLaunchPlan struct {
+	source        *LiveAuthSnapshot
+	identity      *AccountIdentity
+	authType      string
+	credentialEnv map[string]string
+	environment   map[string]string
+	policies      []*isolatedSourceFile
+	policyLayers  []geminiLaunchPolicy
+}
+
+func (p *GeminiLaunchPlan) String() string   { return "<Gemini native launch plan>" }
+func (p *GeminiLaunchPlan) GoString() string { return p.String() }
+
+// Environment returns an independent map so a caller cannot change the
+// captured launch or the compatibility constraint for an in-process handoff.
+func (p *GeminiLaunchPlan) Environment() map[string]string { return maps.Clone(p.environment) }
+
+// Identity is the selected grant from the same capture as Environment, never a
+// later read of the native files or a saved profile with the same display name.
+func (p *GeminiLaunchPlan) Identity() *AccountIdentity { return p.identity }
+
+// AuthType reports the selected native method, without exposing its grant.
+func (p *GeminiLaunchPlan) AuthType() string { return p.authType }
+
+// CaptureGeminiLaunchPlan is bounded and read-only. Native OAuth uses the
+// actual oauth_creds.json cache; legacy settings-only grants and external ADC
+// cannot be made runnable by merely advertising an OAuth environment.
+func CaptureGeminiLaunchPlan(fileSet AuthFileSet, workDir string, expected *AccountIdentity) (*GeminiLaunchPlan, error) {
+	source, err := CaptureLiveAuth(fileSet)
+	if err != nil {
+		return nil, err
+	}
+	env, mode, err := geminiLaunchEnvironment(fileSet, source.state)
+	if err != nil {
+		return nil, err
+	}
+	observed := accountIdentity(source.state)
+	if observed == nil || !observed.SameCredential(observed) {
+		return nil, fmt.Errorf("native Gemini login has no comparable captured credential")
+	}
+	if expected != nil && !expected.SameCredential(observed) {
+		return nil, fmt.Errorf("native Gemini credential changed after account selection; refusing launch")
+	}
+	plan := &GeminiLaunchPlan{
+		source: source, identity: observed, authType: mode,
+		credentialEnv: env, environment: maps.Clone(env),
+	}
+	if err := plan.capturePolicies(workDir); err != nil {
+		return nil, err
+	}
+	if err := plan.CheckUnchanged(fileSet); err != nil {
+		return nil, err
+	}
+	return plan, nil
+}
+
+// CheckUnchanged closes the capture-to-launch interval. It checks the native
+// grant, auth selection and policy files; it cannot prove which account an
+// already-running process holds in memory.
+func (p *GeminiLaunchPlan) CheckUnchanged(fileSet AuthFileSet) error {
+	if p == nil || p.source == nil {
+		return fmt.Errorf("native Gemini launch capture is unavailable")
+	}
+	if err := p.source.CheckUnchanged(fileSet); err != nil {
+		return fmt.Errorf("native Gemini authentication changed before launch: %w", err)
+	}
+	return p.checkPolicies()
+}
+
+func (p *GeminiLaunchPlan) checkPolicies() error {
+	for _, source := range p.policies {
+		if err := source.unchanged(); err != nil {
+			return fmt.Errorf("gemini authentication policy changed before launch: %w", err)
+		}
+	}
+	return nil
+}
+
+func geminiLaunchEnvironment(fileSet AuthFileSet, state switchState) (map[string]string, string, error) {
+	if fileSet.Tool != "gemini" || state.provider != "gemini" {
+		return nil, "", fmt.Errorf("native Gemini launch requires a Gemini authentication capture")
+	}
+	var dir string
+	for _, spec := range fileSet.Files {
+		path, err := filepath.Abs(spec.Path)
+		if err != nil {
+			return nil, "", err
+		}
+		parent := filepath.Dir(path)
+		if dir != "" && dir != parent {
+			return nil, "", fmt.Errorf("gemini native authentication files must share one .gemini directory")
+		}
+		dir = parent
+	}
+	if dir == "" || filepath.Base(dir) != ".gemini" {
+		return nil, "", fmt.Errorf("native Gemini requires a .gemini directory beneath GEMINI_CLI_HOME; use GEMINI_CLI_HOME for custom homes instead of an arbitrary GEMINI_HOME alias")
+	}
+	if err := validateSelectionState(fileSet, state); err != nil {
+		return nil, "", err
+	}
+	if _, err := ValidateGeminiCapturedAuth(state.files["settings.json"], state.files[".env"]); err != nil {
+		return nil, "", err
+	}
+	values, err := ParseGeminiEnv(state.files[".env"])
+	if err != nil {
+		return nil, "", fmt.Errorf("native Gemini dotenv is malformed")
+	}
+	env := map[string]string{
+		"GEMINI_HOME": dir, "GEMINI_CLI_HOME": filepath.Dir(dir),
+		"GEMINI_API_KEY": "", "GOOGLE_API_KEY": "",
+		"GOOGLE_GENAI_USE_GCA": "false", "GOOGLE_GENAI_USE_VERTEXAI": "false",
+		"GOOGLE_CLOUD_ACCESS_TOKEN": "", "GOOGLE_APPLICATION_CREDENTIALS": "",
+		"GEMINI_FORCE_ENCRYPTED_FILE_STORAGE": "false",
+		"GOOGLE_GEMINI_BASE_URL":              "", "GOOGLE_VERTEX_BASE_URL": "", "CODE_ASSIST_ENDPOINT": "",
+		"GEMINI_CLI_CUSTOM_HEADERS": "", "GEMINI_API_KEY_AUTH_MECHANISM": "x-goog-api-key",
+		"CLOUD_SHELL": "false", "GEMINI_CLI_USE_COMPUTE_ADC": "false",
+		"CLOUDSDK_CONFIG": "",
+	}
+	// Billing/project context belongs to the selected native account. Keep
+	// its captured values and define absent ones so project dotenv cannot
+	// supply another account's cloud project or quota attribution.
+	for _, key := range []string{
+		"GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID", "GCLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT",
+		"GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_CLOUD_LOCATION",
+	} {
+		env[key] = values[key]
+	}
+	mode := "oauth-personal"
+	switch state.authMethod {
+	case "api-key":
+		key, err := GeminiSelectedAPIKey(state.files[".env"])
+		if err != nil {
+			return nil, "", err
+		}
+		env["GEMINI_API_KEY"], mode = key, "gemini-api-key"
+	case "oauth":
+		cache, present := state.files["oauth_creds.json"]
+		if !present {
+			return nil, "", fmt.Errorf("native Gemini OAuth requires oauth_creds.json; complete a native login before running this account")
+		}
+		if err := validateGeminiSelectionOAuth(cache); err != nil {
+			return nil, "", err
+		}
+		var native struct {
+			Access  string `json:"access_token"`
+			Refresh string `json:"refresh_token"`
+		}
+		if json.Unmarshal(cache, &native) != nil || native.Access == "" && native.Refresh == "" {
+			return nil, "", fmt.Errorf("native Gemini OAuth cache has no supported native grant")
+		}
+		env["GOOGLE_GENAI_USE_GCA"] = "true"
+	default:
+		return nil, "", ErrGeminiExternalADC
+	}
+	return env, mode, nil
+}
+
+type geminiLaunchPolicy struct {
+	selected, enforced *string
+	external           *bool
+}
+
+func (p *geminiLaunchPolicy) overlay(next geminiLaunchPolicy) {
+	if next.selected != nil {
+		p.selected = next.selected
+	}
+	if next.enforced != nil {
+		p.enforced = next.enforced
+	}
+	if next.external != nil {
+		p.external = next.external
+	}
+}
+
+func parseGeminiLaunchPolicy(data []byte) (geminiLaunchPolicy, error) {
+	var policy geminiLaunchPolicy
+	if data == nil {
+		return policy, nil
+	}
+	// Native project/system settings accept JSON comments. Inspect those
+	// documents without interpreting comment text as an authentication field.
+	data, err := geminiSettingsWithoutComments(data)
+	if err != nil {
+		return policy, err
+	}
+	object, err := discoveryObject(data)
+	if err != nil {
+		return policy, fmt.Errorf("gemini settings must contain a JSON object")
+	}
+	read := func(object map[string]json.RawMessage, key string) (*string, error) {
+		if _, present := object[key]; !present {
+			return nil, nil
+		}
+		value, err := isolatedSelectionString(object, key)
+		if err != nil || strings.TrimSpace(value) == "" {
+			return nil, fmt.Errorf("gemini %s must be a nonempty string", key)
+		}
+		return &value, nil
+	}
+	policy.selected, err = read(object, "selectedAuthType")
+	if err != nil {
+		return policy, err
+	}
+	securityRaw, present := object["security"]
+	if !present {
+		return policy, nil
+	}
+	security, err := discoveryObject(securityRaw)
+	if err != nil {
+		return policy, fmt.Errorf("gemini security must be an object")
+	}
+	authRaw, present := security["auth"]
+	if !present {
+		return policy, nil
+	}
+	auth, err := discoveryObject(authRaw)
+	if err != nil {
+		return policy, fmt.Errorf("gemini security.auth must be an object")
+	}
+	selected, err := read(auth, "selectedType")
+	if err != nil {
+		return policy, err
+	}
+	if selected != nil {
+		if policy.selected != nil && *policy.selected != *selected {
+			return policy, fmt.Errorf("gemini settings contain conflicting authentication selections")
+		}
+		policy.selected = selected
+	}
+	policy.enforced, err = read(auth, "enforcedType")
+	if err != nil {
+		return policy, err
+	}
+	if raw, present := auth["useExternal"]; present {
+		if json.Unmarshal(raw, &policy.external) != nil || policy.external == nil {
+			return policy, fmt.Errorf("gemini security.auth.useExternal must be a boolean")
+		}
+	}
+	return policy, nil
+}
+
+func geminiSettingsWithoutComments(data []byte) ([]byte, error) {
+	cleaned := bytes.Clone(data)
+	quoted, line, block := false, false, false
+	for i := 0; i < len(data); i++ {
+		c := data[i]
+		switch {
+		case line:
+			if c == '\n' || c == '\r' {
+				line = false
+			} else {
+				cleaned[i] = ' '
+			}
+		case block:
+			if c == '*' && i+1 < len(data) && data[i+1] == '/' {
+				cleaned[i], cleaned[i+1] = ' ', ' '
+				i++
+				block = false
+			} else if c != '\n' && c != '\r' {
+				cleaned[i] = ' '
+			}
+		case quoted:
+			switch c {
+			case '\\':
+				i++ // A quoted slash or quote is not a comment delimiter.
+			case '"':
+				quoted = false
+			}
+		case c == '"':
+			quoted = true
+		case c == '/' && i+1 < len(data) && (data[i+1] == '/' || data[i+1] == '*'):
+			line, block = data[i+1] == '/', data[i+1] == '*'
+			cleaned[i], cleaned[i+1] = ' ', ' '
+			i++
+		}
+	}
+	if block {
+		return nil, fmt.Errorf("gemini settings contain an unterminated comment")
+	}
+	return cleaned, nil
+}
+
+func (p *GeminiLaunchPlan) capturePolicies(workDir string) error {
+	if workDir == "" {
+		var err error
+		workDir, err = os.Getwd()
+		if err != nil {
+			return err
+		}
+	}
+	workDir, err := filepath.Abs(workDir)
+	if err != nil {
+		return err
+	}
+	systemPath := os.Getenv("GEMINI_CLI_SYSTEM_SETTINGS_PATH")
+	if systemPath == "" {
+		switch runtime.GOOS {
+		case "darwin":
+			systemPath = "/Library/Application Support/GeminiCli/settings.json"
+		case "windows":
+			systemPath = `C:\ProgramData\gemini-cli\settings.json`
+		default:
+			systemPath = "/etc/gemini-cli/settings.json"
+		}
+	}
+	// Relative override paths are resolved by the child from its workdir.
+	resolve := func(path string) string {
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(workDir, path)
+		}
+		return filepath.Clean(path)
+	}
+	systemPath = resolve(systemPath)
+	defaultsPath := os.Getenv("GEMINI_CLI_SYSTEM_DEFAULTS_PATH")
+	if defaultsPath == "" {
+		defaultsPath = filepath.Join(filepath.Dir(systemPath), "system-defaults.json")
+	}
+	defaultsPath = resolve(defaultsPath)
+	p.environment["GEMINI_CLI_SYSTEM_SETTINGS_PATH"] = systemPath
+	p.environment["GEMINI_CLI_SYSTEM_DEFAULTS_PATH"] = defaultsPath
+	projectPath := filepath.Join(workDir, ".gemini", "settings.json")
+	nativePath := filepath.Join(p.credentialEnv["GEMINI_HOME"], "settings.json")
+	// Gemini does not load a separate workspace layer when the workspace is
+	// its user home. Freezing that same mutable account file as an external
+	// policy would incorrectly prevent a later legitimate OAuth handoff.
+	if sameGeminiSettingsPath(projectPath, nativePath) {
+		projectPath = ""
+	}
+	for _, source := range []struct {
+		path string
+		data []byte
+	}{
+		{path: defaultsPath},
+		{data: p.source.state.files["settings.json"]},
+		{path: projectPath},
+		{path: systemPath},
+	} {
+		data := source.data
+		if source.path != "" {
+			captured, err := readIsolatedSourceFile(source.path, false, MaxDiscoveryFileBytes)
+			if err != nil {
+				return fmt.Errorf("capture Gemini launch policy: %w", err)
+			}
+			p.policies = append(p.policies, captured)
+			data = captured.data
+		}
+		policy, err := parseGeminiLaunchPolicy(data)
+		if err != nil {
+			return err
+		}
+		p.policyLayers = append(p.policyLayers, policy)
+	}
+	return p.checkPolicySelection(p.source.state.files["settings.json"], p.authType)
+}
+
+func (p *GeminiLaunchPlan) checkPolicySelection(userSettings []byte, mode string) error {
+	if len(p.policyLayers) != 4 {
+		return fmt.Errorf("gemini launch policy capture is unavailable")
+	}
+	userPolicy, err := parseGeminiLaunchPolicy(userSettings)
+	if err != nil {
+		return err
+	}
+	// Native workspace settings apply only when the workspace is trusted.
+	// Do not force trust or let an untrusted project's false/compatible value
+	// conceal an unsafe default. Both possible native merges must use this
+	// account unless exact native trust state is captured in a future adapter.
+	for _, includeWorkspace := range []bool{false, true} {
+		combined := p.policyLayers[0]
+		combined.overlay(userPolicy)
+		if includeWorkspace {
+			combined.overlay(p.policyLayers[2])
+		}
+		combined.overlay(p.policyLayers[3])
+		if combined.selected != nil && *combined.selected != mode {
+			return fmt.Errorf("gemini project or system authentication selection conflicts with the selected native account")
+		}
+		if combined.enforced != nil && *combined.enforced != mode {
+			return fmt.Errorf("gemini enforced authentication policy conflicts with the selected native account")
+		}
+		if combined.external != nil && *combined.external {
+			return fmt.Errorf("gemini external authentication does not use the captured native login")
+		}
+	}
+	return nil
+}
+
+func sameGeminiSettingsPath(a, b string) bool {
+	if filepath.Clean(a) == filepath.Clean(b) {
+		return true
+	}
+	left, leftErr := filepath.EvalSymlinks(filepath.Dir(a))
+	right, rightErr := filepath.EvalSymlinks(filepath.Dir(b))
+	return leftErr == nil && rightErr == nil && left == right && filepath.Base(a) == filepath.Base(b)
+}
+
+// GeminiHandoffConstraint captures a saved target after checking it against
+// the immutable environment of a running Gemini child. Unlike a native
+// snapshot, its path and bytes explicitly belong to one saved account.
+type GeminiHandoffConstraint struct {
+	plan      *GeminiLaunchPlan
+	targetDir string
+	state     switchState
+}
+
+func (g *GeminiHandoffConstraint) String() string   { return "<Gemini handoff constraint>" }
+func (g *GeminiHandoffConstraint) GoString() string { return g.String() }
+
+func (p *GeminiLaunchPlan) PrepareHandoff(v *Vault, fileSet AuthFileSet, target string) (*GeminiHandoffConstraint, error) {
+	if p == nil || p.authType != "oauth-personal" {
+		return nil, fmt.Errorf("a running Gemini process cannot replace its API-key environment; restart with the selected account")
+	}
+	if err := p.source.checkSelection(fileSet); err != nil {
+		return nil, err
+	}
+	if err := p.checkPolicies(); err != nil {
+		return nil, err
+	}
+	dir, err := v.safeProfileDir("gemini", target)
+	if err != nil {
+		return nil, err
+	}
+	state, err := readSwitchStateLimited(fileSet, dir, MaxDiscoveryFileBytes)
+	if err != nil {
+		return nil, err
+	}
+	constraint := &GeminiHandoffConstraint{plan: p, targetDir: dir, state: state}
+	if err := constraint.checkEnvironment(fileSet, state); err != nil {
+		return nil, err
+	}
+	return constraint, nil
+}
+
+func (g *GeminiHandoffConstraint) checkIncoming(fileSet AuthFileSet, targetDir string, state switchState) error {
+	if g == nil || g.plan == nil || targetDir != g.targetDir || !sameSwitchFiles(g.state.files, state.files) {
+		return fmt.Errorf("saved Gemini handoff target changed after environment compatibility was checked")
+	}
+	if err := g.plan.source.checkSelection(fileSet); err != nil {
+		return err
+	}
+	if err := g.plan.checkPolicies(); err != nil {
+		return err
+	}
+	return g.checkEnvironment(fileSet, state)
+}
+
+func (g *GeminiHandoffConstraint) checkEnvironment(fileSet AuthFileSet, state switchState) error {
+	env, mode, err := geminiLaunchEnvironment(fileSet, state)
+	if err != nil {
+		return err
+	}
+	if mode != "oauth-personal" || !maps.Equal(env, g.plan.credentialEnv) {
+		return fmt.Errorf("selected Gemini account requires a different process authentication environment; restart to use that account")
+	}
+	return g.plan.checkPolicySelection(state.files["settings.json"], mode)
+}
+
+func (g *GeminiHandoffConstraint) checkPrepared(fileSet AuthFileSet, live, incoming switchState) error {
+	prepared, err := switchTargetSnapshot(fileSet, live, incoming)
+	if err != nil {
+		return err
+	}
+	return g.checkEnvironment(fileSet, prepared.state)
+}
+
+// CheckInstalled checks the native generation immediately before an in-session
+// authentication command, and again after it completes. The caller supplies
+// the exact Switch result or confirmed renewed grant; this never adopts an
+// unrelated native login merely because the fixed environment is compatible.
+func (g *GeminiHandoffConstraint) CheckInstalled(fileSet AuthFileSet, expected *AccountIdentity) error {
+	if g == nil || g.plan == nil || expected == nil {
+		return fmt.Errorf("gemini handoff has no captured installed login")
+	}
+	if err := g.plan.checkPolicies(); err != nil {
+		return err
+	}
+	live, err := CaptureLiveAuth(fileSet)
+	if err != nil {
+		return err
+	}
+	if !expected.SameCredential(accountIdentity(live.state)) {
+		return fmt.Errorf("native Gemini handoff login changed before it could be used")
+	}
+	if err := g.checkEnvironment(fileSet, live.state); err != nil {
+		return err
+	}
+	return live.CheckUnchanged(fileSet)
+}
 
 // Native Gemini settings and dotenv mix account selection with machine-local
 // preferences. When a document exists locally, move only its account fields.
@@ -170,7 +667,9 @@ func geminiAccountEnv(key string) bool {
 		"GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CONFIG", "GOOGLE_CLOUD_PROJECT",
 		"GOOGLE_CLOUD_PROJECT_ID", "GCLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT",
 		"GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_CLOUD_LOCATION", "GOOGLE_GEMINI_BASE_URL",
-		"GOOGLE_VERTEX_BASE_URL", "CODE_ASSIST_ENDPOINT":
+		"GOOGLE_VERTEX_BASE_URL", "CODE_ASSIST_ENDPOINT", "GOOGLE_CLOUD_ACCESS_TOKEN",
+		"GEMINI_CLI_CUSTOM_HEADERS", "GEMINI_API_KEY_AUTH_MECHANISM", "GEMINI_FORCE_ENCRYPTED_FILE_STORAGE",
+		"CLOUD_SHELL", "GEMINI_CLI_USE_COMPUTE_ADC":
 		return true
 	default:
 		return false

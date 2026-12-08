@@ -45,6 +45,11 @@ type SwitchOptions struct {
 	// retains ordinary switching without a measured-generation constraint.
 	ExpectedIncoming *AccountIdentity
 
+	// GeminiHandoff binds a saved Gemini target to the fixed authentication
+	// environment of an already-running child. Check its full captured source,
+	// including project context, before any native credential is replaced.
+	GeminiHandoff *GeminiHandoffConstraint
+
 	// ExcludedIdentities are immutable account observations from exhausted
 	// attempts. Check them under the mutation lock before preserving or
 	// installing credentials, including when keeping a fresher live grant.
@@ -768,6 +773,14 @@ func (v *Vault) Switch(fileSet AuthFileSet, target string, opts SwitchOptions) (
 	if opts.ExpectedIncoming != nil && !opts.ExpectedIncoming.SameCredential(incomingIdentity) {
 		return result, fmt.Errorf("incoming credential changed since eligibility was checked; refusing activation")
 	}
+	if opts.GeminiHandoff != nil {
+		if err := opts.GeminiHandoff.checkIncoming(fileSet, targetDir, incoming); err != nil {
+			return result, err
+		}
+		if err := opts.GeminiHandoff.checkPrepared(fileSet, live, incoming); err != nil {
+			return result, err
+		}
+	}
 	if err := checkExcludedIdentity(incomingIdentity, opts.ExcludedIdentities); err != nil {
 		return result, err
 	}
@@ -776,6 +789,11 @@ func (v *Vault) Switch(fileSet AuthFileSet, target string, opts SwitchOptions) (
 	// verified generations so offline activation still recognizes freshness.
 	if live.sameAccount(incoming) && live.complete && !live.freshness.IsZero() &&
 		!incoming.freshness.IsZero() && live.freshness.After(incoming.freshness) {
+		if opts.GeminiHandoff != nil {
+			if err := opts.GeminiHandoff.checkEnvironment(fileSet, live); err != nil {
+				return result, err
+			}
+		}
 		installed := accountIdentity(live)
 		if opts.ExpectedIncoming != nil && !opts.ExpectedIncoming.SameAccount(installed) {
 			return result, fmt.Errorf("live credential does not belong to the measured incoming account; refusing activation")
@@ -810,6 +828,11 @@ func (v *Vault) Switch(fileSet AuthFileSet, target string, opts SwitchOptions) (
 		recoveryProfile = outgoing
 	}
 	if outgoing == target && preserved {
+		if opts.GeminiHandoff != nil {
+			if err := opts.GeminiHandoff.checkEnvironment(fileSet, live); err != nil {
+				return result, err
+			}
+		}
 		installed := accountIdentity(live)
 		if opts.ExpectedIncoming != nil && !opts.ExpectedIncoming.SameAccount(installed) {
 			return result, fmt.Errorf("live credential does not belong to the measured incoming account; refusing activation")
@@ -904,6 +927,11 @@ func (v *Vault) Switch(fileSet AuthFileSet, target string, opts SwitchOptions) (
 	if err != nil || !sameSwitchFiles(incoming.files, currentTarget.files) {
 		return result, fmt.Errorf("incoming profile changed before activation")
 	}
+	if opts.GeminiHandoff != nil {
+		if err := opts.GeminiHandoff.checkIncoming(fileSet, targetDir, currentTarget); err != nil {
+			return result, err
+		}
+	}
 	if targetIdentity != nil {
 		if err := targetIdentity.check(true); err != nil {
 			return result, err
@@ -922,7 +950,13 @@ func (v *Vault) Switch(fileSet AuthFileSet, target string, opts SwitchOptions) (
 		// generation before every write. A late source replacement must not
 		// become either the installed account or our later recovery guard.
 		if err := publishGuardedSwitch(fileSet, recovery.previous, recovery.installed, func() error {
-			return recovery.checkProfiles(v, fileSet)
+			if err := recovery.checkProfiles(v, fileSet); err != nil {
+				return err
+			}
+			if opts.GeminiHandoff != nil {
+				return opts.GeminiHandoff.checkIncoming(fileSet, targetDir, incoming)
+			}
+			return nil
 		}); err != nil {
 			return result, fmt.Errorf("restore handoff target: %w", err)
 		}

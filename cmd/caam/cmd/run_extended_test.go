@@ -120,11 +120,15 @@ func TestHelperProcess_InteractiveRun(t *testing.T) {
 
 type interactiveRunProvider struct {
 	provider.Provider
-	commandCalls int
+	commandCalls  int
+	beforeCommand func()
 }
 
 func (p *interactiveRunProvider) DefaultBin() string {
 	p.commandCalls++
+	if p.beforeCommand != nil {
+		p.beforeCommand()
+	}
 	return os.Args[0]
 }
 
@@ -464,11 +468,13 @@ func TestInteractiveRunUsesLiveClaudeGrant(t *testing.T) {
 		refresh     bool
 		rejectSaved bool
 		wantLogin   bool
+		change      bool
 	}{
 		{name: "expired live grant with healthy snapshot", savedExpiry: now.Add(time.Hour), liveExpiry: now.Add(-time.Hour), wantLogin: true},
 		{name: "healthy live grant with expired snapshot", savedExpiry: now.Add(-time.Hour), liveExpiry: now.Add(time.Hour)},
 		{name: "renewable expired live grant", savedExpiry: now.Add(time.Hour), liveExpiry: now.Add(-time.Hour), refresh: true},
 		{name: "new live grant replaces rejected snapshot", savedExpiry: now.Add(-time.Hour), liveExpiry: now.Add(time.Hour), rejectSaved: true},
+		{name: "native login changes after eligibility", savedExpiry: now.Add(time.Hour), liveExpiry: now.Add(time.Hour), change: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setupCursorHealthVault(t)
@@ -516,9 +522,17 @@ func TestInteractiveRunUsesLiveClaudeGrant(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, "active", current, "rotated grant must remain owned by the same account")
 			before := snapshotKeepaliveCLIFiles(t, vault.BasePath())
+			if tc.change {
+				prov.beforeCommand = func() {
+					require.NoError(t, os.WriteFile(authPath, []byte(`{"claudeAiOauth":{"accessToken":"SYNTHETIC-INDEPENDENT-LOGIN"}}`), 0600))
+				}
+			}
 			cmd.SetArgs([]string{"claude", "--quiet", "--", "-test.run=^TestHelperProcess_InteractiveRun$"})
 			err = cmd.Execute()
-			if tc.wantLogin {
+			if tc.change {
+				require.ErrorContains(t, err, "changed before launch")
+				require.NoFileExists(t, marker)
+			} else if tc.wantLogin {
 				require.ErrorContains(t, err, "log in again")
 				require.Zero(t, prov.commandCalls)
 				require.NoFileExists(t, marker)
@@ -529,8 +543,124 @@ func TestInteractiveRunUsesLiveClaudeGrant(t *testing.T) {
 			}
 			after, err := os.ReadFile(authPath)
 			require.NoError(t, err)
-			require.Equal(t, live, after)
+			if tc.change {
+				require.Contains(t, string(after), "SYNTHETIC-INDEPENDENT-LOGIN")
+			} else {
+				require.Equal(t, live, after)
+			}
 			require.Equal(t, before, snapshotKeepaliveCLIFiles(t, vault.BasePath()))
+		})
+	}
+}
+
+func TestHeadlessRunUsesLiveClaudeGrant(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, tc := range []struct {
+		name        string
+		savedExpiry time.Time
+		liveExpiry  time.Time
+		refresh     bool
+		reject      string
+		cooling     bool
+		change      bool
+		wantError   string
+	}{
+		{name: "healthy native login replaces expired saved grant", savedExpiry: now.Add(-time.Hour), liveExpiry: now.Add(time.Hour)},
+		{name: "healthy native login replaces rejected saved grant", savedExpiry: now.Add(time.Hour), liveExpiry: now.Add(time.Hour), reject: "saved"},
+		{name: "native CLI can renew expired access token", savedExpiry: now.Add(time.Hour), liveExpiry: now.Add(-time.Hour), refresh: true},
+		{name: "healthy saved grant cannot revive expired native login", savedExpiry: now.Add(time.Hour), liveExpiry: now.Add(-time.Hour), wantError: "log in again"},
+		{name: "native provider rejection blocks launch", savedExpiry: now.Add(time.Hour), liveExpiry: now.Add(time.Hour), reject: "live", wantError: "log in again"},
+		{name: "native account cooldown blocks launch", savedExpiry: now.Add(time.Hour), liveExpiry: now.Add(time.Hour), cooling: true, wantError: "cooldown"},
+		{name: "changed native login is preserved without launch", savedExpiry: now.Add(time.Hour), liveExpiry: now.Add(time.Hour), change: true, wantError: "changed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd, _, stderr, _, logPath := setupHeadlessRun(t, `{"max_retries":0}`, "success")
+			fileSet := authfile.ClaudeAuthFiles()
+			authPath := filepath.Join(os.Getenv("CLAUDE_CONFIG_DIR"), ".credentials.json")
+			credential := func(token string, expiry time.Time) []byte {
+				oauth := map[string]any{"accessToken": token, "expiresAt": expiry.UnixMilli()}
+				if tc.refresh {
+					oauth["refreshToken"] = "SYNTHETIC-REFRESH-" + token
+				}
+				data, err := json.Marshal(map[string]any{"claudeAiOauth": oauth})
+				require.NoError(t, err)
+				return data
+			}
+			saved := credential("SYNTHETIC-SAVED", tc.savedExpiry)
+			live := credential("SYNTHETIC-LIVE", tc.liveExpiry)
+			bindingFor := func(data []byte) *identity.ClaudeIdentityBinding {
+				return claudeCLIIdentityBinding(t, data, "org-z-active", "Test z-active")
+			}
+			vault.ClaudeIdentityVerifier = func(_ context.Context, data []byte) (*identity.ClaudeIdentityBinding, error) {
+				return bindingFor(data), nil
+			}
+			require.NoError(t, os.WriteFile(authPath, saved, 0600))
+			require.NoError(t, vault.Backup(fileSet, "z-active"))
+			if tc.reject == "saved" {
+				info, err := health.ParseLiveExpiry(fileSet)
+				require.NoError(t, err)
+				require.NoError(t, healthStore.RecordProviderVerification("claude", "z-active", health.ProviderVerification{
+					Reason: "access_token_rejected", Fingerprint: info.Fingerprint,
+				}))
+			}
+			require.NoError(t, os.WriteFile(authPath, live, 0600))
+			binding, err := json.Marshal(map[string]any{"claude_identity": bindingFor(live)})
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(authPath), identity.ClaudeIdentityCacheFile), binding, 0600))
+			current, err := vault.CurrentProfile(fileSet)
+			require.NoError(t, err)
+			require.Equal(t, "z-active", current)
+			if tc.reject == "live" {
+				info, err := health.ParseLiveExpiry(fileSet)
+				require.NoError(t, err)
+				require.NoError(t, healthStore.RecordProviderVerification("claude", "z-active", health.ProviderVerification{
+					Reason: "access_token_rejected", Fingerprint: info.Fingerprint,
+				}))
+			}
+			if tc.cooling {
+				account, err := authfile.CaptureLiveIdentity(fileSet)
+				require.NoError(t, err)
+				db, err := getDB()
+				require.NoError(t, err)
+				_, err = db.SetAccountCooldown("claude", "old-name", now, time.Hour, "previous native limit", account)
+				require.NoError(t, err)
+			}
+			before := snapshotKeepaliveCLIFiles(t, vault.BasePath())
+			nativeBefore, err := os.Stat(authPath)
+			require.NoError(t, err)
+			if tc.change {
+				command := wrap.ExecCommand
+				wrap.ExecCommand = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+					require.NoError(t, os.WriteFile(authPath, []byte(`{"claudeAiOauth":{"accessToken":"SYNTHETIC-INDEPENDENT-LOGIN"}}`), 0600))
+					return command(ctx, name, args...)
+				}
+			}
+			cmd.SetIn(strings.NewReader("headless input\n"))
+			cmd.SetArgs([]string{"claude", "--quiet", "--", "-p", "synthetic prompt"})
+			err = cmd.Execute()
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				require.NoFileExists(t, logPath, "blocked current login reached the child")
+			} else {
+				require.NoError(t, err, "stderr: %s", stderr)
+				calls := readRunInvocations(t, logPath)
+				require.Len(t, calls, 1)
+				require.Equal(t, "SYNTHETIC-LIVE", calls[0].Account)
+				require.Equal(t, "headless input\n", calls[0].Input)
+			}
+			after, err := os.ReadFile(authPath)
+			require.NoError(t, err)
+			if tc.change {
+				require.Contains(t, string(after), "SYNTHETIC-INDEPENDENT-LOGIN")
+			} else {
+				require.Equal(t, live, after)
+				nativeAfter, err := os.Stat(authPath)
+				require.NoError(t, err)
+				require.True(t, os.SameFile(nativeBefore, nativeAfter))
+				require.Equal(t, nativeBefore.ModTime(), nativeAfter.ModTime())
+				require.Equal(t, nativeBefore.Mode(), nativeAfter.Mode())
+			}
+			require.Equal(t, before, snapshotKeepaliveCLIFiles(t, vault.BasePath()), "native first attempt changed saved credentials")
 		})
 	}
 }

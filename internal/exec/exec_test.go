@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
 	"golang.org/x/term"
@@ -805,6 +806,182 @@ fi`
 				t.Fatal("launch mutated parent environment")
 			}
 		})
+	}
+}
+
+// Model the native dotenv rule in a real child: the first workspace file fills
+// only undefined environment variables, then native auth reads the selected
+// key or its canonical home OAuth cache. No provider endpoint is contacted.
+func TestGeminiNativeLaunchProcess(t *testing.T) {
+	if os.Getenv("CAAM_GEMINI_NATIVE_CHILD") != "1" {
+		return
+	}
+	data, err := os.ReadFile(".env")
+	if err != nil {
+		os.Exit(31)
+	}
+	values, err := authfile.ParseGeminiEnv(data)
+	if err != nil {
+		os.Exit(32)
+	}
+	for key, value := range values {
+		if _, defined := os.LookupEnv(key); !defined {
+			_ = os.Setenv(key, value)
+		}
+	}
+	report := map[string]string{}
+	for _, key := range []string{"GEMINI_API_KEY", "GOOGLE_GENAI_USE_GCA", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_CLOUD_ACCESS_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS", "GEMINI_FORCE_ENCRYPTED_FILE_STORAGE", "GEMINI_CLI_CUSTOM_HEADERS", "GOOGLE_CLOUD_PROJECT", "EDITOR", "ANTHROPIC_API_KEY"} {
+		report[key] = os.Getenv(key)
+	}
+	if os.Getenv("GOOGLE_GENAI_USE_GCA") == "true" {
+		cache, err := os.ReadFile(filepath.Join(os.Getenv("GEMINI_CLI_HOME"), ".gemini", "oauth_creds.json"))
+		if err != nil {
+			os.Exit(33)
+		}
+		var grant struct {
+			Access string `json:"access_token"`
+		}
+		if json.Unmarshal(cache, &grant) != nil || grant.Access == "" {
+			os.Exit(34)
+		}
+		report["grant"] = grant.Access
+	} else {
+		report["grant"] = os.Getenv("GEMINI_API_KEY")
+	}
+	encoded, _ := json.Marshal(report)
+	if os.WriteFile(os.Getenv("CAAM_GEMINI_LAUNCH_CAPTURE"), encoded, 0600) != nil {
+		os.Exit(35)
+	}
+	os.Exit(0)
+}
+
+func setupGeminiNativeRunner(t *testing.T, mode string) (RunOptions, string, string) {
+	t.Helper()
+	root := t.TempDir()
+	t.Setenv("HOME", filepath.Join(root, "home"))
+	t.Setenv("CAAM_HOME", filepath.Join(root, "caam"))
+	t.Setenv("GEMINI_HOME", "")
+	t.Setenv("GEMINI_CLI_HOME", filepath.Join(root, "native"))
+	t.Setenv("GEMINI_CLI_SYSTEM_SETTINGS_PATH", filepath.Join(root, "system", "settings.json"))
+	t.Setenv("GEMINI_CLI_SYSTEM_DEFAULTS_PATH", "")
+	for _, key := range []string{"GEMINI_API_KEY", "GOOGLE_CLOUD_ACCESS_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS", "GEMINI_CLI_CUSTOM_HEADERS"} {
+		t.Setenv(key, "synthetic-ambient")
+	}
+	t.Setenv("GEMINI_FORCE_ENCRYPTED_FILE_STORAGE", "true")
+	t.Setenv("ANTHROPIC_API_KEY", "unrelated-tool-key")
+	t.Setenv("EDITOR", "selected-editor")
+	dir := filepath.Join(root, "native", ".gemini")
+	writeSmartSwitchFile(t, filepath.Join(dir, "settings.json"), []byte(`{"security":{"auth":{"selectedType":"`+mode+`"}}}`))
+	writeSmartSwitchFile(t, filepath.Join(dir, "oauth_creds.json"), []byte(`{"access_token":"synthetic-selected-oauth","refresh_token":"synthetic-selected-refresh"}`))
+	dotenv := "GOOGLE_CLOUD_PROJECT=selected-project\n"
+	if mode == "gemini-api-key" {
+		dotenv += "GEMINI_API_KEY=synthetic-selected-key\n"
+	}
+	writeSmartSwitchFile(t, filepath.Join(dir, ".env"), []byte(dotenv))
+	workDir := filepath.Join(root, "project")
+	writeSmartSwitchFile(t, filepath.Join(workDir, ".env"), []byte("GEMINI_API_KEY=synthetic-project-key\nGOOGLE_CLOUD_ACCESS_TOKEN=synthetic-project-token\nGOOGLE_APPLICATION_CREDENTIALS=/project/adc\nGOOGLE_GENAI_USE_VERTEXAI=true\nGEMINI_FORCE_ENCRYPTED_FILE_STORAGE=true\nGOOGLE_CLOUD_PROJECT=wrong-project\nEDITOR=wrong-editor\n"))
+	capture := filepath.Join(root, "child-account.json")
+	opts := RunOptions{
+		Profile:  &profile.Profile{Name: "selected", Provider: "gemini"},
+		Provider: &mockProvider{id: "gemini", defaultBin: os.Args[0]},
+		Args:     []string{"-test.run=^TestGeminiNativeLaunchProcess$"},
+		WorkDir:  workDir, UseGlobalEnv: true,
+		Env: map[string]string{"CAAM_GEMINI_NATIVE_CHILD": "1", "CAAM_GEMINI_LAUNCH_CAPTURE": capture},
+	}
+	return opts, capture, dir
+}
+
+type geminiCommandMutationProvider struct {
+	*mockProvider
+	mutate func()
+}
+
+func (p *geminiCommandMutationProvider) DefaultBin() string {
+	p.mutate()
+	return p.mockProvider.DefaultBin()
+}
+
+func TestGlobalGeminiRunnersUseSelectedNativeGrant(t *testing.T) {
+	for _, smart := range []bool{false, true} {
+		for _, mode := range []string{"gemini-api-key", "oauth-personal"} {
+			t.Run(fmt.Sprintf("smart=%v/%s", smart, mode), func(t *testing.T) {
+				if smart && runtime.GOOS == "windows" {
+					t.Skip("native PTY is not supported on Windows")
+				}
+				opts, capture, _ := setupGeminiNativeRunner(t, mode)
+				runner := NewRunner(provider.NewRegistry())
+				var err error
+				if smart {
+					err = NewSmartRunner(runner, SmartRunnerOptions{}).Run(context.Background(), opts)
+				} else {
+					err = runner.Run(context.Background(), opts)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				data, err := os.ReadFile(capture)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var report map[string]string
+				if err := json.Unmarshal(data, &report); err != nil {
+					t.Fatal(err)
+				}
+				want := "synthetic-selected-key"
+				if mode == "oauth-personal" {
+					want = "synthetic-selected-oauth"
+				}
+				if report["grant"] != want || report["GOOGLE_CLOUD_PROJECT"] != "selected-project" || report["EDITOR"] != "selected-editor" || report["ANTHROPIC_API_KEY"] != "unrelated-tool-key" {
+					t.Fatal("native child used a project or ambient account instead of the selected grant")
+				}
+				for _, key := range []string{"GOOGLE_CLOUD_ACCESS_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS", "GEMINI_CLI_CUSTOM_HEADERS"} {
+					if report[key] != "" {
+						t.Errorf("native child retained competing authentication %s", key)
+					}
+				}
+				if report["GOOGLE_GENAI_USE_VERTEXAI"] != "false" || report["GEMINI_FORCE_ENCRYPTED_FILE_STORAGE"] != "false" {
+					t.Fatal("native child selected an uncaptured credential backend")
+				}
+			})
+		}
+	}
+}
+
+func TestGlobalGeminiRunnersRefuseChangedLaunchSources(t *testing.T) {
+	for _, smart := range []bool{false, true} {
+		for _, source := range []string{"credential", "workspace policy"} {
+			t.Run(fmt.Sprintf("smart=%v/%s", smart, source), func(t *testing.T) {
+				if smart && runtime.GOOS == "windows" {
+					t.Skip("native PTY is not supported on Windows")
+				}
+				opts, capture, dir := setupGeminiNativeRunner(t, "gemini-api-key")
+				changedPath, changed := filepath.Join(dir, ".env"), "GEMINI_API_KEY=synthetic-independent\n"
+				if source == "workspace policy" {
+					changedPath = filepath.Join(opts.WorkDir, ".gemini", "settings.json")
+					changed = `{"security":{"auth":{"useExternal":true}}}`
+				}
+				opts.Provider = &geminiCommandMutationProvider{mockProvider: opts.Provider.(*mockProvider), mutate: func() {
+					writeSmartSwitchFile(t, changedPath, []byte(changed))
+				}}
+				runner := NewRunner(provider.NewRegistry())
+				var err error
+				if smart {
+					err = NewSmartRunner(runner, SmartRunnerOptions{}).Run(context.Background(), opts)
+				} else {
+					err = runner.Run(context.Background(), opts)
+				}
+				if err == nil {
+					t.Fatal("changed native launch source was accepted")
+				}
+				if _, err := os.Stat(capture); !os.IsNotExist(err) {
+					t.Fatal("native child started after its authentication source changed")
+				}
+				got, err := os.ReadFile(changedPath)
+				if err != nil || string(got) != changed {
+					t.Fatal("refused launch overwrote independent authentication changes")
+				}
+			})
+		}
 	}
 }
 

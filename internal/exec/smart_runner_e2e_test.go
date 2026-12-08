@@ -145,11 +145,14 @@ func TestSmartRunner_E2E(t *testing.T) {
 	rootDir := h.TempDir
 	vaultDir := filepath.Join(rootDir, "vault")
 
-	// The handoff swaps auth files into the live provider location. Point
-	// GEMINI_HOME at a temp dir so the test never touches the real ~/.gemini.
-	geminiHome := filepath.Join(rootDir, "gemini-home")
+	// The native CLI appends .gemini to GEMINI_CLI_HOME. Use that same
+	// layout so the handoff never touches the real user's credentials.
+	geminiHome := filepath.Join(rootDir, "gemini-home", ".gemini")
 	require.NoError(t, os.MkdirAll(geminiHome, 0755))
 	h.SetEnv("GEMINI_HOME", geminiHome)
+	h.SetEnv("GEMINI_CLI_HOME", filepath.Dir(geminiHome))
+	h.SetEnv("GEMINI_CLI_SYSTEM_SETTINGS_PATH", filepath.Join(rootDir, "system", "settings.json"))
+	h.SetEnv("GEMINI_CLI_SYSTEM_DEFAULTS_PATH", "")
 	// Seed a complete synthetic login so the handoff has a valid current state
 	// to preserve. Account labels alone are not authentication credentials.
 	require.NoError(t, os.WriteFile(filepath.Join(geminiHome, "settings.json"),

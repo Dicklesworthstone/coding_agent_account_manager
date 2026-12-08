@@ -2454,7 +2454,7 @@ When cooldown enforcement is enabled (`stealth.cooldown.enabled: true`), attempt
 ### Automatic Failover with `caam run`
 
 `caam run` retries headless commands that fail with a detected rate limit. It
-starts with the current saved account, marks a rate-limited account as exhausted,
+starts with the current native login, marks a rate-limited account as exhausted,
 selects an eligible alternative, waits for the configured backoff, and launches
 the same command again. Accounts exhausted during the run are not reused, even
 when the cooldown database is unavailable.
@@ -2463,6 +2463,29 @@ Interactive `caam run` also uses the native account selected from the vault.
 Its account name is independent of the isolated-profile registry: running it
 does not create an isolated profile or lock or overwrite a same-named one.
 Use `caam exec` for an isolated profile's environment and saved resume state.
+
+Both interactive and headless runs check the actual live credential before
+their first attempt. A healthy renewed login remains usable when its older
+saved snapshot has expired or was rejected; a healthy backup cannot make an
+expired or rejected live login eligible. Account cooldowns and requested quota
+checks still apply. The first attempt preserves the captured native files and
+checks them again immediately before starting the child. Later headless retries
+activate the selected saved account normally.
+
+Native Gemini launches pin the selected OAuth login or saved API key and cloud
+project context in the child environment, so a project `.env` cannot replace
+them. Headless retries rebuild that environment for each selected account.
+Project and system authentication policies are checked without changing them;
+conflicting policies or a source that changes before launch stop execution.
+Managed native execution requires Gemini's canonical `.gemini` home and native
+OAuth cache, or a saved API key. External ADC, encrypted-only credentials and
+legacy settings-only OAuth require their native setup instead.
+
+A running Gemini process keeps its environment for its lifetime. Interactive
+OAuth handoff therefore selects only saved accounts compatible with that
+environment and rechecks the chosen credential through installation and native
+login confirmation. Switching an API key or cloud project requires restarting
+the process; incompatible accounts do not consume a handoff attempt.
 
 ```bash
 # Native headless forms work from terminals and scripts

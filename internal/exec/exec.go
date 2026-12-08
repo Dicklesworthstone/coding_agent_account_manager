@@ -14,10 +14,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/passthrough"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/ratelimit"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/rotation"
 	"golang.org/x/term"
 )
 
@@ -66,6 +68,30 @@ type RunOptions struct {
 	// auth file swapping (caam run). Profile supplies only the vault account
 	// identity: no isolated profile is locked, reloaded, or saved.
 	UseGlobalEnv bool
+
+	// NativeSelection optionally binds a native launch to the current login
+	// that passed live health, quota and cooldown checks. Its snapshot must
+	// still match immediately before starting the child.
+	NativeSelection *rotation.NativeSelection
+}
+
+func checkNativeSelection(opts RunOptions) error {
+	selected := opts.NativeSelection
+	if selected == nil {
+		return nil
+	}
+	if !opts.UseGlobalEnv || opts.Provider == nil || opts.Profile == nil ||
+		selected.Profile != opts.Profile.Name || selected.Snapshot == nil {
+		return fmt.Errorf("native launch does not match the selected current profile")
+	}
+	fileSet, ok := authfile.GetAuthFileSet(opts.Provider.ID())
+	if !ok {
+		return fmt.Errorf("unknown native provider for current profile launch")
+	}
+	if err := selected.Snapshot.CheckUnchanged(fileSet); err != nil {
+		return fmt.Errorf("selected native authentication changed before launch: %w", err)
+	}
+	return nil
 }
 
 // ExitCodeError wraps a process exit code.
@@ -122,6 +148,9 @@ func (d *ttyErrorDetector) tripped() bool {
 
 // Run executes the AI CLI tool with profile isolation.
 func (r *Runner) Run(ctx context.Context, opts RunOptions) error {
+	if err := checkNativeSelection(opts); err != nil {
+		return err
+	}
 	// Only isolated launches own a registered profile and its lock.
 	if !opts.UseGlobalEnv && !opts.NoLock {
 		// Use LockWithCleanup to handle stale locks from dead processes
@@ -136,8 +165,19 @@ func (r *Runner) Run(ctx context.Context, opts RunOptions) error {
 
 	// Get provider environment
 	environment := provider.CredentialEnvironment(opts.Provider.ID(), provider.AuthModeOAuth, nil)
+	var nativePlan *provider.NativeLaunchPlan
 	var err error
-	if !opts.UseGlobalEnv {
+	if opts.UseGlobalEnv {
+		var expected *authfile.AccountIdentity
+		if opts.NativeSelection != nil {
+			expected = opts.NativeSelection.Identity
+		}
+		nativePlan, err = provider.NativeEnvironment(ctx, opts.Provider.ID(), opts.WorkDir, expected, opts.Env)
+		if err != nil {
+			return err
+		}
+		environment = nativePlan.Environment
+	} else {
 		// Required policy is not a convenience-asset refresh. Refuse to start
 		// with stale permissions/settings when preflight cannot be completed.
 		if preparer, ok := opts.Provider.(provider.ProfileRunPreparer); ok {
@@ -295,6 +335,12 @@ func (r *Runner) Run(ctx context.Context, opts RunOptions) error {
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(sigChan)
 
+	if err := nativePlan.CheckUnchanged(ctx); err != nil {
+		return fmt.Errorf("native authentication changed before starting the command: %w", err)
+	}
+	if err := checkNativeSelection(opts); err != nil {
+		return err
+	}
 	runErr := cmd.Start()
 	if runErr == nil {
 		process := cmd.Process

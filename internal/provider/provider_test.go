@@ -4,6 +4,8 @@ package provider
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -75,6 +77,57 @@ func TestCredentialEnvironmentSelectsProviderAccount(t *testing.T) {
 				t.Fatalf("profile paths/tool environment changed: %+v", got)
 			}
 		})
+	}
+}
+
+func TestNativeGeminiEnvironmentPreservesExplicitCallerPriority(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("GEMINI_HOME", "")
+	t.Setenv("GEMINI_CLI_HOME", root)
+	t.Setenv("GEMINI_CLI_SYSTEM_SETTINGS_PATH", filepath.Join(root, "system", "settings.json"))
+	t.Setenv("GEMINI_CLI_SYSTEM_DEFAULTS_PATH", "")
+	dir := filepath.Join(root, ".gemini")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("GEMINI_API_KEY=synthetic-selected\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := NativeEnvironment(context.Background(), "gemini", root, nil, map[string]string{"EDITOR": "vim"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Identity == nil || plan.Gemini == nil || plan.ExplicitOverride {
+		t.Fatal("unrelated caller input discarded the selected native account")
+	}
+	inherited := []string{"GEMINI_API_KEY=synthetic-ambient", "GOOGLE_CLOUD_ACCESS_TOKEN=synthetic-bearer", "ANTHROPIC_API_KEY=other-tool", "EDITOR=nano"}
+	got := environmentTestMap(MergeEnvironment(inherited, plan.Environment, map[string]string{"EDITOR": "vim"}))
+	if got["GEMINI_API_KEY"] != "synthetic-selected" || got["GOOGLE_CLOUD_ACCESS_TOKEN"] != "" || got["EDITOR"] != "vim" || got["ANTHROPIC_API_KEY"] != "other-tool" {
+		t.Fatal("native launch did not preserve selected account and unrelated caller environment")
+	}
+	for _, key := range []string{"GEMINI_API_KEY", "GOOGLE_CLOUD_ACCESS_TOKEN", "GEMINI_CLI_HOME", "GEMINI_CLI_SYSTEM_SETTINGS_PATH", "GEMINI_FORCE_ENCRYPTED_FILE_STORAGE"} {
+		t.Run(key, func(t *testing.T) {
+			explicit := map[string]string{key: "synthetic-explicit"}
+			plan, err := NativeEnvironment(context.Background(), "gemini", root, nil, explicit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !plan.ExplicitOverride || plan.Identity != nil || plan.Gemini != nil {
+				t.Fatal("explicit authentication override was attributed to the native saved account")
+			}
+			got := environmentTestMap(MergeEnvironment(inherited, plan.Environment, explicit))
+			if got[key] != explicit[key] || got["ANTHROPIC_API_KEY"] != "other-tool" {
+				t.Fatal("explicit caller input lost final priority")
+			}
+		})
+	}
+	if !GeminiExplicitAuthOverride(map[string]string{"GEMINI_API_KEY": ""}) {
+		t.Fatal("empty explicit assignment lost its native dotenv significance")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := NativeEnvironment(ctx, "gemini", root, nil, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled launch resolved credentials: %v", err)
 	}
 }
 

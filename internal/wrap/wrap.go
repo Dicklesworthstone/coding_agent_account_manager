@@ -35,9 +35,15 @@ type Config struct {
 	// Provider is the AI CLI provider (claude, codex, gemini).
 	Provider string
 
-	// InitialProfile keeps the caller's current account for the first attempt.
+	// InitialProfile names the caller-selected account for the first attempt.
+	// Its saved credential is activated unless UseCurrentProfile is set.
 	// An empty value selects an initial account using Selector or Algorithm.
 	InitialProfile string
+
+	// UseCurrentProfile keeps the already active native login for the first
+	// attempt. Its ownership and live eligibility are checked before launch;
+	// InitialProfile alone continues to select a saved vault credential.
+	UseCurrentProfile bool
 
 	// Selector carries the caller's rotation policy and usage information.
 	Selector *rotation.Selector
@@ -281,7 +287,14 @@ func (w *Wrapper) Run(ctx context.Context) *Result {
 
 	currentProfile := w.config.InitialProfile
 	var selection *rotation.Result
-	if currentProfile != "" {
+	var initialNative *rotation.NativeSelection
+	if w.config.UseCurrentProfile {
+		initialNative, err = selector.SelectNative(ctx, fileSet, currentProfile)
+		if err != nil {
+			result.Err = fmt.Errorf("select current profile: %w", err)
+			return result
+		}
+	} else if currentProfile != "" {
 		// A caller-selected account may be hidden. It still needs the same
 		// credential, quota, and cooldown checks as automatic candidates.
 		if err := selector.CheckExplicit(w.config.Provider, currentProfile); err != nil {
@@ -327,10 +340,21 @@ func (w *Wrapper) Run(ctx context.Context) *Result {
 		// A token or quota can change while waiting; eligibility is checked again
 		// immediately before Switch, which validates the actual file bytes.
 		var eligibilityErr error
+		var native *rotation.NativeSelection
 		if result.RateLimitHit {
 			selection, eligibilityErr = selector.SelectBackup(ctx, w.vault, w.config.Provider, exhausted, excluded, currentProfile, w.config.BeforeSelection)
 			if eligibilityErr == nil && selection == nil {
 				return result // The remaining accounts disappeared during backoff.
+			}
+		} else if initialNative != nil {
+			// Input preparation can take time. Keep the exact originally
+			// selected login, while rechecking its current health and holds.
+			eligibilityErr = initialNative.Snapshot.CheckUnchanged(fileSet)
+			if eligibilityErr == nil {
+				native, eligibilityErr = selector.SelectNative(ctx, fileSet, currentProfile)
+			}
+			if eligibilityErr == nil {
+				selection = &rotation.Result{Selected: native.Profile}
 			}
 		} else if w.config.InitialProfile != "" {
 			selection, eligibilityErr = selector.SelectExplicit(w.config.Provider, currentProfile)
@@ -355,7 +379,7 @@ func (w *Wrapper) Run(ctx context.Context) *Result {
 			fmt.Fprintf(w.config.Stderr, "Using profile '%s'...\n", currentProfile)
 		}
 		switchOptions.ExcludedIdentities = excluded
-		attempt := w.runOnce(ctx, currentProfile, input.reader, fileSet, switchOptions, detector)
+		attempt := w.runOnce(ctx, currentProfile, input.reader, fileSet, switchOptions, detector, native)
 		if attempt.started {
 			if len(result.ProfilesUsed) > 0 {
 				result.RetryCount++
@@ -424,20 +448,37 @@ type attemptResult struct {
 	err          error
 }
 
-func (w *Wrapper) runOnce(ctx context.Context, profile string, stdin io.Reader, fileSet authfile.AuthFileSet, options authfile.SwitchOptions, detector *ratelimit.Detector) attemptResult {
+func (w *Wrapper) runOnce(ctx context.Context, profile string, stdin io.Reader, fileSet authfile.AuthFileSet, options authfile.SwitchOptions, detector *ratelimit.Detector, native *rotation.NativeSelection) attemptResult {
 	attempt := attemptResult{exitCode: 1}
 	if err := ctx.Err(); err != nil {
 		attempt.err = err
 		return attempt
 	}
-	result, err := w.vault.Switch(fileSet, profile, options)
-	if err != nil {
-		attempt.err = fmt.Errorf("activate profile %s: %w", profile, err)
-		return attempt
+	if native != nil {
+		if native.Snapshot == nil {
+			attempt.err = fmt.Errorf("native current account has no captured authentication source")
+			return attempt
+		}
+		if err := native.Snapshot.CheckUnchanged(fileSet); err != nil {
+			attempt.err = fmt.Errorf("native current account changed before launch: %w", err)
+			return attempt
+		}
+		attempt.identity = native.Identity
+	} else {
+		result, err := w.vault.Switch(fileSet, profile, options)
+		if err != nil {
+			attempt.err = fmt.Errorf("activate profile %s: %w", profile, err)
+			return attempt
+		}
+		attempt.identity = result.InstalledIdentity
+		for _, warning := range result.Warnings {
+			fmt.Fprintf(w.config.Stderr, "Warning: %s\n", warning)
+		}
 	}
-	attempt.identity = result.InstalledIdentity
-	for _, warning := range result.Warnings {
-		fmt.Fprintf(w.config.Stderr, "Warning: %s\n", warning)
+	nativePlan, err := provider.NativeEnvironment(ctx, w.config.Provider, w.config.WorkDir, attempt.identity, nil)
+	if err != nil {
+		attempt.err = err
+		return attempt
 	}
 
 	detector.Reset()
@@ -453,7 +494,7 @@ func (w *Wrapper) runOnce(ctx context.Context, profile string, stdin io.Reader, 
 	// Vault activation selects credentials in the native home. Ambient API
 	// keys must not override that account on any attempt. Retain unrelated
 	// caller environment, including explicit command environment additions.
-	cmd.Env = provider.MergeEnvironment(cmd.Environ(), provider.CredentialEnvironment(w.config.Provider, provider.AuthModeOAuth, nil), nil)
+	cmd.Env = provider.MergeEnvironment(cmd.Environ(), nativePlan.Environment, nil)
 
 	cmd.Stdin = stdin
 	// Bound cleanup when a child leaves inherited pipes open after exiting
@@ -475,6 +516,16 @@ func (w *Wrapper) runOnce(ctx context.Context, profile string, stdin io.Reader, 
 	cmd.Stdout = stdoutTee
 	cmd.Stderr = stderrTee
 
+	if err := nativePlan.CheckUnchanged(ctx); err != nil {
+		attempt.err = err
+		return attempt
+	}
+	if native != nil {
+		if err := native.Snapshot.CheckUnchanged(fileSet); err != nil {
+			attempt.err = fmt.Errorf("native current account changed before launch: %w", err)
+			return attempt
+		}
+	}
 	if err := cmd.Start(); err != nil {
 		attempt.err = fmt.Errorf("start %s: %w", bin, err)
 		return attempt

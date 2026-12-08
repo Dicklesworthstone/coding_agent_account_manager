@@ -595,6 +595,88 @@ func TestSmartRunnerRollbackDoesNotAdoptIndependentNamedAccount(t *testing.T) {
 	}
 }
 
+func TestSmartRunnerGeminiSelectsCompatibleBackupBeforeQuotaAndSwitch(t *testing.T) {
+	for _, scenario := range []string{"compatible fallback", "candidate changes during quota refresh", "post-login external auth"} {
+		t.Run(scenario, func(t *testing.T) {
+			opts, _, nativeDir := setupGeminiNativeRunner(t, "oauth-personal")
+			vault := authfile.NewVault(filepath.Join(t.TempDir(), "vault"))
+			fileSet := authfile.GeminiAuthFiles()
+			if err := vault.Backup(fileSet, "active"); err != nil {
+				t.Fatal(err)
+			}
+			plan, err := authfile.CaptureGeminiLaunchPlan(fileSet, opts.WorkDir, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"a-key", "b-other-project", "c-ready", "d-ready"} {
+				mode, dotenv := "oauth-personal", "GOOGLE_CLOUD_PROJECT=selected-project\n"
+				if name == "a-key" {
+					mode, dotenv = "gemini-api-key", "GEMINI_API_KEY=synthetic-other-key\n"
+				} else if name == "b-other-project" {
+					dotenv = "GOOGLE_CLOUD_PROJECT=another-project\n"
+				}
+				writeSmartSwitchFile(t, vault.BackupPath("gemini", name, "settings.json"), []byte(`{"security":{"auth":{"selectedType":"`+mode+`","useExternal":false}}}`))
+				writeSmartSwitchFile(t, vault.BackupPath("gemini", name, "oauth_creds.json"), []byte(fmt.Sprintf(`{"access_token":%q,"refresh_token":%q,"expiry_date":4102444800000}`, "synthetic-"+name, "synthetic-refresh-"+name)))
+				writeSmartSwitchFile(t, vault.BackupPath("gemini", name, ".env"), []byte(dotenv))
+			}
+			sr := NewSmartRunner(&Runner{}, SmartRunnerOptions{
+				Vault: vault, Notifier: &mockNotifier{}, RetryConfig: smartRetryPolicy(3, 0),
+				Rotation: rotation.NewSelector(rotation.AlgorithmRoundRobin, nil, nil),
+			})
+			sr.currentProfile, sr.currentIdentity, sr.geminiLaunch = "active", plan.Identity(), plan
+			sr.detector, err = ratelimit.NewDetector(ratelimit.ProviderGemini, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			changed := false
+			sr.beforeSelection = func(_ context.Context, names []string) error {
+				for _, name := range names {
+					if name == "a-key" || name == "b-other-project" || name == "active" {
+						t.Fatalf("quota was requested for an account incompatible with the running process: %s", name)
+					}
+				}
+				if scenario == "candidate changes during quota refresh" && !changed {
+					changed = true
+					writeSmartSwitchFile(t, vault.BackupPath("gemini", "c-ready", ".env"), []byte("GOOGLE_CLOUD_PROJECT=changed-project\n"))
+				}
+				return nil
+			}
+			want := "c-ready"
+			if scenario == "candidate changes during quota refresh" {
+				want = "d-ready"
+			}
+			logins := 0
+			sr.loginHandler = &smartSwitchLoginHandler{LoginHandler: handoff.GetHandler("gemini"), trigger: func() error {
+				logins++
+				data, err := os.ReadFile(filepath.Join(nativeDir, "oauth_creds.json"))
+				if err != nil || !strings.Contains(string(data), "synthetic-"+want) {
+					t.Fatal("handoff did not install the compatible selected grant")
+				}
+				if scenario == "post-login external auth" {
+					writeSmartSwitchFile(t, filepath.Join(nativeDir, "settings.json"), []byte(`{"security":{"auth":{"selectedType":"oauth-personal","useExternal":true}}}`))
+				}
+				sr.loginDone <- loginResult{success: true}
+				return nil
+			}}
+			sr.handleRateLimit(context.Background())
+			if logins != 1 || sr.handoffAttempts != 1 || sr.triedProfiles["a-key"] || sr.triedProfiles["b-other-project"] {
+				t.Fatalf("incompatible profiles consumed attempts: logins=%d attempts=%d", logins, sr.handoffAttempts)
+			}
+			if scenario == "candidate changes during quota refresh" && sr.triedProfiles["c-ready"] {
+				t.Fatal("changed candidate consumed a handoff attempt")
+			}
+			if scenario == "post-login external auth" {
+				if sr.handoffCount != 0 || sr.currentProfile != "" || sr.currentIdentity != nil || sr.getState() != HandoffFailed {
+					t.Fatal("post-login auth-policy change was reported as a successful account switch")
+				}
+				assertSmartSwitchFile(t, filepath.Join(nativeDir, "settings.json"), []byte(`{"security":{"auth":{"selectedType":"oauth-personal","useExternal":true}}}`))
+			} else if sr.handoffCount != 1 || sr.currentProfile != want || sr.getState() != Running {
+				t.Fatalf("compatible backup was not used: state=%s profile=%q count=%d", sr.getState(), sr.currentProfile, sr.handoffCount)
+			}
+		})
+	}
+}
+
 func TestSmartRunnerConfirmsNativeLoginBeforeCompletingHandoff(t *testing.T) {
 	for _, scenario := range []string{"unchanged", "renewed", "different account", "kept live different account", "kept live cancelled renewal", "kept live login failure", "no credential", "malformed", "cancelled renewal"} {
 		t.Run(scenario, func(t *testing.T) {

@@ -26,6 +26,111 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/rotation"
 )
 
+func TestGeminiWrappedNativeProcess(t *testing.T) {
+	if os.Getenv("CAAM_GEMINI_WRAP_CHILD") != "1" {
+		return
+	}
+	dotenv, err := os.ReadFile(".env")
+	if err != nil {
+		os.Exit(31)
+	}
+	values, err := authfile.ParseGeminiEnv(dotenv)
+	if err != nil {
+		os.Exit(32)
+	}
+	for key, value := range values {
+		if _, exists := os.LookupEnv(key); !exists {
+			_ = os.Setenv(key, value)
+		}
+	}
+	if os.Getenv("GOOGLE_GENAI_USE_GCA") != "false" || os.Getenv("GOOGLE_GENAI_USE_VERTEXAI") != "false" || os.Getenv("GOOGLE_CLOUD_ACCESS_TOKEN") != "" {
+		os.Exit(33)
+	}
+	file, err := os.OpenFile(os.Getenv("CAAM_GEMINI_WRAP_CAPTURE"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
+	if err != nil {
+		os.Exit(34)
+	}
+	key := os.Getenv("GEMINI_API_KEY")
+	_, err = fmt.Fprintln(file, key)
+	closeErr := file.Close()
+	if err != nil || closeErr != nil {
+		os.Exit(35)
+	}
+	if key == "synthetic-limited-key" {
+		fmt.Fprintln(os.Stderr, "RESOURCE_EXHAUSTED: quota exceeded")
+		os.Exit(42)
+	}
+	if key != "synthetic-ready-key" {
+		os.Exit(36)
+	}
+	os.Exit(0)
+}
+
+func TestWrapperGeminiLaunchBindsEachAttemptToSelectedGrant(t *testing.T) {
+	for _, scenario := range []string{"saved activation", "current native", "changed during preparation"} {
+		t.Run(scenario, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("HOME", filepath.Join(root, "home"))
+			t.Setenv("CAAM_HOME", filepath.Join(root, "caam"))
+			t.Setenv("GEMINI_HOME", "")
+			t.Setenv("GEMINI_CLI_HOME", filepath.Join(root, "native"))
+			t.Setenv("GEMINI_CLI_SYSTEM_SETTINGS_PATH", filepath.Join(root, "system", "settings.json"))
+			t.Setenv("GEMINI_CLI_SYSTEM_DEFAULTS_PATH", "")
+			t.Setenv("GEMINI_API_KEY", "synthetic-ambient-key")
+			t.Setenv("GOOGLE_CLOUD_ACCESS_TOKEN", "synthetic-ambient-token")
+			vault := authfile.NewVault(filepath.Join(root, "vault"))
+			settings := []byte(`{"security":{"auth":{"selectedType":"gemini-api-key"}}}`)
+			for name, key := range map[string]string{"a-limited": "synthetic-limited-key", "b-ready": "synthetic-ready-key"} {
+				writeWrapSwitchFile(t, vault.BackupPath("gemini", name, "settings.json"), settings)
+				writeWrapSwitchFile(t, vault.BackupPath("gemini", name, ".env"), []byte("GEMINI_API_KEY="+key+"\n"))
+			}
+			nativeDir := filepath.Join(root, "native", ".gemini")
+			writeWrapSwitchFile(t, filepath.Join(nativeDir, "settings.json"), settings)
+			writeWrapSwitchFile(t, filepath.Join(nativeDir, ".env"), []byte("GEMINI_API_KEY=synthetic-limited-key\n"))
+			workDir := filepath.Join(root, "project")
+			projectEnv := []byte("GEMINI_API_KEY=synthetic-project-key\nGOOGLE_GENAI_USE_GCA=true\nGOOGLE_GENAI_USE_VERTEXAI=true\nGOOGLE_CLOUD_ACCESS_TOKEN=synthetic-project-token\n")
+			writeWrapSwitchFile(t, filepath.Join(workDir, ".env"), projectEnv)
+			capture := filepath.Join(root, "attempts.txt")
+			original := ExecCommand
+			t.Cleanup(func() { ExecCommand = original })
+			ExecCommand = func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+				if scenario == "changed during preparation" {
+					writeWrapSwitchFile(t, filepath.Join(nativeDir, ".env"), []byte("GEMINI_API_KEY=synthetic-independent-login\n"))
+				}
+				cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestGeminiWrappedNativeProcess$")
+				cmd.Env = append(os.Environ(), "CAAM_GEMINI_WRAP_CHILD=1", "CAAM_GEMINI_WRAP_CAPTURE="+capture)
+				return cmd
+			}
+			cfg := DefaultConfig()
+			cfg.Provider, cfg.InitialProfile = "gemini", "a-limited"
+			cfg.UseCurrentProfile = scenario == "current native"
+			cfg.WorkDir, cfg.MaxRetries, cfg.InitialDelay = workDir, 1, 0
+			cfg.Algorithm, cfg.Jitter = rotation.AlgorithmRoundRobin, false
+			cfg.Stdin, cfg.Stdout, cfg.Stderr = strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{}
+			cfg.NotifyOnSwitch = false
+			result := NewWrapper(vault, nil, nil, cfg).Run(context.Background())
+			if scenario == "changed during preparation" {
+				if result.Err == nil || len(result.ProfilesUsed) != 0 {
+					t.Fatalf("source replacement was launched: %+v", result)
+				}
+				if _, err := os.Stat(capture); !os.IsNotExist(err) {
+					t.Fatal("child started after native source replacement")
+				}
+				assertWrapSwitchFile(t, filepath.Join(nativeDir, ".env"), []byte("GEMINI_API_KEY=synthetic-independent-login\n"))
+			} else {
+				if result.Err != nil || result.ExitCode != 0 || !result.RateLimitHit || strings.Join(result.ProfilesUsed, ",") != "a-limited,b-ready" {
+					t.Fatalf("native Gemini retry did not use both selected accounts: %+v; %s", result, cfg.Stderr)
+				}
+				got, err := os.ReadFile(capture)
+				if err != nil || string(got) != "synthetic-limited-key\nsynthetic-ready-key\n" {
+					t.Fatal("retry reused the old key or borrowed a project/ambient key")
+				}
+			}
+			assertWrapSwitchFile(t, filepath.Join(workDir, ".env"), projectEnv)
+		})
+	}
+}
+
 func TestWrapperRejectsExpiredCursorSessionBeforeChangingAuth(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("HOME", filepath.Join(root, "home"))

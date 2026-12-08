@@ -35,6 +35,83 @@ type EnvironmentChanges struct {
 	Unset []string          `json:"unset"`
 }
 
+// NativeLaunchPlan keeps native-file execution separate from isolated profile
+// setup. Gemini needs an actual captured grant in its process environment so
+// a project's dotenv cannot replace the account selected by CAAM.
+type NativeLaunchPlan struct {
+	Environment      EnvironmentChanges
+	Identity         *authfile.AccountIdentity
+	Gemini           *authfile.GeminiLaunchPlan
+	ExplicitOverride bool
+}
+
+func (p *NativeLaunchPlan) String() string   { return "<native launch plan>" }
+func (p *NativeLaunchPlan) GoString() string { return p.String() }
+
+// NativeEnvironment resolves the managed native login without changing files
+// or the parent environment. Explicit caller authentication overrides retain
+// final priority; those launches do not claim the captured native account.
+func NativeEnvironment(ctx context.Context, providerID, workDir string, expected *authfile.AccountIdentity, explicit map[string]string) (*NativeLaunchPlan, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	plan := &NativeLaunchPlan{Environment: CredentialEnvironment(providerID, AuthModeOAuth, nil)}
+	if providerID != "gemini" {
+		return plan, nil
+	}
+	if GeminiExplicitAuthOverride(explicit) {
+		plan.ExplicitOverride = true
+		return plan, nil
+	}
+	captured, err := authfile.CaptureGeminiLaunchPlan(authfile.GeminiAuthFiles(), workDir, expected)
+	if err != nil {
+		return nil, fmt.Errorf("resolve native Gemini launch: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	plan.Environment = CredentialEnvironment(providerID, AuthModeOAuth, captured.Environment())
+	plan.Identity, plan.Gemini = captured.Identity(), captured
+	return plan, nil
+}
+
+// CheckUnchanged is called immediately before starting the native process,
+// after command construction and explicit environment merging are complete.
+func (p *NativeLaunchPlan) CheckUnchanged(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if p != nil && p.Gemini != nil {
+		if err := p.Gemini.CheckUnchanged(authfile.GeminiAuthFiles()); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+// GeminiExplicitAuthOverride recognizes both credentials and paths that can
+// redirect the child away from a managed native login. Empty assignments also
+// matter to dotenv precedence. Unrelated tool and workflow variables do not.
+func GeminiExplicitAuthOverride(explicit map[string]string) bool {
+	for key := range explicit {
+		if runtime.GOOS == "windows" {
+			key = strings.ToUpper(key)
+		}
+		switch key {
+		case "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "GEMINI_HOME", "GEMINI_CLI_HOME",
+			"GEMINI_CLI_SYSTEM_SETTINGS_PATH", "GEMINI_CLI_SYSTEM_DEFAULTS_PATH",
+			"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_GCA", "GOOGLE_GENAI_USE_VERTEXAI",
+			"GOOGLE_CLOUD_ACCESS_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS", "GEMINI_FORCE_ENCRYPTED_FILE_STORAGE",
+			"GOOGLE_GEMINI_BASE_URL", "GOOGLE_VERTEX_BASE_URL", "CODE_ASSIST_ENDPOINT",
+			"GEMINI_CLI_CUSTOM_HEADERS", "GEMINI_API_KEY_AUTH_MECHANISM", "CLOUD_SHELL", "GEMINI_CLI_USE_COMPUTE_ADC",
+			"CLOUDSDK_CONFIG", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID", "GCLOUD_PROJECT",
+			"CLOUDSDK_CORE_PROJECT", "GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_CLOUD_LOCATION":
+			return true
+		}
+	}
+	return false
+}
+
 // ProfileEnvironment resolves the selected profile's paths and credential
 // policy. Like Provider.Env, this is read-only; launch preparation is separate.
 func ProfileEnvironment(ctx context.Context, prov Provider, prof *profile.Profile) (EnvironmentChanges, error) {

@@ -97,6 +97,15 @@ type Result struct {
 	QuotaIdentity *authfile.AccountIdentity `json:"-"`
 }
 
+// NativeSelection describes an already active login that passed the same
+// health, quota and cooldown checks as saved candidates. It authorizes keeping
+// that captured native state for a launch, never restoring a saved snapshot.
+type NativeSelection struct {
+	Profile  string
+	Identity *authfile.AccountIdentity
+	Snapshot *authfile.LiveAuthSnapshot
+}
+
 // UsageInfo represents validated real-time rate limit usage for a profile.
 // An error-free row requires a measured general quota. Optional absent windows
 // may have zero percentages here; callers must mark incomplete reads with Error
@@ -381,6 +390,75 @@ func (s *Selector) CheckExplicit(tool, name string) error {
 func (s *Selector) CheckExplicitAccount(tool, name string, account *authfile.AccountIdentity) error {
 	_, err := s.selectExplicitAccount(tool, name, account)
 	return err
+}
+
+// SelectNative checks the actual login used by a native launch. A saved
+// profile may still identify its owner after the native CLI has renewed or
+// replaced the grant; the saved grant's expiry and rejection must not prevent
+// using a healthy live credential. Conversely, a healthy backup cannot revive
+// an expired or rejected live login. No credentials or health records change.
+func (s *Selector) SelectNative(ctx context.Context, fileSet authfile.AuthFileSet, name string) (*NativeSelection, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !authfile.IsUserProfile(name) {
+		return nil, fmt.Errorf("profile %q is not a user account for %s", name, fileSet.Tool)
+	}
+	snapshot, err := authfile.CaptureLiveAuth(fileSet)
+	if err != nil {
+		return nil, fmt.Errorf("capture live %s credential configuration", fileSet.Tool)
+	}
+	account, err := authfile.CaptureLiveIdentity(fileSet)
+	if err != nil {
+		return nil, fmt.Errorf("read live %s account identity", fileSet.Tool)
+	}
+	info, err := health.ParseLiveExpiry(fileSet)
+	if err != nil && !errors.Is(err, health.ErrNoExpiry) && !errors.Is(err, health.ErrNoAuthFile) {
+		return nil, fmt.Errorf("read live %s credential: %w", fileSet.Tool, err)
+	}
+	if info == nil {
+		info = &health.ExpiryInfo{}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.vaultPath == "" {
+		return nil, fmt.Errorf("a vault is required to identify the active %s profile", fileSet.Tool)
+	}
+	owner, err := authfile.NewVault(s.vaultPath).CurrentProfile(fileSet)
+	if err != nil || owner != name {
+		return nil, fmt.Errorf("active %s profile changed before launch", fileSet.Tool)
+	}
+	ph := &health.ProfileHealth{}
+	if s.healthStore != nil {
+		stored, err := s.healthStore.GetProfile(fileSet.Tool, name)
+		if err != nil {
+			return nil, fmt.Errorf("read active credential health: %w", err)
+		}
+		if stored != nil {
+			*ph = *stored
+		}
+	}
+	// Retain provider-verification evidence, which is bound to its grant,
+	// while replacing every property derived from the saved credential.
+	ph.TokenExpiresAt = info.ExpiresAt
+	ph.SelfRefreshing = info.SelfRefreshing
+	ph.TokenRenewable = info.Renewable
+	ph.ReloginWarningLead = info.ReloginWarningLead
+	ph.CredentialFingerprint = info.Fingerprint
+	previous := s.profileHealth
+	s.profileHealth = map[string]*health.ProfileHealth{name: ph}
+	defer func() { s.profileHealth = previous }()
+	if _, err := s.selectEligible(fileSet.Tool, []string{name}, "", account); err != nil {
+		return nil, fmt.Errorf("active %s profile %q cannot launch: %w", fileSet.Tool, name, err)
+	}
+	if err := snapshot.CheckUnchanged(fileSet); err != nil {
+		return nil, fmt.Errorf("live %s credential changed while checking eligibility", fileSet.Tool)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return &NativeSelection{Profile: name, Identity: account, Snapshot: snapshot}, nil
 }
 
 func (s *Selector) selectExplicitAccount(tool, name string, account *authfile.AccountIdentity) (*Result, error) {

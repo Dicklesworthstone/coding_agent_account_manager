@@ -78,6 +78,7 @@ type SmartRunner struct {
 	currentIdentity *authfile.AccountIdentity
 	triedIdentities []*authfile.AccountIdentity
 	identityError   error
+	geminiLaunch    *authfile.GeminiLaunchPlan
 	state           HandoffState
 	loginGeneration uint64
 
@@ -152,6 +153,9 @@ func NewSmartRunner(runner *Runner, opts SmartRunnerOptions) *SmartRunner {
 
 // Run executes the command with smart handoff capabilities.
 func (r *SmartRunner) Run(ctx context.Context, opts RunOptions) (err error) {
+	if err := checkNativeSelection(opts); err != nil {
+		return err
+	}
 	// AGY's observation-only handler records cooldowns in the native vault
 	// namespace. An isolated profile can name a different account, so retain
 	// its ordinary runner path instead of attributing that quota to the vault.
@@ -222,6 +226,10 @@ func (r *SmartRunner) Run(ctx context.Context, opts RunOptions) (err error) {
 	r.currentIdentity = nil
 	r.triedIdentities = nil
 	r.identityError = nil
+	r.geminiLaunch = nil
+	if opts.UseGlobalEnv && opts.Provider.ID() == "gemini" && provider.GeminiExplicitAuthOverride(opts.Env) {
+		r.currentProfile = "" // The explicit caller input no longer identifies this vault account.
+	}
 	r.state = Running
 	r.mu.Unlock()
 
@@ -283,8 +291,19 @@ func (r *SmartRunner) Run(ctx context.Context, opts RunOptions) (err error) {
 	// vault-based runs (`caam run`) swap auth files inside the REAL home, so
 	// injecting the provider's isolated-profile env (HOME, CODEX_HOME, ...)
 	// would point the tool at a profile directory that is not logged in.
-	environment := provider.CredentialEnvironment(opts.Provider.ID(), provider.AuthModeOAuth, nil)
-	if !opts.UseGlobalEnv {
+	var environment provider.EnvironmentChanges
+	var nativePlan *provider.NativeLaunchPlan
+	if opts.UseGlobalEnv {
+		var expected *authfile.AccountIdentity
+		if opts.NativeSelection != nil {
+			expected = opts.NativeSelection.Identity
+		}
+		nativePlan, err = provider.NativeEnvironment(ctx, opts.Provider.ID(), opts.WorkDir, expected, opts.Env)
+		if err != nil {
+			return err
+		}
+		environment = nativePlan.Environment
+	} else {
 		if preparer, ok := opts.Provider.(provider.ProfileRunPreparer); ok {
 			if err := preparer.PrepareRun(ctx, opts.Profile); err != nil {
 				return fmt.Errorf("prepare %s launch: %w", opts.Provider.ID(), err)
@@ -300,7 +319,15 @@ func (r *SmartRunner) Run(ctx context.Context, opts RunOptions) (err error) {
 	// credentials or another command replaces the saved profile of that name.
 	// An isolated launch remains usable, but cannot hand off through the native
 	// vault: the two namespaces need not refer to the same account.
-	r.currentIdentity, r.identityError = captureHandoffIdentity(opts)
+	if nativePlan != nil && nativePlan.Gemini != nil {
+		r.geminiLaunch = nativePlan.Gemini
+		r.currentIdentity, r.identityError = nativePlan.Identity, nil
+		if nativePlan.Gemini.AuthType() != "oauth-personal" {
+			r.identityError = fmt.Errorf("automatic Gemini handoff cannot replace an API key in an already-running process; restart with the selected account")
+		}
+	} else {
+		r.currentIdentity, r.identityError = captureHandoffIdentity(opts)
+	}
 
 	// Build command
 	bin := opts.Provider.DefaultBin()
@@ -333,6 +360,12 @@ func (r *SmartRunner) Run(ctx context.Context, opts RunOptions) (err error) {
 	defer ctrl.Close()
 
 	// Start the PTY (this executes the command)
+	if err := nativePlan.CheckUnchanged(ctx); err != nil {
+		return fmt.Errorf("native authentication changed before starting the command: %w", err)
+	}
+	if err := checkNativeSelection(opts); err != nil {
+		return err
+	}
 	if err := ctrl.Start(); err != nil {
 		return fmt.Errorf("start pty: %w", err)
 	}
@@ -414,6 +447,9 @@ func (r *SmartRunner) Run(ctx context.Context, opts RunOptions) (err error) {
 func captureHandoffIdentity(opts RunOptions) (*authfile.AccountIdentity, error) {
 	if !opts.UseGlobalEnv {
 		return nil, fmt.Errorf("automatic vault handoff requires a native account launch; isolated profiles use separate credentials")
+	}
+	if opts.Provider.ID() == "gemini" && provider.GeminiExplicitAuthOverride(opts.Env) {
+		return nil, fmt.Errorf("automatic vault handoff is unavailable with an explicit Gemini authentication override")
 	}
 	// Explicit caller overrides are honored at launch. A different home or
 	// credential would make both our native observation and vault swap apply
@@ -545,7 +581,7 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 	r.mu.Unlock()
 	switchOptions.ExcludedIdentities = excluded
 
-	selection, err := r.rotation.SelectBackup(ctx, r.vault, r.loginHandler.Provider(), tried, excluded, "", r.beforeSelection)
+	selection, err := r.selectHandoffBackup(ctx, fileSet, tried, excluded, "")
 	if err != nil {
 		r.failWithManual("no backup available: %v", err)
 		return
@@ -566,7 +602,7 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 	}
 	// Expiry, quota, provider verdicts, and cooldowns can change during the wait.
 	// Recheck the chosen target before consuming a retry or changing live auth.
-	selection, err = r.rotation.SelectBackup(ctx, r.vault, r.loginHandler.Provider(), tried, excluded, nextProfile, r.beforeSelection)
+	selection, err = r.selectHandoffBackup(ctx, fileSet, tried, excluded, nextProfile)
 	if err != nil {
 		r.failWithManual("selected profile is no longer launchable: %v", err)
 		return
@@ -577,6 +613,17 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 	}
 	nextProfile = selection.Selected
 	switchOptions.ExpectedIncoming = selection.QuotaIdentity
+	if err := ctx.Err(); err != nil {
+		r.failWithManual("context cancelled before handoff: %v", err)
+		return
+	}
+	if r.geminiLaunch != nil {
+		switchOptions.GeminiHandoff, err = r.geminiLaunch.PrepareHandoff(r.vault, fileSet, nextProfile)
+		if err != nil {
+			r.failWithManual("selected account cannot be used by the running Gemini process: %v", err)
+			return
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		r.failWithManual("context cancelled before handoff: %v", err)
 		return
@@ -636,6 +683,12 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 		r.failWithManual("context cancelled before login: %v", err)
 		return
 	}
+	if switchOptions.GeminiHandoff != nil {
+		if err := switchOptions.GeminiHandoff.CheckInstalled(fileSet, switchResult.InstalledIdentity); err != nil {
+			r.failWithManual("Gemini authentication changed before login: %v", err)
+			return
+		}
+	}
 
 	// 5. Start a fresh login observation before injecting the command.
 	r.setState(LoggingIn)
@@ -676,6 +729,12 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 	// Confirm its current credential against the immutable installed account
 	// before recording success or attributing another limit to that account.
 	completedIdentity, err := r.vault.ConfirmLiveAccount(ctx, fileSet, switchResult.InstalledIdentity)
+	if err == nil && switchOptions.GeminiHandoff != nil {
+		err = switchOptions.GeminiHandoff.CheckInstalled(fileSet, completedIdentity)
+	}
+	if err == nil {
+		err = ctx.Err()
+	}
 	if err != nil {
 		r.mu.Lock()
 		r.currentProfile = ""
@@ -713,6 +772,68 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 	// Reset detector state so we don't immediately trigger again
 	r.detector.Reset()
 	r.setState(Running)
+}
+
+// selectHandoffBackup removes saved Gemini accounts that the existing child
+// cannot use before ranking or quota requests. Changes during refresh cause
+// another selection pass, not a consumed retry or a forced manual failure
+// while a compatible OAuth backup is still available.
+func (r *SmartRunner) selectHandoffBackup(ctx context.Context, fileSet authfile.AuthFileSet, tried map[string]bool, excluded []*authfile.AccountIdentity, preferred string) (*rotation.Result, error) {
+	if r.geminiLaunch == nil {
+		return r.rotation.SelectBackup(ctx, r.vault, fileSet.Tool, tried, excluded, preferred, r.beforeSelection)
+	}
+	candidates, err := r.vault.ListCandidates(fileSet.Tool)
+	if err != nil {
+		return nil, err
+	}
+	var incompatible error
+	excludeIncompatible := func(names []string) bool {
+		changed := false
+		for _, name := range names {
+			if tried[name] {
+				continue
+			}
+			if _, err := r.geminiLaunch.PrepareHandoff(r.vault, fileSet, name); err != nil {
+				tried[name] = true
+				changed = true
+				incompatible = err
+			}
+		}
+		return changed
+	}
+	excludeIncompatible(candidates)
+	reselect := errors.New("gemini backup environment changed during eligibility refresh")
+	refresh := func(ctx context.Context, names []string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if excludeIncompatible(names) {
+			return reselect
+		}
+		if r.beforeSelection != nil {
+			if err := r.beforeSelection(ctx, names); err != nil {
+				return err
+			}
+		}
+		if excludeIncompatible(names) {
+			return reselect
+		}
+		return ctx.Err()
+	}
+	for {
+		before := len(tried)
+		selection, err := r.rotation.SelectBackup(ctx, r.vault, fileSet.Tool, tried, excluded, preferred, refresh)
+		if !errors.Is(err, reselect) {
+			if selection == nil && err == nil && incompatible != nil {
+				return nil, fmt.Errorf("no backup matches the running Gemini authentication environment: %w", incompatible)
+			}
+			return selection, err
+		}
+		if len(tried) <= before {
+			return nil, err // A repeated pass must exclude at least one candidate.
+		}
+		preferred = ""
+	}
 }
 
 func (r *SmartRunner) retryAfter() time.Time {
