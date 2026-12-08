@@ -494,6 +494,25 @@ credentials match and their files remain unchanged. Partial delivery is
 reported without discarding a successful vault renewal or poisoning pool
 eligibility. The default daemon can recover expired renewable access tokens.
 
+Copied Codex and Gemini grants now share a cross-process renewal lock within
+their vault, including different profile names and supported native token
+aliases. A successful exchange delivers its complete generation to captured,
+unchanged matching vault accounts and differently named isolated OAuth
+registrations. Managed isolated registrations are reserved through exchange
+and publication, preserving existing session locks and refusing new managed
+launches or logins until renewal finishes. Settings and unrelated credentials
+remain local to each destination.
+
+Validated responses that replace the renewal token leave a durable, nonsecret
+consumed-token receipt. Later CAAM refresh attempts refuse that predecessor,
+including copies left behind by independent edits or failed delivery. Stable
+Gemini refresh tokens remain reusable. Only successfully published vault
+accounts receive accepted health evidence and automatic-sync work; accepted
+but unpublished renewal is reported separately and never marks a replacement
+login ready. Unmanaged native clients, other vault roots, and transport/crash
+ambiguity before a successful response is recorded remain outside this
+coordination guarantee.
+
 Codex renewal publishes the complete native token generation, including a
 returned ID token and one shared `last_refresh` timestamp across the vault,
 live store, and matching isolated home. Omitted ID tokens retain their prior

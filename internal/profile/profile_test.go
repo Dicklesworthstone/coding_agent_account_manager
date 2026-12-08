@@ -938,6 +938,75 @@ func TestStoreWithLockedProfileRecoversStaleSession(t *testing.T) {
 	}
 }
 
+func TestStoreWithStoppedProfilePreservesExistingLocks(t *testing.T) {
+	for _, pid := range []int{os.Getpid(), 99999999} {
+		t.Run(fmt.Sprintf("pid=%d", pid), func(t *testing.T) {
+			store := NewStore(t.TempDir())
+			prof := seedImportProfile(t, store, "work")
+			data := []byte(fmt.Sprintf(`{"pid":%d,"locked_at":"2025-01-01T00:00:00Z"}`, pid))
+			if err := os.WriteFile(prof.LockPath(), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.Lstat(prof.LockPath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			called := false
+			err = store.WithStoppedProfile(context.Background(), "codex", "work", func(*Profile, func() error) error {
+				called = true
+				return nil
+			})
+			if err == nil || called {
+				t.Fatal("stopped-profile operation took over an existing session")
+			}
+			after, err := os.Lstat(prof.LockPath())
+			got, readErr := os.ReadFile(prof.LockPath())
+			if err != nil || readErr != nil || !os.SameFile(before, after) || !bytes.Equal(got, data) {
+				t.Fatal("stopped-profile operation replaced or cleared a preexisting lock")
+			}
+		})
+	}
+}
+
+func TestStoreWithStoppedProfileBindsOwnershipGuard(t *testing.T) {
+	store := NewStore(t.TempDir())
+	prof := seedImportProfile(t, store, "work")
+	replacement := []byte(`{"pid":99999999,"locked_at":"2025-01-01T00:00:00Z"}`)
+	if err := store.WithStoppedProfile(context.Background(), "codex", "work", func(locked *Profile, check func() error) error {
+		if err := check(); err != nil {
+			t.Fatalf("new reservation has no valid ownership guard: %v", err)
+		}
+		if err := locked.LockWithCleanup(); err == nil {
+			t.Fatal("a new managed session entered a stopped-profile operation")
+		}
+		if err := os.Rename(locked.LockPath(), locked.LockPath()+".preceding"); err != nil {
+			return err
+		}
+		if err := os.WriteFile(locked.LockPath(), replacement, 0600); err != nil {
+			return err
+		}
+		if err := check(); err == nil {
+			t.Fatal("ownership guard accepted an independently replaced session lock")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(prof.LockPath()); err != nil || !bytes.Equal(got, replacement) {
+		t.Fatal("reservation cleanup removed another owner's lock")
+	}
+	missing := store.ProfilePath("codex", "missing")
+	if err := store.WithStoppedProfile(context.Background(), "codex", "missing", func(*Profile, func() error) error {
+		t.Fatal("operation entered an unregistered profile")
+		return nil
+	}); err == nil {
+		t.Fatal("missing registration was reserved")
+	}
+	if _, err := os.Lstat(missing); !os.IsNotExist(err) {
+		t.Fatalf("reservation recreated a missing account directory: %v", err)
+	}
+}
+
 func TestStoreWithLockedProfilePreservesReplacementLock(t *testing.T) {
 	store := NewStore(t.TempDir())
 	prof := seedImportProfile(t, store, "work")

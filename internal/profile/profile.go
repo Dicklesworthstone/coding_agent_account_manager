@@ -1059,6 +1059,20 @@ func (s *Store) LoadRegistration(provider, name string) (*Profile, func() error,
 // mutation lock remain held until use returns; use must join any native child
 // before returning and must not call another Store mutation for this account.
 func (s *Store) WithLockedProfile(ctx context.Context, provider, name string, use func(*Profile) error) error {
+	return s.withLockedProfile(ctx, provider, name, true, func(p *Profile, _ func() error) error {
+		return use(p)
+	})
+}
+
+// WithStoppedProfile reserves a registered account for a credential operation
+// only when no session or login owns it. It never removes an existing lock,
+// including a stale-looking one. The callback's guard checks the captured
+// registration and owned lock again before publishing a remote result.
+func (s *Store) WithStoppedProfile(ctx context.Context, provider, name string, use func(*Profile, func() error) error) error {
+	return s.withLockedProfile(ctx, provider, name, false, use)
+}
+
+func (s *Store) withLockedProfile(ctx context.Context, provider, name string, cleanStale bool, use func(*Profile, func() error) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -1084,8 +1098,10 @@ func (s *Store) WithLockedProfile(ctx context.Context, provider, name string, us
 	if err != nil {
 		return err
 	}
-	if _, err := selected.CleanStaleLock(); err != nil {
-		return fmt.Errorf("check profile lock: %w", err)
+	if cleanStale {
+		if _, err := selected.CleanStaleLock(); err != nil {
+			return fmt.Errorf("check profile lock: %w", err)
+		}
 	}
 	if err := checkRegistration(); err != nil {
 		return err
@@ -1116,7 +1132,20 @@ func (s *Store) WithLockedProfile(ctx context.Context, provider, name string, us
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return errors.Join(use(locked), ctx.Err())
+	checkOwnership := func() error {
+		if err := checkLocked(); err != nil {
+			return err
+		}
+		current, err := os.Lstat(locked.LockPath())
+		if err != nil || !current.Mode().IsRegular() || !os.SameFile(owned, current) {
+			return fmt.Errorf("profile lock changed during credential operation")
+		}
+		// Cancellation stops new work, but does not revoke a held lease.
+		// A completed token exchange may need to publish its successor even
+		// after the request context was cancelled.
+		return nil
+	}
+	return errors.Join(use(locked, checkOwnership), ctx.Err())
 }
 
 // ErrNotFound is returned (wrapped) by Store.Load when no isolated profile

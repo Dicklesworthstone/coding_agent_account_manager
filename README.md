@@ -2064,6 +2064,34 @@ saved configuration, rather than evidence of what an existing process loaded.
 Use `caam daemon logs` for discovery results and failures, or `caam watch` for
 foreground discovery without running the background daemon.
 
+### Refresh copied Codex and Gemini credentials
+
+`caam refresh` and the background refresh pool coordinate copies of the same
+Codex or Gemini renewal grant. Different profile names share one cross-process
+renewal lock within the vault, so two workers cannot independently exchange
+the same captured refresh token. A caller whose source changed while it waited
+skips that request instead of immediately refreshing the successor again.
+
+Successful refreshes update unchanged vault aliases and matching stopped
+isolated OAuth profiles with the complete returned token generation. Profile
+names, descriptions, settings, and other destination-local data remain intact.
+Matching managed isolated profiles are reserved until exchange and publication
+finish; an existing session lock blocks the operation, and another managed
+launch or login cannot start during it. Existing or replaced locks are preserved.
+
+When a validated response rotates the refresh token, CAAM records a nonsecret
+consumed-token receipt. A later CAAM refresh refuses that predecessor even if
+an independently edited or unwritable copy missed delivery. Recover that copy
+from the renewed saved login or sign in independently. A stable Gemini refresh
+token remains reusable. Published aliases receive accepted health evidence and
+automatic-sync queue entries; a response accepted by the provider but not saved
+locally is reported separately and does not mark the current login refreshed.
+
+This coordinates CAAM renewals sharing the same vault and the managed isolated
+profiles it reserves. Unmanaged native clients and other machines do not share
+those locks. It cannot resolve an uncertain token-endpoint request or a crash
+before CAAM records the successful response.
+
 ### Keep idle native logins alive
 
 Claude and Grok renew their OAuth grants through their own CLIs. An idle

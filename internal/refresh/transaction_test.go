@@ -1439,6 +1439,532 @@ func TestRefreshWaitingForSameSourceSkipsCompletedGeneration(t *testing.T) {
 	}
 }
 
+func TestRefreshSharesOneExchangeAcrossCopiedGrants(t *testing.T) {
+	f, oldID := nativeCodexRefreshFixture(t, true)
+	root := filepath.Dir(f.vault.BasePath())
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
+	machine := caamsync.NewMachine("offline-peer", "localhost")
+	if err := caamsync.UpdateSyncState(context.Background(), caamsync.SyncDataDir(), func(state *caamsync.SyncState) error {
+		state.Pool.Enabled, state.Pool.AutoSync = true, true
+		state.Pool.Machines[machine.ID] = machine
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	aliasBody, err := json.Marshal(map[string]any{
+		"auth_mode": "chatgpt", "local_metadata": "copied-vault",
+		"tokens": map[string]string{"accessToken": "SYNTHETIC-OLD-ACCESS", "refreshToken": "SYNTHETIC-OLD-REFRESH", "idToken": oldID, "accountId": "synthetic-account"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(f.vault.ProfilePath("codex", "copy"), "auth.json")
+	writeTransactionFile(t, alias, aliasBody)
+	isolated, err := f.profiles.Create("codex", "desk", "oauth")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherHome := filepath.Join(isolated.CodexHomePath(), "auth.json")
+	writeTransactionFile(t, otherHome, bytes.ReplaceAll(aliasBody, []byte("copied-vault"), []byte("copied-isolated")))
+	// The common real-world case is renewal of an inactive account while a
+	// different native account is selected. No live-path lock connects them.
+	nativeB := []byte(`{"auth_mode":"chatgpt","tokens":{"access_token":"SYNTHETIC-B-ACCESS","refresh_token":"SYNTHETIC-B-REFRESH","account_id":"account-b"}}`)
+	writeTransactionFile(t, f.live, nativeB)
+	otherVault := filepath.Join(f.vault.ProfilePath("codex", "other"), "auth.json")
+	writeTransactionFile(t, otherVault, nativeB)
+	newID := codexRefreshTestJWT(`{"sub":"synthetic-user","https://api.openai.com/auth":{"chatgpt_account_id":"synthetic-account","chatgpt_plan_type":"pro"}}`)
+	var requests atomic.Int32
+	entered, release := make(chan struct{}), make(chan struct{})
+	transactionServer(t, "codex", func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			close(entered)
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "SYNTHETIC-NEW-ACCESS", "refresh_token": "SYNTHETIC-NEW-REFRESH", "id_token": newID, "expires_in": 3600})
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	first, second := make(chan error, 1), make(chan error, 1)
+	go func() { first <- RefreshProfile(ctx, "codex", "work", f.vault, f.health, WithProfileStore(f.profiles)) }()
+	awaitTransaction(t, entered)
+	waitCtx := &observedLockWaitContext{Context: ctx, waiting: make(chan struct{})}
+	go func() {
+		second <- RefreshProfile(waitCtx, "codex", "copy", f.vault, f.health, WithProfileStore(f.profiles))
+	}()
+	awaitTransaction(t, waitCtx.waiting)
+	close(release)
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-second; !IsSkipped(err) {
+		t.Fatalf("copied source was refreshed again after waiting: %v", err)
+	}
+	if requests.Load() != 1 {
+		t.Fatalf("one selected renewal token was exchanged %d times", requests.Load())
+	}
+	var stamp string
+	for path, local := range map[string]string{f.source: "vault", f.home: "isolated", alias: "copied-vault", otherHome: "copied-isolated"} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var auth map[string]any
+		if json.Unmarshal(data, &auth) != nil || auth["local_metadata"] != local {
+			t.Fatal("renewal replaced destination-local metadata")
+		}
+		selected, err := authfile.ParseCodexCredential(data)
+		if err != nil || selected.AccessToken != "SYNTHETIC-NEW-ACCESS" || selected.RefreshToken != "SYNTHETIC-NEW-REFRESH" || !bytes.Contains(data, []byte(newID)) || bytes.Contains(data, []byte("SYNTHETIC-OLD")) {
+			t.Fatal("copied grant did not receive the complete accepted generation")
+		}
+		if stamp == "" {
+			stamp, _ = auth["last_refresh"].(string)
+		}
+		if stamp == "" || auth["last_refresh"] != stamp {
+			t.Fatal("copied grants did not share one renewal timestamp")
+		}
+	}
+	for _, path := range []string{f.live, otherVault} {
+		if data, err := os.ReadFile(path); err != nil || !bytes.Equal(data, nativeB) {
+			t.Fatal("renewing inactive account A changed account B")
+		}
+	}
+	for _, name := range []string{"work", "copy"} {
+		h, err := f.health.GetProfile("codex", name)
+		if err != nil || h == nil || h.ProviderRejected() || h.ProviderVerifiedAt().IsZero() {
+			t.Fatalf("published alias %s lacks accepted health: %+v, %v", name, h, err)
+		}
+	}
+	healthData, err := f.health.Load()
+	if err != nil || healthData.Profiles["codex/other"] != nil {
+		t.Fatal("renewal attributed a provider verdict to account B")
+	}
+	state, err := caamsync.ReadSyncState(ctx, caamsync.SyncDataDir())
+	if err != nil || len(state.Queue.Entries) != 2 {
+		t.Fatalf("published aliases were not durably queued: %+v, %v", state, err)
+	}
+	queued := make(map[string]bool)
+	for _, entry := range state.Queue.Entries {
+		queued[entry.Profile] = true
+	}
+	if !queued["work"] || !queued["copy"] {
+		t.Fatalf("wrong accepted publications queued: %v", queued)
+	}
+}
+
+func TestRefreshSpentReceiptStopsUndeliveredCopies(t *testing.T) {
+	for _, change := range []string{"destination metadata", "source replaced", "different access generation"} {
+		t.Run(change, func(t *testing.T) {
+			f := newTransactionFixture(t, "codex")
+			alias := filepath.Join(f.vault.ProfilePath("codex", "copy"), "auth.json")
+			aliasData := f.original
+			if change == "different access generation" {
+				aliasData = bytes.ReplaceAll(aliasData, []byte("SYNTHETIC-OLD-ACCESS"), []byte("SYNTHETIC-OTHER-ACCESS"))
+			}
+			writeTransactionFile(t, alias, aliasData)
+			if change == "destination metadata" {
+				var fields map[string]any
+				_ = json.Unmarshal(aliasData, &fields)
+				fields["local_metadata"] = "independent edit"
+				aliasData, _ = json.Marshal(fields)
+			}
+			writeTransactionFile(t, f.live, []byte(`{"access_token":"SYNTHETIC-B-ACCESS","refresh_token":"SYNTHETIC-B-REFRESH","account_id":"account-b"}`))
+			var requests atomic.Int32
+			transactionServer(t, "codex", func(w http.ResponseWriter, _ *http.Request) {
+				requests.Add(1)
+				switch change {
+				case "destination metadata":
+					writeTransactionFile(t, alias, aliasData)
+				case "source replaced":
+					writeTransactionFile(t, f.source, bytes.ReplaceAll(f.original, []byte("SYNTHETIC-OLD"), []byte("SYNTHETIC-RELOGIN")))
+				}
+				transactionResponse(w)
+			})
+			err := RefreshProfile(context.Background(), "codex", "work", f.vault, f.health, WithProfileStore(f.profiles))
+			if change == "destination metadata" && !IsDeliveryIncomplete(err) || change == "source replaced" && !errors.Is(err, ErrCredentialChanged) || change == "different access generation" && err != nil {
+				t.Fatalf("incorrect original renewal outcome: %v", err)
+			}
+			got, readErr := os.ReadFile(alias)
+			if readErr != nil || !bytes.Equal(got, aliasData) {
+				t.Fatal("renewal overwrote an excluded or independently edited copy")
+			}
+			// A fresh Vault and Storage simulate a later daemon/CLI process;
+			// the receipt, not in-memory state or unsigned account labels,
+			// must stop this still-readable spent token before HTTP.
+			freshVault := authfile.NewVault(f.vault.BasePath())
+			freshHealth := health.NewStorage(filepath.Join(filepath.Dir(f.vault.BasePath()), "later-health.json"))
+			err = RefreshProfile(context.Background(), "codex", "copy", freshVault, freshHealth, WithProfileStore(f.profiles))
+			var spent *SpentCredentialError
+			if !errors.As(err, &spent) || !IsSkipped(err) || requests.Load() != 1 {
+				t.Fatalf("spent copied token was replayed: err=%v requests=%d", err, requests.Load())
+			}
+			stored, err := freshHealth.Load()
+			if err != nil || stored.Profiles["codex/copy"] != nil {
+				t.Fatal("local spent-token receipt fabricated a provider verdict")
+			}
+			receipt, err := refreshGrantLockPath(f.vault, "codex", f.original)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(receipt)
+			if err != nil || string(data) != spentRefreshReceipt || bytes.Contains(data, []byte("SYNTHETIC")) {
+				t.Fatal("consumed-token receipt is missing or contains credential material")
+			}
+		})
+	}
+}
+
+func TestRefreshPreservesExcludedCopiesAndChangedIsolatedRegistration(t *testing.T) {
+	f := newTransactionFixture(t, "codex")
+	preserved := make(map[string][]byte)
+	for _, name := range []string{"_original", "_auto_backup_previous", ".hidden", ".caam_import_staging"} {
+		path := filepath.Join(f.vault.BasePath(), "codex", name, "auth.json")
+		writeTransactionFile(t, path, f.original)
+		preserved[path] = f.original
+	}
+	apiKey := []byte(`{"auth_mode":"apikey","OPENAI_API_KEY":"SYNTHETIC-KEY","tokens":{"access_token":"SYNTHETIC-OLD-ACCESS","refresh_token":"SYNTHETIC-OLD-REFRESH","account_id":"synthetic-account"}}`)
+	apiPath := filepath.Join(f.vault.ProfilePath("codex", "api-key"), "auth.json")
+	writeTransactionFile(t, apiPath, apiKey)
+	preserved[apiPath] = apiKey
+	mode, err := f.profiles.Create("codex", "api-mode", "api-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	modePath := filepath.Join(mode.CodexHomePath(), "auth.json")
+	writeTransactionFile(t, modePath, f.original)
+	preserved[modePath] = f.original
+	changing, err := f.profiles.Create("codex", "changing", "oauth")
+	if err != nil {
+		t.Fatal(err)
+	}
+	changingPath := filepath.Join(changing.CodexHomePath(), "auth.json")
+	writeTransactionFile(t, changingPath, f.original)
+	preserved[changingPath] = f.original
+	transactionServer(t, "codex", func(w http.ResponseWriter, _ *http.Request) {
+		changing.AuthMode = "api-key"
+		if err := changing.Save(); err != nil {
+			t.Error(err)
+		}
+		transactionResponse(w)
+	})
+	err = RefreshProfile(context.Background(), "codex", "work", f.vault, f.health, WithProfileStore(f.profiles))
+	if !IsDeliveryIncomplete(err) || !strings.Contains(err.Error(), "isolated/changing") {
+		t.Fatalf("changed registration was not reported as an undelivered copy: %v", err)
+	}
+	for path, want := range preserved {
+		if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("renewal changed excluded copy %s: %v", filepath.Base(filepath.Dir(path)), err)
+		}
+	}
+	for _, path := range []string{f.source, f.live, f.home} {
+		if data, err := os.ReadFile(path); err != nil || !bytes.Contains(data, []byte("SYNTHETIC-NEW-ACCESS")) {
+			t.Fatal("excluded copy prevented valid owner renewal")
+		}
+	}
+}
+
+func TestRefreshDefersToMatchingManagedSession(t *testing.T) {
+	for _, matches := range []bool{true, false} {
+		t.Run(fmt.Sprintf("matching=%t", matches), func(t *testing.T) {
+			f := newTransactionFixture(t, "codex")
+			prof, err := f.profiles.Create("codex", "running", "oauth")
+			if err != nil {
+				t.Fatal(err)
+			}
+			data := f.original
+			if !matches {
+				data = bytes.ReplaceAll(data, []byte("SYNTHETIC-OLD"), []byte("SYNTHETIC-OTHER"))
+			}
+			path := filepath.Join(prof.CodexHomePath(), "auth.json")
+			writeTransactionFile(t, path, data)
+			if err := prof.Lock(); err != nil {
+				t.Fatal(err)
+			}
+			defer prof.Unlock()
+			var calls atomic.Int32
+			transactionServer(t, "codex", func(w http.ResponseWriter, _ *http.Request) {
+				calls.Add(1)
+				transactionResponse(w)
+			})
+			err = RefreshProfile(context.Background(), "codex", "work", f.vault, f.health, WithProfileStore(f.profiles))
+			if matches {
+				if !IsSkipped(err) || calls.Load() != 0 || !strings.Contains(err.Error(), "active session") {
+					t.Fatalf("refresh raced a matching managed session: %v, calls=%d", err, calls.Load())
+				}
+				for _, owner := range []string{f.source, f.live, f.home} {
+					if got, err := os.ReadFile(owner); err != nil || !bytes.Equal(got, f.original) {
+						t.Fatal("skipped refresh changed an existing owner")
+					}
+				}
+			} else if err != nil || calls.Load() != 1 {
+				t.Fatalf("unrelated session prevented renewal: %v, calls=%d", err, calls.Load())
+			}
+			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, data) || !prof.IsLocked() {
+				t.Fatal("refresh modified the running profile or its lock")
+			}
+		})
+	}
+}
+
+func TestRefreshOwnsMatchingIsolatedProfilesThroughExchange(t *testing.T) {
+	for _, outcome := range []string{"accepted", "cancelled"} {
+		t.Run(outcome, func(t *testing.T) {
+			f := newTransactionFixture(t, "codex")
+			work, err := f.profiles.Load("codex", "work")
+			if err != nil {
+				t.Fatal(err)
+			}
+			desk, err := f.profiles.Create("codex", "desk", "oauth")
+			if err != nil {
+				t.Fatal(err)
+			}
+			deskPath := filepath.Join(desk.CodexHomePath(), "auth.json")
+			writeTransactionFile(t, deskPath, f.original)
+			entered := make(chan struct{})
+			handlerRelease, handlerDone := make(chan struct{}), make(chan struct{})
+			var releaseOnce sync.Once
+			releaseHandler := func() { releaseOnce.Do(func() { close(handlerRelease) }) }
+			defer releaseHandler()
+			transactionServer(t, "codex", func(w http.ResponseWriter, r *http.Request) {
+				defer close(handlerDone)
+				// Drain this synthetic POST so the HTTP server can observe a
+				// disconnect, but do not make fixture teardown depend on that
+				// transport detail. The caller explicitly joins this handler.
+				if _, err := io.Copy(io.Discard, r.Body); err != nil {
+					t.Error(err)
+					return
+				}
+				for _, prof := range []*profilepkg.Profile{work, desk} {
+					if err := prof.LockWithCleanup(); err == nil {
+						t.Error("a native runner acquired the predecessor while refresh was in flight")
+					}
+					loginStarted := false
+					if err := f.profiles.WithLockedProfile(r.Context(), "codex", prof.Name, func(*profilepkg.Profile) error {
+						loginStarted = true
+						return nil
+					}); err == nil || loginStarted {
+						t.Error("native login entered a registration during credential renewal")
+					}
+				}
+				close(entered)
+				if outcome == "cancelled" {
+					timer := time.NewTimer(10 * time.Second)
+					defer timer.Stop()
+					select {
+					case <-handlerRelease:
+					case <-r.Context().Done():
+					case <-timer.C:
+						t.Error("cancelled token handler was not released")
+					}
+					return
+				}
+				transactionResponse(w)
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			result := make(chan error, 1)
+			go func() {
+				result <- RefreshProfile(ctx, "codex", "work", f.vault, f.health, WithProfileStore(f.profiles))
+			}()
+			awaitTransaction(t, entered)
+			if outcome == "cancelled" {
+				cancel()
+			}
+			select {
+			case err = <-result:
+			case <-time.After(5 * time.Second):
+				t.Fatal("credential renewal did not finish before the handler was released")
+			}
+			if outcome == "accepted" && err != nil || outcome == "cancelled" && !errors.Is(err, context.Canceled) {
+				t.Fatalf("renewal outcome = %v", err)
+			}
+			for _, path := range []string{f.source, f.home, deskPath} {
+				data, err := os.ReadFile(path)
+				if err != nil || outcome == "accepted" && !bytes.Contains(data, []byte("SYNTHETIC-NEW-REFRESH")) || outcome == "cancelled" && !bytes.Equal(data, f.original) {
+					t.Fatal("reserved credentials did not preserve their actual renewal outcome")
+				}
+			}
+			for _, prof := range []*profilepkg.Profile{work, desk} {
+				if err := prof.LockWithCleanup(); err != nil {
+					t.Fatalf("credential renewal retained a registration/session lease: %v", err)
+				}
+				if err := prof.Unlock(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Only release the fixture after cancellation and actual lease
+			// reacquisition have been verified. Releasing it earlier could
+			// hide a refresh that stayed blocked until the endpoint returned.
+			releaseHandler()
+			select {
+			case <-handlerDone:
+			case <-time.After(5 * time.Second):
+				t.Fatal("token handler did not finish after explicit release")
+			}
+		})
+	}
+}
+
+func TestRefreshGeminiCopiedGrantRetainsReusableRenewalToken(t *testing.T) {
+	f := newTransactionFixture(t, "gemini")
+	alias := filepath.Join(f.vault.ProfilePath("gemini", "copy"), "oauth_creds.json")
+	aliasData := bytes.ReplaceAll(f.original, []byte(`"access_token"`), []byte(`"accessToken"`))
+	writeTransactionFile(t, alias, aliasData)
+	var calls atomic.Int32
+	transactionServer(t, "gemini", func(w http.ResponseWriter, _ *http.Request) {
+		index := calls.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": fmt.Sprintf("SYNTHETIC-NEW-%d", index), "expires_in": 3600})
+	})
+	for _, name := range []string{"work", "copy"} {
+		if err := RefreshProfile(context.Background(), "gemini", name, f.vault, f.health, WithProfileStore(f.profiles)); err != nil {
+			t.Fatalf("stable Google renewal token was incorrectly consumed: %v", err)
+		}
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("stable renewal token made %d exchanges, want two distinct generations", calls.Load())
+	}
+	for _, path := range []string{f.source, alias, f.home, f.live} {
+		got, err := os.ReadFile(path)
+		if err != nil || !bytes.Contains(got, []byte("SYNTHETIC-NEW-2")) || !bytes.Contains(got, []byte("SYNTHETIC-OLD-REFRESH")) {
+			t.Fatal("reusable Gemini renewal did not update every exact copied grant")
+		}
+	}
+}
+
+func TestRefreshReceiptRefusesUnsafeSubstitution(t *testing.T) {
+	for _, kind := range []string{"directory", "symlink", "hardlink", "malformed"} {
+		t.Run(kind, func(t *testing.T) {
+			f := newTransactionFixture(t, "codex")
+			path, err := refreshGrantLockPath(f.vault, "codex", f.original)
+			if err != nil {
+				t.Fatal(err)
+			}
+			independent := filepath.Join(filepath.Dir(f.vault.BasePath()), "independent.txt")
+			untouched := []byte("independent content")
+			writeTransactionFile(t, independent, untouched)
+			switch kind {
+			case "directory":
+				err = os.Mkdir(path, 0700)
+			case "symlink":
+				err = os.Symlink(independent, path)
+			case "hardlink":
+				err = os.Link(independent, path)
+			case "malformed":
+				err = os.WriteFile(path, []byte(`{"version":`), 0600)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var calls atomic.Int32
+			transactionServer(t, "codex", func(w http.ResponseWriter, _ *http.Request) {
+				calls.Add(1)
+				transactionResponse(w)
+			})
+			if err := RefreshProfile(context.Background(), "codex", "work", f.vault, f.health, WithProfileStore(f.profiles)); err == nil || calls.Load() != 0 {
+				t.Fatalf("unsafe receipt authorized renewal: %v, calls=%d", err, calls.Load())
+			}
+			if got, err := os.ReadFile(independent); err != nil || !bytes.Equal(got, untouched) {
+				t.Fatal("receipt inspection changed an independent file")
+			}
+			if got, err := os.ReadFile(f.source); err != nil || !bytes.Equal(got, f.original) {
+				t.Fatal("unsafe receipt modified the saved grant")
+			}
+		})
+	}
+}
+
+func TestRefreshReceiptFailureKeepsAcceptedSuccessor(t *testing.T) {
+	f := newTransactionFixture(t, "codex")
+	path, err := refreshGrantLockPath(f.vault, "codex", f.original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	independent := []byte(`{"independent":"replacement lock"}`)
+	transactionServer(t, "codex", func(w http.ResponseWriter, _ *http.Request) {
+		if err := os.Rename(path, path+".preceding"); err != nil {
+			t.Error(err)
+		}
+		writeTransactionFile(t, path, independent)
+		transactionResponse(w)
+	})
+	err = RefreshProfile(context.Background(), "codex", "work", f.vault, f.health, WithProfileStore(f.profiles))
+	if !IsDeliveryIncomplete(err) || IsSkipped(err) || !strings.Contains(err.Error(), "consumed-token receipt") {
+		t.Fatalf("receipt persistence failure hid accepted renewal: %v", err)
+	}
+	for _, destination := range []string{f.source, f.home, f.live} {
+		if got, err := os.ReadFile(destination); err != nil || !bytes.Contains(got, []byte("SYNTHETIC-NEW-REFRESH")) {
+			t.Fatal("receipt persistence failure discarded the accepted successor")
+		}
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, independent) {
+		t.Fatal("receipt publication overwrote a substituted lock file")
+	}
+	h, err := f.health.GetProfile("codex", "work")
+	if err != nil || h == nil || h.ProviderRejected() || h.ProviderVerifiedAt().IsZero() {
+		t.Fatalf("receipt warning poisoned the accepted grant: %+v, %v", h, err)
+	}
+}
+
+func TestRefreshReceiptFailureDoesNotReportUnpublishedSuccess(t *testing.T) {
+	f := newTransactionFixture(t, "codex")
+	path, err := refreshGrantLockPath(f.vault, "codex", f.original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement := bytes.ReplaceAll(f.original, []byte("SYNTHETIC-OLD"), []byte("SYNTHETIC-RELOGIN"))
+	transactionServer(t, "codex", func(w http.ResponseWriter, _ *http.Request) {
+		if err := os.Rename(path, path+".preceding"); err != nil {
+			t.Error(err)
+		}
+		writeTransactionFile(t, path, []byte(`{"independent":"receipt replacement"}`))
+		writeTransactionFile(t, f.source, replacement)
+		transactionResponse(w)
+	})
+	err = RefreshProfile(context.Background(), "codex", "work", f.vault, f.health, WithProfileStore(f.profiles))
+	var accepted *AcceptedRefreshError
+	if !errors.As(err, &accepted) || !errors.Is(err, ErrRefreshUnpublished) || !IsSkipped(err) || IsDeliveryIncomplete(err) {
+		t.Fatalf("accepted but unpublished response was classified as a committed refresh: %v", err)
+	}
+	if got, err := os.ReadFile(f.source); err != nil || !bytes.Equal(got, replacement) {
+		t.Fatal("failed receipt overwrote the independently selected login")
+	}
+	for _, destination := range []string{f.home, f.live} {
+		if got, err := os.ReadFile(destination); err != nil || !bytes.Equal(got, f.original) {
+			t.Fatal("superseded response escaped the original source guard")
+		}
+	}
+	stored, err := f.health.Load()
+	if err != nil || stored.Profiles["codex/work"] != nil {
+		t.Fatal("unpublished response recorded a verdict for the replacement login")
+	}
+}
+
+func TestRefreshGeminiSpentTokenCannotChangeClientSecretToReplay(t *testing.T) {
+	f := newTransactionFixture(t, "gemini")
+	copyPath := filepath.Join(f.vault.ProfilePath("gemini", "copy"), "oauth_creds.json")
+	copyData := bytes.ReplaceAll(f.original, []byte("SYNTHETIC-SECRET"), []byte("SYNTHETIC-REPLACED-SECRET"))
+	writeTransactionFile(t, copyPath, copyData)
+	var calls atomic.Int32
+	transactionServer(t, "gemini", func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		transactionResponse(w)
+	})
+	if err := RefreshProfile(context.Background(), "gemini", "work", f.vault, f.health, WithProfileStore(f.profiles)); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(copyPath); err != nil || !bytes.Equal(got, copyData) {
+		t.Fatal("delivery ignored a changed OAuth client secret")
+	}
+	err := RefreshProfile(context.Background(), "gemini", "copy", f.vault, f.health, WithProfileStore(f.profiles))
+	var spent *SpentCredentialError
+	if !errors.As(err, &spent) || !IsSkipped(err) || calls.Load() != 1 {
+		t.Fatalf("changing the client secret replayed a consumed renewal token: %v, calls=%d", err, calls.Load())
+	}
+}
+
 func TestRefreshInvalidSuccessPreservesSource(t *testing.T) {
 	for _, provider := range []string{"codex", "gemini"} {
 		t.Run(provider, func(t *testing.T) {
@@ -1630,6 +2156,95 @@ func TestRefreshSnapshotRejectsRetargetedSymlinkAndHardlink(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRefreshCopiedGrantProcessHelper(t *testing.T) {
+	base := os.Getenv("CAAM_REFRESH_ALIAS_TEST_VAULT")
+	if base == "" {
+		return
+	}
+	CodexTokenURL = os.Getenv("CAAM_REFRESH_ALIAS_TEST_URL")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	waitCtx := &observedLockWaitContext{Context: ctx, waiting: make(chan struct{})}
+	printed := make(chan struct{})
+	go func() {
+		<-waitCtx.waiting
+		fmt.Println("waiting")
+		close(printed)
+	}()
+	root := filepath.Dir(base)
+	err := RefreshProfile(waitCtx, "codex", "copy", authfile.NewVault(base), health.NewStorage(filepath.Join(root, "child-health.json")), WithProfileStore(profilepkg.NewStore(filepath.Join(root, "custom-profiles"))))
+	if !IsSkipped(err) {
+		t.Fatalf("copied grant was not skipped after the other process renewed it: %v", err)
+	}
+	<-printed
+	fmt.Println("skipped")
+}
+
+func TestRefreshCopiedGrantExcludesAnotherProcess(t *testing.T) {
+	f := newTransactionFixture(t, "codex")
+	alias := filepath.Join(f.vault.ProfilePath("codex", "copy"), "auth.json")
+	writeTransactionFile(t, alias, f.original)
+	writeTransactionFile(t, f.live, []byte(`{"access_token":"SYNTHETIC-B-ACCESS","refresh_token":"SYNTHETIC-B-REFRESH","account_id":"account-b"}`))
+	var calls atomic.Int32
+	entered, release := make(chan struct{}), make(chan struct{})
+	transactionServer(t, "codex", func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			close(entered)
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		transactionResponse(w)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	first := make(chan error, 1)
+	go func() { first <- RefreshProfile(ctx, "codex", "work", f.vault, f.health, WithProfileStore(f.profiles)) }()
+	awaitTransaction(t, entered)
+	command := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRefreshCopiedGrantProcessHelper$")
+	command.Env = append(os.Environ(), "CAAM_REFRESH_ALIAS_TEST_VAULT="+f.vault.BasePath(), "CAAM_REFRESH_ALIAS_TEST_URL="+CodexTokenURL)
+	output, err := command.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	command.Stderr = os.Stderr
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waited := false
+	defer func() {
+		if !waited {
+			cancel()
+			_ = command.Wait()
+		}
+	}()
+	reader := bufio.NewReader(output)
+	if line, err := reader.ReadString('\n'); err != nil || line != "waiting\n" {
+		t.Fatalf("second process did not wait for the copied renewal token: %q, %v", line, err)
+	}
+	close(release)
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	if line, err := reader.ReadString('\n'); err != nil || line != "skipped\n" {
+		t.Fatalf("second process did not preserve the completed renewal: %q, %v", line, err)
+	}
+	if err := command.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	waited = true
+	if calls.Load() != 1 {
+		t.Fatalf("copied token crossed the process boundary %d times", calls.Load())
+	}
+	for _, path := range []string{f.source, alias, f.home} {
+		if data, err := os.ReadFile(path); err != nil || !bytes.Contains(data, []byte("SYNTHETIC-NEW-REFRESH")) {
+			t.Fatal("cross-process renewal lost a copied grant")
+		}
 	}
 }
 
