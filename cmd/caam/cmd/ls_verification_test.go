@@ -140,7 +140,7 @@ func TestSavedSelectedAPIKeyHealthPropagation(t *testing.T) {
 	}
 }
 
-func TestLiveSelectedAPIKeyReplacesVaultDeadline(t *testing.T) {
+func TestOnlyActiveCredentialCanReplaceVaultDeadline(t *testing.T) {
 	for _, tool := range []string{"codex", "gemini"} {
 		for _, isolated := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/isolated=%t", tool, isolated), func(t *testing.T) {
@@ -148,7 +148,8 @@ func TestLiveSelectedAPIKeyReplacesVaultDeadline(t *testing.T) {
 				dir := t.TempDir()
 				t.Setenv("CODEX_HOME", dir)
 				t.Setenv("GEMINI_HOME", dir)
-				oauth := fmt.Sprintf(`{"access_token":"synthetic-old-oauth","expires_at":%d}`, time.Now().Add(-time.Hour).Unix())
+				savedExpiry := time.Now().Add(-time.Hour).Truncate(time.Second)
+				oauth := fmt.Sprintf(`{"access_token":"synthetic-old-oauth","expires_at":%d}`, savedExpiry.Unix())
 				filename := "auth.json"
 				if tool == "gemini" {
 					filename = "oauth_creds.json"
@@ -184,15 +185,66 @@ func TestLiveSelectedAPIKeyReplacesVaultDeadline(t *testing.T) {
 					return ph
 				}
 				ph := currentHealth()
-				if !ph.TokenExpiresAt.IsZero() || !ph.TokenRenewable || !ph.SelfRefreshing || health.CalculateStatus(ph) != health.StatusHealthy {
+				if isolated {
+					if !ph.TokenExpiresAt.Equal(savedExpiry) || ph.CredentialRenewable() {
+						t.Fatalf("saved OAuth account borrowed the isolated account's API key health: %+v", ph)
+					}
+				} else if !ph.TokenExpiresAt.IsZero() || !ph.TokenRenewable || !ph.SelfRefreshing || health.CalculateStatus(ph) != health.StatusHealthy {
 					t.Fatalf("current API key retained the vault deadline: %+v", ph)
 				}
 				writeNativeTestCredential(t, selectedPath, "{")
-				if ph := currentHealth(); !ph.TokenExpiresAt.IsZero() || ph.TokenRenewable || ph.SelfRefreshing {
+				ph = currentHealth()
+				if isolated {
+					if !ph.TokenExpiresAt.Equal(savedExpiry) || ph.CredentialRenewable() {
+						t.Fatalf("damaged isolated account changed saved OAuth health: %+v", ph)
+					}
+				} else if !ph.TokenExpiresAt.IsZero() || ph.TokenRenewable || ph.SelfRefreshing {
 					t.Fatalf("invalid current credential borrowed vault expiry or renewal: %+v", ph)
 				}
 			})
 		}
+	}
+}
+
+func TestSavedHealthDoesNotBorrowSameNamedIsolatedAccount(t *testing.T) {
+	for _, savedExpired := range []bool{false, true} {
+		t.Run(fmt.Sprintf("saved-expired=%t", savedExpired), func(t *testing.T) {
+			setupRobotCredentialEnv(t)
+			profileStore = profile.NewStore(t.TempDir())
+			prof, err := profileStore.Create("codex", "work", "oauth")
+			if err != nil {
+				t.Fatal(err)
+			}
+			savedExpiry := time.Now().Add(24 * time.Hour).UTC().Truncate(time.Second)
+			isolatedExpiry := savedExpiry.Add(-48 * time.Hour)
+			if savedExpired {
+				savedExpiry, isolatedExpiry = isolatedExpiry, savedExpiry
+			}
+			saved := fmt.Sprintf(`{"access_token":"SYNTHETIC-SAVED-ACCOUNT","account_id":"SYNTHETIC-SAVED-WORKSPACE","expires_at":%d}`, savedExpiry.Unix())
+			isolated := fmt.Sprintf(`{"access_token":"SYNTHETIC-ISOLATED-ACCOUNT","account_id":"SYNTHETIC-ISOLATED-WORKSPACE","expires_at":%d}`, isolatedExpiry.Unix())
+			savedPath := filepath.Join(vault.ProfilePath("codex", "work"), "auth.json")
+			isolatedPath := filepath.Join(prof.CodexHomePath(), "auth.json")
+			writeNativeTestCredential(t, savedPath, saved)
+			writeNativeTestCredential(t, isolatedPath, isolated)
+
+			row, ok := runLsJSONForTest(t, "codex")["work"]
+			listedExpiry, err := time.Parse(time.RFC3339, row.Health.ExpiresAt)
+			if !ok || err != nil || !listedExpiry.Equal(savedExpiry) {
+				t.Fatalf("saved listing used a different account's deadline: %+v", row)
+			}
+			if row.Health.LoginRequired == nil || *row.Health.LoginRequired != savedExpired || row.Health.LaunchUsable == nil || *row.Health.LaunchUsable == savedExpired {
+				t.Fatalf("saved listing used a different account's availability: %+v", row)
+			}
+			verified := verifyProfile("codex", "work")
+			if verified.TokenExpiry == nil || !verified.TokenExpiry.Equal(savedExpiry) {
+				t.Fatalf("saved verification used a different account's deadline: %+v", verified)
+			}
+			if verified.Signals.LoginRequired == nil || *verified.Signals.LoginRequired != savedExpired {
+				t.Fatalf("saved verification used a different account's login requirement: %+v", verified)
+			}
+			requireSwitchCredential(t, savedPath, saved)
+			requireSwitchCredential(t, isolatedPath, isolated)
+		})
 	}
 }
 

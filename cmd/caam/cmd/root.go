@@ -16,7 +16,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -356,12 +355,16 @@ func isTerminal() bool {
 	return term.IsTerminal(int(os.Stdout.Fd()))
 }
 
-// getProfileHealth returns health info for a profile by parsing auth files and checking metadata.
+// getProfileHealth returns health info for a saved vault profile by parsing
+// its auth files and checking metadata.
 func getProfileHealth(tool, profileName string) *health.ProfileHealth {
 	ph, _ := getProfileHealthWithIdentity(tool, profileName)
 	return ph
 }
 
+// buildProfileHealth reads the credential that activation will restore. A
+// registered isolated profile is a separate account namespace, even when it
+// has the same name. Active-session callers can applyLiveExpiry separately.
 func buildProfileHealth(tool, profileName string) *health.ProfileHealth {
 	// Start with stored health data (for error counts, penalties, and fallback expiry)
 	ph := &health.ProfileHealth{}
@@ -405,18 +408,7 @@ func buildProfileHealth(tool, profileName string) *health.ProfileHealth {
 		expInfo, err = health.ParseCursorExpiry(filepath.Join(vaultPath, "auth.json"))
 	}
 
-	// Prefer the profile's own live credential over the vault snapshot.
-	// Vault copies are frozen at backup/activate time while tools refresh
-	// the live file in place, so a snapshot expiry can be days stale and
-	// report "Token expired" for a token that is actually valid (PR #82).
-	// Adopted profiles symlink their auth dir to the live location, so this
-	// reads the real, current token; it also keeps TokenExpiresAt from
-	// staying zero, which capped the verdict at 🟡 Warning forever (issue
-	// #60).
-	if liveExp := parseLiveProfileExpiry(tool, profileName); liveExp != nil {
-		applyExpiryInfo(ph, liveExp)
-	} else if err == nil && expInfo != nil {
-		// Fallback: the vault snapshot is the best information we have.
+	if err == nil && expInfo != nil {
 		// API keys can have no expiry; still copy their credential semantics
 		// and clear any deadline left by a previous session login.
 		applyExpiryInfo(ph, expInfo)
@@ -520,72 +512,6 @@ func applyActiveCooldown(tool, profileName string, ph *health.ProfileHealth) {
 	if ev, err := rotation.ActiveProfileCooldown(db, vault, tool, profileName, now); err == nil && ev != nil && ev.CooldownUntil.After(now) {
 		ph.RateLimitedUntil = ev.CooldownUntil
 	}
-}
-
-// parseLiveProfileExpiry reads the token expiry from a profile's own auth
-// directory (following adoption symlinks). Present but unreadable credentials
-// return unknown expiry, so an older vault login cannot
-// supply a false deadline. Missing credentials allow a vault fallback.
-func parseLiveProfileExpiry(tool, profileName string) *health.ExpiryInfo {
-	if profileStore == nil {
-		return nil
-	}
-	prof, err := profileStore.Load(tool, profileName)
-	if err != nil {
-		return nil
-	}
-	var info *health.ExpiryInfo
-	switch tool {
-	case "codex":
-		info, err = health.ParseCodexExpiry(filepath.Join(prof.CodexHomePath(), "auth.json"))
-		if err != nil && !errors.Is(err, health.ErrNoAuthFile) {
-			return &health.ExpiryInfo{}
-		}
-	case "claude":
-		p := claude.New()
-		env, envErr := p.Env(context.Background(), prof)
-		if envErr != nil {
-			return &health.ExpiryInfo{}
-		}
-		configDir := env["CLAUDE_CONFIG_DIR"]
-		info, err = health.ParseClaudeExpiry(configDir)
-		if errors.Is(err, health.ErrNoAuthFile) && configDir == filepath.Join(prof.HomePath(), ".claude") {
-			// Old legacy-only profiles keep their session state beside .claude
-			// until the required native preflight places it in the selected dir.
-			info, err = health.ParseClaudeExpiry(prof.HomePath())
-		}
-		if err != nil {
-			if !errors.Is(err, health.ErrNoAuthFile) {
-				return &health.ExpiryInfo{Source: configDir}
-			}
-			status, statusErr := p.Status(context.Background(), prof)
-			if statusErr != nil || (status != nil && (status.LoggedIn || status.Error != "")) {
-				return &health.ExpiryInfo{Source: configDir}
-			}
-		}
-	case "gemini":
-		info, err = health.ParseGeminiExpiry(filepath.Join(prof.HomePath(), ".gemini"))
-		if err != nil && !errors.Is(err, health.ErrNoAuthFile) {
-			return &health.ExpiryInfo{}
-		}
-	case "grok":
-		info, err = health.ParseGrokExpiry(filepath.Join(prof.HomePath(), ".grok", "auth.json"))
-	case "cursor":
-		// The provider pins Cursor's environment to the defaults under its
-		// isolated HOME. Do not inherit the caller's XDG or APPDATA paths,
-		// or use the separate profile XDG tree which Cursor does not use.
-		paths := authfile.ResolveCursorPaths(prof.HomePath(), runtime.GOOS, func(string) string { return "" })
-		info, err = health.ParseCursorExpiry(paths.AuthFile)
-		if err != nil && !errors.Is(err, health.ErrNoAuthFile) {
-			return &health.ExpiryInfo{Source: paths.AuthFile}
-		}
-	default:
-		return nil
-	}
-	if err != nil {
-		return nil
-	}
-	return info
 }
 
 func getProfileHealthWithIdentity(tool, profileName string) (*health.ProfileHealth, *identity.Identity) {
