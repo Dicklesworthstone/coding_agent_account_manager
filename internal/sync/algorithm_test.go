@@ -2,11 +2,28 @@ package sync
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 )
+
+func TestLegacyPublicationRefusesGuardedCredentialProviders(t *testing.T) {
+	syncer := &Syncer{vaultPath: t.TempDir(), remoteVaultPath: "/unused"}
+	for _, provider := range []string{"claude", "gemini"} {
+		t.Run(provider, func(t *testing.T) {
+			// Nil transports must remain untouched: these providers can only
+			// publish through complete, captured peer generations.
+			if err := syncer.pushProfile(nil, nil, provider, "work", false); !errors.Is(err, errPeerUnavailable) {
+				t.Fatalf("legacy push accepted a guarded provider: %v", err)
+			}
+			if err := syncer.pullProfile(nil, nil, provider, "work", false); !errors.Is(err, errPeerUnavailable) {
+				t.Fatalf("legacy pull accepted a guarded provider: %v", err)
+			}
+		})
+	}
+}
 
 // TestSyncDirection tests the SyncDirection constants.
 func TestSyncDirection(t *testing.T) {

@@ -644,7 +644,7 @@ profile: a later failure can leave earlier profiles imported, with the completed
 count and recovery paths reported. There is no archive-wide transaction or
 crash-recovery promise.
 
-SSH Claude transfers and all metadata-only seeds require guarded sync protocol 1
+SSH Claude and Gemini transfers and all metadata-only seeds require guarded sync protocol 1
 on both hosts and stop with an update error if the peer is unavailable or too old;
 there is no unguarded file-copy fallback. Claude replication compares exact token
 pairs or verified account and organization UUIDs before comparing selected-token
@@ -653,6 +653,17 @@ identity checks stay offline. Complete profile exchanges hold both managed vault
 locks and recheck source and destination generations through publication.
 Replacing a profile retains its full predecessor, while recovery preserves an
 independently changed login.
+
+Gemini replication now uses that complete guarded exchange on both hosts. Its
+captured settings and dotenv select the credential before native and legacy
+OAuth caches are inspected. Same-grant or stable-refresh-token continuity,
+matching OAuth client credentials and the absence of conflicting subjects are
+required before a strictly later selected-token expiry can replace an existing
+profile. Remote paths are never inspected as local files, and modification
+timestamps do not decide which grant wins. API keys can seed missing profiles;
+different existing keys are conflicts. Equal or unknown expiry and external
+Vertex ADC preserve existing profiles. The receiving peer repeats ownership
+and freshness checks, and older peers cannot fall back to per-file copying.
 
 Host-local policy creates only missing logical profiles from provider/name,
 operator descriptions and tags. Metadata seeds carry no credentials, account or

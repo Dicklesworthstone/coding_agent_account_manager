@@ -1,6 +1,7 @@
 package vaulttransfer
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"os"
@@ -39,6 +40,270 @@ func captureTestProfile(t *testing.T, path string) *Snapshot {
 		t.Fatal(err)
 	}
 	return snapshot
+}
+
+func geminiTransferGrant(t *testing.T, access, refresh string, expiry time.Time, extra map[string]any) string {
+	t.Helper()
+	grant := map[string]any{"access_token": access}
+	if refresh != "" {
+		grant["refresh_token"] = refresh
+	}
+	if !expiry.IsZero() {
+		grant["expiry_date"] = expiry.UnixMilli()
+	}
+	for key, value := range extra {
+		grant[key] = value
+	}
+	data, err := json.Marshal(grant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func geminiTransferID(subject string) string {
+	claims, _ := json.Marshal(map[string]string{"sub": subject, "email": "shared@example.invalid"})
+	return "e30." + base64.RawURLEncoding.EncodeToString(claims) + ".synthetic"
+}
+
+func TestGeminiTransferInspectsOnlySelectedCapturedCredentials(t *testing.T) {
+	expiry := time.Date(2027, 1, 2, 3, 4, 5, 0, time.UTC)
+	selected := geminiTransferGrant(t, "synthetic-selected", "synthetic-refresh", expiry, nil)
+	ignored := geminiTransferGrant(t, "synthetic-ignored", "synthetic-other-refresh", expiry.Add(24*time.Hour), nil)
+	for _, tc := range []struct {
+		name   string
+		files  map[string]string
+		method string
+		fail   bool
+	}{
+		{"native cache wins over legacy and settings", map[string]string{"oauth_creds.json": selected, "oauth_credentials.json": ignored, "settings.json": ignored}, "oauth", false},
+		{"native cache without settings", map[string]string{"oauth_creds.json": selected}, "oauth", false},
+		{"legacy cache remains read only", map[string]string{"oauth_credentials.json": selected}, "oauth", false},
+		{"legacy settings grant", map[string]string{"settings.json": selected}, "oauth", false},
+		{"explicit OAuth ignores dotenv key", map[string]string{"settings.json": `{"security":{"auth":{"selectedType":"oauth-personal"}}}`, ".env": "GEMINI_API_KEY=synthetic-ignored-key\n", "oauth_creds.json": selected}, "oauth", false},
+		{"GCA dotenv selects OAuth", map[string]string{".env": "GOOGLE_GENAI_USE_GCA=true\nGEMINI_API_KEY=synthetic-ignored-key\n", "oauth_creds.json": selected}, "oauth", false},
+		{"explicit API key ignores malformed cache", map[string]string{"settings.json": `{"security":{"auth":{"selectedType":"gemini-api-key"}}}`, ".env": "GEMINI_API_KEY=synthetic-selected-key\n", "oauth_creds.json": "not JSON"}, "api-key", false},
+		{"dotenv API key ignores newer OAuth", map[string]string{".env": "GEMINI_API_KEY=synthetic-selected-key\n", "oauth_creds.json": ignored}, "api-key", false},
+		{"present malformed native suppresses legacy", map[string]string{"oauth_creds.json": "not JSON", "oauth_credentials.json": selected, "settings.json": selected}, "", true},
+		{"present empty native suppresses legacy", map[string]string{"oauth_creds.json": "", "oauth_credentials.json": selected}, "", true},
+		{"present empty settings are not absent", map[string]string{"settings.json": "", "oauth_creds.json": selected}, "", true},
+		{"present whitespace settings are not absent", map[string]string{"settings.json": " \n\t", "oauth_creds.json": selected}, "", true},
+		{"malformed selector suppresses OAuth", map[string]string{"settings.json": `{"security":{"auth":{"selectedType":null}}}`, "oauth_creds.json": selected}, "", true},
+		{"conflicting selectors", map[string]string{"settings.json": `{"selectedAuthType":"oauth-personal","security":{"auth":{"selectedType":"gemini-api-key"}}}`, "oauth_creds.json": selected}, "", true},
+		{"selected API key missing", map[string]string{"settings.json": `{"selectedAuthType":"gemini-api-key"}`, "oauth_creds.json": selected}, "", true},
+		{"Vertex settings ignore stale OAuth", map[string]string{"settings.json": `{"selectedAuthType":"vertex-ai"}`, "oauth_creds.json": selected}, "", true},
+		{"Vertex dotenv ignores stale settings grant", map[string]string{"settings.json": selected, ".env": "GOOGLE_GENAI_USE_VERTEXAI=true\n"}, "", true},
+		{"Vertex ADC pointer is not opened", map[string]string{".env": "GOOGLE_APPLICATION_CREDENTIALS=/nonexistent/private-adc.json\n", "oauth_creds.json": selected}, "", true},
+		{"Vertex project without settings", map[string]string{".env": "GOOGLE_CLOUD_PROJECT=synthetic-project\nGOOGLE_CLOUD_LOCATION=us-central1\n", "oauth_creds.json": selected}, "", true},
+		{"policy alone is not a login", map[string]string{"settings.json": `{"theme":"dark"}`}, "", true},
+		{"noncanonical native filename", map[string]string{"OAUTH_CREDS.JSON": selected}, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for name, data := range tc.files {
+				writeProfileFile(t, dir, name, data)
+			}
+			source := captureTestProfile(t, dir)
+			observed, err := InspectGemini(source)
+			if (err != nil) != tc.fail {
+				t.Fatalf("selected-source inspection error = %v, want failure %v", err, tc.fail)
+			}
+			if !tc.fail {
+				if observed.Method != tc.method {
+					t.Fatalf("method = %q, want %q", observed.Method, tc.method)
+				}
+				if tc.method == "oauth" && !observed.ExpiresAt.Equal(expiry) {
+					t.Fatal("expiry came from an ignored credential source")
+				}
+				if tc.method == "api-key" && (!observed.ExpiresAt.IsZero() || observed.fingerprint != geminiDigest("synthetic-selected-key")) {
+					t.Fatal("selected API key inherited an ignored OAuth identity or expiry")
+				}
+			}
+			if err := source.Check(); err != nil {
+				t.Fatalf("read-only transfer inspection changed the source: %v", err)
+			}
+		})
+	}
+}
+
+func TestGeminiTransferRejectsUncapturedAuthenticationRoutes(t *testing.T) {
+	grant := geminiTransferGrant(t, "synthetic-selected", "synthetic-family", time.Now().Add(time.Hour), nil)
+	for _, method := range []string{"oauth-personal", "gemini-api-key"} {
+		for _, key := range []string{
+			"GOOGLE_CLOUD_ACCESS_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CONFIG",
+			"GOOGLE_GEMINI_BASE_URL", "GOOGLE_VERTEX_BASE_URL", "CODE_ASSIST_ENDPOINT", "GEMINI_CLI_CUSTOM_HEADERS",
+			"GEMINI_FORCE_ENCRYPTED_FILE_STORAGE", "CLOUD_SHELL", "GEMINI_CLI_USE_COMPUTE_ADC", "GEMINI_API_KEY_AUTH_MECHANISM",
+		} {
+			t.Run(method+"/"+key, func(t *testing.T) {
+				value := "synthetic-external-authentication"
+				if key == "GEMINI_FORCE_ENCRYPTED_FILE_STORAGE" || key == "CLOUD_SHELL" || key == "GEMINI_CLI_USE_COMPUTE_ADC" {
+					value = "true"
+				}
+				if key == "GEMINI_API_KEY_AUTH_MECHANISM" {
+					value = "bearer"
+				}
+				dir := t.TempDir()
+				settings, _ := json.Marshal(map[string]any{"security": map[string]any{"auth": map[string]string{"selectedType": method}}})
+				writeProfileFile(t, dir, "settings.json", string(settings))
+				writeProfileFile(t, dir, "oauth_creds.json", grant)
+				// The native direct-token branch treats the string "false"
+				// as truthy. An explicit OAuth selector must not let that
+				// route borrow ownership from its unused saved OAuth cache.
+				writeProfileFile(t, dir, ".env", "GEMINI_API_KEY=synthetic-key\nGOOGLE_GENAI_USE_GCA=false\n"+key+"="+value+"\n")
+				source := captureTestProfile(t, dir)
+				if _, err := InspectGemini(source); err == nil {
+					t.Fatal("uncaptured native authentication route inherited saved credential ownership")
+				}
+				if source.Check() != nil {
+					t.Fatal("rejected native authentication route changed its saved files")
+				}
+			})
+		}
+	}
+	for _, tc := range []struct {
+		name, settings, env string
+		fail                bool
+	}{
+		{"external enabled", `{"security":{"auth":{"selectedType":"oauth-personal","useExternal":true}}}`, "", true},
+		{"external string is not a false boolean", `{"security":{"auth":{"selectedType":"oauth-personal","useExternal":"false"}}}`, "", true},
+		{"external null is not a false boolean", `{"security":{"auth":{"selectedType":"oauth-personal","useExternal":null}}}`, "", true},
+		{"enforced method conflicts", `{"security":{"auth":{"selectedType":"oauth-personal","enforcedType":"gemini-api-key"}}}`, "", true},
+		{"unknown enforced method", `{"security":{"auth":{"enforcedType":"unknown"}}}`, "", true},
+		{"null enforced method", `{"security":{"auth":{"enforcedType":null}}}`, "", true},
+		{"malformed GCA boolean", `{"selectedAuthType":"oauth-personal"}`, "GOOGLE_GENAI_USE_GCA=1\n", true},
+		{"malformed encrypted-store boolean", `{"selectedAuthType":"oauth-personal"}`, "GEMINI_FORCE_ENCRYPTED_FILE_STORAGE=yes\n", true},
+		{"case-insensitive direct token alias", `{"selectedAuthType":"oauth-personal"}`, "GOOGLE_GENAI_USE_GCA=false\ngoogle_cloud_access_token=synthetic-other-account\n", true},
+		{"case-insensitive API key alias", `{}`, "gemini_api_key=synthetic-other-account\n", true},
+		{"explicit method still validates dotenv", `{"selectedAuthType":"oauth-personal"}`, "not-an-assignment\n", true},
+		{"implicit OAuth matches enforced method", `{"security":{"auth":{"enforcedType":"oauth-personal","useExternal":false}}}`, "EDITOR=vim\n", false},
+		{"explicit false routes preserve benign dotenv", `{"security":{"auth":{"selectedType":"oauth-personal","enforcedType":"oauth-personal","useExternal":false}}}`, "EDITOR=vim\nGOOGLE_GENAI_USE_GCA=false\nGOOGLE_GENAI_USE_VERTEXAI=false\nGEMINI_FORCE_ENCRYPTED_FILE_STORAGE=false\nCLOUD_SHELL=false\nGEMINI_CLI_USE_COMPUTE_ADC=false\nGEMINI_API_KEY_AUTH_MECHANISM=x-goog-api-key\nGOOGLE_CLOUD_ACCESS_TOKEN=\nGOOGLE_CLOUD_PROJECT=synthetic-project\nGOOGLE_CLOUD_LOCATION=us-central1\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeProfileFile(t, dir, "settings.json", tc.settings)
+			writeProfileFile(t, dir, ".env", tc.env)
+			writeProfileFile(t, dir, "oauth_creds.json", grant)
+			source := captureTestProfile(t, dir)
+			observed, err := InspectGemini(source)
+			if (err != nil) != tc.fail {
+				t.Fatalf("captured native route error = %v, want failure %v", err, tc.fail)
+			}
+			if !tc.fail && observed.Method != "oauth" {
+				t.Fatal("benign dotenv or explicit false policy changed selected authentication")
+			}
+			if source.Check() != nil {
+				t.Fatal("captured-route validation changed its source")
+			}
+		})
+	}
+}
+
+func TestGeminiTransferPreservesNativeOptionalRefreshForms(t *testing.T) {
+	expiry := time.Date(2027, 1, 2, 3, 4, 5, 0, time.UTC)
+	for _, tc := range []struct {
+		name       string
+		data       string
+		wantExpiry time.Time
+		fail       bool
+	}{
+		{"empty optional refresh", geminiTransferGrant(t, "synthetic-access", "", expiry, map[string]any{"refresh_token": ""}), expiry, false},
+		{"empty optional alias beside populated refresh", geminiTransferGrant(t, "synthetic-access", "family", expiry, map[string]any{"refreshToken": ""}), expiry, false},
+		{"refresh-only grant", `{"client_id":"client","client_secret":"secret","refresh_token":"family"}`, time.Time{}, false},
+		{"refresh-only ignores leftover access expiry", `{"client_id":"client","client_secret":"secret","refresh_token":"family","expiry_date":1893553445000}`, time.Time{}, false},
+		{"refresh-only missing client", `{"client_secret":"secret","refresh_token":"family"}`, time.Time{}, true},
+		{"null optional refresh remains invalid", geminiTransferGrant(t, "synthetic-access", "", expiry, map[string]any{"refresh_token": nil}), time.Time{}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeProfileFile(t, dir, "oauth_creds.json", tc.data)
+			source := captureTestProfile(t, dir)
+			observed, err := InspectGemini(source)
+			if (err != nil) != tc.fail {
+				t.Fatalf("native grant inspection error = %v, want failure %v", err, tc.fail)
+			}
+			if !tc.fail && !observed.ExpiresAt.Equal(tc.wantExpiry) {
+				t.Fatal("native grant inspection assigned the wrong selected access deadline")
+			}
+			if source.Check() != nil {
+				t.Fatal("native optional refresh inspection rewrote its source")
+			}
+		})
+	}
+}
+
+func TestGeminiTransferReplacementRequiresGrantContinuity(t *testing.T) {
+	expiry := time.Date(2027, 1, 2, 3, 4, 5, 0, time.UTC)
+	for _, tc := range []struct {
+		name              string
+		current, incoming map[string]any
+		currentRefresh    string
+		incomingRefresh   string
+		incomingAccess    string
+		fail              bool
+	}{
+		{name: "stable refresh permits renewal", currentRefresh: "family", incomingRefresh: "family", incomingAccess: "renewed"},
+		{name: "exact access without refresh", incomingAccess: "current"},
+		{name: "different access without continuity", incomingAccess: "renewed", fail: true},
+		{name: "same subject cannot authorize a new refresh family", current: map[string]any{"id_token": geminiTransferID("owner")}, incoming: map[string]any{"id_token": geminiTransferID("owner")}, currentRefresh: "first", incomingRefresh: "second", incomingAccess: "renewed", fail: true},
+		{name: "conflicting subjects override stable refresh", current: map[string]any{"id_token": geminiTransferID("first")}, incoming: map[string]any{"id_token": geminiTransferID("second")}, currentRefresh: "family", incomingRefresh: "family", incomingAccess: "renewed", fail: true},
+		{name: "conflicting subjects override exact pair", current: map[string]any{"id_token": geminiTransferID("first")}, incoming: map[string]any{"id_token": geminiTransferID("second")}, currentRefresh: "family", incomingRefresh: "family", incomingAccess: "current", fail: true},
+		{name: "same client scope", current: map[string]any{"client_id": "client", "client_secret": "secret"}, incoming: map[string]any{"client_id": "client", "client_secret": "secret"}, currentRefresh: "family", incomingRefresh: "family", incomingAccess: "renewed"},
+		{name: "different client", current: map[string]any{"client_id": "first"}, incoming: map[string]any{"client_id": "second"}, currentRefresh: "family", incomingRefresh: "family", incomingAccess: "renewed", fail: true},
+		{name: "explicit client cannot replace unknown client", incoming: map[string]any{"client_id": "second"}, currentRefresh: "family", incomingRefresh: "family", incomingAccess: "renewed", fail: true},
+		{name: "different client secret", current: map[string]any{"client_id": "client", "client_secret": "first"}, incoming: map[string]any{"client_id": "client", "client_secret": "second"}, currentRefresh: "family", incomingRefresh: "family", incomingAccess: "renewed", fail: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inspect := func(access, refresh string, extra map[string]any) *GeminiIdentity {
+				dir := t.TempDir()
+				writeProfileFile(t, dir, "oauth_creds.json", geminiTransferGrant(t, access, refresh, expiry, extra))
+				observed, err := InspectGemini(captureTestProfile(t, dir))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return observed
+			}
+			current := inspect("current", tc.currentRefresh, tc.current)
+			incoming := inspect(tc.incomingAccess, tc.incomingRefresh, tc.incoming)
+			if err := CheckGeminiReplacement(current, incoming); (err != nil) != tc.fail {
+				t.Fatalf("grant continuity error = %v, want failure %v", err, tc.fail)
+			}
+		})
+	}
+	for _, otherKey := range []string{"same", "different"} {
+		t.Run("API key "+otherKey, func(t *testing.T) {
+			inspect := func(key string) *GeminiIdentity {
+				dir := t.TempDir()
+				writeProfileFile(t, dir, ".env", "GEMINI_API_KEY="+key+"\n")
+				observed, err := InspectGemini(captureTestProfile(t, dir))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return observed
+			}
+			if err := CheckGeminiReplacement(inspect("same"), inspect(otherKey)); (err != nil) != (otherKey == "different") {
+				t.Fatalf("selected API key continuity error = %v", err)
+			}
+		})
+	}
+}
+
+func TestGeminiTransferRejectsChangedAndOversizedSelectedFiles(t *testing.T) {
+	for _, name := range []string{"settings.json", ".env", "oauth_creds.json", "oauth_credentials.json"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeProfileFile(t, dir, name, strings.Repeat(" ", int(authfile.MaxDiscoveryFileBytes)+1))
+			if _, err := InspectGemini(captureTestProfile(t, dir)); err == nil || !strings.Contains(err.Error(), "supported size") {
+				t.Fatalf("oversized source was not rejected before parsing: %v", err)
+			}
+		})
+	}
+	dir := t.TempDir()
+	writeProfileFile(t, dir, "oauth_creds.json", geminiTransferGrant(t, "first", "family", time.Time{}, nil))
+	source := captureTestProfile(t, dir)
+	writeProfileFile(t, dir, "oauth_creds.json", geminiTransferGrant(t, "second", "family", time.Time{}, nil))
+	if _, err := InspectGemini(source); err == nil {
+		t.Fatal("transfer inspection accepted a changed captured credential")
+	}
 }
 
 func TestPublicationSourceCheckRollsBackCompleteProfile(t *testing.T) {

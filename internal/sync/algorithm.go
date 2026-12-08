@@ -627,7 +627,7 @@ func (s *Syncer) syncProfileOperation(ctx context.Context, client *SSHClient, m 
 			return nil, fmt.Errorf("reconnect sync peer: %w", err)
 		}
 	}
-	if p.Provider == "claude" || s.policy.ModeFor(p.Provider, p.Profile) == ModeHostLocal {
+	if guardedCredentialProvider(p.Provider) || s.policy.ModeFor(p.Provider, p.Profile) == ModeHostLocal {
 		return s.syncGuardedProfile(ctx, client, m, p)
 	}
 	op, err := s.determineSyncOperation(client, m, p)
@@ -818,13 +818,13 @@ func (s *Syncer) executeOperation(client *SSHClient, op *SyncOperation) *SyncRes
 	return result
 }
 
-// pushProfile retains SFTP replication for other providers. Claude and every
+// pushProfile retains SFTP replication for other providers. Claude, Gemini and every
 // metadata-only seed must use the guarded peer protocol.
 func (s *Syncer) pushProfile(client *SSHClient, machine *Machine, provider, profile string, metadataOnly bool) error {
 	if err := validateSyncProfileRef(ProfileRef{Provider: provider, Profile: profile}); err != nil {
 		return err
 	}
-	if provider == "claude" || metadataOnly {
+	if guardedCredentialProvider(provider) || metadataOnly {
 		return errPeerUnavailable
 	}
 	localPath := filepath.Join(s.vaultPath, provider, profile)
@@ -848,13 +848,13 @@ func (s *Syncer) pushProfile(client *SSHClient, machine *Machine, provider, prof
 	return nil
 }
 
-// pullProfile retains SFTP replication for other providers. Claude and every
+// pullProfile retains SFTP replication for other providers. Claude, Gemini and every
 // metadata-only seed must use the guarded peer protocol.
 func (s *Syncer) pullProfile(client *SSHClient, machine *Machine, provider, profile string, metadataOnly bool) error {
 	if err := validateSyncProfileRef(ProfileRef{Provider: provider, Profile: profile}); err != nil {
 		return err
 	}
-	if provider == "claude" || metadataOnly {
+	if guardedCredentialProvider(provider) || metadataOnly {
 		return errPeerUnavailable
 	}
 	localPath := filepath.Join(s.vaultPath, provider, profile)

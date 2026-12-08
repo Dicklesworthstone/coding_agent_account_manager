@@ -185,6 +185,308 @@ func capturePeerProfile(t *testing.T, path string) *vaulttransfer.Snapshot {
 	return snapshot
 }
 
+func geminiPeerGrant(label, family string, expiry time.Time) string {
+	grant := map[string]any{"access_token": "synthetic-" + label + "-access"}
+	if family != "" {
+		grant["refresh_token"] = "synthetic-" + family + "-refresh"
+	}
+	if !expiry.IsZero() {
+		grant["expiry_date"] = expiry.UnixMilli()
+	}
+	data, _ := json.Marshal(grant)
+	return string(data)
+}
+
+func writeGeminiPeerProfile(t *testing.T, vault string, files map[string]string) string {
+	t.Helper()
+	dir := filepath.Join(vault, "gemini", "work")
+	for name, contents := range files {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func runGeminiPeerSync(t *testing.T, local, remote string, beforeSend, afterRead peerObserver) (*SyncResult, error) {
+	t.Helper()
+	syncer := &Syncer{vaultPath: local, remoteVaultPath: remote, policy: NewPolicyResolver(nil, nil), peerDial: peerProcessDial(t, beforeSend, afterRead)}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	result, err := syncer.syncProfileOperation(ctx, nil, NewMachine("peer", "localhost"), ProfileRef{Provider: "gemini", Profile: "work"})
+	if err == nil && result != nil {
+		err = result.Error
+	}
+	return result, err
+}
+
+func TestGuardedGeminiSyncUsesSelectedNativeFreshness(t *testing.T) {
+	for _, direction := range []SyncDirection{SyncPush, SyncPull} {
+		t.Run(string(direction), func(t *testing.T) {
+			local, remote := filepath.Join(t.TempDir(), "local"), filepath.Join(t.TempDir(), "remote")
+			sourceVault, destinationVault := local, remote
+			if direction == SyncPull {
+				sourceVault, destinationVault = remote, local
+			}
+			base := time.Now().Add(time.Hour)
+			source := writeGeminiPeerProfile(t, sourceVault, map[string]string{
+				"oauth_creds.json": geminiPeerGrant("new", "family", base.Add(time.Hour)),
+				"settings.json":    geminiPeerGrant("ignored-settings", "other-family", base.Add(24*time.Hour)),
+				"meta.json":        `{"description":"new operator label"}`,
+			})
+			destination := writeGeminiPeerProfile(t, destinationVault, map[string]string{
+				"oauth_creds.json":       geminiPeerGrant("old", "family", base),
+				"oauth_credentials.json": geminiPeerGrant("ignored-legacy", "other-family", base.Add(48*time.Hour)),
+				"settings.json":          `{"theme":"old"}`,
+				"meta.json":              `{"description":"old operator label"}`,
+				"nested/prior.json":      `{"preserve":"complete predecessor"}`,
+			})
+			// Legacy sync compared local filesystem timestamps for remote
+			// paths. Make those timestamps disagree with native token expiry.
+			for vault, stamp := range map[string]time.Time{local: base.Add(72 * time.Hour), remote: base.Add(-72 * time.Hour)} {
+				if err := os.Chtimes(filepath.Join(vault, "gemini", "work", "settings.json"), stamp, stamp); err != nil {
+					t.Fatal(err)
+				}
+			}
+			previous, outgoing := capturePeerProfile(t, destination), capturePeerProfile(t, source)
+			result, err := runGeminiPeerSync(t, local, remote, nil, nil)
+			if err != nil || result == nil || !result.Success || result.Operation.Direction != direction {
+				t.Fatalf("native Gemini freshness did not choose %s: result=%+v error=%v", direction, result, err)
+			}
+			if capturePeerProfile(t, destination).Digest() != outgoing.Digest() {
+				t.Fatal("publication did not install the complete selected source generation")
+			}
+			if result.RecoveryPath == "" || previous.CheckAt(result.RecoveryPath) != nil {
+				t.Fatal("publication did not retain the complete previous profile")
+			}
+			if err := outgoing.Check(); err != nil {
+				t.Fatalf("replication changed its source profile: %v", err)
+			}
+		})
+	}
+}
+
+func TestGuardedGeminiSyncCopiesFirstSelfContainedLogin(t *testing.T) {
+	for _, mode := range []string{"native OAuth", "legacy OAuth", "refresh-only OAuth", "API key"} {
+		for _, direction := range []SyncDirection{SyncPush, SyncPull} {
+			t.Run(mode+"/"+string(direction), func(t *testing.T) {
+				local, remote := filepath.Join(t.TempDir(), "local"), filepath.Join(t.TempDir(), "remote")
+				sourceVault, destinationVault := local, remote
+				if direction == SyncPull {
+					sourceVault, destinationVault = remote, local
+				}
+				files := map[string]string{"oauth_creds.json": geminiPeerGrant("first", "family", time.Time{}), "meta.json": `{"description":"first login"}`}
+				switch mode {
+				case "legacy OAuth":
+					files = map[string]string{"oauth_credentials.json": geminiPeerGrant("legacy", "family", time.Time{})}
+				case "refresh-only OAuth":
+					files = map[string]string{"oauth_creds.json": `{"client_id":"synthetic-client","client_secret":"synthetic-secret","refresh_token":"synthetic-refresh"}`}
+				case "API key":
+					files = map[string]string{".env": "GEMINI_API_KEY=synthetic-selected-key\n", "oauth_creds.json": "malformed ignored OAuth cache"}
+				}
+				source := capturePeerProfile(t, writeGeminiPeerProfile(t, sourceVault, files))
+				result, err := runGeminiPeerSync(t, local, remote, nil, nil)
+				if err != nil || result == nil || !result.Success || result.Operation.Direction != direction {
+					t.Fatalf("first selected login did not transfer: result=%+v error=%v", result, err)
+				}
+				destination := filepath.Join(destinationVault, "gemini", "work")
+				if source.Digest() != capturePeerProfile(t, destination).Digest() || source.Check() != nil {
+					t.Fatal("first transfer changed or incompletely copied the selected source")
+				}
+				fileSet, ok := authfile.GetAuthFileSet("gemini")
+				if !ok || authfile.NewVault(destinationVault).ValidateProfileForSelection(fileSet, "work") != nil {
+					t.Fatal("transferred login is not eligible for native selection")
+				}
+			})
+		}
+	}
+}
+
+func TestGuardedGeminiSyncPreservesEqualUnknownAndConflictingProfiles(t *testing.T) {
+	base := time.Now().Add(time.Hour)
+	for _, scenario := range []string{"equal expiry", "unknown expiry", "selected API key", "different refresh family", "different API key", "different method"} {
+		t.Run(scenario, func(t *testing.T) {
+			local, remote := filepath.Join(t.TempDir(), "local"), filepath.Join(t.TempDir(), "remote")
+			left := map[string]string{"oauth_creds.json": geminiPeerGrant("local", "family", base)}
+			right := map[string]string{"oauth_creds.json": geminiPeerGrant("remote", "family", base)}
+			conflict := false
+			switch scenario {
+			case "unknown expiry":
+				right["oauth_creds.json"] = geminiPeerGrant("remote", "family", time.Time{})
+			case "selected API key":
+				left[".env"], right[".env"] = "GEMINI_API_KEY=synthetic-same-key\n", "GEMINI_API_KEY=synthetic-same-key\n"
+				right["oauth_creds.json"] = geminiPeerGrant("ignored", "different", base.Add(time.Hour))
+			case "different refresh family":
+				right["oauth_creds.json"] = geminiPeerGrant("remote", "different", base.Add(time.Hour))
+				conflict = true
+			case "different API key":
+				left[".env"], right[".env"] = "GEMINI_API_KEY=synthetic-first-key\n", "GEMINI_API_KEY=synthetic-second-key\n"
+				conflict = true
+			case "different method":
+				right[".env"] = "GEMINI_API_KEY=synthetic-selected-key\n"
+				conflict = true
+			}
+			leftBefore := capturePeerProfile(t, writeGeminiPeerProfile(t, local, left))
+			rightBefore := capturePeerProfile(t, writeGeminiPeerProfile(t, remote, right))
+			result, err := runGeminiPeerSync(t, local, remote, nil, nil)
+			if (err != nil) != conflict {
+				t.Fatalf("sync error = %v, want ownership conflict %v", err, conflict)
+			}
+			if !conflict && (result == nil || !result.Success || result.Operation.Direction != SyncSkip) {
+				t.Fatalf("unorderable selected credentials were not skipped: %+v", result)
+			}
+			if leftBefore.Check() != nil || rightBefore.Check() != nil {
+				t.Fatal("unorderable or conflicting credentials changed an existing profile")
+			}
+		})
+	}
+}
+
+func TestGuardedGeminiSyncRejectsUncapturedVertexCredential(t *testing.T) {
+	for _, direction := range []SyncDirection{SyncPush, SyncPull} {
+		t.Run(string(direction), func(t *testing.T) {
+			local, remote := filepath.Join(t.TempDir(), "local"), filepath.Join(t.TempDir(), "remote")
+			sourceVault, destinationVault := local, remote
+			if direction == SyncPull {
+				sourceVault, destinationVault = remote, local
+			}
+			source := capturePeerProfile(t, writeGeminiPeerProfile(t, sourceVault, map[string]string{
+				".env": "GOOGLE_GENAI_USE_VERTEXAI=true\n", "oauth_creds.json": geminiPeerGrant("ignored", "family", time.Now().Add(time.Hour)),
+			}))
+			if _, err := runGeminiPeerSync(t, local, remote, nil, nil); err == nil {
+				t.Fatal("sync treated an ignored OAuth cache as the selected Vertex credential")
+			}
+			if source.Check() != nil || capturePeerProfile(t, filepath.Join(destinationVault, "gemini", "work")).Exists() {
+				t.Fatal("rejected Vertex replication changed a source or created a destination")
+			}
+		})
+	}
+}
+
+func TestGuardedGeminiSyncRejectsNativeSourceOverrides(t *testing.T) {
+	for _, override := range []string{"direct token", "encrypted store", "external setting", "enforced method"} {
+		for _, direction := range []SyncDirection{SyncPush, SyncPull} {
+			t.Run(override+"/"+string(direction), func(t *testing.T) {
+				local, remote := filepath.Join(t.TempDir(), "local"), filepath.Join(t.TempDir(), "remote")
+				sourceVault, destinationVault := local, remote
+				if direction == SyncPull {
+					sourceVault, destinationVault = remote, local
+				}
+				base := time.Now().Add(time.Hour)
+				files := map[string]string{"oauth_creds.json": geminiPeerGrant("new", "family", base.Add(time.Hour)), "settings.json": `{"security":{"auth":{"selectedType":"oauth-personal"}}}`}
+				switch override {
+				case "direct token":
+					files[".env"] = "GOOGLE_GENAI_USE_GCA=false\nGOOGLE_CLOUD_ACCESS_TOKEN=synthetic-different-account\n"
+				case "encrypted store":
+					files[".env"] = "GEMINI_FORCE_ENCRYPTED_FILE_STORAGE=true\n"
+				case "external setting":
+					files["settings.json"] = `{"security":{"auth":{"selectedType":"oauth-personal","useExternal":true}}}`
+				case "enforced method":
+					files["settings.json"] = `{"security":{"auth":{"selectedType":"oauth-personal","enforcedType":"gemini-api-key"}}}`
+				}
+				source := capturePeerProfile(t, writeGeminiPeerProfile(t, sourceVault, files))
+				previous := capturePeerProfile(t, writeGeminiPeerProfile(t, destinationVault, map[string]string{"oauth_creds.json": geminiPeerGrant("current", "family", base)}))
+				if _, err := runGeminiPeerSync(t, local, remote, nil, nil); err == nil {
+					t.Fatal("uncaptured native authentication source was replicated using an ignored cache's ownership")
+				}
+				if source.Check() != nil || previous.Check() != nil {
+					t.Fatal("rejected native authentication route changed an existing profile")
+				}
+			})
+		}
+	}
+}
+
+func TestGuardedGeminiSyncSourceChangesRestoreCompletePredecessor(t *testing.T) {
+	for _, direction := range []SyncDirection{SyncPush, SyncPull} {
+		for _, when := range []int{1, 3} {
+			t.Run(fmt.Sprintf("%s/check-%d", direction, when), func(t *testing.T) {
+				local, remote := filepath.Join(t.TempDir(), "local"), filepath.Join(t.TempDir(), "remote")
+				sourceVault, destinationVault := local, remote
+				if direction == SyncPull {
+					sourceVault, destinationVault = remote, local
+				}
+				base := time.Now().Add(time.Hour)
+				writeGeminiPeerProfile(t, sourceVault, map[string]string{"oauth_creds.json": geminiPeerGrant("new", "family", base.Add(time.Hour)), ".env": "GOOGLE_GENAI_USE_GCA=true\n"})
+				previous := capturePeerProfile(t, writeGeminiPeerProfile(t, destinationVault, map[string]string{"oauth_creds.json": geminiPeerGrant("old", "family", base), "nested/history.json": `{"retained":"complete"}`}))
+				checks := 0
+				change := func(message *peerMessage) error {
+					if message.Kind == "check_source" {
+						checks++
+						if checks == when {
+							if direction == SyncPush {
+								writeGeminiPeerProfile(t, sourceVault, map[string]string{"oauth_creds.json": geminiPeerGrant("independent", "different-family", base.Add(2*time.Hour))})
+							} else {
+								writeGeminiPeerProfile(t, sourceVault, map[string]string{".env": "GEMINI_API_KEY=synthetic-independent-key\n"})
+							}
+						}
+					}
+					return nil
+				}
+				var send, read peerObserver
+				if direction == SyncPush {
+					read = change
+				} else {
+					send = change
+				}
+				_, err := runGeminiPeerSync(t, local, remote, send, read)
+				if err == nil || checks < when {
+					t.Fatalf("changed captured Gemini source did not interrupt publication: %v", err)
+				}
+				if previous.Check() != nil {
+					t.Fatal("returned publication failure did not restore the complete previous profile")
+				}
+			})
+		}
+	}
+}
+
+func TestGuardedGeminiSyncRetainsRecoveryBesideIndependentLogin(t *testing.T) {
+	for _, direction := range []SyncDirection{SyncPush, SyncPull} {
+		t.Run(string(direction), func(t *testing.T) {
+			local, remote := filepath.Join(t.TempDir(), "local"), filepath.Join(t.TempDir(), "remote")
+			sourceVault, destinationVault := local, remote
+			if direction == SyncPull {
+				sourceVault, destinationVault = remote, local
+			}
+			base := time.Now().Add(time.Hour)
+			writeGeminiPeerProfile(t, sourceVault, map[string]string{"oauth_creds.json": geminiPeerGrant("new", "family", base.Add(time.Hour))})
+			destination := writeGeminiPeerProfile(t, destinationVault, map[string]string{"oauth_creds.json": geminiPeerGrant("old", "family", base), "meta.json": `{"description":"previous"}`})
+			previous := capturePeerProfile(t, destination)
+			independent := geminiPeerGrant("independent", "different-family", base.Add(2*time.Hour))
+			checks := 0
+			change := func(message *peerMessage) error {
+				if message.Kind == "check_source" {
+					checks++
+					if checks == 3 {
+						writeGeminiPeerProfile(t, sourceVault, map[string]string{"oauth_creds.json": independent})
+						writeGeminiPeerProfile(t, destinationVault, map[string]string{"oauth_creds.json": independent, "meta.json": `{"description":"independent"}`})
+					}
+				}
+				return nil
+			}
+			var send, read peerObserver
+			if direction == SyncPush {
+				read = change
+			} else {
+				send = change
+			}
+			result, err := runGeminiPeerSync(t, local, remote, send, read)
+			if err == nil || result == nil || result.RecoveryPath == "" || previous.CheckAt(result.RecoveryPath) != nil {
+				t.Fatal("failed publication lost the complete predecessor recovery")
+			}
+			current, readErr := os.ReadFile(filepath.Join(destination, "oauth_creds.json"))
+			if readErr != nil || string(current) != independent {
+				t.Fatal("rollback replaced the independently updated destination login")
+			}
+		})
+	}
+}
+
 func TestGuardedSyncExplicitHiddenProfilePreservesName(t *testing.T) {
 	local, remote := filepath.Join(t.TempDir(), "local"), filepath.Join(t.TempDir(), "remote")
 	newer := peerGrant("new", time.Now().Add(2*time.Hour))
@@ -586,14 +888,14 @@ func TestGuardedSyncStreamsChunksAndRejectsCorruption(t *testing.T) {
 	}
 }
 
-func openPeerFixture(t *testing.T, remote string, metadataOnly bool) (*peerStream, *peerSnapshot) {
+func openPeerFixture(t *testing.T, remote, provider string, metadataOnly bool) (*peerStream, *peerSnapshot) {
 	t.Helper()
 	connection, err := peerProcessDial(t, nil, nil)(context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	stream := &peerStream{connection: connection}
-	ref := ProfileRef{Provider: "claude", Profile: "work"}
+	ref := ProfileRef{Provider: provider, Profile: "work"}
 	if err := stream.send(peerMessage{Kind: "open", Vault: remote, Provider: ref.Provider, Profile: ref.Profile, MetadataOnly: metadataOnly}); err != nil {
 		t.Fatal(err)
 	}
@@ -613,7 +915,7 @@ func TestSyncPeerIndependentlyRejectsWrongOwner(t *testing.T) {
 	source := writePeerProfile(t, local, "work", peerGrant("personal", time.Now().Add(2*time.Hour)), "personal", "meta.json")
 	dest := writePeerProfile(t, remote, "work", peerGrant("team", time.Now().Add(time.Hour)), "team", "meta.json")
 	before := capturePeerProfile(t, dest)
-	stream, remoteWire := openPeerFixture(t, remote, false)
+	stream, remoteWire := openPeerFixture(t, remote, "claude", false)
 	wire, err := snapshotForPeer(capturePeerProfile(t, source), ProfileRef{Provider: "claude", Profile: "work"}, false)
 	if err != nil {
 		t.Fatal(err)
@@ -633,6 +935,71 @@ func TestSyncPeerIndependentlyRejectsWrongOwner(t *testing.T) {
 		t.Fatalf("remote owner boundary failed: %v", err)
 	}
 }
+
+func TestGeminiSyncPeerIndependentlyChecksOwnershipAndFreshness(t *testing.T) {
+	for _, scenario := range []string{"different family", "older credential", "equal expiry", "unknown expiry", "direct token route"} {
+		t.Run(scenario, func(t *testing.T) {
+			local, remote := t.TempDir(), t.TempDir()
+			base := time.Now().Add(time.Hour)
+			incomingExpiry, incomingFamily := base.Add(time.Hour), "family"
+			wantCode := "freshness_conflict"
+			switch scenario {
+			case "different family":
+				incomingFamily, wantCode = "other-family", "ownership_conflict"
+			case "older credential":
+				incomingExpiry = base.Add(-time.Hour)
+			case "equal expiry":
+				incomingExpiry = base
+			case "unknown expiry":
+				incomingExpiry = time.Time{}
+			case "direct token route":
+				wantCode = "ownership_conflict"
+			}
+			source := writeGeminiPeerProfile(t, local, map[string]string{"oauth_creds.json": geminiPeerGrant("incoming", incomingFamily, incomingExpiry)})
+			if scenario == "direct token route" {
+				writeGeminiPeerProfile(t, local, map[string]string{"settings.json": `{"selectedAuthType":"oauth-personal"}`, ".env": "GOOGLE_GENAI_USE_GCA=false\nGOOGLE_CLOUD_ACCESS_TOKEN=synthetic-other-account\n"})
+			}
+			destination := writeGeminiPeerProfile(t, remote, map[string]string{"oauth_creds.json": geminiPeerGrant("current", "family", base)})
+			previous := capturePeerProfile(t, destination)
+			stream, remoteWire := openPeerFixture(t, remote, "gemini", false)
+			captured := capturePeerProfile(t, source)
+			var wire *peerSnapshot
+			if scenario == "direct token route" {
+				// A modified sender can construct a structurally valid wire
+				// snapshot without running its own source selection checks.
+				wire = &peerSnapshot{Exists: true, Digest: captured.Digest(), source: captured}
+				for _, entry := range captured.Entries() {
+					if entry.Name != "." {
+						wire.Entries = append(wire.Entries, peerEntry{Name: filepath.ToSlash(entry.Name), Dir: entry.Dir, Size: entry.Size, Checksum: entry.Checksum})
+					}
+				}
+			} else {
+				var err error
+				wire, err = snapshotForPeer(captured, ProfileRef{Provider: "gemini", Profile: "work"}, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Bypass the client planner. The receiving process must reject
+			// the payload before publication even for a modified sender.
+			if err := stream.send(peerMessage{Kind: "push", Expected: remoteWire.Digest, Snapshot: wire}); err != nil {
+				t.Fatal(err)
+			}
+			ready, err := stream.receive()
+			if err != nil || ready.Kind != "ready" {
+				t.Fatalf("peer did not accept a bounded payload: %v", err)
+			}
+			if err := sendPeerSnapshotData(stream, wire); err != nil {
+				t.Fatal(err)
+			}
+			result, err := stream.receive()
+			if err != nil || result.Kind != "result" || result.OK || result.Code != wantCode || previous.Check() != nil {
+				t.Fatalf("peer did not independently preserve its credential: code=%q error=%v", result.Code, err)
+			}
+		})
+	}
+}
+
 func TestSyncPeerRejectsChangedDigestAndUnsafePaths(t *testing.T) {
 	for _, kind := range []string{"digest", "traversal", "device", "trailing-dot", "case-alias", "directory-case"} {
 		t.Run(kind, func(t *testing.T) {
@@ -640,7 +1007,7 @@ func TestSyncPeerRejectsChangedDigestAndUnsafePaths(t *testing.T) {
 			source := writePeerProfile(t, local, "work", peerGrant("new", time.Now().Add(2*time.Hour)), "team", "meta.json")
 			dest := writePeerProfile(t, remote, "work", peerGrant("old", time.Now().Add(time.Hour)), "team", "meta.json")
 			before := capturePeerProfile(t, dest)
-			stream, remoteWire := openPeerFixture(t, remote, false)
+			stream, remoteWire := openPeerFixture(t, remote, "claude", false)
 			wire, err := snapshotForPeer(capturePeerProfile(t, source), ProfileRef{Provider: "claude", Profile: "work"}, false)
 			if err != nil {
 				t.Fatal(err)
@@ -861,17 +1228,55 @@ func (p *inertPeer) Read(data []byte) (int, error) { return p.reader.Read(data) 
 func (*inertPeer) Write(data []byte) (int, error)  { return len(data), nil }
 func (*inertPeer) Close() error                    { return nil }
 func TestGuardedSyncUnsupportedPeerNeverFallsBackOrExposesOutput(t *testing.T) {
+	for _, provider := range []string{"claude", "gemini"} {
+		t.Run(provider, func(t *testing.T) {
+			local, remote := filepath.Join(t.TempDir(), "local"), filepath.Join(t.TempDir(), "remote")
+			var source string
+			if provider == "gemini" {
+				source = writeGeminiPeerProfile(t, local, map[string]string{"oauth_creds.json": geminiPeerGrant("new", "family", time.Now().Add(time.Hour))})
+			} else {
+				source = writePeerProfile(t, local, "work", peerGrant("new", time.Now().Add(time.Hour)), "team", "meta.json")
+			}
+			before := capturePeerProfile(t, source)
+			syncer := &Syncer{vaultPath: local, remoteVaultPath: remote, policy: NewPolicyResolver(map[string]string{provider: "replicate"}, nil), peerDial: func(context.Context, *SSHClient) (io.ReadWriteCloser, error) {
+				return &inertPeer{reader: bytes.NewReader([]byte("unknown command synthetic-private-access"))}, nil
+			}}
+			_, err := syncer.syncProfileOperation(context.Background(), nil, nil, ProfileRef{Provider: provider, Profile: "work"})
+			if !errors.Is(err, errPeerUnavailable) || strings.Contains(err.Error(), "synthetic-") || before.Check() != nil {
+				t.Fatalf("unsupported peer did not fail confidentially: %v", err)
+			}
+			if _, err := os.Stat(remote); !os.IsNotExist(err) {
+				t.Fatal("unsupported peer caused fallback writes")
+			}
+		})
+	}
+}
+
+func TestGuardedGeminiSyncRequiresPeerSupportWithoutLegacyFallback(t *testing.T) {
 	local, remote := filepath.Join(t.TempDir(), "local"), filepath.Join(t.TempDir(), "remote")
-	before := capturePeerProfile(t, writePeerProfile(t, local, "work", peerGrant("new", time.Now().Add(time.Hour)), "team", "meta.json"))
-	syncer := &Syncer{vaultPath: local, remoteVaultPath: remote, policy: NewPolicyResolver(map[string]string{"claude": "replicate"}, nil), peerDial: func(context.Context, *SSHClient) (io.ReadWriteCloser, error) {
-		return &inertPeer{reader: bytes.NewReader([]byte("unknown command synthetic-private-access"))}, nil
+	source := capturePeerProfile(t, writeGeminiPeerProfile(t, local, map[string]string{"oauth_creds.json": geminiPeerGrant("new", "family", time.Now().Add(time.Hour))}))
+	requests := make(chan peerMessage, 1)
+	syncer := &Syncer{vaultPath: local, remoteVaultPath: remote, policy: NewPolicyResolver(nil, nil), peerDial: func(context.Context, *SSHClient) (io.ReadWriteCloser, error) {
+		client, server := net.Pipe()
+		go func() {
+			defer server.Close()
+			request, _ := (&peerStream{connection: server}).receive()
+			requests <- request
+			// Protocol-1 peers predating Gemini support close the request
+			// when its provider is neither Claude nor metadata-only.
+		}()
+		return client, nil
 	}}
-	_, err := syncer.syncProfileOperation(context.Background(), nil, nil, ProfileRef{Provider: "claude", Profile: "work"})
-	if !errors.Is(err, errPeerUnavailable) || strings.Contains(err.Error(), "synthetic-") || before.Check() != nil {
-		t.Fatalf("unsupported peer did not fail confidentially: %v", err)
+	_, err := syncer.syncProfileOperation(context.Background(), nil, NewMachine("old-peer", "localhost"), ProfileRef{Provider: "gemini", Profile: "work"})
+	if !errors.Is(err, errPeerUnavailable) || source.Check() != nil {
+		t.Fatalf("older peer did not produce an update-required error while preserving the source: %v", err)
+	}
+	request := <-requests
+	if request.Version != 1 || request.Kind != "open" || request.Provider != "gemini" || request.MetadataOnly {
+		t.Fatal("sync did not negotiate the full Gemini profile with the existing protocol")
 	}
 	if _, err := os.Stat(remote); !os.IsNotExist(err) {
-		t.Fatal("unsupported peer caused fallback writes")
+		t.Fatal("older peer caused legacy fallback publication")
 	}
 }
 

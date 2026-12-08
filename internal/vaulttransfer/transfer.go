@@ -1,11 +1,16 @@
 package vaulttransfer
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/claudesettings"
@@ -162,6 +167,199 @@ func CheckClaudeReplacement(current, incoming *ClaudeIdentity) error {
 		return fmt.Errorf("transfer would discard verified Claude account and organization")
 	}
 	return nil
+}
+
+// GeminiIdentity describes only the authentication selected by a captured
+// profile. Private digests establish grant continuity without retaining keys
+// or tokens. An ID-token subject can reject a conflict, never authorize a new
+// refresh family; cached account labels are not ownership evidence.
+type GeminiIdentity struct {
+	Method    string
+	ExpiresAt time.Time
+
+	fingerprint string
+	refresh     string
+	clientScope string
+	subject     string
+}
+
+func (g *GeminiIdentity) String() string   { return "<Gemini transfer identity>" }
+func (g *GeminiIdentity) GoString() string { return g.String() }
+
+// InspectGemini resolves the native selector using only captured saved files.
+// A present native OAuth cache is authoritative even when malformed. Vertex
+// cannot be replicated as a credential because the saved files exclude ADC.
+func InspectGemini(snapshot *Snapshot) (*GeminiIdentity, error) {
+	for name := range snapshot.entries {
+		for _, canonical := range []string{"settings.json", ".env", "oauth_creds.json", "oauth_credentials.json"} {
+			if name != canonical && strings.EqualFold(name, canonical) {
+				return nil, fmt.Errorf("gemini account file has noncanonical filename casing")
+			}
+		}
+	}
+	settings, settingsPresent, err := readGeminiFile(snapshot, "settings.json")
+	if err != nil {
+		return nil, err
+	}
+	if settingsPresent && len(bytes.TrimSpace(settings)) == 0 {
+		return nil, fmt.Errorf("invalid saved Gemini authentication settings")
+	}
+	env, _, err := readGeminiFile(snapshot, ".env")
+	if err != nil {
+		return nil, err
+	}
+	method, err := authfile.ValidateGeminiCapturedAuth(settings, env)
+	if err != nil {
+		return nil, fmt.Errorf("invalid saved Gemini authentication selection")
+	}
+	switch method {
+	case "vertex-ai":
+		return nil, fmt.Errorf("selected Gemini Vertex credentials are outside the saved profile")
+	case "gemini-api-key":
+		key, err := authfile.GeminiSelectedAPIKey(env)
+		if err != nil {
+			return nil, fmt.Errorf("invalid selected Gemini API key")
+		}
+		return &GeminiIdentity{Method: "api-key", fingerprint: geminiDigest(key)}, nil
+	}
+
+	credentials, present, err := readGeminiFile(snapshot, "oauth_creds.json")
+	if err != nil {
+		return nil, err
+	}
+	if !present {
+		credentials, present, err = readGeminiFile(snapshot, "oauth_credentials.json")
+		if err != nil {
+			return nil, err
+		}
+	}
+	if !present {
+		// Native legacy settings store the grant at the document root. A
+		// policy-only document or a nested unselected cache is not a login.
+		credentials = settings
+	}
+	fields, err := geminiTransferOAuth(credentials)
+	if err != nil {
+		return nil, fmt.Errorf("invalid selected Gemini OAuth credentials")
+	}
+	access, _ := authfile.GeminiCredentialString(fields, "access_token", "accessToken")
+	refresh, _ := authfile.GeminiCredentialString(fields, "refresh_token", "refreshToken")
+	clientID, _ := authfile.GeminiCredentialString(fields, "client_id")
+	clientSecret, _ := authfile.GeminiCredentialString(fields, "client_secret")
+	idToken, err := authfile.GeminiCredentialString(fields, "id_token", "idToken")
+	if err != nil {
+		return nil, fmt.Errorf("conflicting selected Gemini identity tokens")
+	}
+	result := &GeminiIdentity{
+		Method: "oauth", fingerprint: geminiDigest(access, refresh),
+		clientScope: geminiDigest(clientID, clientSecret), subject: geminiSubject(idToken),
+	}
+	if refresh != "" {
+		result.refresh = geminiDigest(refresh)
+	}
+	for _, key := range authfile.GeminiExpiryKeys {
+		if raw, exists := fields[key]; exists {
+			expires, err := authfile.GeminiCredentialExpiry(key, raw)
+			if err != nil {
+				return nil, fmt.Errorf("invalid selected Gemini credential expiry")
+			}
+			if access != "" && result.ExpiresAt.IsZero() {
+				result.ExpiresAt = expires
+			}
+		}
+	}
+	return result, nil
+}
+
+func geminiTransferOAuth(credentials []byte) (map[string]json.RawMessage, error) {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(credentials, &fields) != nil || fields == nil {
+		return nil, fmt.Errorf("invalid Gemini OAuth object")
+	}
+	// Native saved selection permits empty optional refresh slots. Normalize
+	// comparison material only; publication retains the captured file bytes.
+	for _, key := range []string{"refresh_token", "refreshToken"} {
+		if raw, present := fields[key]; present {
+			var value string
+			if json.Unmarshal(raw, &value) == nil && strings.TrimSpace(value) == "" && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+				delete(fields, key)
+			}
+		}
+	}
+	normalized, _ := json.Marshal(fields)
+	if parsed, err := authfile.ParseGeminiOAuth(normalized); err == nil {
+		return parsed, nil
+	}
+	// A complete authorized-user grant can precede its first exchange. It
+	// is transferable to an absent destination, but has no access deadline
+	// with which to order replacement of an existing account.
+	if _, present := fields["access_token"]; present {
+		return nil, fmt.Errorf("invalid Gemini access token")
+	}
+	if _, present := fields["accessToken"]; present {
+		return nil, fmt.Errorf("invalid Gemini access token")
+	}
+	if err := authfile.ValidateCredentialData("gemini", "oauth_creds.json", normalized); err != nil {
+		return nil, fmt.Errorf("invalid Gemini refresh-only grant")
+	}
+	for _, key := range []string{"client_id", "client_secret", "refresh_token"} {
+		value, err := authfile.GeminiCredentialString(fields, key)
+		if err != nil || value == "" {
+			return nil, fmt.Errorf("incomplete Gemini refresh-only grant")
+		}
+	}
+	return fields, nil
+}
+
+func readGeminiFile(snapshot *Snapshot, name string) ([]byte, bool, error) {
+	if captured, exists := snapshot.entries[name]; exists && captured.info.Size() > authfile.MaxDiscoveryFileBytes {
+		return nil, true, fmt.Errorf("gemini account file exceeds its supported size: %s", name)
+	}
+	return snapshot.ReadFile(name)
+}
+
+func geminiDigest(parts ...string) string {
+	data, _ := json.Marshal(parts)
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func geminiSubject(token string) string {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return ""
+	}
+	data, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		data, err = base64.URLEncoding.DecodeString(parts[1])
+	}
+	var claims struct {
+		Subject string `json:"sub"`
+	}
+	if err != nil || json.Unmarshal(data, &claims) != nil || strings.TrimSpace(claims.Subject) == "" {
+		return ""
+	}
+	return geminiDigest(claims.Subject)
+}
+
+// CheckGeminiReplacement requires the same selected key or OAuth grant, or a
+// renewal carrying the same stable refresh token and client credentials. A
+// matching subject alone cannot authorize replacement of another refresh
+// family. Callers separately require strictly newer known OAuth expiry.
+func CheckGeminiReplacement(current, incoming *GeminiIdentity) error {
+	if current == nil || incoming == nil || current.Method != incoming.Method || current.clientScope != incoming.clientScope {
+		return fmt.Errorf("gemini authentication method or OAuth client differs")
+	}
+	if current.subject != "" && incoming.subject != "" && current.subject != incoming.subject {
+		return fmt.Errorf("gemini account subjects differ; use a separate profile name")
+	}
+	if current.fingerprint != "" && current.fingerprint == incoming.fingerprint {
+		return nil
+	}
+	if current.Method == "oauth" && current.refresh != "" && current.refresh == incoming.refresh {
+		return nil
+	}
+	return fmt.Errorf("gemini ownership is unverified for different credentials")
 }
 
 // Prepare copies a captured profile into an empty private directory and binds
