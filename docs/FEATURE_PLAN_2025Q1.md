@@ -459,11 +459,20 @@ the work that would otherwise cause its CLI to renew.
 - Provide JSON outcomes, read-only dry runs, and generated systemd user
   units using a persistent half-hour calendar timer.
 
-Focused tests use synthetic credentials and fake CLIs, including exit-zero
-credential deletion, competing owners, concurrent runs, cancellation,
-same-account vault synchronization, and read-only command paths. Claude
-keychain-only logins and Cursor session renewal remain outside this native
-file-based keepalive path.
+Claude's default macOS host login can now use a captured login-keychain
+authority without creating or refreshing a disk mirror. The selected source
+is explicit in JSON results and cannot fall back to stale disk credentials
+after denial, removal, or namespace changes. Renewal requires exact cached
+ownership or provider verification of the still-valid captured grant; expired
+unbound keychain grants require native sign-in. Renewed grants must retain
+verified account and organization ownership before acceptance and publication.
+
+Focused tests use synthetic credentials, fake CLIs, and a fake `security`
+backend, including exit-zero credential deletion, competing owners, concurrent
+runs, cancellation, same-account vault synchronization, keychain authority
+changes, and read-only command paths. Real macOS native CLI/keychain behavior
+still needs platform qualification. Configured, shallow, and isolated Claude
+keychain namespaces and Cursor session renewal remain outside this path.
 
 #### 5.3 Credential ownership across refresh and execution
 

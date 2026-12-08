@@ -2091,8 +2091,22 @@ and isolated homes. It respects `CLAUDE_CONFIG_DIR`, `GROK_HOME`, and the
 same `--base` setting as shallow-profile commands. A known matching Claude
 shallow home owns its account in preference to the host copy. Conflicting
 live owners, unknown identities, malformed credentials, and unknown expiry
-are reported without running the CLI. File-based keepalive cannot verify a
-Claude login held in the macOS login keychain and reports it as blocked.
+are reported without running the CLI.
+
+Claude's default macOS host login can also renew directly from its login
+keychain, including when no `.credentials.json` mirror exists. Discovery and
+dry runs read the selected authority without creating a mirror. The keychain
+selection stays bound through the native run and snapshot synchronization;
+an unavailable, denied, or changed keychain never falls back to stale file
+credentials. JSON results identify `credential_source` as `file` or `keychain`.
+Keychain renewal in configured, shallow, or isolated Claude homes remains
+blocked because those native keychain namespaces are not qualified.
+
+A keychain grant needs verified account and organization ownership before
+renewal: an exact credential-bound identity cache can provide it, or CAAM can
+verify a still-valid grant with the provider. An expired keychain grant without
+that proof requires native sign-in. A changed grant after renewal must also
+have verified ownership before it is accepted or copied to saved accounts.
 
 Keepalive renews **one live home per account**. Apart from the
 shallow-over-host case above, when two homes hold the same account (for
@@ -2111,6 +2125,8 @@ manual and scheduled renewals of the same grant. The minimum gap belongs
 to the account, so switching accounts in the same home does not inherit the
 previous login's throttle. Native child processes are stopped before the
 grant lock is released, and vault synchronization also has a bounded wait.
+The native command timeout does not include keychain reads; the keychain
+bridge bounds each `security` invocation separately at 60 seconds.
 
 Claude receives a one-word Haiku prompt in safe mode, with low effort, a
 one-turn limit, no tools, disabled user hooks and connectors, no MCP servers,

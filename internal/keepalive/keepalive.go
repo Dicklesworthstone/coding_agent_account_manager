@@ -64,6 +64,7 @@ type Result struct {
 	Kind                 string       `json:"kind"`
 	Ref                  string       `json:"ref"`
 	AuthPath             string       `json:"auth_path"`
+	CredentialSource     string       `json:"credential_source,omitempty"`
 	Status               string       `json:"status"`
 	Reason               string       `json:"reason,omitempty"`
 	Success              bool         `json:"success"`
@@ -139,7 +140,7 @@ func Run(ctx context.Context, grants []Grant, opts Options) ([]Result, error) {
 func grantResult(grant Grant) Result {
 	return Result{
 		Provider: grant.Provider, Profile: grant.Name, Kind: grant.Kind,
-		Ref: grant.Ref(), AuthPath: grant.AuthPath,
+		Ref: grant.Ref(), AuthPath: grant.AuthPath, CredentialSource: grant.CredentialSource,
 	}
 }
 
@@ -188,6 +189,15 @@ func runGrant(ctx context.Context, grant Grant, opts Options) Result {
 	if err := os.MkdirAll(opts.StateDir, 0700); err != nil {
 		result.Status, result.Reason = "failed", "state_directory_unavailable"
 		return result
+	}
+	if grant.CredentialSource == "keychain" {
+		// A keychain-only login need not have a .claude directory yet. A
+		// real run may create the private lock/cache directory, never a token
+		// mirror; dry runs returned before any filesystem mutation.
+		if err := prepareKeychainLockDirectory(grant); err != nil {
+			result.Status, result.Reason = "failed", "lock_unavailable"
+			return result
+		}
 	}
 	// Keep the lock with the grant, independently of CAAM_HOME/StateDir. A
 	// manual call and a timer using different state roots still share it.
@@ -254,6 +264,28 @@ func runGrant(ctx context.Context, grant Grant, opts Options) Result {
 		result.Status, result.Reason = "failed", "cancelled"
 		return result
 	}
+	if grant.CredentialSource == "keychain" && before.claudeIdentity == nil {
+		// Native labels cannot establish which organization owns a keychain
+		// grant. An expired grant needs a previously bound proof; a still-valid
+		// generation can establish that proof before the native client renews.
+		binding, verifyErr := identity.VerifyClaudeCredentials(ctx, before.data, opts.IdentityClient)
+		if verifyErr != nil {
+			result.Status, result.Reason = "blocked", "source_identity_unverified"
+			return result
+		}
+		before.claudeIdentity = binding
+		before.Identity = accountIdentityFromClaude(binding.Identity)
+		if err := cacheClaudeIdentity(grant, before); err != nil {
+			result.Status, result.Reason = "blocked", "credential_changed_before_renewal"
+			return result
+		}
+		// Correcting a stale label may reveal a competing live owner. The
+		// new proof must participate in discovery before native execution.
+		if err := recheckGrantOwnership(ctx, grant); err != nil {
+			result.Status, result.Reason = "blocked", err.Error()
+			return result
+		}
+	}
 
 	bin, args, err := nativeCommand(grant.Provider, opts)
 	if err != nil {
@@ -266,16 +298,6 @@ func runGrant(ctx context.Context, grant Grant, opts Options) Result {
 		return result
 	}
 	defer os.RemoveAll(workDir)
-	if err := writeAttemptState(statePath, opts.Now(), before.Identity); err != nil {
-		result.Status, result.Reason = "failed", "state_write_failed"
-		return result
-	}
-
-	cctx, cancel := context.WithTimeout(ctx, opts.Timeout)
-	defer cancel()
-	cmd := exec.CommandContext(cctx, bin, args...)
-	cmd.Dir = workDir
-	cmd.Env = nativeEnv(grant, os.Environ())
 	// Provider errors can contain opaque credentials. Discard stderr, and use
 	// files rather than copy pipes that a native wrapper's descendants could
 	// retain. Claude's JSON result goes to a private file outside the empty
@@ -286,7 +308,7 @@ func runGrant(ctx context.Context, grant Grant, opts Options) Result {
 		return result
 	}
 	defer discard.Close()
-	cmd.Stdout, cmd.Stderr = discard, discard
+	stdout := discard
 	resultPath := ""
 	if grant.Provider == "claude" {
 		resultFile, err := os.CreateTemp("", "caam-keepalive-result-")
@@ -297,8 +319,31 @@ func runGrant(ctx context.Context, grant Grant, opts Options) Result {
 		resultPath = resultFile.Name()
 		defer os.Remove(resultPath)
 		defer resultFile.Close()
-		cmd.Stdout = resultFile
+		stdout = resultFile
 	}
+	if grant.CredentialSource == "keychain" {
+		current, readErr := ReadCredential(grant)
+		if readErr != nil || !sameCredentialSnapshot(before, current) {
+			result.Status, result.Reason = "blocked", "credential_changed_before_renewal"
+			return result
+		}
+		if err := ctx.Err(); err != nil {
+			result.Status, result.Reason = "failed", "cancelled"
+			return result
+		}
+	}
+	if err := writeAttemptState(statePath, opts.Now(), before.Identity); err != nil {
+		result.Status, result.Reason = "failed", "state_write_failed"
+		return result
+	}
+	// Keychain reads have the bridge's own timeout. Start the native budget
+	// only after its final source check, so an access prompt cannot consume it.
+	cctx, cancel := context.WithTimeout(ctx, opts.Timeout)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, bin, args...)
+	cmd.Dir = workDir
+	cmd.Env = nativeEnv(grant, os.Environ())
+	cmd.Stdout, cmd.Stderr = stdout, discard
 	result.Attempted = true
 	runErr := runNativeCommand(cctx, cmd)
 	if errors.Is(runErr, errNativeCleanup) {
@@ -310,7 +355,7 @@ func runGrant(ctx context.Context, grant Grant, opts Options) Result {
 		// kill (on Windows, the job's exit code 1), not the CLI's failure.
 		recordNativeFailure(&result, runErr, resultPath)
 	}
-	// Always inspect the file, including nonzero exit and timeout. Grok can
+	// Always inspect the authority, including nonzero exit and timeout. Grok can
 	// delete a rejected auth.json yet return exit status zero.
 	after, readErr := ReadCredential(grant)
 	if readErr != nil {
@@ -318,7 +363,7 @@ func runGrant(ctx context.Context, grant Grant, opts Options) Result {
 		return result
 	}
 	result.ExpiresAfter = after.ExpiresAt
-	if grant.Provider == "claude" && before.claudeIdentity != nil && after.claudeIdentity == nil {
+	if grant.Provider == "claude" && after.claudeIdentity == nil && (before.claudeIdentity != nil || grant.CredentialSource == "keychain") {
 		binding, verifyErr := identity.VerifyClaudeCredentials(ctx, after.data, opts.IdentityClient)
 		if verifyErr != nil {
 			result.Status, result.Reason = "failed", "renewed_identity_unverified"
@@ -382,6 +427,20 @@ func runGrant(ctx context.Context, grant Grant, opts Options) Result {
 		result.Reason = "native_cli_failed_after_rotation"
 	}
 	return synchronizeResult(ctx, grant, after, opts, result)
+}
+
+func prepareKeychainLockDirectory(grant Grant) error {
+	if err := validateGrantSource(grant); err != nil {
+		return err
+	}
+	dir := filepath.Dir(grant.AuthPath)
+	if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	if err := regularSnapshotDirectory(dir); err != nil {
+		return err
+	}
+	return validateGrantSource(grant)
 }
 
 func synchronizeResult(ctx context.Context, grant Grant, current CredentialSnapshot, opts Options, result Result) Result {
@@ -513,6 +572,11 @@ func grantKey(grant Grant) string {
 	if grant.source != nil {
 		// Directory aliases share both a lock and their minimum-gap history.
 		authPath = grant.source.canonicalAuth
+	}
+	if grant.CredentialSource == "keychain" {
+		// The canonical path anchors the existing native lock/cache namespace,
+		// but an obsolete disk mirror is not this grant or its attempt history.
+		authPath = "keychain\x00" + authPath
 	}
 	sum := sha256.Sum256([]byte(grant.Provider + "\x00" + authPath))
 	return hex.EncodeToString(sum[:])

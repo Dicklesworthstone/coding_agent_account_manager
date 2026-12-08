@@ -15,6 +15,8 @@ import (
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/keychain"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/testutil"
 )
 
 func writeSyncFile(t *testing.T, path string, data []byte) {
@@ -314,6 +316,131 @@ func TestSyncVaultUsesVerifiedClaudeIdentityAndTheActualLiveHome(t *testing.T) {
 	}
 	if !bytes.Equal(readSyncFile(t, wrongPath), wrongCredential) || os.Getenv("HOME") != wrongHome || os.Getenv("CLAUDE_CONFIG_DIR") != filepath.Dir(wrongPath) {
 		t.Fatal("sync changed the caller's unrelated home or environment")
+	}
+}
+
+func TestSyncVaultClaudeKeychainPublishesOnlyTheVerifiedMatchingAccount(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	opts, items, live := keychainDiscoveryFixture(t, now.Add(6*time.Hour), true)
+	grants, err := Discover(context.Background(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant := findDiscoveryGrant(t, grants, "host:claude")
+	observed, err := ReadCredential(grant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vault := authfile.NewVault(opts.VaultPath)
+	old := make(map[string][]byte)
+	for _, name := range []string{"matching", "other-organization", "unverified", "_original"} {
+		owner := observed.Identity
+		if name == "other-organization" {
+			owner.OrganizationID = "another-organization"
+		}
+		path := filepath.Join(vault.ProfilePath("claude", name), ".credentials.json")
+		old[name] = syncCredentialJSON(t, "claude", "saved-"+name, owner, now.Add(time.Hour))
+		writeSyncFile(t, path, old[name])
+		if name != "unverified" {
+			writeSyncBinding(t, path, old[name], owner, false)
+		}
+		writeSyncFile(t, filepath.Join(filepath.Dir(path), ".claude.json"), syncIdentityJSON(t, owner))
+		writeSyncFile(t, filepath.Join(filepath.Dir(path), "settings.json"), []byte(`{"permissions":{"allow":["Read"]}}`))
+	}
+	writeSyncFile(t, nativeCredentialLockPath(grant), nil)
+	nativeBefore, keychainBefore := discoveryTree(t, opts.Home), discoveryTree(t, items)
+	results, err := SyncVault(context.Background(), grant, observed, vault)
+	if err != nil || len(results) != 4 {
+		t.Fatalf("keychain synchronization = %+v, %v", results, err)
+	}
+	wantCodes := map[string]string{"matching": "newer_live_credential", "other-organization": "identity_mismatch", "unverified": "snapshot_identity_unproven", "_original": "system_profile"}
+	for _, result := range results {
+		if result.Code != wantCodes[result.Profile] {
+			t.Fatalf("keychain publication accepted the wrong saved owner: %+v", result)
+		}
+		path := filepath.Join(vault.ProfilePath("claude", result.Profile), ".credentials.json")
+		want := old[result.Profile]
+		if result.Profile == "matching" {
+			want = live
+			binding, err := identity.ReadClaudeIdentityBindingForCredentials(path, want)
+			if err != nil || binding == nil || !binding.MatchesCredentials(live) {
+				t.Fatal("saved keychain renewal lost its verified ownership proof")
+			}
+		}
+		if !bytes.Equal(readSyncFile(t, path), want) || string(readSyncFile(t, filepath.Join(filepath.Dir(path), "settings.json"))) != `{"permissions":{"allow":["Read"]}}` {
+			t.Fatal("keychain publication changed an unrelated credential or setting")
+		}
+	}
+	// Publication must not create a token mirror or rewrite the source proof,
+	// native account state, or the existing advisory lock.
+	nativeAfter := discoveryTree(t, opts.Home)
+	if !reflect.DeepEqual(nativeBefore, nativeAfter) || !reflect.DeepEqual(keychainBefore, discoveryTree(t, items)) {
+		t.Fatal("publishing keychain credentials changed native authentication")
+	}
+}
+
+func TestSyncVaultClaudeKeychainRechecksAuthorityAfterNativeLock(t *testing.T) {
+	for _, change := range []string{"different owner", "missing item"} {
+		t.Run(change, func(t *testing.T) {
+			now := time.Now().UTC().Truncate(time.Second)
+			opts, items, _ := keychainDiscoveryFixture(t, now.Add(6*time.Hour), true)
+			grants, err := Discover(context.Background(), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			grant := findDiscoveryGrant(t, grants, "host:claude")
+			observed, err := ReadCredential(grant)
+			if err != nil {
+				t.Fatal(err)
+			}
+			vault := authfile.NewVault(opts.VaultPath)
+			path := filepath.Join(vault.ProfilePath("claude", "saved"), ".credentials.json")
+			saved := syncCredentialJSON(t, "claude", "saved-access", observed.Identity, now.Add(time.Hour))
+			writeSyncFile(t, path, saved)
+			writeSyncBinding(t, path, saved, observed.Identity, false)
+			// Even a usable matching mirror cannot stand in for the selected
+			// keychain item after its disappearance.
+			writeSyncFile(t, grant.AuthPath, observed.data)
+			lock, err := acquireNativeCredentialLock(context.Background(), grant)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer closeCredentialLock(lock)
+			type outcome struct {
+				results []SyncResult
+				err     error
+			}
+			done := make(chan outcome, 1)
+			go func() {
+				results, err := SyncVault(context.Background(), grant, observed, vault)
+				done <- outcome{results, err}
+			}()
+			select {
+			case result := <-done:
+				t.Fatalf("keychain publication bypassed the native lock: %+v", result)
+			case <-time.After(30 * time.Millisecond):
+			}
+			wantCode := "source_owner_changed"
+			if change == "missing item" {
+				wantCode = "source_unavailable"
+				if err := os.Rename(filepath.Join(items, "Claude_Code_credentials.secret"), filepath.Join(items, "retired.secret")); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				owner := AccountIdentity{AccountID: "different-account", OrganizationID: "different-organization", Email: "different@example.test"}
+				current := syncCredentialJSON(t, "claude", "other-keychain-access", owner, now.Add(8*time.Hour))
+				testutil.FakeKeychainStore(t, items, keychain.ClaudeService, keychain.LoginAccount(), string(current))
+				writeSyncBinding(t, grant.AuthPath, current, owner, true)
+			}
+			closeCredentialLock(lock)
+			result := <-done
+			if result.err != nil || len(result.results) != 1 || result.results[0].Code != wantCode {
+				t.Fatalf("keychain change during lock wait = %+v, %v", result.results, result.err)
+			}
+			if !bytes.Equal(readSyncFile(t, path), saved) || !bytes.Equal(readSyncFile(t, grant.AuthPath), observed.data) {
+				t.Fatal("changed keychain authority overwrote the saved grant or native mirror")
+			}
+		})
 	}
 }
 
