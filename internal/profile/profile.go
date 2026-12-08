@@ -706,6 +706,11 @@ func NewStore(basePath string) *Store {
 	return &Store{basePath: basePath}
 }
 
+// BasePath returns the configured registration root without initializing it.
+func (s *Store) BasePath() string {
+	return s.basePath
+}
+
 // DefaultStorePath returns the default profiles directory.
 // Falls back to current directory if home directory cannot be determined.
 func DefaultStorePath() string {

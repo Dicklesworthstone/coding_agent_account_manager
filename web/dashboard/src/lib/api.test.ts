@@ -7,6 +7,7 @@ import {
   connectionFromFragment,
   DEFAULT_API_BASE,
   normalizeBaseUrl,
+  parseIsolatedProfiles,
   streamEvents,
 } from "./api";
 
@@ -19,6 +20,46 @@ describe("Claude account ownership", () => {
     expect(claudeOwnership()).toBe("Account ownership unavailable");
     expect(claudeOwnership({ email: "operator@example.test", identity_verified: true })).toBe("Unverified ownership");
     expect(claudeOwnership({ account_id: "a", organization_id: "b" })).toContain("Unverified ownership");
+  });
+});
+
+describe("isolated source contract", () => {
+  const conn = { baseUrl: "http://127.0.0.1:7892", token: "isolated-fixture-token" };
+  const source = { source: "isolated" as const, tool: "codex" as const, name: "work", locked: false, snapshot_available: true };
+
+  it("keeps empty, unavailable, and available registrations distinct", () => {
+    for (const available of [true, false]) {
+      expect(parseIsolatedProfiles({ available, supported_tools: ["claude", "codex", "gemini"], profiles: [] }))
+        .toMatchObject({ available, count: 0, profiles: [] });
+    }
+    expect(parseIsolatedProfiles({ available: true, supported_tools: ["codex"], profiles: [source] }).profiles[0].source).toBe("isolated");
+  });
+
+  it.each([
+    { ...source, source: "vault" }, { ...source, tool: "cursor" }, { ...source, locked: true },
+    { ...source, snapshot_available: "true" }, { ...source, name: "" },
+  ])("rejects ambiguous or inconsistent isolated profile data %j", (profile) => {
+    expect(() => parseIsolatedProfiles({ available: true, supported_tools: ["codex"], profiles: [profile] })).toThrow(/invalid isolated profile/);
+  });
+
+  it("sends the source namespace and exact source/destination to a distinct endpoint", async () => {
+    const fetcher = vi.fn(async () => new Response(JSON.stringify({ success: true, published: true,
+      source: "isolated", tool: "codex", source_profile: "work", profile: "saved" })));
+    vi.stubGlobal("fetch", fetcher);
+    await expect(api.backupIsolated(conn, source, "saved")).resolves.toMatchObject({ source: "isolated", published: true });
+    const [url, init] = fetcher.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("http://127.0.0.1:7892/api/v1/actions/backup-isolated");
+    expect(JSON.parse(String(init.body))).toEqual({ source: "isolated", tool: "codex", source_profile: "work", profile: "saved" });
+    expect(init).toMatchObject({ method: "POST", credentials: "omit", redirect: "error", cache: "no-store" });
+    expect(url).not.toContain(conn.token);
+  });
+
+  it.each([
+    { source: "vault" }, { tool: "claude" }, { source_profile: "other" }, { profile: "other" }, { published: false },
+  ])("rejects mismatched snapshot acknowledgements %j", async (change) => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ success: true, published: true,
+      source: "isolated", tool: "codex", source_profile: "work", profile: "saved", ...change }))));
+    await expect(api.backupIsolated(conn, source, "saved")).rejects.toBeInstanceOf(ApiError);
   });
 });
 

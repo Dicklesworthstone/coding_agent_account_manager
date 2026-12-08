@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -24,6 +25,8 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	claudeidentity "github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/keychain"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
+	caamsync "github.com/Dicklesworthstone/coding_agent_account_manager/internal/sync"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/testutil"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/version"
 )
@@ -45,7 +48,7 @@ func TestCursorAPIHealthReadsCurrentCustomVault(t *testing.T) {
 	}
 	// A same-named snapshot beside health.json must not supply the answer.
 	writeAPIActivationFile(t, filepath.Join(root, "metadata", "vault", "cursor", "work", "auth.json"), []byte(`{"apiKey":"synthetic-decoy"}`))
-	h := NewHandlers(vault, store, nil)
+	h := NewHandlers(vault, store, nil, nil)
 	for _, tc := range []struct {
 		name          string
 		ttl           time.Duration
@@ -129,14 +132,14 @@ func TestFormatDuration(t *testing.T) {
 
 func TestNewHandlers(t *testing.T) {
 	// Test with nil dependencies
-	h := NewHandlers(nil, nil, nil)
+	h := NewHandlers(nil, nil, nil, nil)
 	if h == nil {
 		t.Fatal("NewHandlers() returned nil")
 	}
 }
 
 func TestGetStatusWithNilDeps(t *testing.T) {
-	h := NewHandlers(nil, nil, nil)
+	h := NewHandlers(nil, nil, nil, nil)
 
 	// Should not panic with nil vault
 	// Note: This will return empty tools since vault is nil
@@ -156,7 +159,7 @@ func TestGetStatusWithNilDeps(t *testing.T) {
 }
 
 func TestGetProfilesWithNilVault(t *testing.T) {
-	h := NewHandlers(nil, nil, nil)
+	h := NewHandlers(nil, nil, nil, nil)
 
 	// With nil vault, should return error when trying to list
 	_, err := h.GetProfiles("")
@@ -166,11 +169,334 @@ func TestGetProfilesWithNilVault(t *testing.T) {
 }
 
 func TestGetProfilesWithUnknownTool(t *testing.T) {
-	h := NewHandlers(nil, nil, nil)
+	h := NewHandlers(nil, nil, nil, nil)
 
 	_, err := h.GetProfiles("unknown-tool")
 	if err == nil || !strings.Contains(err.Error(), "unknown tool") {
 		t.Errorf("GetProfiles() expected unknown tool error, got %v", err)
+	}
+}
+
+func apiIsolatedFixture(t *testing.T, tool string) (*Handlers, *profile.Profile, string, []byte) {
+	t.Helper()
+	root := t.TempDir()
+	t.Setenv("HOME", filepath.Join(root, "home"))
+	t.Setenv("CAAM_HOME", filepath.Join(root, "caam"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("CAAM_KEYCHAIN", "0")
+	store := profile.NewStore(profile.DefaultStorePath())
+	mode := "api-key"
+	if tool == "claude" {
+		mode = "oauth"
+	}
+	registered, err := store.Create(tool, "work", mode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registered.Description, registered.Tags = "Isolated account B", []string{"isolated"}
+	if err := registered.Save(); err != nil {
+		t.Fatal(err)
+	}
+	var path string
+	var data []byte
+	switch tool {
+	case "claude":
+		directory := filepath.Join(registered.XDGConfigPath(), "claude-code")
+		path = filepath.Join(directory, ".credentials.json")
+		data = apiActivationCredentials("isolated-B", 1600000000000)
+		writeAPIActivationFile(t, filepath.Join(directory, "settings.json"), []byte(`{"model":"opus"}`))
+		writeAPIActivationFile(t, filepath.Join(directory, ".claude.json"), []byte(`{"oauthAccount":{"accountUuid":"isolated-B-account","emailAddress":"isolated-B@example.test"},"hasCompletedOnboarding":true}`))
+	case "codex":
+		path = filepath.Join(registered.CodexHomePath(), "auth.json")
+		data = []byte(`{"auth_mode":"apikey","OPENAI_API_KEY":"synthetic-isolated-B"}`)
+	case "gemini":
+		directory := filepath.Join(registered.HomePath(), ".gemini")
+		path = filepath.Join(directory, ".env")
+		data = []byte("GEMINI_API_KEY=synthetic-isolated-B\n")
+		writeAPIActivationFile(t, filepath.Join(directory, "settings.json"), []byte(`{"security":{"auth":{"selectedType":"gemini-api-key"}}}`))
+	default:
+		t.Fatalf("unsupported fixture tool %q", tool)
+	}
+	writeAPIActivationFile(t, path, data)
+	return NewHandlers(authfile.NewVault(filepath.Join(root, "vault")), nil, nil, store), registered, path, data
+}
+
+func TestIsolatedInventoryIsReadOnlyAndSeparateFromVault(t *testing.T) {
+	h, registered, credentialPath, credential := apiIsolatedFixture(t, "codex")
+	writeAPIActivationFile(t, h.vault.BackupPath("codex", "work", "auth.json"), []byte(`{"OPENAI_API_KEY":"synthetic-vault-C"}`))
+	writeAPIActivationFile(t, h.vault.BackupPath("codex", "work", "meta.json"), []byte(`{"description":"Vault C","tags":["vault"]}`))
+	if _, err := h.profiles.Create("cursor", "other-provider", "api-key"); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(registered.MetaPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	metadata, err := os.ReadFile(registered.MetaPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	isolated, err := h.GetIsolatedProfiles(context.Background(), "")
+	if err != nil || !isolated.Available || isolated.Count != 1 || strings.Join(isolated.SupportedTools, ",") != "claude,codex,gemini" {
+		t.Fatalf("isolated inventory = %+v, err = %v", isolated, err)
+	}
+	got := isolated.Profiles[0]
+	if got.Source != "isolated" || got.Name != "work" || got.Description != registered.Description || strings.Join(got.Tags, ",") != "isolated" || !got.SnapshotAvailable || got.Locked {
+		t.Fatalf("wrong isolated source: %+v", got)
+	}
+	encoded, err := json.Marshal(isolated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"synthetic-isolated-B", "synthetic-vault-C", "Vault C", "\"health\"", "\"active\"", "\"identity\"", registered.BasePath} {
+		if bytes.Contains(encoded, []byte(secret)) {
+			t.Fatalf("isolated inventory disclosed unrelated state: %s", secret)
+		}
+	}
+	after, err := os.Stat(registered.MetaPath())
+	if err != nil || !os.SameFile(before, after) || !before.ModTime().Equal(after.ModTime()) {
+		t.Fatalf("listing changed the registration: %v", err)
+	}
+	assertAPIActivationFile(t, registered.MetaPath(), metadata)
+	assertAPIActivationFile(t, credentialPath, credential)
+	if _, err := os.Lstat(registered.LockPath()); !os.IsNotExist(err) {
+		t.Fatalf("listing created a session lock: %v", err)
+	}
+	vaultProfiles, err := h.GetProfiles("codex")
+	if err != nil || len(vaultProfiles.Profiles) != 1 || vaultProfiles.Profiles[0].Description != "Vault C" {
+		t.Fatalf("isolated registration changed vault inventory: %+v, %v", vaultProfiles, err)
+	}
+}
+
+func TestIsolatedInventoryAvailability(t *testing.T) {
+	for _, configured := range []bool{false, true} {
+		t.Run(fmt.Sprintf("configured=%v", configured), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "absent-profiles")
+			var store *profile.Store
+			if configured {
+				store = profile.NewStore(path)
+			}
+			got, err := NewHandlers(nil, nil, nil, store).GetIsolatedProfiles(context.Background(), "")
+			if err != nil || got.Available != configured || got.Count != 0 || got.Profiles == nil {
+				t.Fatalf("empty inventory = %+v, err = %v", got, err)
+			}
+			if _, err := os.Lstat(path); !os.IsNotExist(err) {
+				t.Fatalf("listing initialized an absent store: %v", err)
+			}
+		})
+	}
+	for _, scenario := range []string{"locked", "malformed registration", "redirected registration", "missing vault", "claude api key", "gemini external"} {
+		t.Run(scenario, func(t *testing.T) {
+			tool := "codex"
+			if scenario == "claude api key" {
+				tool = "claude"
+			} else if scenario == "gemini external" {
+				tool = "gemini"
+			}
+			h, registered, _, _ := apiIsolatedFixture(t, tool)
+			switch scenario {
+			case "locked":
+				writeAPIActivationFile(t, registered.LockPath(), []byte(`{"pid":1}`))
+			case "malformed registration":
+				writeAPIActivationFile(t, registered.MetaPath(), []byte(`{"private":"synthetic-registration-secret"`))
+			case "redirected registration":
+				registered.BasePath = t.TempDir()
+				data, err := json.Marshal(registered)
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeAPIActivationFile(t, h.profiles.ProfilePath(tool, "work")+string(filepath.Separator)+"profile.json", data)
+			case "missing vault":
+				h.vault = nil
+			case "claude api key", "gemini external":
+				registered.AuthMode = "api-key"
+				if tool == "gemini" {
+					registered.AuthMode = "vertex-adc"
+				}
+				if err := registered.Save(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := h.GetIsolatedProfiles(context.Background(), tool)
+			if err != nil || len(got.Profiles) != 1 || got.Profiles[0].SnapshotAvailable || got.Profiles[0].SnapshotReason == "" || got.Profiles[0].Locked != (scenario == "locked") {
+				t.Fatalf("unavailable registration = %+v, err = %v", got, err)
+			}
+			encoded, _ := json.Marshal(got)
+			if bytes.Contains(encoded, []byte("synthetic-registration-secret")) {
+				t.Fatal("registration parse error disclosed metadata")
+			}
+		})
+	}
+}
+
+func TestIsolatedEmptyRootNeverUsesWorkingDirectory(t *testing.T) {
+	for _, root := range []string{"", " \t "} {
+		t.Run(fmt.Sprintf("root=%q", root), func(t *testing.T) {
+			working := t.TempDir()
+			t.Chdir(working)
+			metadata := []byte(`{"name":"decoy","provider":"codex","auth_mode":"api-key"}`)
+			path := filepath.Join(working, "codex", "decoy", "profile.json")
+			writeAPIActivationFile(t, path, metadata)
+			h := NewHandlers(authfile.NewVault(filepath.Join(t.TempDir(), "vault")), nil, nil, profile.NewStore(root))
+			got, err := h.GetIsolatedProfiles(context.Background(), "")
+			if err != nil || got.Available || len(got.Profiles) != 0 {
+				t.Fatalf("empty root enumerated cwd: %+v, %v", got, err)
+			}
+			for _, source := range h.stateChangeSources() {
+				if source.registrations {
+					t.Fatalf("empty root registered a watcher: %+v", source)
+				}
+			}
+			result, err := h.BackupIsolated(context.Background(), IsolatedBackupRequest{Source: "isolated", Tool: "codex", SourceProfile: "decoy", Profile: "saved"})
+			if err != nil || result.Success || result.Published || !strings.Contains(result.Message, "unavailable") {
+				t.Fatalf("empty root attempted snapshot: %+v, %v", result, err)
+			}
+			assertAPIActivationFile(t, path, metadata)
+			if _, err := os.Lstat(filepath.Join(working, ".imports")); !os.IsNotExist(err) {
+				t.Fatalf("empty root initialized mutation state in cwd: %v", err)
+			}
+		})
+	}
+}
+
+func TestIsolatedBackupUsesSelectedSourceAndQueuesDestination(t *testing.T) {
+	for _, tool := range isolatedSnapshotTools {
+		t.Run(tool, func(t *testing.T) {
+			h, registered, sourcePath, credential := apiIsolatedFixture(t, tool)
+			livePath := filepath.Join(t.TempDir(), "auth.json")
+			t.Setenv("CODEX_HOME", filepath.Dir(livePath))
+			live := []byte(`{"OPENAI_API_KEY":"synthetic-live-A"}`)
+			writeAPIActivationFile(t, livePath, live)
+			other := []byte("synthetic-same-name-vault-C")
+			otherPath := h.vault.BackupPath(tool, "work", filepath.Base(sourcePath))
+			writeAPIActivationFile(t, otherPath, other)
+			metadata, err := os.ReadFile(registered.MetaPath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			machine := caamsync.NewMachine("configured-peer", "localhost")
+			if err := caamsync.UpdateSyncState(context.Background(), caamsync.SyncDataDir(), func(state *caamsync.SyncState) error {
+				state.Pool.Enabled, state.Pool.AutoSync = true, true
+				state.Pool.Machines[machine.ID] = machine
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			result, err := h.BackupIsolated(context.Background(), IsolatedBackupRequest{Source: "isolated", Tool: tool, SourceProfile: "work", Profile: "new-snapshot"})
+			if err != nil || result == nil || !result.Success || !result.Published || result.Source != "isolated" || result.SourceProfile != "work" || len(result.Warnings) == 0 {
+				t.Fatalf("isolated backup = %+v, err = %v", result, err)
+			}
+			saved, err := os.ReadFile(h.vault.BackupPath(tool, "new-snapshot", filepath.Base(sourcePath)))
+			if err != nil || !bytes.Contains(saved, []byte("isolated-B")) || bytes.Contains(saved, []byte("live-A")) || bytes.Contains(saved, []byte("vault-C")) {
+				t.Fatalf("snapshot selected another account: %v", err)
+			}
+			assertAPIActivationFile(t, sourcePath, credential)
+			assertAPIActivationFile(t, registered.MetaPath(), metadata)
+			assertAPIActivationFile(t, livePath, live)
+			assertAPIActivationFile(t, otherPath, other)
+			state, err := caamsync.ReadSyncState(context.Background(), caamsync.SyncDataDir())
+			canonical, pathErr := filepath.EvalSymlinks(h.vault.BasePath())
+			if err != nil || pathErr != nil || len(state.Queue.Entries) != 1 || state.Queue.Entries[0].Profile != "new-snapshot" || state.Queue.Entries[0].Provider != tool || state.Queue.Entries[0].VaultPath != canonical {
+				t.Fatalf("published target did not enter durable sync queue: %v, %v", err, pathErr)
+			}
+			encoded, _ := json.Marshal(result)
+			if bytes.Contains(encoded, []byte("synthetic-")) {
+				t.Fatal("snapshot response disclosed credentials")
+			}
+		})
+	}
+}
+
+func TestIsolatedBackupRefusesUnsafeRequests(t *testing.T) {
+	for _, scenario := range []string{"missing source", "wrong source", "unsupported provider", "locked", "invalid credential", "changed registration", "destination exists", "missing store", "missing vault", "cancelled"} {
+		t.Run(scenario, func(t *testing.T) {
+			h, registered, sourcePath, credential := apiIsolatedFixture(t, "codex")
+			req := IsolatedBackupRequest{Source: "isolated", Tool: "codex", SourceProfile: "work", Profile: "destination"}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var existing []byte
+			switch scenario {
+			case "missing source":
+				req.SourceProfile = "missing"
+			case "wrong source":
+				req.Source = "vault"
+			case "unsupported provider":
+				req.Tool = "cursor"
+			case "locked":
+				writeAPIActivationFile(t, registered.LockPath(), []byte(`{}`))
+			case "invalid credential":
+				credential = []byte(`{}`)
+				writeAPIActivationFile(t, sourcePath, credential)
+			case "changed registration":
+				writeAPIActivationFile(t, registered.MetaPath(), []byte(`{"provider":"codex","name":"other","auth_mode":"api-key"}`))
+			case "destination exists":
+				existing = []byte(`{"OPENAI_API_KEY":"independent-destination"}`)
+				writeAPIActivationFile(t, h.vault.BackupPath("codex", "destination", "auth.json"), existing)
+			case "missing store":
+				h.profiles = nil
+			case "missing vault":
+				h.vault = nil
+			case "cancelled":
+				cancel()
+			}
+			result, err := h.BackupIsolated(ctx, req)
+			if err == nil && (result == nil || result.Success || result.Published || result.Message == "") {
+				t.Fatalf("unsafe backup accepted: %+v, %v", result, err)
+			}
+			assertAPIActivationFile(t, sourcePath, credential)
+			if h.vault != nil {
+				if existing != nil {
+					assertAPIActivationFile(t, h.vault.BackupPath("codex", "destination", "auth.json"), existing)
+				} else if _, err := os.Lstat(h.vault.ProfilePath("codex", "destination")); !os.IsNotExist(err) {
+					t.Fatalf("refused backup published a destination: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestIsolatedBackupRechecksSourceAndDestinationDuringPublication(t *testing.T) {
+	for _, change := range []string{"credential", "registration", "session lock", "destination"} {
+		t.Run(change, func(t *testing.T) {
+			h, registered, sourcePath, _ := apiIsolatedFixture(t, "claude")
+			writeAPIActivationFile(t, sourcePath, apiActivationCredentials("fresh-isolated-B", time.Now().Add(time.Hour).UnixMilli()))
+			calls := 0
+			h.vault.ClaudeIdentityVerifier = func(context.Context, []byte) (*claudeidentity.ClaudeIdentityBinding, error) {
+				calls++
+				switch change {
+				case "credential":
+					writeAPIActivationFile(t, sourcePath, apiActivationCredentials("independent-replacement", time.Now().Add(time.Hour).UnixMilli()))
+				case "registration":
+					registered.Description = "Changed during capture"
+					if err := registered.Save(); err != nil {
+						t.Fatal(err)
+					}
+				case "session lock":
+					writeAPIActivationFile(t, registered.LockPath(), []byte(`{}`))
+				case "destination":
+					writeAPIActivationFile(t, h.vault.BackupPath("claude", "destination", "independent"), []byte("preserve independently created destination"))
+				}
+				return nil, claudeidentity.ErrClaudeIdentityUnavailable
+			}
+			result, err := h.BackupIsolated(context.Background(), IsolatedBackupRequest{Source: "isolated", Tool: "claude", SourceProfile: "work", Profile: "destination"})
+			if calls != 1 || err != nil || result.Success || result.Published {
+				t.Fatalf("changed source/destination was published: %+v, %v; verifier calls=%d", result, err, calls)
+			}
+			if change == "destination" {
+				assertAPIActivationFile(t, h.vault.BackupPath("claude", "destination", "independent"), []byte("preserve independently created destination"))
+			} else if _, err := os.Lstat(h.vault.ProfilePath("claude", "destination")); !os.IsNotExist(err) {
+				t.Fatalf("source drift published a destination: %v", err)
+			}
+		})
+	}
+}
+
+func TestIsolatedBackupReportsPublishedButUnconfirmed(t *testing.T) {
+	result := &IsolatedBackupResponse{Source: "isolated", Tool: "codex", SourceProfile: "work", Profile: "saved"}
+	completeIsolatedBackup(result, &authfile.SnapshotPublishedError{Path: "/synthetic/vault/codex/saved", Err: errors.New("directory sync failed")})
+	if result.Success || !result.Published || !strings.Contains(result.Message, "durability could not be confirmed") || len(result.Warnings) == 0 {
+		t.Fatalf("partial publication was misreported: %+v", result)
 	}
 }
 
@@ -179,7 +505,7 @@ func TestProfileEndpointsExposeOnlyUserLabelsFromMetadata(t *testing.T) {
 	metaPath := vault.BackupPath("codex", "work", "meta.json")
 	meta := []byte(`{"description":"Client reporting","tags":["finance","monthly"],"private_field":"synthetic-private-value"}`)
 	writeAPIActivationFile(t, metaPath, meta)
-	h := NewHandlers(vault, nil, nil)
+	h := NewHandlers(vault, nil, nil, nil)
 	check := func(info ProfileInfo) {
 		t.Helper()
 		if info.Description != "Client reporting" || strings.Join(info.Tags, ",") != "finance,monthly" {
@@ -206,7 +532,7 @@ func TestProfileEndpointsExposeOnlyUserLabelsFromMetadata(t *testing.T) {
 }
 
 func TestGetUsageWithNilDeps(t *testing.T) {
-	h := NewHandlers(nil, nil, nil)
+	h := NewHandlers(nil, nil, nil, nil)
 
 	// Should return empty usage without error
 	usage, err := h.GetUsage(context.Background(), "", "")
@@ -244,7 +570,7 @@ func TestGetUsageReadsActivityWithoutHealthOrVault(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	h := NewHandlers(nil, nil, d)
+	h := NewHandlers(nil, nil, d, nil)
 	got, err := h.GetUsage(context.Background(), "", "24h")
 	if err != nil || got == nil || !got.Available || len(got.Usage) != 2 {
 		t.Fatalf("usage = %+v, err = %v", got, err)
@@ -291,7 +617,7 @@ func TestGetUsageAvailableEmptyPeriod(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = d.Close() })
-	h := NewHandlers(nil, nil, d)
+	h := NewHandlers(nil, nil, d, nil)
 	for _, period := range []string{"", "1h", "24h", "7d", "30d"} {
 		got, err := h.GetUsage(context.Background(), "", period)
 		if err != nil || got == nil || !got.Available || got.Usage == nil || len(got.Usage) != 0 {
@@ -306,7 +632,7 @@ func TestAPIIncludesEveryVaultProvider(t *testing.T) {
 	for _, tool := range []string{"grok", "opencode"} {
 		writeAPIActivationFile(t, vault.BackupPath(tool, "work", "auth.json"), []byte(`{"access_token":"synthetic-private-value"}`))
 	}
-	h := NewHandlers(vault, nil, nil)
+	h := NewHandlers(vault, nil, nil, nil)
 	status, err := h.GetStatus()
 	if err != nil || status.Version != version.Short() {
 		t.Fatalf("status = %+v, err = %v", status, err)
@@ -341,7 +667,7 @@ func TestAPIBackupRequiresExplicitOverwrite(t *testing.T) {
 	live := []byte(`{"tokens":{"access_token":"synthetic-new","refresh_token":"new-refresh"}}`)
 	writeAPIActivationFile(t, filepath.Join(root, "codex", "auth.json"), live)
 	writeAPIActivationFile(t, vault.BackupPath("codex", "work", "auth.json"), saved)
-	h := NewHandlers(vault, nil, nil)
+	h := NewHandlers(vault, nil, nil, nil)
 	result, err := h.Backup(BackupRequest{Tool: "codex", Profile: "work"})
 	if err != nil || result.Success || !strings.Contains(result.Message, "already exists") {
 		t.Fatalf("unconfirmed overwrite = %+v, err = %v", result, err)
@@ -369,7 +695,7 @@ func TestAPIBackupRequiresExplicitOverwrite(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			// Separate handlers/vault instances still share managed switch exclusion.
-			other := NewHandlers(authfile.NewVault(vault.BasePath()), nil, nil)
+			other := NewHandlers(authfile.NewVault(vault.BasePath()), nil, nil, nil)
 			r, err := other.Backup(BackupRequest{Tool: "codex", Profile: "new"})
 			if err != nil {
 				t.Errorf("concurrent backup: %v", err)
@@ -393,7 +719,7 @@ func TestAPIBackupRequiresExplicitOverwrite(t *testing.T) {
 }
 
 func TestGetCoordinators(t *testing.T) {
-	h := NewHandlers(nil, nil, nil)
+	h := NewHandlers(nil, nil, nil, nil)
 
 	// Should return empty coordinators list
 	coords, err := h.GetCoordinators()
@@ -409,7 +735,7 @@ func TestGetCoordinators(t *testing.T) {
 }
 
 func TestActivateWithUnknownTool(t *testing.T) {
-	h := NewHandlers(nil, nil, nil)
+	h := NewHandlers(nil, nil, nil, nil)
 
 	req := ActivateRequest{
 		Tool:    "unknown",
@@ -423,7 +749,7 @@ func TestActivateWithUnknownTool(t *testing.T) {
 }
 
 func TestActivateWithMissingProfile(t *testing.T) {
-	h := NewHandlers(nil, nil, nil)
+	h := NewHandlers(nil, nil, nil, nil)
 
 	req := ActivateRequest{
 		Tool:    "codex",
@@ -493,7 +819,7 @@ func TestActivatePreservesOutgoingCredentials(t *testing.T) {
 			writeAPIActivationFile(t, identityPath, apiActivationIdentity(tc.liveOwner))
 			writeAPIActivationBinding(t, filepath.Join(filepath.Dir(livePath), claudeidentity.ClaudeIdentityCacheFile), live, tc.liveOwner)
 
-			h := NewHandlers(vault, nil, nil)
+			h := NewHandlers(vault, nil, nil, nil)
 			result, err := h.Activate(ActivateRequest{Tool: "claude", Profile: "bob"})
 			if tc.malformed {
 				if err == nil || result != nil {
@@ -599,7 +925,7 @@ func TestAPIActivateUsesPersistedAccountCooldown(t *testing.T) {
 			if scenario == "renamed account" {
 				name, want = "renamed", credential("limited")
 			}
-			h := NewHandlers(vault, nil, db)
+			h := NewHandlers(vault, nil, db, nil)
 			result, err := h.Activate(ActivateRequest{Tool: "codex", Profile: name})
 			if scenario == "replacement account" {
 				if err != nil || result == nil || !result.Success {
@@ -630,7 +956,7 @@ func TestActivateInvalidSafetyConfigDoesNotChangeLogin(t *testing.T) {
 	t.Setenv("CAAM_HOME", root)
 	writeAPIActivationFile(t, config.SPMConfigPath(), []byte("safety:\n  auto_backup_before_switch: invalid\n"))
 	vault := authfile.NewVault(filepath.Join(root, "vault"))
-	h := NewHandlers(vault, nil, nil)
+	h := NewHandlers(vault, nil, nil, nil)
 	result, err := h.Activate(ActivateRequest{Tool: "claude", Profile: "bob"})
 	if err == nil || result != nil || !strings.Contains(err.Error(), "safety settings") {
 		t.Fatalf("invalid policy accepted: result=%+v err=%v", result, err)
@@ -669,7 +995,7 @@ func TestActivateReportsKeptLiveCredentials(t *testing.T) {
 			writeAPIActivationFile(t, livePath, live)
 			writeAPIActivationFile(t, filepath.Join(home, ".claude.json"), identity)
 			writeAPIActivationBinding(t, filepath.Join(filepath.Dir(livePath), claudeidentity.ClaudeIdentityCacheFile), live, "alice")
-			h := NewHandlers(vault, nil, nil)
+			h := NewHandlers(vault, nil, nil, nil)
 			for attempt := 0; attempt < 2; attempt++ {
 				result, err := h.Activate(ActivateRequest{Tool: "claude", Profile: "alice"})
 				if err != nil || result == nil || !result.Success || !result.KeptLive {
@@ -738,7 +1064,7 @@ func assertAPIActivationFile(t *testing.T, path string, want []byte) {
 }
 
 func TestBackupWithUnknownTool(t *testing.T) {
-	h := NewHandlers(nil, nil, nil)
+	h := NewHandlers(nil, nil, nil, nil)
 
 	req := BackupRequest{
 		Tool:    "unknown",
@@ -752,7 +1078,7 @@ func TestBackupWithUnknownTool(t *testing.T) {
 }
 
 func TestBackupWithMissingProfile(t *testing.T) {
-	h := NewHandlers(nil, nil, nil)
+	h := NewHandlers(nil, nil, nil, nil)
 
 	req := BackupRequest{
 		Tool:    "codex",
@@ -766,7 +1092,7 @@ func TestBackupWithMissingProfile(t *testing.T) {
 }
 
 func TestDeleteProfileWithUnknownTool(t *testing.T) {
-	h := NewHandlers(nil, nil, nil)
+	h := NewHandlers(nil, nil, nil, nil)
 
 	err := h.DeleteProfile("unknown", "test")
 	if err == nil || !strings.Contains(err.Error(), "unknown tool") {
@@ -775,7 +1101,7 @@ func TestDeleteProfileWithUnknownTool(t *testing.T) {
 }
 
 func TestDeleteProfileWithMissingProfile(t *testing.T) {
-	h := NewHandlers(nil, nil, nil)
+	h := NewHandlers(nil, nil, nil, nil)
 
 	err := h.DeleteProfile("codex", "")
 	if err == nil || !strings.Contains(err.Error(), "profile is required") {
@@ -784,7 +1110,7 @@ func TestDeleteProfileWithMissingProfile(t *testing.T) {
 }
 
 func TestDeleteProfileWithNilVault(t *testing.T) {
-	h := NewHandlers(nil, nil, nil)
+	h := NewHandlers(nil, nil, nil, nil)
 
 	err := h.DeleteProfile("codex", "test")
 	if err == nil {
@@ -793,7 +1119,7 @@ func TestDeleteProfileWithNilVault(t *testing.T) {
 }
 
 func TestGetProfileWithUnknownTool(t *testing.T) {
-	h := NewHandlers(nil, nil, nil)
+	h := NewHandlers(nil, nil, nil, nil)
 
 	_, err := h.GetProfile("unknown-tool", "test")
 	if err == nil || !strings.Contains(err.Error(), "unknown tool") {
@@ -802,7 +1128,7 @@ func TestGetProfileWithUnknownTool(t *testing.T) {
 }
 
 func TestGetProfileWithNilVault(t *testing.T) {
-	h := NewHandlers(nil, nil, nil)
+	h := NewHandlers(nil, nil, nil, nil)
 
 	_, err := h.GetProfile("codex", "test")
 	if err == nil {
@@ -811,7 +1137,7 @@ func TestGetProfileWithNilVault(t *testing.T) {
 }
 
 func TestGetProfileHealthWithNilStore(t *testing.T) {
-	h := NewHandlers(nil, nil, nil)
+	h := NewHandlers(nil, nil, nil, nil)
 
 	// Should return nil without panic
 	health := h.getProfileHealth("claude", "test")
@@ -821,7 +1147,7 @@ func TestGetProfileHealthWithNilStore(t *testing.T) {
 }
 
 func TestGetProfileIdentityWithNilVault(t *testing.T) {
-	h := NewHandlers(nil, nil, nil)
+	h := NewHandlers(nil, nil, nil, nil)
 
 	// Should return nil without panic
 	id := h.getProfileIdentity("claude", "test")
@@ -872,7 +1198,7 @@ func TestGetCoordinatorsFromAgentConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	h := NewHandlers(nil, nil, nil)
+	h := NewHandlers(nil, nil, nil, nil)
 	h.agentConfigPath = path
 	resp, err := h.GetCoordinators()
 	if err != nil {
@@ -913,7 +1239,7 @@ func TestGetCoordinatorsFromAgentConfig(t *testing.T) {
 }
 
 func TestGetCoordinatorsWithoutAgentConfig(t *testing.T) {
-	h := NewHandlers(nil, nil, nil)
+	h := NewHandlers(nil, nil, nil, nil)
 	h.agentConfigPath = filepath.Join(t.TempDir(), "missing.json")
 	resp, err := h.GetCoordinators()
 	if err != nil || resp == nil || resp.Coordinators == nil || len(resp.Coordinators) != 0 {
@@ -950,7 +1276,7 @@ func TestCoordinatorResponsesDoNotExposeURLOrTransportSecrets(t *testing.T) {
 	_, portText, _ := net.SplitHostPort(agentSrv.Listener.Addr().String())
 	port, _ := strconv.Atoi(portText)
 	path := filepath.Join(t.TempDir(), "agent.json")
-	h := NewHandlers(nil, nil, nil)
+	h := NewHandlers(nil, nil, nil, nil)
 	h.agentConfigPath = path
 	for _, fc := range []agent.FileConfig{
 		{Port: port, CoordinatorURL: endpoint},
@@ -993,7 +1319,7 @@ func TestProfileReadsLeaveGeminiLegacySnapshotsUntouched(t *testing.T) {
 			if withCurrent {
 				writeAPIActivationFile(t, currentPath, current)
 			}
-			h := NewHandlers(vault, nil, nil)
+			h := NewHandlers(vault, nil, nil, nil)
 			profile, err := h.GetProfile("gemini", "work")
 			wantEmail := "legacy@example.com"
 			if withCurrent {
@@ -1024,7 +1350,7 @@ func TestAPIReadsClaudeKeychainWithoutWritingMirror(t *testing.T) {
 	testutil.FakeKeychainStore(t, items, keychain.ClaudeService, keychain.LoginAccount(), string(credential))
 	vault := authfile.NewVault(filepath.Join(root, "vault"))
 	writeAPIActivationFile(t, vault.BackupPath("claude", "work", ".credentials.json"), credential)
-	h := NewHandlers(vault, nil, nil)
+	h := NewHandlers(vault, nil, nil, nil)
 	status, err := h.GetStatus()
 	if err != nil {
 		t.Fatal(err)
@@ -1100,7 +1426,7 @@ func TestActivityDistinguishesEmptyAvailableDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
-	got, err := NewHandlers(nil, nil, db).GetActivity(0)
+	got, err := NewHandlers(nil, nil, db, nil).GetActivity(0)
 	if err != nil || got == nil || !got.Available || got.Events == nil || len(got.Events) != 0 || got.Cooldowns == nil || len(got.Cooldowns) != 0 {
 		t.Fatalf("GetActivity = %+v, %v; want available empty lists", got, err)
 	}

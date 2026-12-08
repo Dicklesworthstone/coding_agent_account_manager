@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net"
@@ -148,12 +149,14 @@ func (s *Server) handler() http.Handler {
 	// Auth-protected endpoints
 	mux.HandleFunc("/api/v1/status", s.authMiddleware(s.handleStatus))
 	mux.HandleFunc("/api/v1/profiles", s.authMiddleware(s.handleProfiles))
+	mux.HandleFunc("/api/v1/isolated-profiles", s.authMiddleware(s.handleIsolatedProfiles))
 	mux.HandleFunc("/api/v1/profiles/", s.authMiddleware(s.handleProfileAction))
 	mux.HandleFunc("/api/v1/usage", s.authMiddleware(s.handleUsage))
 	mux.HandleFunc("/api/v1/activity", s.authMiddleware(s.handleActivity))
 	mux.HandleFunc("/api/v1/coordinators", s.authMiddleware(s.handleCoordinators))
 	mux.HandleFunc("/api/v1/actions/activate", s.authMiddleware(s.handleActivate))
 	mux.HandleFunc("/api/v1/actions/backup", s.authMiddleware(s.handleBackup))
+	mux.HandleFunc("/api/v1/actions/backup-isolated", s.authMiddleware(s.handleIsolatedBackup))
 	mux.HandleFunc("/api/v1/events", s.authMiddleware(s.handleSSE))
 
 	return s.corsMiddleware(mux)
@@ -295,8 +298,9 @@ func resyncEvent() Event {
 // Observation reads directory metadata only; credential contents never enter an
 // event. REST handlers remain responsible for loading and redacting state.
 type stateChangeSource struct {
-	path string
-	tree bool
+	path          string
+	tree          bool
+	registrations bool
 }
 
 const maxStateWatchDirectories = 4096
@@ -324,7 +328,8 @@ func newStateChangeWatcher(sources []stateChangeSource) (*stateChangeWatcher, er
 			_ = watcher.Close()
 			return nil, err
 		}
-		w.sources = append(w.sources, stateChangeSource{path: filepath.Clean(path), tree: source.tree})
+		source.path = filepath.Clean(path)
+		w.sources = append(w.sources, source)
 	}
 	if err := w.reconcile(); err != nil {
 		_ = watcher.Close()
@@ -339,13 +344,34 @@ func withinStatePath(root, path string) bool {
 	return err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
 }
 
+// Isolated inventory observes one registration and session lock per account.
+// Its HOME, tool caches and logs must not consume the recursive vault watch
+// budget or produce invalidations for credentials that this view never reads.
+func (source stateChangeSource) contains(path string, directory bool) bool {
+	if !withinStatePath(source.path, path) {
+		return false
+	}
+	if source.tree || path == source.path {
+		return true
+	}
+	if !source.registrations {
+		return false
+	}
+	relative, err := filepath.Rel(source.path, path)
+	if err != nil {
+		return false
+	}
+	parts := strings.Split(relative, string(filepath.Separator))
+	return len(parts) == 1 || (!directory && len(parts) == 2 && (parts[1] == "profile.json" || parts[1] == ".lock"))
+}
+
 func (w *stateChangeWatcher) matches(event fsnotify.Event) bool {
 	if event.Op&(fsnotify.Create|fsnotify.Write|fsnotify.Remove|fsnotify.Rename|fsnotify.Chmod) == 0 {
 		return false
 	}
 	path := filepath.Clean(event.Name)
 	for _, source := range w.active {
-		if path == source.path || (source.tree && withinStatePath(source.path, path)) {
+		if source.contains(path, false) {
 			return true
 		}
 		// A missing parent can appear later, or an existing parent can be
@@ -367,7 +393,9 @@ func (w *stateChangeWatcher) reconcile() error {
 	for _, source := range w.sources {
 		active = append(active, source)
 		if resolved, err := filepath.EvalSymlinks(source.path); err == nil && resolved != source.path {
-			active = append(active, stateChangeSource{path: resolved, tree: source.tree})
+			alias := source
+			alias.path = resolved
+			active = append(active, alias)
 		}
 	}
 	w.active = active
@@ -376,7 +404,7 @@ func (w *stateChangeWatcher) reconcile() error {
 	for path, previous := range w.dirs {
 		needed := false
 		for _, source := range active {
-			if withinStatePath(path, source.path) || (source.tree && withinStatePath(source.path, path)) {
+			if withinStatePath(path, source.path) || source.contains(path, true) {
 				needed = true
 				break
 			}
@@ -431,7 +459,7 @@ func (w *stateChangeWatcher) reconcile() error {
 				break
 			}
 		}
-		if !source.tree {
+		if !source.tree && !source.registrations {
 			continue
 		}
 		err := filepath.WalkDir(source.path, func(path string, entry fs.DirEntry, err error) error {
@@ -445,6 +473,9 @@ func (w *stateChangeWatcher) reconcile() error {
 				return nil
 			}
 			if path != source.path && authfile.IsPrivateVaultEntry(entry.Name()) {
+				return filepath.SkipDir
+			}
+			if !source.contains(path, true) {
 				return filepath.SkipDir
 			}
 			return add(path)
@@ -664,6 +695,24 @@ func (s *Server) handleProfiles(w http.ResponseWriter, r *http.Request) {
 	s.jsonResponse(w, profiles)
 }
 
+func (s *Server) handleIsolatedProfiles(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		s.jsonError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	tool := r.URL.Query().Get("tool")
+	if tool != "" && !supportsIsolatedSnapshot(tool) {
+		s.jsonError(w, http.StatusBadRequest, "isolated snapshots support claude, codex and gemini")
+		return
+	}
+	profiles, err := s.handlers.GetIsolatedProfiles(r.Context(), tool)
+	if err != nil {
+		s.jsonError(w, http.StatusInternalServerError, "isolated registrations could not be read")
+		return
+	}
+	s.jsonResponse(w, profiles)
+}
+
 // handleProfileAction handles per-profile operations.
 func (s *Server) handleProfileAction(w http.ResponseWriter, r *http.Request) {
 	// Parse /api/v1/profiles/{tool}/{name}
@@ -807,6 +856,33 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
+	s.jsonResponse(w, result)
+}
+
+func (s *Server) handleIsolatedBackup(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		s.jsonError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req IsolatedBackupRequest
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil {
+		s.jsonError(w, http.StatusBadRequest, "invalid isolated snapshot request")
+		return
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		s.jsonError(w, http.StatusBadRequest, "expected one isolated snapshot request")
+		return
+	}
+	result, err := s.handlers.BackupIsolated(r.Context(), req)
+	if err != nil {
+		s.jsonError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if result.Published {
+		s.Emit(Event{Type: "profile_backed_up", Timestamp: time.Now(), Data: result})
+	}
 	s.jsonResponse(w, result)
 }
 

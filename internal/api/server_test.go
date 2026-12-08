@@ -20,6 +20,8 @@ import (
 	caamdb "github.com/Dicklesworthstone/coding_agent_account_manager/internal/db"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
+	"github.com/fsnotify/fsnotify"
 )
 
 func TestSplitPath(t *testing.T) {
@@ -320,7 +322,7 @@ func TestDashboardAPIUsesAuthenticatedRealDataAndActions(t *testing.T) {
 	if err := d.LogEvent(caamdb.Event{Timestamp: time.Now().Add(-time.Minute), Type: caamdb.EventActivate, Provider: "codex", ProfileName: "work"}); err != nil {
 		t.Fatal(err)
 	}
-	server, err := NewServer(Config{TokenPath: filepath.Join(root, "api-token")}, NewHandlers(vault, nil, d))
+	server, err := NewServer(Config{TokenPath: filepath.Join(root, "api-token")}, NewHandlers(vault, nil, d, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -541,7 +543,7 @@ func TestActivityEndpointReportsEventsAndCooldowns(t *testing.T) {
 
 	cfg := DefaultConfig()
 	cfg.TokenPath = filepath.Join(tmpDir, ".api_token")
-	server, err := NewServer(cfg, NewHandlers(nil, nil, db))
+	server, err := NewServer(cfg, NewHandlers(nil, nil, db, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -589,7 +591,7 @@ func TestActivityEndpointReportsEventsAndCooldowns(t *testing.T) {
 }
 
 func TestActivityWithoutDatabaseIsEmpty(t *testing.T) {
-	got, err := NewHandlers(nil, nil, nil).GetActivity(0)
+	got, err := NewHandlers(nil, nil, nil, nil).GetActivity(0)
 	if err != nil || got == nil || got.Available || got.Events == nil || len(got.Events) != 0 || got.Cooldowns == nil {
 		t.Fatalf("GetActivity = %+v, %v; want empty lists", got, err)
 	}
@@ -635,7 +637,7 @@ func TestActivityEndpointHidesDiagnosticText(t *testing.T) {
 
 	cfg := DefaultConfig()
 	cfg.TokenPath = filepath.Join(tmpDir, ".api_token")
-	server, err := NewServer(cfg, NewHandlers(nil, nil, db))
+	server, err := NewServer(cfg, NewHandlers(nil, nil, db, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1047,7 +1049,7 @@ func writeStateFixture(t *testing.T, path, data string) {
 
 func TestStateNotificationsDiscoverExternalProfile(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "vault")
-	server := stateNotificationServer(t, NewHandlers(authfile.NewVault(root), nil, nil))
+	server := stateNotificationServer(t, NewHandlers(authfile.NewVault(root), nil, nil, nil))
 	// The entire provider/profile tree appears after observation begins.
 	writeStateFixture(t, filepath.Join(root, "codex", "work", "auth.json"),
 		"{\"auth_mode\":\"apikey\",\"OPENAI_API_KEY\":\"synthetic-native-secret\"}")
@@ -1084,7 +1086,7 @@ func TestStateNotificationsRespectVaultEntryVisibility(t *testing.T) {
 			if err != nil || (len(profiles) == 1) != tc.wantEvent {
 				t.Fatalf("fixture does not match public vault visibility: %v, %v", profiles, err)
 			}
-			server := stateNotificationServer(t, NewHandlers(vault, nil, nil))
+			server := stateNotificationServer(t, NewHandlers(vault, nil, nil, nil))
 			writeStateFixture(t, authPath, "{\"OPENAI_API_KEY\":\"synthetic-native-secret\"}")
 			if tc.wantEvent {
 				awaitStateResync(t, server)
@@ -1145,7 +1147,7 @@ func TestStateNotificationsObserveHealthIdentityAndAgentConfig(t *testing.T) {
 			}
 			healthPath := filepath.Join(root, "health.json")
 			agentPath := filepath.Join(root, "agent.yaml")
-			handlers := NewHandlers(nil, health.NewStorage(healthPath), nil)
+			handlers := NewHandlers(nil, health.NewStorage(healthPath), nil, nil)
 			handlers.agentConfigPath = agentPath
 			server := stateNotificationServer(t, handlers)
 			switch kind {
@@ -1173,7 +1175,7 @@ func TestStateNotificationsObserveOtherDatabaseWriter(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = writer.Close() })
-	server := stateNotificationServer(t, NewHandlers(nil, nil, reader))
+	server := stateNotificationServer(t, NewHandlers(nil, nil, reader, nil))
 
 	if err := writer.LogEvent(caamdb.Event{
 		Type: caamdb.EventActivate, Provider: "codex", ProfileName: "work", Timestamp: time.Now(),
@@ -1269,5 +1271,134 @@ func TestStateWatcherRetargetFailureBoundsActualWatches(t *testing.T) {
 		if withinStatePath(first, path) {
 			t.Fatalf("failed retarget retained an obsolete watch: %s", path)
 		}
+	}
+}
+
+func TestIsolatedProfileRoutesRequireExplicitSourceAndAuthorization(t *testing.T) {
+	h, _, sourcePath, credential := apiIsolatedFixture(t, "codex")
+	server, err := NewServer(Config{TokenPath: filepath.Join(t.TempDir(), "api-token")}, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := func(method, path, body string, authorized bool) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		if authorized {
+			r.Header.Set("Authorization", "Bearer "+server.Token())
+		}
+		w := httptest.NewRecorder()
+		server.handler().ServeHTTP(w, r)
+		return w
+	}
+	for _, path := range []string{"/api/v1/isolated-profiles", "/api/v1/actions/backup-isolated"} {
+		if got := request(http.MethodGet, path, "", false); got.Code != http.StatusUnauthorized {
+			t.Fatalf("unprotected route %s: %d", path, got.Code)
+		}
+	}
+	got := request(http.MethodGet, "/api/v1/isolated-profiles?tool=codex", "", true)
+	var inventory IsolatedProfilesResponse
+	if got.Code != http.StatusOK || json.Unmarshal(got.Body.Bytes(), &inventory) != nil || inventory.Count != 1 || inventory.Profiles[0].Source != "isolated" || got.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("isolated inventory response: %d %s", got.Code, got.Body.String())
+	}
+	for _, tc := range []struct {
+		method, path, body string
+		status             int
+	}{
+		{http.MethodPost, "/api/v1/isolated-profiles", `{}`, http.StatusMethodNotAllowed},
+		{http.MethodGet, "/api/v1/isolated-profiles?tool=cursor", "", http.StatusBadRequest},
+		{http.MethodGet, "/api/v1/actions/backup-isolated", "", http.StatusMethodNotAllowed},
+		{http.MethodPost, "/api/v1/actions/backup-isolated", `{"tool":"codex","source_profile":"work","profile":"saved"}`, http.StatusBadRequest},
+		{http.MethodPost, "/api/v1/actions/backup-isolated", `{"source":"native","tool":"codex","source_profile":"work","profile":"saved"}`, http.StatusBadRequest},
+		{http.MethodPost, "/api/v1/actions/backup-isolated", `{"source":"isolated","tool":"codex","source_profile":"work","profile":"saved","overwrite":true}`, http.StatusBadRequest},
+		{http.MethodPost, "/api/v1/actions/backup-isolated", `{"source":"isolated","tool":"codex","source_profile":"work","profile":"saved"} {}`, http.StatusBadRequest},
+	} {
+		if got := request(tc.method, tc.path, tc.body, true); got.Code != tc.status {
+			t.Fatalf("request %s %s: status=%d, body=%s", tc.method, tc.path, got.Code, got.Body.String())
+		}
+	}
+	if _, err := os.Stat(h.vault.ProfilePath("codex", "saved")); !os.IsNotExist(err) {
+		t.Fatalf("rejected request created a snapshot: %v", err)
+	}
+	got = request(http.MethodPost, "/api/v1/actions/backup-isolated", `{"source":"isolated","tool":"codex","source_profile":"work","profile":"saved"}`, true)
+	var result IsolatedBackupResponse
+	if got.Code != http.StatusOK || json.Unmarshal(got.Body.Bytes(), &result) != nil || !result.Success || !result.Published || result.SourceProfile != "work" || result.Profile != "saved" {
+		t.Fatalf("isolated publication response: %d %s", got.Code, got.Body.String())
+	}
+	assertAPIActivationFile(t, h.vault.BackupPath("codex", "saved", "auth.json"), credential)
+	assertAPIActivationFile(t, sourcePath, credential)
+	select {
+	case event := <-server.eventCh:
+		if event.Type != "profile_backed_up" {
+			t.Fatalf("wrong publication notification: %+v", event)
+		}
+	default:
+		t.Fatal("publication did not invalidate profiles")
+	}
+	got = request(http.MethodPost, "/api/v1/actions/backup-isolated", `{"source":"isolated","tool":"codex","source_profile":"work","profile":"saved"}`, true)
+	if got.Code != http.StatusOK || json.Unmarshal(got.Body.Bytes(), &result) != nil || result.Success || result.Published {
+		t.Fatalf("existing destination was overwritten: %d %s", got.Code, got.Body.String())
+	}
+	assertAPIActivationFile(t, h.vault.BackupPath("codex", "saved", "auth.json"), credential)
+}
+
+func TestIsolatedRegistrationWatchesExcludePrivateHomes(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "profiles", "codex")
+	writeStateFixture(t, filepath.Join(root, "work", "profile.json"), `{}`)
+	for i := 0; i < 30; i++ {
+		writeStateFixture(t, filepath.Join(root, "work", "home", ".cache", fmt.Sprintf("tree-%d", i), "nested", "state"), "private")
+	}
+	watcher, err := newStateChangeWatcher([]stateChangeSource{{path: root, registrations: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer watcher.watcher.Close()
+	watches := watcher.watcher.WatchList()
+	for _, path := range watches {
+		if withinStatePath(filepath.Join(root, "work", "home"), path) {
+			t.Fatalf("isolated HOME consumed a watch: %s", path)
+		}
+	}
+	watcher.limit = len(watches)
+	writeStateFixture(t, filepath.Join(root, "work", "xdg_config", "deep", "cache", "state"), "private")
+	if err := watcher.reconcile(); err != nil {
+		t.Fatalf("private cache growth exhausted registration watchers: %v", err)
+	}
+	for _, tc := range []struct {
+		path string
+		want bool
+	}{
+		{filepath.Join(root, "work", "profile.json"), true},
+		{filepath.Join(root, "work", ".lock"), true},
+		{filepath.Join(root, "new-account"), true},
+		{filepath.Join(root, "work", "home", "profile.json"), false},
+		{filepath.Join(root, "work", "codex_home", "auth.json"), false},
+		{filepath.Join(root, "work", "home"), false},
+	} {
+		if got := watcher.matches(fsnotify.Event{Name: tc.path, Op: fsnotify.Create}); got != tc.want {
+			t.Errorf("registration event %s matched=%v, want %v", tc.path, got, tc.want)
+		}
+	}
+	watcher.limit++
+	writeStateFixture(t, filepath.Join(root, "new-account", "profile.json"), `{}`)
+	if err := watcher.reconcile(); err != nil {
+		t.Fatal(err)
+	}
+	if watcher.dirs[filepath.Join(root, "new-account")] == nil {
+		t.Fatal("new registration directory was not watched")
+	}
+}
+
+func TestStateNotificationsDiscoverIsolatedRegistration(t *testing.T) {
+	store := profile.NewStore(filepath.Join(t.TempDir(), "profiles"))
+	h := NewHandlers(nil, nil, nil, store)
+	server := stateNotificationServer(t, h)
+	if _, err := store.Create("codex", "new-account", "api-key"); err != nil {
+		t.Fatal(err)
+	}
+	awaitStateResync(t, server)
+	got, err := h.GetIsolatedProfiles(context.Background(), "codex")
+	if err != nil || len(got.Profiles) != 1 || got.Profiles[0].Name != "new-account" {
+		t.Fatalf("new registration missing after notification: %+v, %v", got, err)
 	}
 }

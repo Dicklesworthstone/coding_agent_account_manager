@@ -84,6 +84,24 @@ export interface ProfilesResponse {
   count: number;
 }
 
+export interface IsolatedProfileInfo {
+  source: "isolated";
+  tool: "claude" | "codex" | "gemini";
+  name: string;
+  description?: string;
+  tags?: string[];
+  locked: boolean;
+  snapshot_available: boolean;
+  snapshot_reason?: string;
+}
+
+export interface IsolatedProfilesResponse {
+  available: boolean;
+  supported_tools: string[];
+  profiles: IsolatedProfileInfo[];
+  count: number;
+}
+
 export type Period = "1h" | "24h" | "7d" | "30d";
 
 export interface UsageEntry {
@@ -162,6 +180,14 @@ export interface BackupResponse extends ActionResponse {
   tool?: string;
   profile?: string;
   path?: string;
+}
+
+export interface IsolatedBackupResponse extends ActionResponse {
+  source: "isolated";
+  tool: string;
+  source_profile: string;
+  profile: string;
+  published: boolean;
 }
 
 export class ApiError extends Error {
@@ -425,6 +451,29 @@ export function parseProfiles(value: unknown): ProfilesResponse {
   return { profiles: value.profiles as unknown as ProfileInfo[], count: value.profiles.length };
 }
 
+export function parseIsolatedProfiles(value: unknown): IsolatedProfilesResponse {
+  if (!record(value) || typeof value.available !== "boolean" ||
+    !Array.isArray(value.supported_tools) || !value.supported_tools.every((tool) =>
+      typeof tool === "string" && ["claude", "codex", "gemini"].includes(tool)) ||
+    !Array.isArray(value.profiles) || (!value.available && value.profiles.length > 0) ||
+    !value.profiles.every((profile) => record(profile) && profile.source === "isolated" &&
+      typeof profile.tool === "string" && ["claude", "codex", "gemini"].includes(profile.tool) &&
+      typeof profile.name === "string" && profile.name.length > 0 &&
+      typeof profile.locked === "boolean" && typeof profile.snapshot_available === "boolean" &&
+      !(profile.locked && profile.snapshot_available) &&
+      optionalStrings(profile, ["description", "snapshot_reason"]) &&
+      (profile.tags === undefined || (Array.isArray(profile.tags) && profile.tags.every((tag) => typeof tag === "string"))))) invalid("isolated profile");
+  return { ...value, count: value.profiles.length } as unknown as IsolatedProfilesResponse;
+}
+
+export function parseIsolatedBackup(value: unknown): IsolatedBackupResponse {
+  const result = parseAction(value);
+  if (!record(value) || value.source !== "isolated" || typeof value.published !== "boolean" ||
+    typeof value.tool !== "string" || typeof value.source_profile !== "string" || typeof value.profile !== "string" ||
+    (result.success && !value.published)) invalid("isolated snapshot result");
+  return value as unknown as IsolatedBackupResponse;
+}
+
 export function parseUsage(value: unknown): UsageResponse {
   if (!record(value) || typeof value.available !== "boolean" ||
     !["1h", "24h", "7d", "30d"].includes(String(value.period)) ||
@@ -465,6 +514,7 @@ export function parseActivity(value: unknown): ActivityResponse {
 export const api = {
   status: (conn: Connection, signal?: AbortSignal) => request(conn, "/api/v1/status", signal, parseStatus),
   profiles: (conn: Connection, signal?: AbortSignal) => request(conn, "/api/v1/profiles", signal, parseProfiles),
+  isolatedProfiles: (conn: Connection, signal?: AbortSignal) => request(conn, "/api/v1/isolated-profiles", signal, parseIsolatedProfiles),
   usage: (conn: Connection, period: Period = "24h", signal?: AbortSignal) =>
     request(conn, `/api/v1/usage?period=${period}`, signal, (value) => {
       const result = parseUsage(value);
@@ -479,4 +529,12 @@ export const api = {
     request<BackupResponse>(conn, "/api/v1/actions/backup", signal, parseAction, {
       tool, profile, ...(overwrite ? { overwrite: true } : {}),
     }),
+  backupIsolated: (conn: Connection, source: IsolatedProfileInfo, profile: string, signal?: AbortSignal) =>
+    request(conn, "/api/v1/actions/backup-isolated", signal, (value) => {
+      const result = parseIsolatedBackup(value);
+      if (result.tool !== source.tool || result.source_profile !== source.name || result.profile !== profile) {
+        throw new ApiError(0, "The API returned a result for a different isolated snapshot.");
+      }
+      return result;
+    }, { source: source.source, tool: source.tool, source_profile: source.name, profile }),
 };

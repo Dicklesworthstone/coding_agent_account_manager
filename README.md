@@ -2854,6 +2854,23 @@ snapshot; replacing an existing snapshot requires a separate opt-in and a
 confirmation naming that account. Failed or uncertain actions remain visible,
 and successful actions refresh the displayed state.
 
+The **Isolated profiles** section shows Claude, Codex, and Gemini registrations
+created by setup, `caam auth import`, or `caam profile add`. Choose a stopped
+registration and a new vault name to save that account's login for later
+activation. This action reads the selected isolated account and leaves the
+current native login unchanged. Existing vault names cannot be overwritten.
+Accounts with identical names in the two sections remain separate sources.
+The snapshot shares its source credential; keep the isolated OAuth session
+stopped while using the vault copy. Unsupported authentication modes are shown
+with an explanation. Listing registrations does not verify their login health.
+
+Integrations can use `GET /api/v1/isolated-profiles` and
+`POST /api/v1/actions/backup-isolated` with `source: "isolated"`, `tool`,
+`source_profile`, and the new destination `profile`. A response can report
+`published: true` with `success: false` when the complete snapshot was saved
+but its durability could not be confirmed. Inspect the refreshed inventory
+before retrying; published snapshots are queued for enabled automatic sync.
+
 Recorded activity reports logged activations, errors, and completed-session
 duration for the last hour, day, week, or month. A session counts in full when
 its completion is recorded. Provider quota and API-call totals are separate
@@ -2875,8 +2892,8 @@ coalesces notifications, rejects stale REST replies, and refetches current state
 on reconnect. Rejected credentials clear the connection; reconnects never retry
 mutations.
 
-The API observes local changes to saved profiles, native credential files and
-Claude identity sidecars, health metadata, recorded activity, and the auth-agent
+The API observes local changes to saved profiles, isolated registrations and
+session locks, native credential files and Claude identity sidecars, health metadata, recorded activity, and the auth-agent
 configuration. It coalesces filesystem notifications into `resync` events without
 reading credentials into the stream or polling providers. Missing directories and
 atomic replacements are tracked, and observation stops with the server. Native

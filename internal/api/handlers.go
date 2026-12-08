@@ -20,7 +20,9 @@ import (
 	caamdb "github.com/Dicklesworthstone/coding_agent_account_manager/internal/db"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/rotation"
+	caamsync "github.com/Dicklesworthstone/coding_agent_account_manager/internal/sync"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/version"
 )
 
@@ -29,13 +31,14 @@ type Handlers struct {
 	vault       *authfile.Vault
 	healthStore *health.Storage
 	db          *caamdb.DB
+	profiles    *profile.Store
 
 	// agentConfigPath overrides the auth agent config location (tests).
 	agentConfigPath string
 }
 
 // NewHandlers creates a new Handlers instance.
-func NewHandlers(vault *authfile.Vault, healthStore *health.Storage, db *caamdb.DB) *Handlers {
+func NewHandlers(vault *authfile.Vault, healthStore *health.Storage, db *caamdb.DB, profiles *profile.Store) *Handlers {
 	if vault != nil && healthStore != nil {
 		healthStore.SetVaultPath(vault.BasePath())
 	}
@@ -43,6 +46,7 @@ func NewHandlers(vault *authfile.Vault, healthStore *health.Storage, db *caamdb.
 		vault:       vault,
 		healthStore: healthStore,
 		db:          db,
+		profiles:    profiles,
 	}
 }
 
@@ -53,6 +57,11 @@ func (h *Handlers) stateChangeSources() []stateChangeSource {
 	var sources []stateChangeSource
 	if h.vault != nil {
 		sources = append(sources, stateChangeSource{path: h.vault.BasePath(), tree: true})
+	}
+	if h.profiles != nil && strings.TrimSpace(h.profiles.BasePath()) != "" {
+		for _, tool := range isolatedSnapshotTools {
+			sources = append(sources, stateChangeSource{path: h.profiles.ProfilePath(tool, ""), registrations: true})
+		}
 	}
 	if h.healthStore != nil {
 		sources = append(sources, stateChangeSource{path: h.healthStore.Path()})
@@ -133,6 +142,37 @@ type ProfileInfo struct {
 	Tags        []string           `json:"tags,omitempty"`
 	Health      *HealthStatus      `json:"health,omitempty"`
 	Identity    *identity.Identity `json:"identity,omitempty"`
+}
+
+// IsolatedProfilesResponse keeps executable registrations separate from vault
+// snapshots, even when a provider and name occur in both stores.
+type IsolatedProfilesResponse struct {
+	Available      bool                  `json:"available"`
+	SupportedTools []string              `json:"supported_tools"`
+	Profiles       []IsolatedProfileInfo `json:"profiles"`
+	Count          int                   `json:"count"`
+}
+
+type IsolatedProfileInfo struct {
+	Source            string   `json:"source"`
+	Tool              string   `json:"tool"`
+	Name              string   `json:"name"`
+	Description       string   `json:"description,omitempty"`
+	Tags              []string `json:"tags,omitempty"`
+	Locked            bool     `json:"locked"`
+	SnapshotAvailable bool     `json:"snapshot_available"`
+	SnapshotReason    string   `json:"snapshot_reason,omitempty"`
+}
+
+var isolatedSnapshotTools = []string{"claude", "codex", "gemini"}
+
+func supportsIsolatedSnapshot(tool string) bool {
+	for _, supported := range isolatedSnapshotTools {
+		if tool == supported {
+			return true
+		}
+	}
+	return false
 }
 
 // UsageResponse is the response for GET /usage.
@@ -228,6 +268,26 @@ type BackupResponse struct {
 	Profile string `json:"profile"`
 	Path    string `json:"path,omitempty"`
 	Message string `json:"message,omitempty"`
+}
+
+// IsolatedBackupRequest never falls back to the native login. Source is
+// required even though the route is distinct, making ambiguous clients fail.
+type IsolatedBackupRequest struct {
+	Source        string `json:"source"`
+	Tool          string `json:"tool"`
+	SourceProfile string `json:"source_profile"`
+	Profile       string `json:"profile"`
+}
+
+type IsolatedBackupResponse struct {
+	Success       bool     `json:"success"`
+	Published     bool     `json:"published"`
+	Source        string   `json:"source"`
+	Tool          string   `json:"tool"`
+	SourceProfile string   `json:"source_profile"`
+	Profile       string   `json:"profile"`
+	Message       string   `json:"message"`
+	Warnings      []string `json:"warnings,omitempty"`
 }
 
 // Tools supported for auth file swapping.
@@ -328,6 +388,78 @@ func (h *Handlers) GetProfiles(tool string) (*ProfilesResponse, error) {
 		}
 		return resp.Profiles[i].Name < resp.Profiles[j].Name
 	})
+	resp.Count = len(resp.Profiles)
+	return resp, nil
+}
+
+// GetIsolatedProfiles reads registrations and session locks only. In particular,
+// listing does not read credentials, repair layouts, clear stale locks, or use
+// health evidence belonging to a same-named vault snapshot. SnapshotAvailable
+// means the action can be attempted; the backup engine validates the credential.
+func (h *Handlers) GetIsolatedProfiles(ctx context.Context, tool string) (*IsolatedProfilesResponse, error) {
+	if tool != "" && !supportsIsolatedSnapshot(tool) {
+		return nil, fmt.Errorf("isolated snapshots support claude, codex and gemini")
+	}
+	resp := &IsolatedProfilesResponse{
+		Available: h.profiles != nil && strings.TrimSpace(h.profiles.BasePath()) != "", SupportedTools: append([]string(nil), isolatedSnapshotTools...),
+		Profiles: []IsolatedProfileInfo{},
+	}
+	if !resp.Available {
+		return resp, nil
+	}
+	for _, selectedTool := range isolatedSnapshotTools {
+		if tool != "" && selectedTool != tool {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		entries, err := os.ReadDir(h.profiles.ProfilePath(selectedTool, ""))
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read isolated %s registrations: %w", selectedTool, err)
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() || authfile.IsPrivateVaultEntry(entry.Name()) {
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			info := IsolatedProfileInfo{Source: "isolated", Tool: selectedTool, Name: entry.Name()}
+			registered, check, err := h.profiles.LoadRegistration(selectedTool, entry.Name())
+			if err != nil || registered.Name != entry.Name() {
+				info.SnapshotReason = "Registration is unavailable or invalid. Inspect this isolated profile with the CLI."
+				resp.Profiles = append(resp.Profiles, info)
+				continue
+			}
+			info.Description, info.Tags = registered.Description, registered.Tags
+			_, lockErr := os.Lstat(registered.LockPath())
+			switch {
+			case lockErr == nil:
+				info.Locked = true
+				info.SnapshotReason = "Stop the isolated session before saving its login. An existing session lock must be resolved in the CLI."
+			case !os.IsNotExist(lockErr):
+				info.SnapshotReason = "The isolated session lock could not be inspected."
+			case selectedTool == "claude" && registered.AuthMode != "oauth":
+				info.SnapshotReason = "Isolated Claude snapshots currently support OAuth profiles only."
+			case selectedTool == "gemini" && registered.AuthMode != "" && registered.AuthMode != "oauth" && registered.AuthMode != "api-key":
+				info.SnapshotReason = "This Gemini profile uses an external or unsupported authentication mode."
+			case h.vault == nil:
+				info.SnapshotReason = "The vault is unavailable."
+			default:
+				info.SnapshotAvailable = true
+			}
+			if err := check(); err != nil {
+				info.Description, info.Tags = "", nil
+				info.SnapshotAvailable = false
+				info.SnapshotReason = "The registration changed while it was read. Refresh to inspect its current state."
+			}
+			resp.Profiles = append(resp.Profiles, info)
+		}
+	}
 	resp.Count = len(resp.Profiles)
 	return resp, nil
 }
@@ -845,6 +977,58 @@ func (h *Handlers) Backup(req BackupRequest) (*BackupResponse, error) {
 		Path:    h.vault.ProfilePath(req.Tool, req.Profile),
 		Message: fmt.Sprintf("backed up %s to %s", req.Tool, req.Profile),
 	}, nil
+}
+
+// BackupIsolated copies the named stopped registration into a new vault entry.
+// All credential selection, source-change checks and no-replace publication stay
+// in the same guarded bridge used by caam profile backup.
+func (h *Handlers) BackupIsolated(ctx context.Context, req IsolatedBackupRequest) (*IsolatedBackupResponse, error) {
+	if req.Source != "isolated" || !supportsIsolatedSnapshot(req.Tool) {
+		return nil, fmt.Errorf("source must be isolated and tool must be claude, codex or gemini")
+	}
+	if req.SourceProfile == "" || req.Profile == "" || strings.TrimSpace(req.SourceProfile) != req.SourceProfile || strings.TrimSpace(req.Profile) != req.Profile {
+		return nil, fmt.Errorf("source_profile and profile must be nonempty names without surrounding whitespace")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	result := &IsolatedBackupResponse{
+		Source: "isolated", Tool: req.Tool, SourceProfile: req.SourceProfile, Profile: req.Profile,
+	}
+	if h.profiles == nil || strings.TrimSpace(h.profiles.BasePath()) == "" || h.vault == nil {
+		result.Message = "The isolated profile store or vault is unavailable."
+		return result, nil
+	}
+	err := h.profiles.BackupToVault(h.vault, req.Tool, req.SourceProfile, req.Profile)
+	completeIsolatedBackup(result, err)
+	if result.Published {
+		if req.Tool == "claude" {
+			if owner := h.getProfileIdentity(req.Tool, req.Profile); owner == nil || !owner.Verified {
+				result.Warnings = append(result.Warnings, "Claude account and organization could not be verified; unverified account labels were omitted.")
+			}
+		}
+		// Publication has already happened even if the final durability check
+		// failed. Retain and enqueue that complete snapshot; never imply that
+		// cancellation or a lost HTTP acknowledgement rolled it back.
+		if err := caamsync.QueuePublishedProfile(ctx, h.vault.BasePath(), req.Tool, req.Profile, "backup"); err != nil {
+			result.Warnings = append(result.Warnings, "The snapshot was published, but automatic sync could not be queued: "+err.Error())
+		}
+	}
+	return result, nil
+}
+
+func completeIsolatedBackup(result *IsolatedBackupResponse, err error) {
+	result.Success, result.Published = err == nil, err == nil
+	if err == nil {
+		result.Message = fmt.Sprintf("Saved isolated %s/%s to vault %s/%s. The live login was not changed.", result.Tool, result.SourceProfile, result.Tool, result.Profile)
+	} else {
+		var published *authfile.SnapshotPublishedError
+		result.Published = errors.As(err, &published)
+		result.Message = err.Error()
+	}
+	if result.Published {
+		result.Warnings = append(result.Warnings, "The snapshot shares the isolated profile's credential. For OAuth accounts, keep the isolated session stopped while using the vault copy because a refresh can invalidate the other copy. No tokens were refreshed.")
+	}
 }
 
 // getProfileHealth returns health status for a profile.

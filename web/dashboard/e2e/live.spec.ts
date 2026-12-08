@@ -248,6 +248,51 @@ test.describe("with a running caam serve", () => {
     await expect(saved).toBeVisible({ timeout: 5_000 });
   });
 
+  test("saves the selected isolated account without reading the same-named vault or live login", async ({ page }) => {
+    const name = "e2e-isolated-work";
+    const target = "e2e-isolated-snapshot";
+    const dataRoot = path.join(home, ".local", "share", "caam");
+    const profileRoot = path.join(dataRoot, "profiles", "codex", name);
+    const sourcePath = path.join(profileRoot, "codex_home", "auth.json");
+    const nativePath = path.join(home, ".codex", "auth.json");
+    const savedPath = path.join(dataRoot, "vault", "codex", name, "auth.json");
+    const credential = (account: string) => JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: `synthetic-browser-${account}` });
+    const live = credential("host-A"), isolated = credential("isolated-B"), existing = credential("vault-C");
+    for (const [file, contents] of [[nativePath, live], [savedPath, existing], [sourcePath, isolated]]) {
+      mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      writeFileSync(file, contents, { mode: 0o600 });
+    }
+    const metadata = JSON.stringify({ name, provider: "codex", auth_mode: "api-key", base_path: profileRoot, description: "Isolated browser fixture B" });
+    writeFileSync(path.join(profileRoot, "profile.json"), metadata, { mode: 0o600 });
+    const mutations: { url: string; body: unknown }[] = [];
+    page.on("request", (request) => {
+      if (request.method() === "POST" && request.url().startsWith(apiBase + "/api/v1/actions/")) {
+        mutations.push({ url: request.url(), body: request.postDataJSON() });
+      }
+    });
+    const link = new URL(dashboardLink);
+    link.pathname = "/profiles";
+    await page.goto(link.href);
+    const table = page.getByRole("table", { name: "Isolated profiles", exact: true });
+    await expect(table).toContainText("Isolated browser fixture B");
+    await expect(table.getByRole("button", { name: /Activate/ })).toHaveCount(0);
+    await table.getByRole("button", { name: `Prepare snapshot of isolated codex profile ${name}` }).click();
+    const save = page.getByRole("button", { name: "Save isolated snapshot", exact: true });
+    await expect(save).toBeDisabled();
+    await expect(page.getByText(`Vault snapshot codex/${name} already exists.`, { exact: false })).toBeVisible();
+    await page.getByLabel("New vault snapshot name", { exact: true }).fill(target);
+    const confirmation = await answerConfirmation(page, () => save.click(), true);
+    expect(confirmation).toContain(`stopped isolated codex/${name} login to a new vault snapshot codex/${target}`);
+    await expect(page.getByText(`Saved isolated codex/${name} to vault codex/${target}. The live login was not changed.`, { exact: true })).toBeVisible();
+    expect(mutations).toEqual([{ url: apiBase + "/api/v1/actions/backup-isolated",
+      body: { source: "isolated", tool: "codex", source_profile: name, profile: target } }]);
+    expect(readFileSync(path.join(dataRoot, "vault", "codex", target, "auth.json"), "utf8")).toBe(isolated);
+    expect(readFileSync(sourcePath, "utf8")).toBe(isolated);
+    expect(readFileSync(nativePath, "utf8")).toBe(live);
+    expect(readFileSync(savedPath, "utf8")).toBe(existing);
+    expect(readFileSync(path.join(profileRoot, "profile.json"), "utf8")).toBe(metadata);
+  });
+
   test("asks for a new token after it is rejected", async ({ page }) => {
     await page.goto(`/#${new URLSearchParams({ token: "wrong", api: apiBase })}`);
     await expect(page.getByText("caam rejected the token. Paste the current one.")).toBeVisible();

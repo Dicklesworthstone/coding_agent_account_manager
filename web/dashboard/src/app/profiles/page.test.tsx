@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { connect, disconnect, resetConnectionForTests } from "@/lib/connection";
-import type { ProfileInfo } from "@/lib/api";
+import type { IsolatedProfileInfo, ProfileInfo } from "@/lib/api";
 import ProfilesPage from "./page";
 
 vi.mock("next/navigation", () => ({
@@ -18,8 +18,10 @@ const conn = { baseUrl: "http://127.0.0.1:7892", token: "profile-fixture-token" 
 function json(value: unknown, status = 200) {
   return new Response(JSON.stringify(value), { status });
 }
-type Body = { tool: string; profile: string; overwrite?: boolean };
+type Body = { tool: string; profile: string; overwrite?: boolean; source?: string; source_profile?: string };
 let saved: ProfileInfo[];
+let isolatedSaved: IsolatedProfileInfo[];
+let isolatedFailure: boolean;
 let posts: { path: string; body: Body; signal?: AbortSignal | null }[];
 let postReply: (path: string, body: Body) => Response | Promise<Response>;
 let profileFailure: boolean;
@@ -36,6 +38,8 @@ beforeEach(() => {
     { tool: "claude", name: "_backup_1", active: false, system: true },
   ];
   posts = [];
+  isolatedSaved = [];
+  isolatedFailure = false;
   profileFailure = false;
   profileReads = 0;
   postReply = (path, body) => {
@@ -45,6 +49,10 @@ beforeEach(() => {
     }
     if (!saved.some((profile) => profile.tool === body.tool && profile.name === body.profile)) {
       saved.push({ tool: body.tool, name: body.profile, active: false, system: false });
+    }
+    if (path.endsWith("/backup-isolated")) {
+      return json({ success: true, published: true, source: "isolated", tool: body.tool,
+        source_profile: body.source_profile, profile: body.profile, warnings: ["The two copies share one OAuth grant."] });
     }
     return json({ success: true, tool: body.tool, profile: body.profile });
   };
@@ -57,6 +65,8 @@ beforeEach(() => {
     }
     if (path === "/api/v1/status") return json({ version: "1", timestamp: "2026-10-07T18:00:00Z",
       tools: ["claude", "codex", "cursor", "gemini", "grok", "opencode", "agy"].map((tool) => ({ tool, logged_in: tool === "claude" })) });
+    if (path === "/api/v1/isolated-profiles") return isolatedFailure ? json({ error: "isolated store unavailable" }, 503)
+      : json({ available: true, supported_tools: ["claude", "codex", "gemini"], count: isolatedSaved.length, profiles: isolatedSaved });
     profileReads += 1;
     return profileFailure ? json({ error: "vault unavailable" }, 503) : json({ count: saved.length, profiles: saved });
   }));
@@ -225,5 +235,95 @@ describe("ProfilesPage", () => {
     expect(screen.getByRole("button", { name: "Activate claude profile home" })).toBeEnabled();
     await act(async () => { resolve(json({ success: true, message: "stale success" })); });
     expect(screen.queryByText("stale success")).not.toBeInTheDocument();
+  });
+
+  it("keeps same-named isolated and vault accounts separate and snapshots only the explicit source", async () => {
+    isolatedSaved = [{ source: "isolated", tool: "claude", name: "home", description: "Isolated account B", locked: false, snapshot_available: true }];
+    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+    await loaded();
+    const table = await screen.findByRole("table", { name: "Isolated profiles" });
+    expect(within(table).getByText("Isolated account B")).toBeInTheDocument();
+    expect(within(table).queryByText("Cooldown: 4m")).not.toBeInTheDocument();
+    expect(within(table).queryByText("b@example.test")).not.toBeInTheDocument();
+    expect(within(table).queryByRole("button", { name: /Activate/ })).not.toBeInTheDocument();
+    fireEvent.click(within(table).getByRole("button", { name: "Prepare snapshot of isolated claude profile home" }));
+    expect(screen.getByLabelText("New vault snapshot name")).toHaveValue("home");
+    expect(screen.getByRole("button", { name: "Save isolated snapshot" })).toBeDisabled();
+    expect(screen.getByText(/Vault snapshot claude\/home already exists/)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("New vault snapshot name"), { target: { value: "isolated-copy" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save isolated snapshot" }));
+    expect(posts).toHaveLength(0);
+    expect(confirm).toHaveBeenLastCalledWith(expect.stringContaining("stopped isolated claude/home login to a new vault snapshot claude/isolated-copy"));
+    fireEvent.click(screen.getByRole("button", { name: "Save isolated snapshot" }));
+    expect(await screen.findByText("Saved isolated claude/home to vault claude/isolated-copy")).toBeInTheDocument();
+    expect(screen.getByText("The two copies share one OAuth grant.")).toBeInTheDocument();
+    expect(posts.map(({ path, body }) => ({ path, body }))).toEqual([{
+      path: "/api/v1/actions/backup-isolated",
+      body: { source: "isolated", tool: "claude", source_profile: "home", profile: "isolated-copy" },
+    }]);
+    expect(screen.queryByLabelText("New vault snapshot name")).not.toBeInTheDocument();
+    expect(await within(screen.getByRole("table", { name: "Saved profiles" })).findByText("isolated-copy")).toBeInTheDocument();
+  });
+
+  it("keeps locked and unsupported isolated accounts visible with unavailable actions", async () => {
+    isolatedSaved = [
+      { source: "isolated", tool: "claude", name: "running", locked: true, snapshot_available: false, snapshot_reason: "Stop the isolated session first." },
+      { source: "isolated", tool: "claude", name: "key", locked: false, snapshot_available: false, snapshot_reason: "Only isolated OAuth snapshots are supported." },
+    ];
+    await loaded();
+    const table = await screen.findByRole("table", { name: "Isolated profiles" });
+    expect(within(table).getByText("Stop the isolated session first.")).toBeInTheDocument();
+    expect(within(table).getByText("Only isolated OAuth snapshots are supported.")).toBeInTheDocument();
+    expect(within(table).getByRole("button", { name: "Prepare snapshot of isolated claude profile running" })).toBeDisabled();
+    expect(within(table).getByRole("button", { name: "Prepare snapshot of isolated claude profile key" })).toBeDisabled();
+    expect(posts).toHaveLength(0);
+  });
+
+  it("disables isolated snapshotting after a failed isolated refresh without disabling vault activation", async () => {
+    isolatedSaved = [{ source: "isolated", tool: "claude", name: "isolated", locked: false, snapshot_available: true }];
+    await loaded();
+    await screen.findByRole("table", { name: "Isolated profiles" });
+    isolatedFailure = true;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("isolated store unavailable");
+    expect(screen.getByRole("button", { name: "Prepare snapshot of isolated claude profile isolated" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Activate claude profile home" })).toBeEnabled();
+  });
+
+  it("reports partial publication as unconfirmed and refreshes the destination without replaying", async () => {
+    isolatedSaved = [{ source: "isolated", tool: "claude", name: "isolated", locked: false, snapshot_available: true }];
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    postReply = (_path, body) => {
+      saved.push({ tool: body.tool, name: body.profile, active: false, system: false });
+      return json({ success: false, published: true, source: "isolated", tool: body.tool,
+        source_profile: body.source_profile, profile: body.profile, message: "Snapshot published, but durability could not be confirmed.",
+        warnings: ["Inspect the saved entry before retrying."] });
+    };
+    await loaded();
+    fireEvent.click(await screen.findByRole("button", { name: "Prepare snapshot of isolated claude profile isolated" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save isolated snapshot" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("durability could not be confirmed");
+    expect(screen.getByText("Inspect the saved entry before retrying.")).toBeInTheDocument();
+    expect(await within(screen.getByRole("table", { name: "Saved profiles" })).findByText("isolated")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save isolated snapshot" })).toBeDisabled();
+    expect(posts).toHaveLength(1);
+  });
+
+  it("aborts an isolated snapshot on reconnection and ignores a stale acknowledgement", async () => {
+    isolatedSaved = [{ source: "isolated", tool: "claude", name: "isolated", locked: false, snapshot_available: true }];
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    let resolve!: (response: Response) => void;
+    postReply = () => new Promise<Response>((complete) => { resolve = complete; });
+    await loaded();
+    fireEvent.click(await screen.findByRole("button", { name: "Prepare snapshot of isolated claude profile isolated" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save isolated snapshot" }));
+    await act(async () => { disconnect(); connect(conn); });
+    await screen.findByRole("table", { name: "Isolated profiles" });
+    expect(posts[0].signal?.aborted).toBe(true);
+    expect(screen.queryByLabelText("New vault snapshot name")).not.toBeInTheDocument();
+    await act(async () => { resolve(json({ success: true, published: true, source: "isolated", tool: "claude",
+      source_profile: "isolated", profile: "isolated", message: "stale isolated success" })); });
+    expect(screen.queryByText("stale isolated success")).not.toBeInTheDocument();
+    expect(posts).toHaveLength(1);
   });
 });

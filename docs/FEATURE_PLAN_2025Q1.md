@@ -188,6 +188,16 @@ keychain. Both import entrypoints can capture a keychain-only login directly
 into the unpublished profile, preserving native files and surfacing denied
 keychain reads instead of importing a stale account.
 
+Imported Claude, Codex, and Gemini registrations are now visible in the local
+dashboard's separate isolated-account inventory. A source-specific snapshot
+action bridges a stopped registration into a new vault account through the
+same guarded publication used by `caam profile backup`. It preserves native
+credentials and existing vault accounts, distinguishes identical names across
+stores, and reports incomplete publication acknowledgement without claiming
+success or retrying automatically. Published snapshots enter the durable sync
+queue. Registration and session-lock notifications refresh this inventory
+without recursively watching isolated tool caches or reading their credentials.
+
 #### 2.3 Init Wizard Enhancement
 
 **What:** Integrate auth detection and import into the init wizard.
