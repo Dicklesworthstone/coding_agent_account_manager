@@ -104,6 +104,24 @@ func TestAgyKeychainRoundTrip(t *testing.T) {
 	}
 }
 
+func TestAgyKeychainInteractionWithoutDiagnostic(t *testing.T) {
+	testutil.FakeKeychain(t)
+	bin := filepath.Join(t.TempDir(), "security")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nexit 36\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CAAM_KEYCHAIN_BIN", bin)
+	_, err := keychain.ReadAgy()
+	if !errors.Is(err, keychain.ErrDenied) {
+		t.Fatalf("exit 36 reported %v, want ErrDenied", err)
+	}
+	for _, hint := range []string{"SSH", "CAAM_KEYCHAIN=0", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1"} {
+		if !strings.Contains(err.Error(), hint) {
+			t.Errorf("missing %q in interaction error", hint)
+		}
+	}
+}
+
 func TestAgyKeychainRejectsInvalidAndLocked(t *testing.T) {
 	items := testutil.FakeKeychain(t)
 

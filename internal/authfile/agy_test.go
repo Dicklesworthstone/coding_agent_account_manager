@@ -507,4 +507,45 @@ func TestAgy_KeychainRespectsGeminiHomeOverrideAndLockedKeychain(t *testing.T) {
 	}
 }
 
+// A file-backed native login and a different desktop login can coexist.
+func TestAgyForcedFileStoragePreservesBothAccounts(t *testing.T) {
+	for _, locked := range []string{"0", "1"} {
+		t.Run("locked="+locked, func(t *testing.T) {
+			items := testutil.FakeKeychain(t)
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("GEMINI_HOME", "")
+			t.Setenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
+			t.Setenv("CAAM_FAKE_KEYCHAIN_LOCKED", locked)
+			const desktop = `{"token":"synthetic-desktop"}`
+			testutil.FakeKeychainStore(t, items, keychain.AgyService, keychain.AgyAccount, desktop)
+
+			fs := AntigravityAuthFiles()
+			path := fs.Files[0].Path
+			writeFixtureFile(t, path, agyFakeToken)
+			v := NewVault(t.TempDir())
+			if err := v.Backup(fs, "file-account"); err != nil {
+				t.Fatal(err)
+			}
+			if readFixtureFile(t, v.BackupPath("agy", "file-account", agyTokenFile)) != agyFakeToken || readFixtureFile(t, path) != agyFakeToken {
+				t.Fatal("backup replaced the file-backed grant with another account")
+			}
+			if err := ClearAuthFiles(fs); err != nil {
+				t.Fatal(err)
+			}
+			if HasAuthFilesReadOnly(fs) {
+				t.Fatal("logged-out file account fell back to the desktop account")
+			}
+			if err := v.Restore(fs, "file-account"); err != nil {
+				t.Fatal(err)
+			}
+			if readFixtureFile(t, path) != agyFakeToken {
+				t.Fatal("restore did not publish the saved file account")
+			}
+			if got, ok := testutil.FakeKeychainRead(t, items, keychain.AgyService); !ok || got != desktop {
+				t.Fatal("file-backed account operations modified the desktop login")
+			}
+		})
+	}
+}
+
 var _ = agyFakeCreds

@@ -25,7 +25,7 @@
 //   - On macOS desktop sessions, agy stores its credential in the login Keychain
 //     via go-keyring (service "gemini", account "antigravity", prefixed with
 //     "go-keyring-base64:") and does not write the token file. caam bridges that
-//     Keychain item to/from the token file when GEMINI_HOME is unset (issue #140).
+//     Keychain item to/from the token file for default-home logins unless file storage is forced.
 //
 // Auth file swapping (PRIMARY use case for caam):
 //   - Backup the antigravity-oauth-token + google_accounts.json + oauth_creds.json
@@ -413,7 +413,7 @@ func (p *Provider) DetectExistingAuth() (*provider.AuthDetection, error) {
 		}
 	}
 
-	if os.Getenv("GEMINI_HOME") == "" && keychain.Enabled() {
+	if keychain.AgyEnabled() {
 		kcLoc := provider.AuthLocation{
 			Path:        KeychainSource,
 			Description: "Antigravity CLI OAuth token (macOS login keychain)",
@@ -531,7 +531,7 @@ func activeAccountEmail(accountsPath string) string {
 }
 
 func readKeychainToken() ([]byte, error) {
-	if os.Getenv("GEMINI_HOME") != "" || !keychain.Enabled() {
+	if !keychain.AgyEnabled() {
 		return nil, keychain.ErrNoKeychain
 	}
 	data, err := keychain.ReadAgy()

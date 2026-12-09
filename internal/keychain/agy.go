@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -19,6 +20,19 @@ const (
 
 	goKeyringBase64Prefix = "go-keyring-base64:"
 )
+
+// AgyEnabled reports whether the selected native Antigravity login uses the
+// host keychain bridge. Explicit homes and forced file storage use token files.
+func AgyEnabled() bool {
+	if os.Getenv("GEMINI_HOME") != "" || !Enabled() {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"))) {
+	case "1", "true", "yes", "on":
+		return false
+	}
+	return true
+}
 
 // DecodeGoKeyringSecret decodes a secret read via macOS `security -w` that may
 // have been stored by zalando/go-keyring. `security -w` emits hex when a

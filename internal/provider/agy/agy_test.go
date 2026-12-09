@@ -571,6 +571,23 @@ func TestAgyKeychainAuthorityAndExplicitHome(t *testing.T) {
 	if _, err := p.ImportAuth(ctx, TokenPath(), prof); !errors.Is(err, keychain.ErrDenied) {
 		t.Fatalf("canonical import used stale mirror after keychain denial: %v", err)
 	}
+	t.Run("forced file storage", func(t *testing.T) {
+		t.Setenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "YES")
+		detected, err := p.DetectExistingAuth()
+		if err != nil || !detected.Found || detected.Primary.Path != TokenPath() {
+			t.Fatalf("file-backed detection failed: %v", err)
+		}
+		files, err := p.ImportAuth(ctx, detected.Primary.Path, prof)
+		if err != nil || len(files) != 1 {
+			t.Fatalf("file-backed import failed: %v", err)
+		}
+		if data, err := os.ReadFile(files[0]); err != nil || string(data) != "synthetic-stale-mirror" {
+			t.Fatal("import did not preserve the selected file")
+		}
+		if _, err := p.ImportAuth(ctx, KeychainSource, prof); !errors.Is(err, keychain.ErrNoKeychain) {
+			t.Fatalf("import with a keychain source bypassed forced file storage: %v", err)
+		}
+	})
 	t.Setenv("GEMINI_HOME", filepath.Dir(filepath.Dir(TokenPath())))
 	det, err = p.DetectExistingAuth()
 	if err != nil || !det.Found || det.Primary.Path != TokenPath() {

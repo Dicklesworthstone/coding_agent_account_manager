@@ -2016,7 +2016,7 @@ func toolKeychainPathStatus(tool string) (status, label, desc string) {
 				"Keychain access denied; unlock login keychain or set CAAM_KEYCHAIN=0"
 		}
 	case "agy":
-		if os.Getenv("GEMINI_HOME") != "" {
+		if !keychain.AgyEnabled() {
 			return "", "", ""
 		}
 		_, err := keychain.ReadAgy()
@@ -2026,7 +2026,7 @@ func toolKeychainPathStatus(tool string) (status, label, desc string) {
 				"Antigravity CLI OAuth token (authoritative on macOS desktop; mirrored to antigravity-oauth-token)"
 		case errors.Is(err, keychain.ErrDenied):
 			return "denied", fmt.Sprintf("macOS login keychain (service %q, account %q)", keychain.AgyService, keychain.AgyAccount),
-				"Keychain access denied; unlock login keychain or set CAAM_KEYCHAIN=0"
+				"Unlock the macOS login keychain for this session. For an existing file-backed login, set AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 for both agy and caam."
 		}
 	}
 	return "", "", ""

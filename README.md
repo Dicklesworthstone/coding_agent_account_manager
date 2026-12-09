@@ -1154,6 +1154,14 @@ sel=$(caam ls claude | fzf --prompt 'claude> ') && [ -n "$sel" ] && caam activat
 
 #### Antigravity quota and recovery
 
+On macOS, if your Antigravity account uses the token file, export
+`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` in the environment used by both `agy`
+and `caam`. Backup, activation, logout, discovery and expiry checks then use
+the file under `~/.gemini/antigravity-cli/`. An existing desktop Keychain
+login can stay separate. Changing this setting selects a storage location and
+does not migrate credentials between locations.
+
+
 On Linux, `caam limits agy` reads the native CLI's five-hour and weekly quota
 for each model group. Use `--model gemini` or `--model claude` to select the
 Gemini or Claude/GPT group; without a model, every group constrains account

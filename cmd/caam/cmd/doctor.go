@@ -1120,7 +1120,7 @@ func checkClaudeKeychain() *CheckResult {
 // CLI (agy). On macOS desktop sessions agy stores its OAuth token under
 // service "gemini" / account "antigravity" rather than on disk (issue #140).
 func checkAgyKeychain() *CheckResult {
-	if !keychain.Enabled() || os.Getenv("GEMINI_HOME") != "" {
+	if !keychain.AgyEnabled() {
 		return nil
 	}
 	check := &CheckResult{Name: "agy keychain"}
@@ -1144,7 +1144,7 @@ func checkAgyKeychain() *CheckResult {
 	case errors.Is(err, keychain.ErrDenied):
 		check.Status = "fail"
 		check.Message = "the login keychain refused access"
-		check.Details = "Unlock the login keychain and allow access when prompted, or set CAAM_KEYCHAIN=0 to fall back to ~/.gemini/antigravity-cli/antigravity-oauth-token"
+		check.Details = "Unlock the macOS login keychain for this session. For an existing file-backed login, set AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 for both agy and caam."
 	default:
 		check.Status = "fail"
 		check.Message = err.Error()
