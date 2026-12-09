@@ -24,7 +24,7 @@ func TestGrokPrecheckSwitchesToResetZero(t *testing.T) {
 	if active, err := vault.ActiveProfile(files); err != nil || active != "spent" {
 		t.Fatalf("could not establish spent profile as active: %q, %v", active, err)
 	}
-	if switched, err := runPrecheck(context.Background(), os.Stderr, "grok", 0.8, true, nil, rotation.AlgorithmSmart, config.DefaultSPMConfig(), ""); err != nil || !switched {
+	if switched, err := runPrecheck(context.Background(), os.Stderr, "grok", 0.8, true, rotation.NewSelector(rotation.AlgorithmSmart, nil, nil), config.DefaultSPMConfig(), ""); err != nil || !switched {
 		t.Fatalf("precheck did not switch from spent quota to the reset-zero account: %v", err)
 	}
 	if active, err := vault.ActiveProfile(files); err != nil || active != "fresh" {
@@ -118,7 +118,7 @@ func TestSubscriptionPrecheckSwitchesOnlyToMeasuredBelowThreshold(t *testing.T) 
 				if err != nil {
 					t.Fatal(err)
 				}
-				switched, err := runPrecheck(context.Background(), os.Stderr, provider, 0.8, true, nil, rotation.AlgorithmRoundRobin, config.DefaultSPMConfig(), "")
+				switched, err := runPrecheck(context.Background(), os.Stderr, provider, 0.8, true, rotation.NewSelector(rotation.AlgorithmRoundRobin, nil, nil), config.DefaultSPMConfig(), "")
 				if err != nil || switched != hasReady {
 					t.Fatalf("precheck switched=%v, want %v: %v", switched, hasReady, err)
 				}
@@ -146,7 +146,7 @@ func TestProactivePrecheckSkipsMalformedSibling(t *testing.T) {
 	if err := vault.Restore(files, "current"); err != nil {
 		t.Fatal(err)
 	}
-	if switched, err := runPrecheck(context.Background(), os.Stderr, "codex", 0.8, true, nil, rotation.AlgorithmRoundRobin, config.DefaultSPMConfig(), ""); err != nil || !switched {
+	if switched, err := runPrecheck(context.Background(), os.Stderr, "codex", 0.8, true, rotation.NewSelector(rotation.AlgorithmRoundRobin, nil, nil), config.DefaultSPMConfig(), ""); err != nil || !switched {
 		t.Fatalf("malformed sibling prevented a measured healthy backup from being selected: %v", err)
 	}
 	if active, err := vault.ActiveProfile(files); err != nil || active != "ready" {
@@ -259,7 +259,7 @@ func TestClaudePrecheckRespectsModelQuotaDuringActivation(t *testing.T) {
 			if err := vault.Restore(files, "current"); err != nil {
 				t.Fatal(err)
 			}
-			switched, err := runPrecheck(context.Background(), os.Stderr, "claude", 0.8, true, nil, rotation.AlgorithmRoundRobin, config.DefaultSPMConfig(), model)
+			switched, err := runPrecheck(context.Background(), os.Stderr, "claude", 0.8, true, rotation.NewSelector(rotation.AlgorithmRoundRobin, nil, nil), config.DefaultSPMConfig(), model)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -300,7 +300,7 @@ func TestPrecheckPreservesNativeLoginChangedDuringQuotaProbe(t *testing.T) {
 				}
 				return transport.RoundTrip(req)
 			})
-			switched, err := runPrecheck(context.Background(), os.Stderr, "codex", 0.8, true, nil, rotation.AlgorithmRoundRobin, config.DefaultSPMConfig(), "")
+			switched, err := runPrecheck(context.Background(), os.Stderr, "codex", 0.8, true, rotation.NewSelector(rotation.AlgorithmRoundRobin, nil, nil), config.DefaultSPMConfig(), "")
 			if switched || err == nil || !strings.Contains(err.Error(), "authentication changed during quota precheck") {
 				t.Fatalf("native login replacement did not stop the run: switched=%v err=%v", switched, err)
 			}

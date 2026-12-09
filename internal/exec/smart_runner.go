@@ -625,6 +625,7 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 	}
 	nextProfile = selection.Selected
 	switchOptions.ExpectedIncoming = selection.QuotaIdentity
+	switchOptions.QuotaValidUntil = selection.QuotaValidUntil
 	if err := ctx.Err(); err != nil {
 		r.failWithManual("context cancelled before handoff: %v", err)
 		return

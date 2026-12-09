@@ -45,6 +45,10 @@ type SwitchOptions struct {
 	// retains ordinary switching without a measured-generation constraint.
 	ExpectedIncoming *AccountIdentity
 
+	// QuotaValidUntil is the first reset that invalidates the quota decision.
+	// A zero deadline leaves ordinary credential activation unchanged.
+	QuotaValidUntil time.Time
+
 	// GeminiHandoff binds a saved Gemini target to the fixed authentication
 	// environment of an already-running child. Check its full captured source,
 	// including project context, before any native credential is replaced.
@@ -564,6 +568,9 @@ func (s *LiveAuthSnapshot) HasFiles() bool {
 // WithMutationLock. Native clients do not take that lock; callers must still
 // use the captured-state ExpectedLive guard for later backup or restoration.
 func (s *LiveAuthSnapshot) CheckUnchanged(fileSet AuthFileSet) error {
+	if err := s.checkSelection(fileSet); err != nil {
+		return err
+	}
 	if fileSet.Tool == "gemini" {
 		if err := checkGeminiEnrollmentFiles(fileSet); err != nil {
 			return err
@@ -602,6 +609,14 @@ func (s *LiveAuthSnapshot) checkSelection(fileSet AuthFileSet) error {
 		if before.Tool != spec.Tool || before.Path != spec.Path || before.Required != spec.Required {
 			return fmt.Errorf("native authentication paths changed; refusing enrollment mutation")
 		}
+	}
+	return nil
+}
+
+// CheckQuotaDeadline checks time-sensitive quota evidence at activation or launch.
+func (opts SwitchOptions) CheckQuotaDeadline() error {
+	if !opts.QuotaValidUntil.IsZero() && !time.Now().Before(opts.QuotaValidUntil) {
+		return fmt.Errorf("measured quota crossed its reset time; refresh quota before activation")
 	}
 	return nil
 }
@@ -688,6 +703,9 @@ func (v *Vault) Switch(fileSet AuthFileSet, target string, opts SwitchOptions) (
 	}
 	defer release()
 
+	if err := opts.CheckQuotaDeadline(); err != nil {
+		return result, err
+	}
 	// Validate the target before even mirroring a keychain or creating a
 	// recovery directory. Preparing Claude settings is read-only.
 	if err := v.ValidateProfileCredentials(fileSet, target); err != nil {
@@ -787,6 +805,9 @@ func (v *Vault) Switch(fileSet AuthFileSet, target string, opts SwitchOptions) (
 		result.Identity = &confirmed
 	}
 	incomingIdentity := accountIdentity(incoming)
+	if err := opts.CheckQuotaDeadline(); err != nil {
+		return result, err
+	}
 	if opts.ExpectedIncoming != nil && !opts.ExpectedIncoming.SameCredential(incomingIdentity) {
 		return result, fmt.Errorf("incoming credential changed since eligibility was checked; refusing activation")
 	}
@@ -828,6 +849,9 @@ func (v *Vault) Switch(fileSet AuthFileSet, target string, opts SwitchOptions) (
 			return result, err
 		}
 		result.PreviousProfile = target
+		if err := opts.CheckQuotaDeadline(); err != nil {
+			return result, err
+		}
 		result.KeptLive = true
 		result.InstalledIdentity = installed
 		if fileSet.Tool == "agy" {
@@ -870,6 +894,9 @@ func (v *Vault) Switch(fileSet AuthFileSet, target string, opts SwitchOptions) (
 			return result, err
 		}
 		if err := checkClaudeActivation(fileSet, incoming); err != nil {
+			return result, err
+		}
+		if err := opts.CheckQuotaDeadline(); err != nil {
 			return result, err
 		}
 		result.KeptLive = true
@@ -970,6 +997,12 @@ func (v *Vault) Switch(fileSet AuthFileSet, target string, opts SwitchOptions) (
 			return result, err
 		}
 	}
+	if err := opts.CheckQuotaDeadline(); err != nil {
+		return result, err
+	}
+	if err := nativeBefore.checkSelection(fileSet); err != nil {
+		return result, err
+	}
 	result.RestoreStarted = true
 	if recovery != nil {
 		// Publish the captured bytes while checking the captured native
@@ -987,7 +1020,8 @@ func (v *Vault) Switch(fileSet AuthFileSet, target string, opts SwitchOptions) (
 			return result, fmt.Errorf("restore handoff target: %w", err)
 		}
 		result.Recovery = recovery
-	} else if fileSet.Tool == "codex" || fileSet.Tool == "grok" || fileSet.Tool == "opencode" || fileSet.Tool == "cursor" {
+	} else if fileSet.Tool == "codex" || fileSet.Tool == "grok" || fileSet.Tool == "opencode" || fileSet.Tool == "cursor" ||
+		(fileSet.Tool == "agy" && nativeBefore.antigravityStore == "") {
 		// File-backed activation also publishes the captured target. Reopening
 		// a profile here could install an excluded alias after the check and
 		// return an identity belonging to the previously observed account.
@@ -995,9 +1029,9 @@ func (v *Vault) Switch(fileSet AuthFileSet, target string, opts SwitchOptions) (
 		if err != nil {
 			return result, err
 		}
-		if err := v.publishSelectedSwitch(fileSet, newLiveAuthSnapshot(fileSet, live), installed, func() error {
+		if err := v.publishSelectedSwitch(fileSet, nativeBefore, installed, func() error {
 			return v.checkRecoveryProfile(fileSet, target, incoming)
-		}); err != nil {
+		}, opts.CheckQuotaDeadline); err != nil {
 			return result, fmt.Errorf("restore target: %w", err)
 		}
 	} else {
@@ -1177,7 +1211,7 @@ func (v *Vault) RecoverSwitch(fileSet AuthFileSet, recovery *SwitchRecovery) err
 // Only the credential being installed is subject to admission. Saved outgoing
 // evidence can legitimately contain a consumed predecessor and must remain
 // available for inspection or preservation while switching to another account.
-func (v *Vault) publishSelectedSwitch(fileSet AuthFileSet, before, after *LiveAuthSnapshot, checkSources func() error) error {
+func (v *Vault) publishSelectedSwitch(fileSet AuthFileSet, before, after *LiveAuthSnapshot, checkSources func() error, beforeFirstWrite ...func() error) error {
 	// switchTargetSnapshot can overlay captured files on an outgoing snapshot.
 	// Derive selection from the bytes actually being published, not its retained
 	// account metadata or the path of an earlier saved-file observation.
@@ -1186,19 +1220,31 @@ func (v *Vault) publishSelectedSwitch(fileSet AuthFileSet, before, after *LiveAu
 			return err
 		}
 		return v.CheckSelectedRenewal(fileSet.Tool, after.state.files)
-	})
+	}, beforeFirstWrite...)
 }
 
 // The caller holds the managed vault mutation lock. Native clients do not use
 // it, so every publication still checks the complete expected file generation.
 // This intentionally does not promise a transaction across multiple files.
-func publishGuardedSwitch(fileSet AuthFileSet, before, after *LiveAuthSnapshot, checkSources func() error) error {
-	expected := newLiveAuthSnapshot(before.fileSet, before.state)
+func publishGuardedSwitch(fileSet AuthFileSet, before, after *LiveAuthSnapshot, checkSources func() error, beforeFirstWrite ...func() error) error {
+	// Preserve the captured authority and paths as well as the bytes. A
+	// fresh snapshot constructor would reselect the current native store.
+	expected := *before
+	expected.state.files = cloneSwitchFiles(before.state.files)
+	expected.state.nativeFiles = cloneSwitchFiles(before.state.nativeFiles)
 	check := func() error {
 		if err := checkSources(); err != nil {
 			return err
 		}
-		return expected.CheckUnchanged(fileSet)
+		if err := expected.CheckUnchanged(fileSet); err != nil {
+			return err
+		}
+		for _, guard := range beforeFirstWrite {
+			if err := guard(); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	if err := check(); err != nil {
 		return err
@@ -1232,6 +1278,9 @@ func publishGuardedSwitch(fileSet AuthFileSet, before, after *LiveAuthSnapshot, 
 			delete(expected.state.files, name)
 			delete(expected.state.nativeFiles, name)
 		}
+		// The first native change committed this activation. Complete its
+		// companion files even if the measured quota rolls over mid-copy.
+		beforeFirstWrite = nil
 	}
 	return check()
 }

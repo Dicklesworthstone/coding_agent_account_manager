@@ -851,7 +851,7 @@ func renderBestProfile(w io.Writer, format string, results []usage.ProfileUsage,
 	// seat and it is not a reason to switch.
 	var usable, available []usage.ProfileUsage
 	for _, r := range results {
-		if r.Usage == nil || !r.Usage.NumericQuotaKnown() || r.Usage.IsNearLimitForModel(1, model) {
+		if !r.Usage.QuotaKnownForModel(model, time.Now()) || r.Usage.IsNearLimitForModel(1, model) {
 			continue
 		}
 		usable = append(usable, r)
@@ -1063,7 +1063,7 @@ func generateLimitsRecommendations(results []usage.ProfileUsage, threshold float
 		// Find profiles that need attention
 		var nearLimit, healthy []usage.ProfileUsage
 		for _, p := range profiles {
-			if p.Usage == nil || !p.Usage.NumericQuotaKnown() {
+			if !p.Usage.QuotaKnownForModel(model, time.Now()) {
 				continue
 			}
 			if p.Usage.IsNearLimitForModel(1, model) || p.Usage.IsNearLimitForModel(threshold, model) {

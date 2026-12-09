@@ -2,6 +2,7 @@ package rotation
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 )
@@ -46,6 +47,9 @@ func quotaIneligibilityReason(u *UsageInfo, scopedLabel string) string {
 	}
 	if u.Error != "" {
 		return "Usage data unavailable: quota read failed"
+	}
+	if !u.QuotaValidUntil.IsZero() && !time.Now().Before(u.QuotaValidUntil) {
+		return "Usage data unavailable: quota window reset since measurement"
 	}
 	windows := []struct {
 		label   string

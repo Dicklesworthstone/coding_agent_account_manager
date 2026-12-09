@@ -13,7 +13,6 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authpool"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/config"
-	caamdb "github.com/Dicklesworthstone/coding_agent_account_manager/internal/db"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/exec"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/rotation"
@@ -191,15 +190,20 @@ func runWrap(cmd *cobra.Command, args []string) error {
 		cwd, _ = os.Getwd()
 	}
 
+	selector := rotation.NewSelector(algorithm, healthStore, db)
+	bindRotationVault(selector)
+	applyRotationPolicy(selector, spmCfg, "")
+
 	// Precheck: switch profile if near limit before running
+	var precheckSwitched bool
 	precheck, _ := cmd.Flags().GetBool("precheck")
 	precheckThreshold, _ := cmd.Flags().GetFloat64("precheck-threshold")
 	if precheck && isLimitsProvider(tool) {
-		switched, err := runPrecheck(ctx, cmd.ErrOrStderr(), tool, precheckThreshold, quiet, db, algorithm, spmCfg, modelFromArgs(cliArgs))
+		precheckSwitched, err = runPrecheck(ctx, cmd.ErrOrStderr(), tool, precheckThreshold, quiet, selector, spmCfg, modelFromArgs(cliArgs))
 		if err != nil {
 			return err
 		}
-		if switched && !quiet {
+		if precheckSwitched && !quiet {
 			fmt.Fprintf(cmd.ErrOrStderr(), "caam: switched profile before running (usage was near limit)\n")
 		}
 	} else if precheck {
@@ -220,10 +224,6 @@ func runWrap(cmd *cobra.Command, args []string) error {
 		_ = pool.Load(authpool.PersistOptions{})
 	}
 
-	// Initialize Rotation Selector
-	selector := rotation.NewSelector(algorithm, healthStore, db)
-	bindRotationVault(selector)
-	applyRotationPolicy(selector, spmCfg, "")
 	var beforeSelection func(context.Context, []string) error
 	if precheck && isLimitsProvider(tool) {
 		beforeSelection = newRunQuotaRefresher(vault.BasePath(), tool, modelFromArgs(cliArgs), selector)
@@ -269,6 +269,9 @@ func runWrap(cmd *cobra.Command, args []string) error {
 	activeProfileName, err := vault.CurrentProfile(fileSet)
 	if err != nil {
 		return fmt.Errorf("read current auth: %w", err)
+	}
+	if precheckSwitched && tool == "agy" && activeProfileName == "" {
+		return fmt.Errorf("prechecked Antigravity login changed before launch; retry the run")
 	}
 	stdin := cmd.InOrStdin()
 	stdinTerminal := runInputIsTerminal(stdin)
@@ -332,6 +335,7 @@ func runWrap(cmd *cobra.Command, args []string) error {
 		activeProfileName = res.Selected
 		switchOptions := switchOptionsFromConfig(spmCfg)
 		switchOptions.ExpectedIncoming = res.QuotaIdentity
+		switchOptions.QuotaValidUntil = res.QuotaValidUntil
 		switched, err := vault.Switch(fileSet, activeProfileName, switchOptions)
 		if err != nil {
 			return fmt.Errorf("activate profile: %w", err)
@@ -521,7 +525,7 @@ func runUsesHeadless(tool string, args []string, stdinTerminal bool) bool {
 // arguments, so a spent per-model quota counts as "near limit" even when the
 // account's general windows are idle (issue #97); "" means unknown, and then
 // every model-scoped quota counts.
-func runPrecheck(ctx context.Context, stderr io.Writer, tool string, threshold float64, quiet bool, db *caamdb.DB, algorithm rotation.Algorithm, spmCfg *config.SPMConfig, model string) (didSwitch bool, err error) {
+func runPrecheck(ctx context.Context, stderr io.Writer, tool string, threshold float64, quiet bool, selector *rotation.Selector, spmCfg *config.SPMConfig, model string) (didSwitch bool, err error) {
 	// Get current profile's access token
 	vaultDir := authfile.DefaultVaultPath()
 	if vault != nil {
@@ -656,11 +660,12 @@ func runPrecheck(ctx context.Context, stderr io.Writer, tool string, threshold f
 		return false, nil
 	}
 
-	// Use rotation selector with usage data
-	selector := rotation.NewSelector(algorithm, healthStore, db)
-	bindRotationVault(selector)
-	applyRotationPolicy(selector, spmCfg, "")
+	// Target eligibility is temporary unless a measured AGY account is
+	// actually installed. Unsuccessful probes leave the explicit run advisory.
+	var launchQuota map[string]*rotation.UsageInfo
+	selector.SetVaultPath(vaultInst.BasePath())
 	selector.SetUsageData(usageData)
+	defer func() { selector.SetUsageData(launchQuota) }()
 
 	result, err := selector.Select(tool, candidates, currentProfile)
 	if err != nil {
@@ -678,6 +683,13 @@ func runPrecheck(ctx context.Context, stderr io.Writer, tool string, threshold f
 	switchOptions := switchOptionsFromConfig(spmCfg)
 	switchOptions.ExpectedIncoming = result.QuotaIdentity
 	switchOptions.ExpectedLive = original
+	switchOptions.QuotaValidUntil = result.QuotaValidUntil
+	// Both readings authorize a proactive switch. Slow sibling probes may
+	// have carried the current account into its next window as well.
+	if until := currentUsage.QuotaValidUntil(model); !until.IsZero() &&
+		(switchOptions.QuotaValidUntil.IsZero() || until.Before(switchOptions.QuotaValidUntil)) {
+		switchOptions.QuotaValidUntil = until
+	}
 	switched, err := vaultInst.Switch(fileSet, result.Selected, switchOptions)
 	if err != nil {
 		if switched != nil && switched.RestoreStarted {
@@ -687,6 +699,11 @@ func runPrecheck(ctx context.Context, stderr io.Writer, tool string, threshold f
 		return false, nil
 	}
 
+	if tool == "agy" {
+		// The same selector admits the first headless or interactive child.
+		// Carry only the installed account's measurement beyond this switch.
+		launchQuota = map[string]*rotation.UsageInfo{result.Selected: usageData[result.Selected]}
+	}
 	if !quiet {
 		printSwitchPreservation(stderr, tool, switched)
 		fmt.Fprintf(stderr, "caam: precheck switched %s/%s -> %s/%s\n",
@@ -703,7 +720,7 @@ func precheckNearLimit(tool string, u *usage.UsageInfo, threshold float64, model
 	if u != nil && (tool == "grok" || tool == "cursor") && u.LimitStage != "" {
 		return true, true
 	}
-	if !u.NumericQuotaKnown() || (tool == "agy" && u.ScopedLimit(model) == nil) {
+	if !u.QuotaKnownForModel(model, time.Now()) {
 		return false, false
 	}
 	return u.IsNearLimitForModel(threshold, model), true
@@ -717,6 +734,9 @@ func precheckQuotaStatus(u *usage.UsageInfo, model string) string {
 	}
 	if u.Provider == "agy" && u.QuotaStatus == usage.QuotaOK && u.ScopedLimit(model) == nil {
 		return "model group unavailable"
+	}
+	if until := u.QuotaValidUntil(model); !until.IsZero() && !time.Now().Before(until) {
+		return "model quota reset since measurement"
 	}
 	return u.QuotaStatus
 }

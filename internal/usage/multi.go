@@ -450,7 +450,7 @@ func (m *MultiProfileFetcher) GetProfilesAboveThreshold(ctx context.Context, pro
 func profilesBelowThreshold(results []ProfileUsage, threshold float64) []ProfileUsage {
 	available := make([]ProfileUsage, 0, len(results))
 	for _, p := range results {
-		if !p.Usage.NumericQuotaKnown() {
+		if !p.Usage.QuotaKnownForModel("", time.Now()) {
 			continue
 		}
 		if !p.Usage.IsNearLimit(threshold) {

@@ -371,6 +371,7 @@ func (w *Wrapper) Run(ctx context.Context) *Result {
 		}
 		currentProfile = selection.Selected
 		switchOptions.ExpectedIncoming = selection.QuotaIdentity
+		switchOptions.QuotaValidUntil = selection.QuotaValidUntil
 		if err := input.Rewind(); err != nil {
 			result.Err = fmt.Errorf("rewind stdin: %w", err)
 			return result
@@ -543,6 +544,10 @@ func (w *Wrapper) runOnce(ctx context.Context, profile string, stdin io.Reader, 
 			attempt.err = fmt.Errorf("installed native renewal cannot launch: %w", err)
 			return attempt
 		}
+	}
+	if err := options.CheckQuotaDeadline(); err != nil {
+		attempt.err = err
+		return attempt
 	}
 	if err := cmd.Start(); err != nil {
 		attempt.err = fmt.Errorf("start %s: %w", bin, err)

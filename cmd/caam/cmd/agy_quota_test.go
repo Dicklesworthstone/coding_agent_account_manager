@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
@@ -167,7 +168,9 @@ func TestAgyPrecheckRequiresMeasuredCurrentModel(t *testing.T) {
 					{"name":"Claude and GPT models","buckets":[{"id":"3p-5h","window":"5h","remaining_fraction":0,"reset_time":"2099-01-01T03:00:00Z"},{"id":"3p-weekly","window":"weekly","remaining_fraction":0,"reset_time":"2099-01-06T00:00:00Z"}]}]}}}`)
 			}
 			var stderr bytes.Buffer
-			switched, err := runPrecheck(context.Background(), &stderr, "agy", 0.8, true, nil, rotation.AlgorithmRoundRobin, config.DefaultSPMConfig(), "gemini")
+			selector := rotation.NewSelector(rotation.AlgorithmRoundRobin, nil, nil)
+			selector.SetVaultPath(vault.BasePath())
+			switched, err := runPrecheck(context.Background(), &stderr, "agy", 0.8, true, selector, config.DefaultSPMConfig(), "gemini")
 			if err != nil || switched == missing {
 				t.Fatalf("precheck switched=%v err=%v notice=%s", switched, err, stderr.String())
 			}
@@ -181,6 +184,63 @@ func TestAgyPrecheckRequiresMeasuredCurrentModel(t *testing.T) {
 			if active, err := vault.CurrentProfile(files); err != nil || active != want {
 				t.Fatalf("active account %q, want %q: %v", active, want, err)
 			}
+			if !missing {
+				native, err := selector.SelectNative(context.Background(), files, "ready")
+				if err != nil {
+					t.Fatal(err)
+				}
+				synctest.Test(t, func(t *testing.T) {
+					time.Sleep(time.Until(time.Date(2099, 1, 1, 3, 0, 0, 0, time.UTC)))
+					if err := native.CheckUnchanged(files); err == nil || !strings.Contains(err.Error(), "quota reset") {
+						t.Fatalf("first native launch lost its prechecked deadline: %v", err)
+					}
+				})
+			}
 		})
+	}
+}
+
+func TestAgyQuotaResetBetweenSelectionAndActivation(t *testing.T) {
+	setupAgyQuotaProfiles(t)
+	t.Setenv("GEMINI_HOME", t.TempDir())
+	files := authfile.AntigravityAuthFiles()
+	if err := vault.Restore(files, "spent"); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Now()
+		modelReset := now.Add(2 * time.Hour)
+		u := &usage.UsageInfo{Provider: "agy", QuotaStatus: usage.QuotaOK, FetchedAt: now, ScopedWindows: []*usage.UsageWindow{
+			{ModelID: "gemini", ResetsAt: modelReset, UsedPercent: 20, Utilization: 0.2},
+			{ModelID: "3p", ResetsAt: now.Add(time.Hour), UsedPercent: 40, Utilization: 0.4},
+		}}
+		selector := rotation.NewSelector(rotation.AlgorithmRoundRobin, nil, nil)
+		info := toRotationUsageInfo("ready", u, "gemini")
+		selector.SetUsageData(map[string]*rotation.UsageInfo{"ready": info})
+		time.Sleep(time.Hour)
+		selected, err := selector.Select("agy", []string{"ready"}, "")
+		if err != nil || selected == nil || !selected.QuotaValidUntil.Equal(modelReset) {
+			t.Fatalf("Gemini selection lost its own reset after the other pool rolled: %+v, %v", selected, err)
+		}
+		time.Sleep(time.Hour)
+		var best bytes.Buffer
+		rows := []usage.ProfileUsage{{Provider: "agy", ProfileName: "ready", Usage: u}}
+		if err := renderBestProfile(&best, "json", rows, 0.8, "gemini"); err != nil || strings.TrimSpace(best.String()) != "null" {
+			t.Fatalf("limits --best recommended a rolled window: %s, %v", best.String(), err)
+		}
+		if err := selector.CheckExplicit("agy", "ready"); err == nil {
+			t.Fatal("quota from the previous Gemini window still authorized selection")
+		}
+		// Refreshing the selector cannot extend a decision already in flight.
+		selector.SetUsageData(nil)
+		switched, err := vault.Switch(files, "ready", authfile.SwitchOptions{
+			BackupMode: "never", QuotaValidUntil: selected.QuotaValidUntil,
+		})
+		if err == nil || !strings.Contains(err.Error(), "quota crossed its reset") || switched == nil || switched.RestoreStarted {
+			t.Fatalf("expired quota reached native publication: %+v, %v", switched, err)
+		}
+	})
+	if active, err := vault.CurrentProfile(files); err != nil || active != "spent" {
+		t.Fatalf("stale selection changed the active account: %q, %v", active, err)
 	}
 }

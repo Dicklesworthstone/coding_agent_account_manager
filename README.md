@@ -1193,6 +1193,10 @@ capacity. macOS and Windows probes report unavailable because their native
 system-keyring selection cannot yet be isolated; use `/usage` inside the selected
 Antigravity account on those platforms.
 
+A quota reading expires at the reported reset for the selected model group.
+If that window resets while CAAM is choosing or switching accounts, CAAM
+stops using the old reading. Run the command again to measure the new window.
+
 `caam run agy` recognizes the native **Individual quota reached** warning and
 persists its reset deadline, including multi-day resets such as `104h54m45s`.
 The exhausted profile remains on cooldown until the latest of that deadline,

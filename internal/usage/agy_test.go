@@ -165,6 +165,7 @@ func agyTestCredential(t *testing.T) (string, string) {
 
 func TestAgyQuotaFetcherUsesPrivateSelectedCredential(t *testing.T) {
 	path, original := agyTestCredential(t)
+	t.Setenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "0")
 	observed := filepath.Join(t.TempDir(), "staged.json")
 	privateHome := filepath.Join(t.TempDir(), "home-path")
 	for _, key := range []string{"GOOGLE_APPLICATION_CREDENTIALS", "GEMINI_API_KEY", "GEMINI_HOME", "AGY_AUTH_PATH", "CLOUDSDK_CONFIG", "DBUS_SESSION_BUS_ADDRESS"} {
@@ -172,6 +173,7 @@ func TestAgyQuotaFetcherUsesPrivateSelectedCredential(t *testing.T) {
 	}
 	action := "[ -z \"${GOOGLE_APPLICATION_CREDENTIALS-}${GEMINI_API_KEY-}${AGY_AUTH_PATH-}${CLOUDSDK_CONFIG-}${DBUS_SESSION_BUS_ADDRESS-}\" ] || exit 82\n" +
 		"[ \"${AGY_CLI_DISABLE_AUTO_UPDATE-}\" = true ] || exit 84\n" +
+		"[ \"${AGY_CLI_FORCE_FILE_TOKEN_STORAGE-}\" = 1 ] || exit 85\n" +
 		"[ \"$PWD\" = \"$HOME\" ] || exit 83\n" +
 		"cat \"$GEMINI_HOME/antigravity-cli/antigravity-oauth-token\" > " + agyShellQuote(observed) + "\n" +
 		"printf '%s' \"$HOME\" > " + agyShellQuote(privateHome) + "\n" +
@@ -262,5 +264,39 @@ func TestAgyQuotaOutputBound(t *testing.T) {
 	}
 	if _, err := out.Write([]byte("x")); err == nil || out.Len() != maxUsageResponseBytes {
 		t.Fatal("native output exceeded its memory bound")
+	}
+}
+
+func TestAgyQuotaExpiresAtTheApplicableGroupReset(t *testing.T) {
+	fetched := time.Date(2026, 1, 12, 9, 0, 0, 0, time.UTC)
+	u := parseAgyQuota([]byte(agyQuotaFixture(fetched)), fetched)
+	reset := fetched.Add(3 * time.Hour)
+	for _, tc := range []struct {
+		model string
+		at    time.Time
+		known bool
+	}{
+		{"gemini-pro", reset.Add(-time.Nanosecond), true},
+		{"gemini-pro", reset, false},
+		{"", reset, false},
+		{"claude-opus", reset, true},
+		{"gpt-6", fetched.Add(104 * time.Hour), false},
+		{"missing", fetched, false},
+	} {
+		if got := u.QuotaKnownForModel(tc.model, tc.at); got != tc.known {
+			t.Errorf("model %q at %s: quota known = %v, want %v", tc.model, tc.at, got, tc.known)
+		}
+	}
+	// The API's full, never-started bucket has no rolling reset at all.
+	for _, w := range u.ScopedWindows {
+		w.ResetsAt = time.Time{}
+		w.Utilization, w.UsedPercent = 0, 0
+	}
+	if !u.QuotaValidUntil("gemini").IsZero() || !u.QuotaKnownForModel("gemini", fetched.Add(7*24*time.Hour)) {
+		t.Fatal("untouched model group was assigned an invented reset")
+	}
+	codex := &UsageInfo{Provider: "codex", PrimaryWindow: &UsageWindow{ResetsAt: fetched}}
+	if !codex.QuotaValidUntil("").IsZero() || !codex.QuotaKnownForModel("", reset) {
+		t.Fatal("Antigravity's reset contract changed another quota reader")
 	}
 }

@@ -208,6 +208,7 @@ func runNext(cmd *cobra.Command, args []string) error {
 		BackupMode:       spmCfg.Safety.AutoBackupBeforeSwitch,
 		MaxAutoBackups:   spmCfg.Safety.MaxAutoBackups,
 		ExpectedIncoming: selection.QuotaIdentity,
+		QuotaValidUntil:  selection.QuotaValidUntil,
 	})
 	if err != nil {
 		return fmt.Errorf("activate failed: %w", err)

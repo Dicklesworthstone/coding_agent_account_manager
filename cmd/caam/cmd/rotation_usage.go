@@ -27,6 +27,7 @@ func toRotationUsageInfo(name string, u *usage.UsageInfo, model string) *rotatio
 		AvailScore:         u.AvailabilityScoreForModel(model),
 		Error:              u.Error,
 		CredentialIdentity: u.CredentialIdentity,
+		QuotaValidUntil:    u.QuotaValidUntil(model),
 	}
 
 	// Mark incomplete measurements before converting their zero-valued fields.

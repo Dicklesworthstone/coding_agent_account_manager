@@ -95,6 +95,8 @@ type Result struct {
 	// this choice. Carry it into SwitchOptions.ExpectedIncoming; a later
 	// usage refresh must not rebind an already selected activation.
 	QuotaIdentity *authfile.AccountIdentity `json:"-"`
+	// QuotaValidUntil freezes the applicable reset together with the selected grant.
+	QuotaValidUntil time.Time `json:"-"`
 }
 
 // NativeSelection describes an already active login that passed the same
@@ -105,6 +107,8 @@ type NativeSelection struct {
 	Identity *authfile.AccountIdentity
 	Snapshot *authfile.LiveAuthSnapshot
 	vault    *authfile.Vault
+	// quotaValidUntil only applies when a quota-aware decision selected this login.
+	quotaValidUntil time.Time
 }
 
 // CheckUnchanged repeats admission for the captured native grant immediately
@@ -117,7 +121,13 @@ func (selection *NativeSelection) CheckUnchanged(fileSet authfile.AuthFileSet) e
 	if err := selection.Snapshot.CheckUnchanged(fileSet); err != nil {
 		return err
 	}
-	return selection.Snapshot.CheckRenewal(selection.vault)
+	if err := selection.Snapshot.CheckRenewal(selection.vault); err != nil {
+		return err
+	}
+	if !selection.quotaValidUntil.IsZero() && !time.Now().Before(selection.quotaValidUntil) {
+		return fmt.Errorf("native account quota reset since measurement")
+	}
+	return nil
 }
 
 // UsageInfo represents validated real-time rate limit usage for a profile.
@@ -136,6 +146,8 @@ type UsageInfo struct {
 	// CredentialIdentity binds this measurement to the selected grant.
 	// Nil means the caller supplied no credential binding.
 	CredentialIdentity *authfile.AccountIdentity `json:"-"`
+	// QuotaValidUntil is zero unless crossing a reset invalidates this measurement.
+	QuotaValidUntil time.Time `json:"-"`
 }
 
 // scopedQuotaLabel names the model a scoped quota belongs to, for providers
@@ -463,10 +475,14 @@ func (s *Selector) SelectNative(ctx context.Context, fileSet authfile.AuthFileSe
 	previous := s.profileHealth
 	s.profileHealth = map[string]*health.ProfileHealth{name: ph}
 	defer func() { s.profileHealth = previous }()
-	if _, err := s.selectEligible(fileSet.Tool, []string{name}, "", account); err != nil {
+	decision, err := s.selectEligible(fileSet.Tool, []string{name}, "", account)
+	if err != nil {
 		return nil, fmt.Errorf("active %s profile %q cannot launch: %w", fileSet.Tool, name, err)
 	}
-	selection := &NativeSelection{Profile: name, Identity: account, Snapshot: snapshot, vault: authfile.NewVault(s.vaultPath)}
+	selection := &NativeSelection{
+		Profile: name, Identity: account, Snapshot: snapshot, vault: authfile.NewVault(s.vaultPath),
+		quotaValidUntil: decision.QuotaValidUntil,
+	}
 	if err := selection.CheckUnchanged(fileSet); err != nil {
 		return nil, fmt.Errorf("live %s credential cannot launch: %w", fileSet.Tool, err)
 	}
@@ -641,7 +657,12 @@ func (s *Selector) selectEligible(tool string, available []string, currentProfil
 	}
 	if result != nil {
 		if u := s.usageData[result.Selected]; u != nil {
+			// Cooldown reads and scoring may have crossed the selected window's reset.
+			if reason := QuotaIneligibilityReason(u); reason != "" {
+				return nil, fmt.Errorf("quota for %s/%s changed during selection: %s", tool, result.Selected, reason)
+			}
 			result.QuotaIdentity = u.CredentialIdentity
+			result.QuotaValidUntil = u.QuotaValidUntil
 		}
 		result.Alternatives = append(result.Alternatives, blocked...)
 	}

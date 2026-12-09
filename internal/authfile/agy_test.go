@@ -521,6 +521,9 @@ func TestAgyForcedFileStoragePreservesBothAccounts(t *testing.T) {
 
 			fs := AntigravityAuthFiles()
 			path := fs.Files[0].Path
+			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
 			writeFixtureFile(t, path, agyFakeToken)
 			v := NewVault(t.TempDir())
 			if err := v.Backup(fs, "file-account"); err != nil {
@@ -543,6 +546,76 @@ func TestAgyForcedFileStoragePreservesBothAccounts(t *testing.T) {
 			}
 			if got, ok := testutil.FakeKeychainRead(t, items, keychain.AgyService); !ok || got != desktop {
 				t.Fatal("file-backed account operations modified the desktop login")
+			}
+		})
+	}
+}
+
+func TestAgyFilePublicationRetainsCapturedAuthorityAndSources(t *testing.T) {
+	for _, change := range []string{"native login", "saved target", "storage selection"} {
+		t.Run(change, func(t *testing.T) {
+			testutil.FakeKeychain(t)
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("GEMINI_HOME", "")
+			t.Setenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
+			files := AntigravityAuthFiles()
+			path := files.Files[0].Path
+			const target = `{"token":"synthetic-target"}`
+			const replacement = `{"token":"synthetic-independent"}`
+			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			writeFixtureFile(t, path, agyFakeToken)
+			before, err := CaptureLiveAuth(files)
+			if err != nil {
+				t.Fatal(err)
+			}
+			v := NewVault(t.TempDir())
+			writeSwitchProfile(t, v, "agy", "target", map[string]string{agyTokenFile: target})
+			source, err := readSwitchState(files, v.ProfilePath("agy", "target"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			installed, err := switchTargetSnapshot(files, before.state, source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if change == "storage selection" {
+				// The newly selected keychain is empty, so both native reads
+				// would yield identical disk bytes. Authority alone must differ.
+				t.Setenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "0")
+			}
+			checks := 0
+			err = v.WithMutationLock(func() error {
+				return v.publishSelectedSwitch(files, before, installed, func() error {
+					checks++
+					if checks == 3 { // after staging the first file, before rename
+						switch change {
+						case "native login":
+							writeFixtureFile(t, path, replacement)
+						case "saved target":
+							writeFixtureFile(t, v.BackupPath("agy", "target", agyTokenFile), replacement)
+						}
+					}
+					return v.checkRecoveryProfile(files, "target", source)
+				})
+			})
+			if err == nil {
+				t.Fatal("publication accepted a changed account or storage selection")
+			}
+			wantChecks := 3
+			if change == "storage selection" {
+				wantChecks = 1
+			}
+			if checks != wantChecks {
+				t.Fatalf("publication stopped at source check %d, want %d", checks, wantChecks)
+			}
+			want := agyFakeToken
+			if change == "native login" {
+				want = replacement
+			}
+			if readFixtureFile(t, path) != want {
+				t.Fatal("refused publication overwrote native authentication")
 			}
 		})
 	}

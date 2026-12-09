@@ -39,7 +39,8 @@ func (f *AgyFetcher) Fetch(ctx context.Context, locator string) (*UsageInfo, err
 	}
 	// Native AGY uses the system keychain on macOS and Windows. A private
 	// HOME does not isolate those stores. Linux explicitly falls back to its
-	// file when no D-Bus session bus is present, which agyQuotaEnv enforces.
+	// file when no D-Bus session bus is present. The child also explicitly
+	// selects its private file store on versions that support that setting.
 	if runtime.GOOS != "linux" {
 		return fail("agy quota inspection cannot yet isolate the native system keyring on this platform; use /usage inside the selected agy account")
 	}
@@ -253,6 +254,7 @@ func agyQuotaEnv(home string) []string {
 		out = append(out, entry)
 	}
 	return append(out, "GEMINI_HOME="+filepath.Join(home, ".gemini"),
+		"AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1",
 		"USERPROFILE="+home, "CFFIXED_USER_HOME="+home,
 		"APPDATA="+filepath.Join(home, "AppData", "Roaming"),
 		"LOCALAPPDATA="+filepath.Join(home, "AppData", "Local"),
@@ -386,6 +388,29 @@ func parseAgyQuota(data []byte, now time.Time) *UsageInfo {
 	}
 	info.QuotaStatus = QuotaOK
 	return info
+}
+
+// QuotaValidUntil returns the first reset that invalidates the measured
+// allowance for model. Antigravity reports independent groups; selecting a
+// known model must ignore unrelated groups. An untouched bucket has no active
+// reset. Other readers do not use this expiry contract.
+func (u *UsageInfo) QuotaValidUntil(model string) time.Time {
+	if u == nil || u.Provider != "agy" {
+		return time.Time{}
+	}
+	return u.EarliestResetForModel(model)
+}
+
+// QuotaKnownForModel reports whether a decision at now can use this reading.
+func (u *UsageInfo) QuotaKnownForModel(model string, now time.Time) bool {
+	if !u.NumericQuotaKnown() {
+		return false
+	}
+	if u.Provider != "agy" {
+		return true
+	}
+	until := u.QuotaValidUntil(model)
+	return u.ScopedLimit(model) != nil && (until.IsZero() || now.Before(until))
 }
 
 var agyQuotaPoolPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,79}$`)
