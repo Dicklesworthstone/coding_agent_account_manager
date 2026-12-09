@@ -484,6 +484,20 @@ func TestShallowSpawnPrintEnvAgy(t *testing.T) {
 	if !strings.Contains(stdout, "GEMINI_HOME="+filepath.Join(home, ".gemini")) {
 		t.Fatalf("missing GEMINI_HOME in %q", stdout)
 	}
+	if !strings.Contains(stdout, provider.AgyFileStorageEnv+"="+shellQuote("1")) {
+		t.Fatal("shallow export does not select Antigravity's private token file")
+	}
+	t.Setenv(provider.AgyFileStorageEnv, "0")
+	previous := spawnExec
+	t.Cleanup(func() { spawnExec = previous })
+	var child []string
+	spawnExec = func(_ string, _ []string, env []string) error { child = env; return nil }
+	if _, _, err := runCmdCaptured(t, "shallow-spawn", "agy-carol", "--", "sh", "-c", "true"); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(child, provider.AgyFileStorageEnv+"=1") || slices.Contains(child, provider.AgyFileStorageEnv+"=0") {
+		t.Fatal("shallow child inherited the host keyring selection")
+	}
 }
 
 // TestShallowSpawnCodexSetsCodexHome injects a fake spawnExec and verifies the

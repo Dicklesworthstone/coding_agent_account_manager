@@ -81,6 +81,29 @@ func TestCredentialEnvironmentSelectsProviderAccount(t *testing.T) {
 	}
 }
 
+func TestAgyStorageSelectionFollowsTheChildHome(t *testing.T) {
+	t.Setenv(AgyFileStorageEnv, "0")
+	home := t.TempDir()
+	for _, tc := range []struct {
+		tool string
+		set  map[string]string
+		want string
+	}{
+		{"agy", map[string]string{"HOME": home, "GEMINI_HOME": filepath.Join(home, ".gemini")}, "1"},
+		{"agy", nil, "0"},
+		{"gemini", map[string]string{"HOME": home, "GEMINI_HOME": filepath.Join(home, ".gemini")}, "0"},
+	} {
+		changes := CredentialEnvironment(tc.tool, AuthModeOAuth, tc.set)
+		child := environmentTestMap(MergeEnvironment(os.Environ(), changes, nil))
+		if child[AgyFileStorageEnv] != tc.want {
+			t.Fatalf("%s selected file storage %q, want %q", tc.tool, child[AgyFileStorageEnv], tc.want)
+		}
+	}
+	if got := os.Getenv(AgyFileStorageEnv); got != "0" {
+		t.Fatalf("parent storage selection changed to %q", got)
+	}
+}
+
 func TestNativeGeminiEnvironmentPreservesExplicitCallerPriority(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("GEMINI_HOME", "")

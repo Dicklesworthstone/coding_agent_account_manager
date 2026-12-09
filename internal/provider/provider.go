@@ -190,6 +190,9 @@ func profileEnvironmentChanges(ctx context.Context, prov Provider, prof *profile
 	return CredentialEnvironment(prov.ID(), AuthMode(prof.AuthMode), env), nil
 }
 
+// AgyFileStorageEnv selects Antigravity's file-backed OAuth token store.
+const AgyFileStorageEnv = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
+
 // CredentialEnvironment removes inherited overrides for the selected
 // provider, leaving other providers' keys available to tools. API-key profiles
 // retain their documented ambient key inputs unless a saved key was selected.
@@ -242,6 +245,11 @@ func credentialEnvironmentForOS(providerID string, mode AuthMode, set map[string
 			unset = append(unset, "OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL")
 		}
 	case "gemini", "agy":
+		// GEMINI_HOME selects the profile directory, but a desktop keyring
+		// can still select the host account unless agy uses its token file.
+		if providerID == "agy" && changes.Set["GEMINI_HOME"] != "" {
+			changes.Set[AgyFileStorageEnv] = "1"
+		}
 		unset = append(unset, "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA")
 		if !apiKey {
 			unset = append(unset, "GEMINI_API_KEY", "GOOGLE_API_KEY")

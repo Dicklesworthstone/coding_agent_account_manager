@@ -328,7 +328,7 @@ Per-provider real (private) files — everything else under the provider's home 
 |----------|----------------------|------------|
 | `claude` | `.claude/.credentials.json`, `.claude/.credentials.lock`, `.claude/settings.json`, `.claude.json`; optional `.claude/.caam-identity.json`, `.claude/meta.json`, `.claude/auth.json`, `.claude/.claude.json` | (none; `$HOME/.claude` is the config dir) |
 | `codex`  | `auth.json` (Codex login), `.credentials.json` (MCP OAuth logins), `config.toml`, `secrets/` (encrypted storage), `mcp-oauth-locks/` (refresh locks), and daemon directories `app-server-control/`, `app-server-daemon/`, and `ipc/`, all under `.codex/` | `CODEX_HOME=<profile>/.codex` |
-| `agy`    | `.gemini/antigravity-cli/antigravity-oauth-token` (+ optional `.gemini/google_accounts.json`, `.gemini/oauth_creds.json`); `.gemini/antigravity-cli/settings.json` is a separate private configuration copy seeded from your current real HOME | `GEMINI_HOME=<profile>/.gemini` |
+| `agy`    | `.gemini/antigravity-cli/antigravity-oauth-token` (+ optional `.gemini/google_accounts.json`, `.gemini/oauth_creds.json`); `.gemini/antigravity-cli/settings.json` is a separate private configuration copy seeded from your current real HOME | `GEMINI_HOME=<profile>/.gemini`, `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` |
 
 Each shallow Codex profile has its own daemon sockets, locks, and MCP OAuth
 logins. Profiles inherit the host's MCP server definitions. To sign in to one
@@ -902,6 +902,10 @@ Callers of the Go runner can still supply deliberate key and endpoint overrides.
 `caam env --json` describes removals in `unset`, and
 shell output applies them before exporting the profile paths. Exports include
 `CAAM_ENV_CONTEXT`, a bounded record of original path values and variable names.
+For an isolated Antigravity profile, CAAM also selects file storage with
+`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`. The context remembers the prior boolean
+setting so switching providers or using `--unset` restores it, including the
+difference between an empty value and an absent variable.
 Keep that variable while the environment is active. It contains no API keys or
 tokens; deliberately exported saved keys remain credentials.
 

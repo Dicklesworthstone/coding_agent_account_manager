@@ -977,6 +977,66 @@ func TestEnvContextFailuresAreSecretFree(t *testing.T) {
 	}
 }
 
+func TestEnvAgyRestoresOriginalStorageSelection(t *testing.T) {
+	for _, original := range []string{"absent", "", "0", "YES"} {
+		t.Run("original="+original, func(t *testing.T) {
+			fixture := newEnvironmentRootFixture(t, "default")
+			createEnvironmentTestProfile(t, profile.NewStore(profile.DefaultStorePath()), "agy", "work")
+			before := environmentFiles(t, fixture.Root)
+			t.Setenv(provider.AgyFileStorageEnv, original)
+			if original == "absent" {
+				if err := os.Unsetenv(provider.AgyFileStorageEnv); err != nil {
+					t.Fatal(err)
+				}
+			}
+			env := os.Environ()
+			for _, args := range [][]string{
+				{"env", "codex", "work", "--json"}, {"env", "agy", "work", "--json"},
+				{"env", "agy", "work", "--json"}, {"env", "opencode", "other", "--json"},
+				{"env", "agy", "work", "--json"}, {"env", "agy", "work", "--unset", "--json"},
+			} {
+				out, diagnostic, err := runEnvironmentRoot(env, args...)
+				if err != nil || diagnostic != "" {
+					t.Fatalf("%v: %v, %s", args, err, diagnostic)
+				}
+				var changes provider.EnvironmentChanges
+				if err := json.Unmarshal([]byte(out), &changes); err != nil {
+					t.Fatal(err)
+				}
+				env = provider.MergeEnvironment(env, changes, nil)
+				want := original
+				if args[1] == "agy" && !slices.Contains(args, "--unset") {
+					want = "1"
+				}
+				found := false
+				for _, entry := range env {
+					if value, ok := strings.CutPrefix(entry, provider.AgyFileStorageEnv+"="); ok {
+						found = true
+						if want == "absent" || value != want {
+							t.Fatalf("%v left storage flag %q, want %q", args, value, want)
+						}
+					}
+				}
+				if !found && want != "absent" {
+					t.Fatalf("%v lost original storage selection %q", args, want)
+				}
+			}
+			assertEnvironmentFilesUnchanged(t, fixture.Root, before)
+		})
+	}
+}
+
+func TestEnvAgyRejectsUnrecognizedSelectorWithoutExposingIt(t *testing.T) {
+	newEnvironmentRootFixture(t, "default")
+	createEnvironmentTestProfile(t, profile.NewStore(profile.DefaultStorePath()), "agy", "work")
+	const value = "synthetic-non-flag-value"
+	t.Setenv(provider.AgyFileStorageEnv, value)
+	out, diagnostic, err := runEnvironmentRoot(os.Environ(), "env", "agy", "work", "--json")
+	if err == nil || out != "" || !strings.Contains(diagnostic, provider.AgyFileStorageEnv) || strings.Contains(diagnostic, value) {
+		t.Fatal("non-boolean Antigravity storage flag was exported or exposed")
+	}
+}
+
 func TestEnvLegacyContextPreservesSQLiteHome(t *testing.T) {
 	fixture := newEnvironmentRootFixture(t, "default")
 	scope := environmentContext{

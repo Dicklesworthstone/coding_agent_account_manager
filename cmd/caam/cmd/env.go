@@ -57,7 +57,8 @@ the eval.
 
 Use --unset to restore the path variables from before the first selection.
 Repeated selections share that original environment; unset the latest profile.
-CAAM_ENV_CONTEXT carries only path values and variable names, never credentials.
+CAAM_ENV_CONTEXT carries original paths, the Antigravity file-storage flag
+when selected, and variable names. Credentials are never recorded.
 Keep it until --unset succeeds. API keys and tokens removed or replaced by a
 selection are cleared rather than restored. Cleanup works even if the profile
 is removed or its configuration becomes invalid. An untracked or mismatched
@@ -178,10 +179,22 @@ type environmentContext struct {
 	Directory string                          `json:"directory"`
 	Paths     map[string]environmentPathValue `json:"paths"`
 	Keys      []string                        `json:"keys"`
+	// Nil restores absence. Older selections did not set the storage flag.
+	AgyFileStorage *string `json:"agy_file_storage,omitempty"`
+}
+
+// Save only recognized non-secret selector values in shell context. The raw
+// spelling is restored, including the difference between empty and absent.
+func validAgyStorageFlag(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "", "0", "1", "false", "true", "no", "yes", "off", "on":
+		return true
+	}
+	return false
 }
 
 func environmentAssignmentKey(key string) bool {
-	if slices.Contains(environmentPathKeys, key) {
+	if key == provider.AgyFileStorageEnv || slices.Contains(environmentPathKeys, key) {
 		return true
 	}
 	// Only names are recorded for these assignments; their values can contain
@@ -224,7 +237,7 @@ func validEnvironmentContext(scope *environmentContext) bool {
 		}
 		seen[key] = true
 	}
-	return true
+	return scope.AgyFileStorage == nil || seen[provider.AgyFileStorageEnv] && validAgyStorageFlag(*scope.AgyFileStorage)
 }
 
 func readEnvironmentContext() (*environmentContext, error) {
@@ -318,7 +331,9 @@ func enterEnvironmentOrigin(scope *environmentContext) (func(), error) {
 func (scope *environmentContext) restoreChanges() provider.EnvironmentChanges {
 	changes := provider.EnvironmentChanges{Set: make(map[string]string), Unset: []string{}}
 	for _, key := range scope.Keys {
-		if value, path := scope.Paths[key]; path && value.Present {
+		if key == provider.AgyFileStorageEnv && scope.AgyFileStorage != nil {
+			changes.Set[key] = *scope.AgyFileStorage
+		} else if value, path := scope.Paths[key]; path && value.Present {
 			changes.Set[key] = value.Value
 		} else {
 			changes.Unset = append(changes.Unset, key)
@@ -342,6 +357,19 @@ func (scope *environmentContext) selectProfile(tool, name string, next provider.
 		}
 	}
 	for key, value := range next.Set {
+		if key == provider.AgyFileStorageEnv {
+			if tool != "agy" || value != "1" {
+				return provider.EnvironmentChanges{}, fmt.Errorf("unexpected Antigravity storage selector")
+			}
+			if !keys[key] {
+				if original, present := os.LookupEnv(key); present {
+					if !validAgyStorageFlag(original) {
+						return provider.EnvironmentChanges{}, fmt.Errorf("cannot preserve %s in shell context: expected a boolean value", key)
+					}
+					scope.AgyFileStorage = &original
+				}
+			}
+		}
 		if !environmentAssignmentKey(key) {
 			return provider.EnvironmentChanges{}, fmt.Errorf("profile returned an unsupported environment assignment")
 		}
