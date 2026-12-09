@@ -293,6 +293,64 @@ test.describe("with a running caam serve", () => {
     expect(readFileSync(path.join(profileRoot, "profile.json"), "utf8")).toBe(metadata);
   });
 
+  test("measures the selected vault quota without claiming capacity from isolated or API-key logins", async ({ page }) => {
+    const name = "e2e-quota-work";
+    const dataRoot = path.join(home, ".local", "share", "caam");
+    const savedPath = path.join(dataRoot, "vault", "codex", name, "auth.json");
+    const profileRoot = path.join(dataRoot, "profiles", "codex", name);
+    const isolatedPath = path.join(profileRoot, "codex_home", "auth.json");
+    const nativePath = path.join(home, ".codex", "auth.json");
+    const saved = JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: "synthetic-quota-vault-key",
+      tokens: { access_token: "synthetic-unused-vault-oauth" } });
+    const isolated = JSON.stringify({ tokens: { access_token: "synthetic-quota-isolated-oauth", refresh_token: "synthetic-quota-isolated-renewal" } });
+    const native = JSON.stringify({ tokens: { access_token: "synthetic-quota-native-oauth" } });
+    for (const [file, body] of [[savedPath, saved], [isolatedPath, isolated], [nativePath, native]]) {
+      mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      writeFileSync(file, body, { mode: 0o600 });
+    }
+    const registration = JSON.stringify({ name, provider: "codex", auth_mode: "oauth", base_path: profileRoot });
+    writeFileSync(path.join(profileRoot, "profile.json"), registration, { mode: 0o600 });
+    const quotaRequests: unknown[] = [];
+    const pendingProfiles = new Set<Request>();
+    let lastProfileActivity = Date.now();
+    page.on("request", (request) => {
+      if (request.url() === apiBase + "/api/v1/actions/quota") quotaRequests.push(request.postDataJSON());
+      if (request.url() === apiBase + "/api/v1/profiles") { pendingProfiles.add(request); lastProfileActivity = Date.now(); }
+    });
+    const settled = (request: Request) => { if (pendingProfiles.delete(request)) lastProfileActivity = Date.now(); };
+    page.on("requestfinished", settled);
+    page.on("requestfailed", settled);
+    const link = new URL(dashboardLink);
+    link.pathname = "/usage";
+    await page.goto(link.href);
+    await expect(page.getByText("Live updates", { exact: true })).toBeVisible();
+    await page.getByLabel("Quota provider", { exact: true }).selectOption("codex");
+    await page.getByLabel("Vault account", { exact: true }).selectOption(name);
+    await expect.poll(() => pendingProfiles.size === 0 && Date.now() - lastProfileActivity >= 500).toBe(true);
+    expect(quotaRequests).toEqual([]);
+    const responsePromise = page.waitForResponse(apiBase + "/api/v1/actions/quota");
+    await page.getByRole("button", { name: "Refresh quota", exact: true }).click();
+    const response = await responsePromise;
+    expect(response.status()).toBe(200);
+    const result = await response.json();
+    expect(result).toMatchObject({ source: "vault", tool: "codex", results: [{ profile: name, status: "unsupported", windows: [] }] });
+    expect(result.results[0].headroom_percent).toBeUndefined();
+    expect(JSON.stringify(result)).not.toContain("synthetic-");
+    const table = page.getByRole("table", { name: "Measured vault subscription quota" });
+    await expect(table).toContainText(`codex/${name}`);
+    await expect(table).toContainText("Unknown");
+    await expect(table).toContainText("Unsupported login");
+    expect(quotaRequests).toEqual([{ source: "vault", tool: "codex", profiles: [name] }]);
+    expect(readFileSync(savedPath, "utf8")).toBe(saved);
+    expect(readFileSync(isolatedPath, "utf8")).toBe(isolated);
+    expect(readFileSync(nativePath, "utf8")).toBe(native);
+    expect(readFileSync(path.join(profileRoot, "profile.json"), "utf8")).toBe(registration);
+    writeFileSync(savedPath, JSON.stringify({ OPENAI_API_KEY: "synthetic-quota-replacement-key" }), { mode: 0o600 });
+    await expect(page.getByText(/Saved-account state changed after this request began/)).toBeVisible({ timeout: 5_000 });
+    await expect(table).toHaveCount(0);
+    expect(quotaRequests).toHaveLength(1);
+  });
+
   test("asks for a new token after it is rejected", async ({ page }) => {
     await page.goto(`/#${new URLSearchParams({ token: "wrong", api: apiBase })}`);
     await expect(page.getByText("caam rejected the token. Paste the current one.")).toBeVisible();

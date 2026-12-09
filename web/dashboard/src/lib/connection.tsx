@@ -105,6 +105,17 @@ function subscribeResource(resource: ApiResource, listener: () => void) {
   };
 }
 
+// Explicit provider measurements use this revision to reject stale replies
+// after a local source event, without turning SSE into automatic quota probes.
+export function resourceVersion(resource: ApiResource): number {
+  return resourceVersions[resource];
+}
+
+export function useResourceVersion(resource: ApiResource): number {
+  const subscribe = useCallback((listener: () => void) => subscribeResource(resource, listener), [resource]);
+  return useSyncExternalStore(subscribe, () => resourceVersions[resource], () => 0);
+}
+
 function stopEvents() {
   const session = eventSession;
   eventSession = undefined;

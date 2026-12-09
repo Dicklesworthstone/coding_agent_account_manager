@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/agent"
@@ -23,6 +25,7 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/rotation"
 	caamsync "github.com/Dicklesworthstone/coding_agent_account_manager/internal/sync"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/usage"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/version"
 )
 
@@ -35,6 +38,12 @@ type Handlers struct {
 
 	// agentConfigPath overrides the auth agent config location (tests).
 	agentConfigPath string
+
+	quotaOnce  sync.Once
+	quotaSlots chan struct{}
+	// Tests replace only the provider exchange; source capture and all guards
+	// remain production code. The function must respect its context.
+	quotaFetch func(context.Context, *usage.SavedQuotaCredential) (*usage.UsageInfo, error)
 }
 
 // NewHandlers creates a new Handlers instance.
@@ -193,6 +202,190 @@ type UsageEntry struct {
 	ErrorCount    int    `json:"error_count"`
 	ActiveSeconds int64  `json:"active_seconds"`
 	LastActivity  string `json:"last_activity,omitempty"`
+}
+
+// Quota reads are explicit, bounded provider requests, separate from the local
+// recorded-activity endpoint. The source namespace is mandatory.
+type QuotaRequest struct {
+	Source   string   `json:"source"`
+	Tool     string   `json:"tool"`
+	Profiles []string `json:"profiles"`
+}
+
+type QuotaResponse struct {
+	Source    string        `json:"source"`
+	Tool      string        `json:"tool"`
+	CheckedAt string        `json:"checked_at"`
+	Results   []QuotaResult `json:"results"`
+}
+
+type QuotaResult struct {
+	Profile         string        `json:"profile"`
+	Status          string        `json:"status"`
+	Code            string        `json:"code"`
+	Message         string        `json:"message"`
+	CheckedAt       string        `json:"checked_at"`
+	HeadroomPercent *int          `json:"headroom_percent,omitempty"`
+	Windows         []QuotaWindow `json:"windows"`
+}
+
+type QuotaWindow struct {
+	Label       string `json:"label"`
+	Model       string `json:"model,omitempty"`
+	UsedPercent *int   `json:"used_percent,omitempty"`
+	ResetsAt    string `json:"resets_at,omitempty"`
+}
+
+const quotaBatchLimit = 32
+const quotaConcurrency = 4
+const quotaRequestTimeout = 15 * time.Second
+
+var errInvalidQuotaRequest = errors.New("invalid quota request")
+
+// QueryQuota never writes a credential, health verdict, cache, or activity
+// event. The shared semaphore bounds provider traffic across all API clients;
+// queue waits and provider requests share the same request deadline.
+func (h *Handlers) QueryQuota(ctx context.Context, req QuotaRequest) (*QuotaResponse, error) {
+	if req.Source != "vault" || (req.Tool != "claude" && req.Tool != "codex") || len(req.Profiles) == 0 || len(req.Profiles) > quotaBatchLimit {
+		return nil, errInvalidQuotaRequest
+	}
+	seen := make(map[string]bool, len(req.Profiles))
+	for _, name := range req.Profiles {
+		if len(name) > 128 || !authfile.IsAutoSelectableProfile(name) || seen[name] {
+			return nil, errInvalidQuotaRequest
+		}
+		seen[name] = true
+	}
+	ctx, cancel := context.WithTimeout(ctx, quotaRequestTimeout)
+	defer cancel()
+	h.quotaOnce.Do(func() { h.quotaSlots = make(chan struct{}, quotaConcurrency) })
+	response := &QuotaResponse{Source: "vault", Tool: req.Tool, CheckedAt: time.Now().UTC().Format(time.RFC3339Nano), Results: make([]QuotaResult, len(req.Profiles))}
+	var pending sync.WaitGroup
+	for index, name := range req.Profiles {
+		pending.Add(1)
+		go func(index int, name string) {
+			defer pending.Done()
+			row := QuotaResult{Profile: name, Status: "unavailable", Code: "quota_unavailable", Message: "Provider quota could not be measured.", CheckedAt: time.Now().UTC().Format(time.RFC3339Nano), Windows: []QuotaWindow{}}
+			defer func() { response.Results[index] = row }()
+			select {
+			case h.quotaSlots <- struct{}{}:
+				defer func() { <-h.quotaSlots }()
+			case <-ctx.Done():
+				quotaFailure(&row, ctx.Err())
+				return
+			}
+			if ctx.Err() != nil {
+				quotaFailure(&row, ctx.Err())
+				return
+			}
+			source, err := usage.CaptureSavedQuotaCredential(h.vault, req.Tool, name)
+			if err != nil {
+				quotaFailure(&row, err)
+				return
+			}
+			if err := source.Check(); err != nil {
+				quotaFailure(&row, err)
+				return
+			}
+			var info *usage.UsageInfo
+			if h.quotaFetch != nil {
+				info, err = h.quotaFetch(ctx, source)
+			} else {
+				info, err = source.Fetch(ctx)
+			}
+			if checkErr := source.Check(); checkErr != nil {
+				quotaFailure(&row, checkErr)
+				return
+			}
+			if ctx.Err() != nil {
+				quotaFailure(&row, ctx.Err())
+				return
+			}
+			if info == nil || info.Provider != req.Tool || info.QuotaStatus == usage.QuotaUnavailable ||
+				((err != nil || info.Error != "") && info.QuotaStatus != usage.QuotaDegraded) {
+				quotaFailure(&row, err)
+				return
+			}
+			row.Status, row.Code, row.Message = "degraded", "quota_unmeasured", "The provider did not report complete numeric quota. Available windows are shown without assuming unused capacity."
+			if !info.FetchedAt.IsZero() {
+				row.CheckedAt = info.FetchedAt.UTC().Format(time.RFC3339Nano)
+			}
+			row.Windows = quotaWindows(info)
+			if info.NumericQuotaKnown() {
+				if binding := info.MostConstrainedWindow(); binding != nil {
+					remaining := 100 - binding.UsedPercent
+					row.HeadroomPercent = &remaining
+					row.Status, row.Code, row.Message = "ok", "quota_measured", "Measured subscription quota; headroom uses the most constrained reported window, including model limits."
+				}
+			}
+		}(index, name)
+	}
+	pending.Wait()
+	return response, nil
+}
+
+func quotaFailure(row *QuotaResult, err error) {
+	switch {
+	case errors.Is(err, usage.ErrSavedQuotaUnsupported):
+		row.Status, row.Code, row.Message = "unsupported", "authentication_unsupported", "This saved login does not select supported subscription OAuth with the standard provider endpoint."
+	case errors.Is(err, usage.ErrSavedQuotaChanged):
+		row.Status, row.Code, row.Message = "changed", "credential_changed", "The saved login changed during the request. Refresh quota for its current credentials."
+	case errors.Is(err, usage.ErrSavedQuotaUnavailable):
+		row.Code, row.Message = "credential_unavailable", "The selected vault credential is missing, invalid, consumed, or unreadable."
+	case errors.Is(err, context.DeadlineExceeded):
+		row.Code, row.Message = "quota_timeout", "The quota request reached its time limit."
+	case errors.Is(err, context.Canceled):
+		row.Code, row.Message = "quota_canceled", "The quota request was canceled."
+	}
+}
+
+func quotaWindows(info *usage.UsageInfo) []QuotaWindow {
+	result := []QuotaWindow{}
+	seen := make(map[string]bool)
+	appendWindow := func(window *usage.UsageWindow, fallback string) {
+		if window == nil || len(result) >= 64 {
+			return
+		}
+		label, model := quotaDisplayText(window.Label), quotaDisplayText(window.ModelID)
+		if label == "" {
+			label = fallback
+		}
+		row := QuotaWindow{Label: label, Model: model}
+		if !window.ResetsAt.IsZero() {
+			row.ResetsAt = window.ResetsAt.UTC().Format(time.RFC3339)
+		}
+		if !window.Unmeasured && !window.Rolled && !math.IsNaN(window.Utilization) && !math.IsInf(window.Utilization, 0) && window.Utilization >= 0 && window.Utilization <= 1 && window.UsedPercent >= 0 && window.UsedPercent <= 100 {
+			percent := window.UsedPercent
+			row.UsedPercent = &percent
+		}
+		key := fmt.Sprintf("%s\x00%s\x00%s\x00%v", label, model, row.ResetsAt, window.UsedPercent)
+		if !seen[key] {
+			seen[key] = true
+			result = append(result, row)
+		}
+	}
+	appendWindow(info.PrimaryWindow, "Primary window")
+	appendWindow(info.SecondaryWindow, "Weekly window")
+	appendWindow(info.TertiaryWindow, "Premium model window")
+	for _, window := range info.ScopedWindows {
+		appendWindow(window, "Model window")
+	}
+	models := make([]string, 0, len(info.ModelWindows))
+	for model := range info.ModelWindows {
+		models = append(models, model)
+	}
+	sort.Strings(models)
+	for _, model := range models {
+		appendWindow(info.ModelWindows[model], "Model window")
+	}
+	return result
+}
+
+func quotaDisplayText(value string) string {
+	if len(value) > 120 || strings.ContainsAny(value, "\r\n\t\x00") {
+		return ""
+	}
+	return strings.TrimSpace(value)
 }
 
 var errInvalidUsageQuery = errors.New("invalid usage query")
@@ -443,8 +636,8 @@ func (h *Handlers) GetIsolatedProfiles(ctx context.Context, tool string) (*Isola
 				info.SnapshotReason = "Stop the isolated session before saving its login. An existing session lock must be resolved in the CLI."
 			case !os.IsNotExist(lockErr):
 				info.SnapshotReason = "The isolated session lock could not be inspected."
-			case selectedTool == "claude" && registered.AuthMode != "oauth":
-				info.SnapshotReason = "Isolated Claude snapshots currently support OAuth profiles only."
+			case selectedTool == "claude" && registered.AuthMode != "oauth" && registered.AuthMode != "api-key":
+				info.SnapshotReason = "This Claude profile uses an external or unsupported authentication mode."
 			case selectedTool == "gemini" && registered.AuthMode != "" && registered.AuthMode != "oauth" && registered.AuthMode != "api-key":
 				info.SnapshotReason = "This Gemini profile uses an external or unsupported authentication mode."
 			case h.vault == nil:

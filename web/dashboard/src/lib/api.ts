@@ -122,6 +122,30 @@ export interface UsageResponse {
   usage: UsageEntry[];
 }
 
+export interface QuotaWindow {
+  label: string;
+  model?: string;
+  used_percent?: number;
+  resets_at?: string;
+}
+
+export interface QuotaResult {
+  profile: string;
+  status: "ok" | "degraded" | "unavailable" | "unsupported" | "changed";
+  code: string;
+  message: string;
+  checked_at: string;
+  headroom_percent?: number;
+  windows: QuotaWindow[];
+}
+
+export interface QuotaResponse {
+  source: "vault";
+  tool: "claude" | "codex";
+  checked_at: string;
+  results: QuotaResult[];
+}
+
 export interface ActivityEvent {
   timestamp: string;
   type: "activate" | "login" | "refresh" | "error" | "switch" | "deactivate" | string;
@@ -493,6 +517,23 @@ export function parseCoordinators(value: unknown): CoordinatorsResponse {
   return value as unknown as CoordinatorsResponse;
 }
 
+export function parseQuota(value: unknown): QuotaResponse {
+  const percent = (value: unknown) => typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 100;
+  const timestamp = (value: unknown) => typeof value === "string" && Number.isFinite(Date.parse(value));
+  if (!record(value) || value.source !== "vault" || !["claude", "codex"].includes(String(value.tool)) ||
+    !timestamp(value.checked_at) || !Array.isArray(value.results) || value.results.length > 32 || !value.results.every((row) =>
+      record(row) && typeof row.profile === "string" && row.profile.length > 0 &&
+      ["ok", "degraded", "unavailable", "unsupported", "changed"].includes(String(row.status)) &&
+      typeof row.code === "string" && typeof row.message === "string" && timestamp(row.checked_at) &&
+      (row.status === "ok" ? percent(row.headroom_percent) : row.headroom_percent === undefined) &&
+      Array.isArray(row.windows) && row.windows.length <= 64 &&
+      (["ok", "degraded"].includes(String(row.status)) || row.windows.length === 0) && row.windows.every((window) =>
+        record(window) && typeof window.label === "string" && optionalStrings(window, ["model"]) &&
+        (window.used_percent === undefined || percent(window.used_percent)) &&
+        (window.resets_at === undefined || timestamp(window.resets_at))))) invalid("quota");
+  return value as unknown as QuotaResponse;
+}
+
 export function parseAction(value: unknown): ActionResponse {
   if (!record(value) || typeof value.success !== "boolean" ||
     !optionalStrings(value, ["tool", "profile", "message", "path", "previous_profile", "auto_backup", "resnapshotted_profile"]) ||
@@ -521,6 +562,16 @@ export const api = {
       if (result.period !== period) throw new ApiError(0, "The API returned activity for a different period.");
       return result;
     }),
+  quota: (conn: Connection, tool: "claude" | "codex", profiles: string[], signal?: AbortSignal) =>
+    request(conn, "/api/v1/actions/quota", signal, (value) => {
+      const result = parseQuota(value);
+      const names = result.results.map((row) => row.profile);
+      if (result.tool !== tool || names.length !== profiles.length || new Set(names).size !== names.length ||
+        names.some((name) => !profiles.includes(name))) {
+        throw new ApiError(0, "The API returned quota for a different saved account selection.");
+      }
+      return result;
+    }, { source: "vault", tool, profiles }),
   activity: (conn: Connection, signal?: AbortSignal) => request(conn, "/api/v1/activity?limit=50", signal, parseActivity),
   coordinators: (conn: Connection, signal?: AbortSignal) => request(conn, "/api/v1/coordinators", signal, parseCoordinators),
   activate: (conn: Connection, tool: string, profile: string, signal?: AbortSignal) =>

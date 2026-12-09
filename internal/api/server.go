@@ -157,6 +157,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/api/v1/actions/activate", s.authMiddleware(s.handleActivate))
 	mux.HandleFunc("/api/v1/actions/backup", s.authMiddleware(s.handleBackup))
 	mux.HandleFunc("/api/v1/actions/backup-isolated", s.authMiddleware(s.handleIsolatedBackup))
+	mux.HandleFunc("/api/v1/actions/quota", s.authMiddleware(s.handleQuota))
 	mux.HandleFunc("/api/v1/events", s.authMiddleware(s.handleSSE))
 
 	return s.corsMiddleware(mux)
@@ -856,6 +857,30 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
+	s.jsonResponse(w, result)
+}
+
+func (s *Server) handleQuota(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		s.jsonError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req QuotaRequest
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil {
+		s.jsonError(w, http.StatusBadRequest, "invalid quota request")
+		return
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		s.jsonError(w, http.StatusBadRequest, "expected one quota request")
+		return
+	}
+	result, err := s.handlers.QueryQuota(r.Context(), req)
+	if err != nil {
+		s.jsonError(w, http.StatusBadRequest, "select vault Claude or Codex quota for 1 to 32 distinct user profiles")
+		return
+	}
 	s.jsonResponse(w, result)
 }
 

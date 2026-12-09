@@ -354,6 +354,100 @@ function requestCount(fetcher: ReturnType<typeof mockAPI>, path: string) {
   return fetcher.mock.calls.filter(([input]) => new URL(String(input)).pathname === path).length;
 }
 
+function quotaFixture(status = "ok") {
+  return { source: "vault", tool: "claude", checked_at: now, results: [{ profile: "work", status,
+    code: status === "ok" ? "quota_measured" : "quota_unmeasured", message: "Fixture provider observation", checked_at: now,
+    ...(status === "ok" ? { headroom_percent: 5 } : {}),
+    windows: status === "ok" ? [{ label: "Primary window", used_percent: 25 }, { label: "Opus", used_percent: 95, resets_at: "2026-10-08T18:00:00Z" }]
+      : status === "degraded" ? [{ label: "Primary window", used_percent: 25 }, { label: "Opus" }] : [],
+  }] };
+}
+
+describe("explicit subscription quota", () => {
+  it("measures only selected vault accounts after a click and shows the binding model window", async () => {
+    const data = fixtures();
+    data.profiles.profiles.push({ tool: "claude", name: ".hidden", system: false, active: false });
+    const fetcher = mockAPI(data, (url) => url.pathname === "/api/v1/actions/quota" ? json(quotaFixture()) : undefined);
+    connect(conn);
+    render(<UsagePage />);
+    await screen.findByRole("option", { name: "work" });
+    // Loading the inventory remounts the quota controls for its exact account
+    // selection. Interact with the current enabled button, not the initial
+    // detached control for an empty inventory.
+    const refresh = screen.getByRole("button", { name: "Refresh quota" });
+    expect(refresh).toBeEnabled();
+    expect(requestCount(fetcher, "/api/v1/actions/quota")).toBe(0);
+    fireEvent.click(refresh);
+    const table = await screen.findByRole("table", { name: "Measured vault subscription quota" });
+    expect(within(table).getByText("5% remaining")).toBeInTheDocument();
+    expect(within(table).getByText("Opus: 95% used")).toBeInTheDocument();
+    expect(within(table).getByText(/Resets/)).toBeInTheDocument();
+    const call = fetcher.mock.calls.find(([url]) => String(url).endsWith("/actions/quota"));
+    expect(JSON.parse(String(call?.[1]?.body))).toEqual({ source: "vault", tool: "claude", profiles: ["work"] });
+    expect(screen.queryByRole("option", { name: ".hidden" })).not.toBeInTheDocument();
+  });
+
+  it.each(["degraded", "unavailable", "unsupported", "changed"])("never treats %s quota as spare capacity", async (status) => {
+    mockAPI(undefined, (url) => url.pathname === "/api/v1/actions/quota" ? json(quotaFixture(status)) : undefined);
+    connect(conn);
+    render(<UsagePage />);
+    await screen.findByRole("option", { name: "work" });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh quota" }));
+    const table = await screen.findByRole("table", { name: "Measured vault subscription quota" });
+    expect(within(table).getByText("Unknown")).toBeInTheDocument();
+    expect(within(table).queryByText(/% remaining/)).not.toBeInTheDocument();
+    if (status === "degraded") expect(within(table).getByText("Opus: Utilization unmeasured")).toBeInTheDocument();
+  });
+
+  it("cancels an explicit request and ignores its late measurement", async () => {
+    const pending = pendingResponse();
+    const fetcher = mockAPI(undefined, (url) => url.pathname === "/api/v1/actions/quota" ? pending.promise : undefined);
+    connect(conn);
+    render(<UsagePage />);
+    await screen.findByRole("option", { name: "work" });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh quota" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel quota refresh" }));
+    const signal = fetcher.mock.calls.find(([url]) => String(url).endsWith("/actions/quota"))?.[1]?.signal;
+    expect(signal?.aborted).toBe(true);
+    await act(async () => { pending.resolve(json(quotaFixture())); });
+    expect(await screen.findByText("Quota refresh canceled. Saved logins are unchanged.")).toBeInTheDocument();
+    expect(screen.queryByText("5% remaining")).not.toBeInTheDocument();
+  });
+
+  it("invalidates measurements on source events without automatically probing the provider", async () => {
+    vi.useFakeTimers();
+    const feed = liveFeed();
+    const fetcher = mockAPI(undefined, (url) => url.pathname === "/api/v1/events" ? feed.response
+      : url.pathname === "/api/v1/actions/quota" ? json(quotaFixture()) : undefined);
+    connect(conn);
+    render(<UsagePage />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh quota" }));
+    await act(async () => {});
+    expect(screen.getByText("5% remaining")).toBeInTheDocument();
+    await act(async () => { feed.send(resyncFrame("profiles")); await vi.advanceTimersByTimeAsync(100); });
+    expect(screen.queryByText("5% remaining")).not.toBeInTheDocument();
+    expect(screen.getByText(/Saved-account state changed/)).toBeInTheDocument();
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(requestCount(fetcher, "/api/v1/actions/quota")).toBe(1);
+  });
+
+  it("drops a pending previous-connection response", async () => {
+    const pending = pendingResponse();
+    const fetcher = mockAPI(undefined, (url) => url.pathname === "/api/v1/actions/quota" ? pending.promise : undefined);
+    connect(conn);
+    render(<UsagePage />);
+    await screen.findByRole("option", { name: "work" });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh quota" }));
+    await act(async () => { disconnect(); connect({ ...conn, token: "new-quota-connection" }); });
+    const signal = fetcher.mock.calls.find(([url]) => String(url).endsWith("/actions/quota"))?.[1]?.signal;
+    expect(signal?.aborted).toBe(true);
+    await act(async () => { pending.resolve(json(quotaFixture())); });
+    expect(screen.queryByText("5% remaining")).not.toBeInTheDocument();
+    expect(await screen.findByText(/Quota has not been measured/)).toBeInTheDocument();
+  });
+});
+
 describe("shared live connection and authoritative refresh", () => {
   it("shares one stream, replaces its token, and aborts when the last subscriber leaves", async () => {
     vi.useFakeTimers();

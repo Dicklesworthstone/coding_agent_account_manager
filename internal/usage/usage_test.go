@@ -16,8 +16,141 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/logs"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/vaulttransfer"
 )
+
+type savedQuotaTransport func(*http.Request) (*http.Response, error)
+
+func (f savedQuotaTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func writeSavedQuotaFixture(t *testing.T, path, data string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSavedQuotaUsesCapturedVaultCredentialAndFixedProviderEndpoint(t *testing.T) {
+	for _, tool := range []string{"claude", "codex"} {
+		t.Run(tool, func(t *testing.T) {
+			root := t.TempDir()
+			vault := authfile.NewVault(filepath.Join(root, "vault"))
+			auth := `{"tokens":{"access_token":"synthetic-saved-access","refresh_token":"synthetic-saved-renewal","account_id":"saved-workspace"}}`
+			file := "auth.json"
+			if tool == "claude" {
+				file = ".credentials.json"
+				auth = `{"claudeAiOauth":{"accessToken":"synthetic-saved-access","refreshToken":"synthetic-saved-renewal"}}`
+			}
+			writeSavedQuotaFixture(t, vault.BackupPath(tool, "work", file), auth)
+			liveHome := filepath.Join(root, "native-decoy")
+			t.Setenv("CODEX_HOME", liveHome)
+			writeSavedQuotaFixture(t, filepath.Join(liveHome, "config.toml"), "chatgpt_base_url = \"https://must-not-receive.example.test/\"\n")
+			writeSavedQuotaFixture(t, filepath.Join(liveHome, "auth.json"), `{"OPENAI_API_KEY":"synthetic-native-decoy"}`)
+			snapshot, err := vaulttransfer.Capture(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			observed, err := CaptureSavedQuotaCredential(vault, tool, "work")
+			if err != nil {
+				t.Fatal(err)
+			}
+			oldTransport := http.DefaultTransport
+			t.Cleanup(func() { http.DefaultTransport = oldTransport })
+			requests := 0
+			http.DefaultTransport = savedQuotaTransport(func(req *http.Request) (*http.Response, error) {
+				requests++
+				wantHost := "api.anthropic.com"
+				body := `{"five_hour":{"utilization":40,"resets_at":"2027-01-01T10:00:00Z"}}`
+				if tool == "codex" {
+					wantHost = "chatgpt.com"
+					body = `{"rate_limit":{"primary_window":{"used_percent":40,"reset_at":1798797600,"limit_window_seconds":18000}}}`
+				}
+				if req.URL.Scheme != "https" || req.URL.Host != wantHost || req.Header.Get("Authorization") != "Bearer synthetic-saved-access" {
+					t.Errorf("request used wrong source or endpoint: host=%s", req.URL.Host)
+				}
+				if tool == "codex" && req.Header.Get("ChatGPT-Account-Id") != "saved-workspace" {
+					t.Error("selected Codex workspace was lost")
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+			})
+			info, err := observed.Fetch(context.Background())
+			if err != nil || !info.NumericQuotaKnown() || info.PrimaryWindow.UsedPercent != 40 || requests != 1 {
+				t.Fatalf("saved measurement failed: %+v, %v, requests=%d", info, err, requests)
+			}
+			if err := snapshot.Check(); err != nil {
+				t.Fatalf("quota mutated state: %v", err)
+			}
+			if strings.Contains(fmt.Sprintf("%#v", observed), "synthetic-") {
+				t.Fatal("saved observation exposes credentials in diagnostics")
+			}
+		})
+	}
+}
+
+func TestSavedQuotaRefusesUnsupportedSourcesAndChangedGeneration(t *testing.T) {
+	for _, tc := range []struct {
+		name, auth, config string
+		want               error
+	}{
+		{"selected API key", `{"auth_mode":"apikey","OPENAI_API_KEY":"synthetic-key","tokens":{"access_token":"unused-oauth"}}`, "", ErrSavedQuotaUnsupported},
+		{"external keyring", `{"tokens":{"access_token":"synthetic-access"}}`, "cli_auth_credentials_store = \"keyring\"\n", ErrSavedQuotaUnsupported},
+		{"custom endpoint", `{"tokens":{"access_token":"synthetic-access"}}`, "chatgpt_base_url = \"https://custom.example.test/\"\n", ErrSavedQuotaUnsupported},
+		{"malformed token", `{"tokens":{"access_token":5}}`, "", ErrSavedQuotaUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vault := authfile.NewVault(filepath.Join(t.TempDir(), "vault"))
+			writeSavedQuotaFixture(t, vault.BackupPath("codex", "work", "auth.json"), tc.auth)
+			if tc.config != "" {
+				writeSavedQuotaFixture(t, vault.BackupPath("codex", "work", "config.toml"), tc.config)
+			}
+			if _, err := CaptureSavedQuotaCredential(vault, "codex", "work"); !errors.Is(err, tc.want) {
+				t.Fatalf("capture error=%v, want=%v", err, tc.want)
+			}
+		})
+	}
+	vault := authfile.NewVault(filepath.Join(t.TempDir(), "vault"))
+	path := vault.BackupPath("codex", "work", "auth.json")
+	writeSavedQuotaFixture(t, path, `{"tokens":{"access_token":"synthetic-original","refresh_token":"synthetic-refresh"}}`)
+	observed, err := CaptureSavedQuotaCredential(vault, "codex", "work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeSavedQuotaFixture(t, path, `{"tokens":{"access_token":"synthetic-replaced","refresh_token":"synthetic-refresh"}}`)
+	oldTransport := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = oldTransport })
+	http.DefaultTransport = savedQuotaTransport(func(*http.Request) (*http.Response, error) {
+		t.Error("changed source reached provider")
+		return nil, errors.New("must not request")
+	})
+	if info, err := observed.Fetch(context.Background()); info != nil || !errors.Is(err, ErrSavedQuotaChanged) {
+		t.Fatalf("changed source fetched: %+v, %v", info, err)
+	}
+}
+
+func TestSavedQuotaDoesNotFollowProviderRedirect(t *testing.T) {
+	vault := authfile.NewVault(filepath.Join(t.TempDir(), "vault"))
+	writeSavedQuotaFixture(t, vault.BackupPath("codex", "work", "auth.json"), `{"tokens":{"access_token":"synthetic-access"}}`)
+	observed, err := CaptureSavedQuotaCredential(vault, "codex", "work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldTransport := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = oldTransport })
+	requests := 0
+	http.DefaultTransport = savedQuotaTransport(func(req *http.Request) (*http.Response, error) {
+		requests++
+		return &http.Response{StatusCode: http.StatusTemporaryRedirect, Header: http.Header{"Location": []string{"https://other.example.test/"}}, Body: io.NopCloser(strings.NewReader("")), Request: req}, nil
+	})
+	info, err := observed.Fetch(context.Background())
+	if err == nil || requests != 1 || info.NumericQuotaKnown() {
+		t.Fatalf("redirect followed or mistaken for quota: requests=%d info=%+v err=%v", requests, info, err)
+	}
+}
 
 func TestUsageInfo_AvailabilityScore(t *testing.T) {
 	tests := []struct {

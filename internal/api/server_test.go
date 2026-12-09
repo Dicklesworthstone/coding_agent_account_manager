@@ -21,8 +21,78 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/usage"
 	"github.com/fsnotify/fsnotify"
 )
+
+func TestQuotaRouteRequiresExplicitBoundedAuthorizedRequest(t *testing.T) {
+	h := apiQuotaFixture(t, "codex", "work")
+	requests := 0
+	h.quotaFetch = func(context.Context, *usage.SavedQuotaCredential) (*usage.UsageInfo, error) {
+		requests++
+		return &usage.UsageInfo{Provider: "codex", PrimaryWindow: &usage.UsageWindow{UsedPercent: 60, Utilization: .6}}, nil
+	}
+	server, err := NewServer(Config{TokenPath: filepath.Join(t.TempDir(), "api-token")}, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := func(method, body string, authorized bool) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(method, "/api/v1/actions/quota", strings.NewReader(body))
+		if authorized {
+			r.Header.Set("Authorization", "Bearer "+server.Token())
+		}
+		w := httptest.NewRecorder()
+		server.handler().ServeHTTP(w, r)
+		return w
+	}
+	valid := `{"source":"vault","tool":"codex","profiles":["work"]}`
+	if got := request(http.MethodPost, valid, false); got.Code != http.StatusUnauthorized {
+		t.Fatalf("unprotected quota: %d", got.Code)
+	}
+	if got := request(http.MethodGet, valid, true); got.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET triggered quota: %d", got.Code)
+	}
+	for _, body := range []string{
+		`{"tool":"codex","profiles":["work"]}`,
+		`{"source":"isolated","tool":"codex","profiles":["work"]}`,
+		`{"source":"vault","tool":"gemini","profiles":["work"]}`,
+		`{"source":"vault","tool":"codex","profiles":[]}`,
+		`{"source":"vault","tool":"codex","profiles":["work","work"]}`,
+		`{"source":"vault","tool":"codex","profiles":["../work"]}`,
+		`{"source":"vault","tool":"codex","profiles":["_original"]}`,
+		`{"source":"vault","tool":"codex","profiles":[".hidden"]}`,
+		`{"source":"vault","tool":"codex","profiles":["work"],"token":"synthetic-secret"}`,
+		valid + ` {}`,
+		`{"source":"vault","tool":"codex","profiles":["` + strings.Repeat("x", 17000) + `"]}`,
+	} {
+		if got := request(http.MethodPost, body, true); got.Code != http.StatusBadRequest || strings.Contains(got.Body.String(), "synthetic-secret") {
+			t.Errorf("invalid quota request: status=%d, response=%s", got.Code, got.Body.String())
+		}
+	}
+	names := make([]string, 33)
+	for i := range names {
+		names[i] = fmt.Sprintf("profile-%d", i)
+	}
+	tooMany, err := json.Marshal(QuotaRequest{Source: "vault", Tool: "codex", Profiles: names})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := request(http.MethodPost, string(tooMany), true); got.Code != http.StatusBadRequest {
+		t.Fatalf("unbounded batch admitted: %d", got.Code)
+	}
+	if requests != 0 {
+		t.Fatalf("invalid requests performed %d provider probes", requests)
+	}
+	got := request(http.MethodPost, valid, true)
+	var result QuotaResponse
+	if got.Code != http.StatusOK || got.Header().Get("Cache-Control") != "no-store" || json.Unmarshal(got.Body.Bytes(), &result) != nil || len(result.Results) != 1 || result.Results[0].HeadroomPercent == nil || *result.Results[0].HeadroomPercent != 40 || requests != 1 {
+		t.Fatalf("valid quota route: status=%d body=%s requests=%d", got.Code, got.Body.String(), requests)
+	}
+	if len(server.eventCh) != 0 {
+		t.Fatal("read-only quota falsely emitted a mutation event")
+	}
+}
 
 func TestSplitPath(t *testing.T) {
 	tests := []struct {

@@ -2937,7 +2937,9 @@ current native login unchanged. Existing vault names cannot be overwritten.
 Accounts with identical names in the two sections remain separate sources.
 The snapshot shares its source credential; keep the isolated OAuth session
 stopped while using the vault copy. Unsupported authentication modes are shown
-with an explanation. Listing registrations does not verify their login health.
+with an explanation. Claude registrations support modern OAuth without legacy
+account labels and unambiguous stored API keys. Listing registrations does not
+verify their login health.
 
 Integrations can use `GET /api/v1/isolated-profiles` and
 `POST /api/v1/actions/backup-isolated` with `source: "isolated"`, `tool`,
@@ -2945,6 +2947,24 @@ Integrations can use `GET /api/v1/isolated-profiles` and
 `published: true` with `success: false` when the complete snapshot was saved
 but its durability could not be confirmed. Inspect the refreshed inventory
 before retrying; published snapshots are queued for enabled automatic sync.
+
+The **Usage → Subscription quota** panel measures Claude and Codex quota from
+selected vault accounts. Choose a provider and account, then **Refresh quota**.
+The result includes the provider's general and model-specific windows, reset
+times, and the lowest remaining percentage across the reported limits. Each
+row shows when it was observed. Unsupported API-key or external-store logins,
+unavailable providers, and incomplete measurements show unknown headroom.
+Valid windows from an incomplete response remain visible without implying
+that the account has usable capacity.
+
+Quota requests are explicit and can be canceled. They use the selected saved
+credentials and standard provider endpoints, without switching accounts,
+renewing tokens, or changing credential health. A saved-account change
+invalidates the displayed result; live updates do not trigger provider probes.
+The request accepts up to 32 accounts, shares a four-probe concurrency limit
+across dashboard clients, and bounds provider work and queue waits to 15 seconds.
+Integrations can use `POST /api/v1/actions/quota` with
+`{"source":"vault","tool":"codex","profiles":["work"]}`.
 
 Recorded activity reports logged activations, errors, and completed-session
 duration for the last hour, day, week, or month. A session counts in full when

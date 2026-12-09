@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -14,9 +15,151 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/codexconfig"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/logs"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/vaulttransfer"
 )
+
+var (
+	ErrSavedQuotaUnsupported = errors.New("selected authentication does not support subscription quota")
+	ErrSavedQuotaUnavailable = errors.New("saved quota credential is unavailable")
+	ErrSavedQuotaChanged     = errors.New("saved quota credential changed")
+)
+
+// SavedQuotaCredential owns one read-only subscription measurement. It pins the
+// complete saved profile, including its storage policy and parent directories;
+// a same-named isolated registration or current native login never participates.
+// Credential bytes are private and must never be returned to dashboard clients.
+type SavedQuotaCredential struct {
+	provider string
+	request  ProfileCredential
+	snapshot *vaulttransfer.Snapshot
+}
+
+func (s *SavedQuotaCredential) String() string   { return "<saved quota credential>" }
+func (s *SavedQuotaCredential) GoString() string { return s.String() }
+
+// CaptureSavedQuotaCredential shares the selectors used by saved-account
+// activation and CLI quota reads. It does not activate, renew, run helpers,
+// consult a keychain, or persist a provider verdict.
+func CaptureSavedQuotaCredential(vault *authfile.Vault, tool, name string) (*SavedQuotaCredential, error) {
+	if tool != "claude" && tool != "codex" {
+		return nil, ErrSavedQuotaUnsupported
+	}
+	if vault == nil || strings.TrimSpace(vault.BasePath()) == "" || !authfile.IsAutoSelectableProfile(name) {
+		return nil, ErrSavedQuotaUnavailable
+	}
+	dir, err := vaulttransfer.ProfilePath(vault.BasePath(), tool, name)
+	if err != nil {
+		return nil, ErrSavedQuotaUnavailable
+	}
+	snapshot, err := vaulttransfer.Capture(dir)
+	if err != nil || !snapshot.Exists() {
+		return nil, ErrSavedQuotaUnavailable
+	}
+	result := &SavedQuotaCredential{provider: tool, snapshot: snapshot}
+	for _, entry := range snapshot.Entries() {
+		if !entry.Dir && entry.Size > authfile.CredentialFileSizeLimit(tool, filepath.Base(entry.Name)) {
+			return nil, ErrSavedQuotaUnavailable
+		}
+	}
+	if tool == "codex" {
+		config, _, err := snapshot.ReadFile("config.toml")
+		if err != nil {
+			return nil, ErrSavedQuotaUnavailable
+		}
+		if err := codexconfig.CheckFileStoreData(config); err != nil {
+			if errors.Is(err, codexconfig.ErrNonFileStore) {
+				return nil, ErrSavedQuotaUnsupported
+			}
+			return nil, ErrSavedQuotaUnavailable
+		}
+		if endpoint := parseChatGPTBaseURL(string(config)); endpoint != "" && normalizeChatGPTBaseURL(endpoint) != CodexDefaultBaseURL {
+			return nil, ErrSavedQuotaUnsupported
+		}
+	}
+	files, ok := authfile.GetAuthFileSet(tool)
+	if !ok || vault.ValidateProfileForSelection(files, name) != nil {
+		return nil, ErrSavedQuotaUnavailable
+	}
+	identity, err := vault.CaptureProfileIdentity(files, name)
+	if err != nil {
+		return nil, ErrSavedQuotaUnavailable
+	}
+	if identity == nil {
+		return nil, ErrSavedQuotaUnsupported
+	}
+	if tool == "claude" {
+		selected, err := ReadClaudeProfileCredentials(dir)
+		if err != nil {
+			return nil, ErrSavedQuotaUnsupported
+		}
+		result.request = ProfileCredential{AccessToken: selected.AccessToken, AccountID: selected.AccountID}
+	} else {
+		data, present, err := snapshot.ReadFile("auth.json")
+		if err != nil || !present {
+			return nil, ErrSavedQuotaUnavailable
+		}
+		selected, err := authfile.ParseCodexCredential(data)
+		if err != nil {
+			return nil, ErrSavedQuotaUnavailable
+		}
+		if selected.Mode != "oauth" {
+			return nil, ErrSavedQuotaUnsupported
+		}
+		result.request = ProfileCredential{AccessToken: selected.AccessToken, AccountID: selected.AccountID}
+	}
+	if strings.TrimSpace(result.request.AccessToken) == "" {
+		return nil, ErrSavedQuotaUnavailable
+	}
+	if err := result.Check(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func (s *SavedQuotaCredential) Check() error {
+	if s == nil || s.snapshot == nil || s.snapshot.Check() != nil {
+		return ErrSavedQuotaChanged
+	}
+	return nil
+}
+
+// Fetch uses the provider's subscription endpoint, never the ambient native
+// Codex config or an endpoint supplied by the browser. A quota observation is
+// discarded if its captured source changes while the request is in flight.
+func (s *SavedQuotaCredential) Fetch(ctx context.Context) (*UsageInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := s.Check(); err != nil {
+		return nil, err
+	}
+	var info *UsageInfo
+	var err error
+	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	switch s.provider {
+	case "claude":
+		fetcher := NewClaudeFetcher()
+		fetcher.client.CheckRedirect = noRedirect
+		info, err = fetcher.Fetch(ctx, s.request.AccessToken)
+	case "codex":
+		fetcher := NewCodexFetcher()
+		fetcher.baseURL = CodexDefaultBaseURL
+		fetcher.client.CheckRedirect = noRedirect
+		info, err = fetcher.FetchWithOptions(ctx, s.request.AccessToken, &CodexFetchOptions{AccountID: s.request.AccountID})
+	default:
+		return nil, ErrSavedQuotaUnsupported
+	}
+	if checkErr := s.Check(); checkErr != nil {
+		return nil, checkErr
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return info, err
+}
 
 // ProfileCredential keeps the selected workspace paired with its access token
 // for one quota request. Native provider locators occupy AccessToken as before;

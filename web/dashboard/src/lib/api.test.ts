@@ -8,11 +8,54 @@ import {
   DEFAULT_API_BASE,
   normalizeBaseUrl,
   parseIsolatedProfiles,
+  parseQuota,
   streamEvents,
 } from "./api";
 
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+describe("explicit saved quota contract", () => {
+  const conn = { baseUrl: "http://127.0.0.1:7892", token: "quota-fixture-token" };
+  const result = { source: "vault", tool: "codex", checked_at: "2026-12-08T18:00:00Z", results: [
+    { profile: "work", status: "ok", code: "quota_measured", message: "Measured quota", checked_at: "2026-12-08T18:00:00Z", headroom_percent: 40,
+      windows: [{ label: "Primary window", used_percent: 60 }] },
+  ] };
+
+  it("posts an explicit vault-only selection and checks the exact returned accounts", async () => {
+    const fetcher = vi.fn(async () => new Response(JSON.stringify(result)));
+    vi.stubGlobal("fetch", fetcher);
+    expect((await api.quota(conn, "codex", ["work"])).results[0].headroom_percent).toBe(40);
+    const [url, init] = fetcher.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("http://127.0.0.1:7892/api/v1/actions/quota");
+    expect(JSON.parse(String(init.body))).toEqual({ source: "vault", tool: "codex", profiles: ["work"] });
+    expect(init).toMatchObject({ method: "POST", cache: "no-store", redirect: "error" });
+    expect(url).not.toContain(conn.token);
+  });
+
+  it.each([
+    { source: "isolated" }, { tool: "claude" }, { results: [] },
+    { results: [{ ...result.results[0], profile: "other" }] },
+    { results: [result.results[0], result.results[0]] },
+  ])("rejects another source or incomplete account set %j", async (change) => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ ...result, ...change }))));
+    await expect(api.quota(conn, "codex", ["work"])).rejects.toBeInstanceOf(ApiError);
+  });
+
+  it.each([
+    { status: "unavailable" }, { headroom_percent: 101 }, { headroom_percent: -1 }, { headroom_percent: undefined },
+    { windows: [{ label: "Primary", used_percent: -5 }] }, { checked_at: "not a date" },
+  ])("rejects fabricated capacity or malformed measurement %j", (change) => {
+    expect(() => parseQuota({ ...result, results: [{ ...result.results[0], ...change }] })).toThrow(/invalid quota/);
+  });
+
+  it("keeps missing utilization distinct from an explicit measured zero", () => {
+    const parsed = parseQuota({ ...result, results: [{ ...result.results[0], status: "degraded", headroom_percent: undefined,
+      windows: [{ label: "General", used_percent: 0 }, { label: "Opus" }] }] });
+    expect(parsed.results[0].headroom_percent).toBeUndefined();
+    expect(parsed.results[0].windows.map((window) => window.used_percent)).toEqual([0, undefined]);
+  });
 });
 
 describe("Claude account ownership", () => {

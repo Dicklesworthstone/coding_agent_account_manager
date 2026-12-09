@@ -1,15 +1,127 @@
 "use client";
 
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { DashboardLayout } from "@/components";
 import { EmptyState, ErrorBanner, Loading, PageHeader, Panel, RefreshButton, timeAgo } from "@/components/ui";
-import { api, type Connection, type Period } from "@/lib/api";
-import { useApi } from "@/lib/connection";
+import { api, ApiError, type Connection, type Period, type QuotaResponse } from "@/lib/api";
+import { isCurrentConnection, rejectConnection, resourceVersion, useApi, useConnection, useResourceVersion } from "@/lib/connection";
 
 function activeTime(seconds: number): string {
   if (seconds > 0 && seconds < 60) return "<1m";
   const minutes = Math.floor(seconds / 60);
   return minutes >= 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${minutes}m`;
+}
+
+function QuotaMeasurements({ tool, names, available }: { tool: "claude" | "codex"; names: string[]; available: boolean }) {
+  const { conn } = useConnection();
+  const revision = useResourceVersion("profiles");
+  const [result, setResult] = useState<{ data: QuotaResponse; revision: number }>();
+  const [error, setError] = useState<ApiError>();
+  const [busy, setBusy] = useState(false);
+  const [canceled, setCanceled] = useState(false);
+  const controller = useRef<AbortController | null>(null);
+  const generation = useRef(0);
+  useEffect(() => () => { generation.current += 1; controller.current?.abort(); }, []);
+
+  async function refresh() {
+    if (!conn || !available || busy || names.length === 0 || names.length > 32) return;
+    const request = new AbortController();
+    const currentGeneration = ++generation.current;
+    const requestedRevision = resourceVersion("profiles");
+    controller.current = request;
+    setBusy(true);
+    setCanceled(false);
+    setError(undefined);
+    setResult(undefined);
+    let timedOut = false;
+    const timeout = setTimeout(() => { timedOut = true; request.abort(); }, 20_000);
+    try {
+      const data = await api.quota(conn, tool, names, request.signal);
+      if (generation.current !== currentGeneration || !isCurrentConnection(conn)) return;
+      if (request.signal.aborted) throw new Error("Quota request ended before acknowledgement.");
+      setResult({ data, revision: requestedRevision });
+    } catch (cause) {
+      if (generation.current !== currentGeneration || !isCurrentConnection(conn)) return;
+      if (cause instanceof ApiError && cause.unauthorized) {
+        rejectConnection(conn);
+      } else if (request.signal.aborted && !timedOut) {
+        setCanceled(true);
+      } else {
+        setError(cause instanceof ApiError ? cause : new ApiError(0, timedOut
+          ? "Quota refresh timed out. Retry when the local API and provider are available."
+          : "Quota could not be measured. Refresh to try again."));
+      }
+    } finally {
+      clearTimeout(timeout);
+      if (generation.current === currentGeneration) { controller.current = null; setBusy(false); }
+    }
+  }
+
+  const stale = result && result.revision !== revision;
+  const rows = !stale ? result?.data.results : undefined;
+  return <div className="space-y-4 p-6">
+    <div className="flex flex-wrap items-center gap-3">
+      <button type="button" onClick={() => void refresh()} disabled={!available || busy || names.length === 0 || names.length > 32}
+        className="rounded-lg bg-accent px-4 py-2 text-sm font-medium text-accent-foreground disabled:opacity-50">
+        {busy ? "Measuring quota…" : "Refresh quota"}
+      </button>
+      {busy && <button type="button" onClick={() => controller.current?.abort()}
+        className="rounded-lg border border-border px-4 py-2 text-sm">Cancel quota refresh</button>}
+      <span className="text-xs text-muted">{names.length} vault account(s) selected · up to 32 per request</span>
+    </div>
+    {names.length > 32 && <p role="status" className="text-sm text-muted">Choose one vault account to measure quota; this provider has more than 32 saved accounts.</p>}
+    {names.length === 0 && <p className="text-sm text-muted">No saved {tool} accounts are available. Save a vault snapshot from Profiles to measure its subscription quota.</p>}
+    <ErrorBanner error={error} />
+    {canceled && <p role="status" className="text-sm text-muted">Quota refresh canceled. Saved logins are unchanged.</p>}
+    {stale && <p role="status" className="rounded-lg bg-warning/10 px-4 py-3 text-sm">Saved-account state changed after this request began. Refresh quota to measure the current credentials.</p>}
+    {!rows && !busy && !stale && !error && names.length > 0 && !canceled && <p className="text-sm text-muted">Quota has not been measured. Refresh makes a read-only provider request for the selected vault accounts.</p>}
+    {rows && <div className="overflow-x-auto"><table className="w-full text-left text-sm">
+      <caption className="sr-only">Measured vault subscription quota</caption>
+      <thead className="text-xs uppercase text-muted"><tr>
+        <th scope="col" className="py-3 pr-4 font-medium">Vault account</th>
+        <th scope="col" className="py-3 pr-4 font-medium">Headroom</th>
+        <th scope="col" className="py-3 pr-4 font-medium">Reported windows</th>
+        <th scope="col" className="py-3 font-medium">Observation</th>
+      </tr></thead>
+      <tbody className="divide-y divide-border">{rows.map((row) => <tr key={`vault/${tool}/${row.profile}`}>
+        <th scope="row" className="py-4 pr-4 align-top font-medium">{tool}/{row.profile}<span className="block text-xs font-normal text-muted">Vault snapshot</span></th>
+        <td className="py-4 pr-4 align-top tabular-nums">{row.headroom_percent === undefined ? "Unknown" : `${row.headroom_percent}% remaining`}</td>
+        <td className="py-4 pr-4 align-top">{row.windows.length === 0 ? "No measured windows" : <ul className="space-y-2">{row.windows.map((window, index) => <li key={index}>
+          <p>{window.label}{window.model && window.model !== window.label ? ` (${window.model})` : ""}: {window.used_percent === undefined ? "Utilization unmeasured" : `${window.used_percent}% used`}</p>
+          {window.resets_at && <p className="text-xs text-muted">Resets {new Date(window.resets_at).toLocaleString()}</p>}
+        </li>)}</ul>}</td>
+        <td className="max-w-sm py-4 align-top"><p className="font-medium">{row.status === "ok" ? "Measured" : row.status === "degraded" ? "Incomplete measurement" : row.status === "changed" ? "Credential changed" : row.status === "unsupported" ? "Unsupported login" : "Unavailable"}</p>
+          <p className="mt-1 text-xs text-muted">{row.message}</p><p className="mt-1 text-xs text-muted">Observed {new Date(row.checked_at).toLocaleString()}</p></td>
+      </tr>)}</tbody>
+    </table></div>}
+  </div>;
+}
+
+function SubscriptionQuota() {
+  const profiles = useApi("profiles", api.profiles);
+  const [tool, setTool] = useState<"claude" | "codex">("claude");
+  const [profile, setProfile] = useState("");
+  const names = (profiles.data?.profiles ?? []).filter((row) => row.tool === tool && !row.system && !row.name.startsWith("."))
+    .map((row) => row.name).sort();
+  const selected = profile ? names.filter((name) => name === profile) : names;
+  return <Panel title="Subscription quota">
+    <div className="space-y-4 px-6 pt-6">
+      <p className="text-sm text-muted">Measure Claude and Codex subscription limits from their saved vault credentials. Isolated accounts and the current native login are separate sources. API-key and external-store quota are unavailable here.</p>
+      <p className="text-xs text-muted">Headroom is the lowest remaining percentage across reported general and model limits. Results describe the observation time; quota can change as you work. Provider requests never activate or refresh a saved login.</p>
+      <div className="flex flex-wrap gap-4">
+        <label className="text-sm">Quota provider<select aria-label="Quota provider" value={tool} onChange={(event) => { setTool(event.target.value as "claude" | "codex"); setProfile(""); }}
+          className="mt-1 block h-10 rounded-lg border border-border bg-background px-3"><option value="claude">Claude</option><option value="codex">Codex</option></select></label>
+        <label className="text-sm">Vault account<select aria-label="Vault account" value={profile} onChange={(event) => setProfile(event.target.value)}
+          className="mt-1 block h-10 rounded-lg border border-border bg-background px-3"><option value="">All saved {tool} accounts</option>
+          {names.map((name) => <option key={name} value={name}>{name}</option>)}
+          {profile && !names.includes(profile) && <option value={profile}>{profile} (unavailable)</option>}
+        </select></label>
+      </div>
+      <ErrorBanner error={profiles.error} stale={!!profiles.data} />
+      {!profiles.data && profiles.loading && <Loading />}
+    </div>
+    <QuotaMeasurements key={JSON.stringify([tool, selected])} tool={tool} names={selected} available={!!profiles.data && !profiles.error} />
+  </Panel>;
 }
 
 function Usage() {
@@ -22,9 +134,10 @@ function Usage() {
   const shown = entries.filter((entry) => !provider || entry.tool === provider);
 
   return <div className="space-y-6">
-    <PageHeader title="Usage" subtitle="CAAM-recorded activations, errors, and completed session time"
+    <PageHeader title="Usage" subtitle="Subscription quota and recorded CAAM activity"
       action={<RefreshButton loading={usage.loading} reload={usage.reload} />} />
-    <p className="text-sm text-muted">Full session duration is counted when completion is recorded, so a session may have begun before the selected interval. Provider API calls and quota consumption are not tracked here.</p>
+    <SubscriptionQuota />
+    <p className="text-sm text-muted">The activity history below counts full session duration when completion is recorded, so a session may have begun before the selected interval. It does not track provider API calls or quota consumption; the explicit subscription measurements above show the provider&apos;s current limits.</p>
     <div className="flex flex-wrap gap-4">
       <label className="text-sm">Activity period
         <select aria-label="Activity period" value={period} onChange={(event) => setPeriod(event.target.value as Period)}

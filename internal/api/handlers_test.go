@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,8 +29,208 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 	caamsync "github.com/Dicklesworthstone/coding_agent_account_manager/internal/sync"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/testutil"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/usage"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/vaulttransfer"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/version"
 )
+
+func apiQuotaFixture(t *testing.T, tool string, names ...string) *Handlers {
+	t.Helper()
+	root := t.TempDir()
+	vault := authfile.NewVault(filepath.Join(root, "vault"))
+	for _, name := range names {
+		path := vault.BackupPath(tool, name, "auth.json")
+		body := []byte(`{"auth_mode":"chatgpt","tokens":{"access_token":"synthetic-saved-access","refresh_token":"synthetic-saved-renewal","account_id":"saved-workspace"}}`)
+		if tool == "claude" {
+			path = vault.BackupPath(tool, name, ".credentials.json")
+			body = apiActivationCredentials("saved-quota", time.Now().Add(time.Hour).UnixMilli())
+		}
+		writeAPIActivationFile(t, path, body)
+	}
+	return NewHandlers(vault, health.NewStorage(filepath.Join(root, "health.json")), nil, profile.NewStore(filepath.Join(root, "profiles")))
+}
+
+func TestQuotaMeasuresSelectedVaultWithoutMutation(t *testing.T) {
+	h := apiQuotaFixture(t, "claude", "work")
+	before, err := vaulttransfer.Capture(filepath.Dir(h.vault.BasePath()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.quotaFetch = func(context.Context, *usage.SavedQuotaCredential) (*usage.UsageInfo, error) {
+		return &usage.UsageInfo{Provider: "claude", FetchedAt: time.Now(),
+			PrimaryWindow:   &usage.UsageWindow{UsedPercent: 20, Utilization: .2},
+			SecondaryWindow: &usage.UsageWindow{UsedPercent: 45, Utilization: .45},
+			ScopedWindows:   []*usage.UsageWindow{{UsedPercent: 95, Utilization: .95, Label: "Opus", ModelID: "claude-opus", ResetsAt: time.Now().Add(time.Hour)}},
+		}, nil
+	}
+	result, err := h.QueryQuota(context.Background(), QuotaRequest{Source: "vault", Tool: "claude", Profiles: []string{"work"}})
+	if err != nil || result.Source != "vault" || result.Tool != "claude" || len(result.Results) != 1 {
+		t.Fatalf("quota = %+v, %v", result, err)
+	}
+	row := result.Results[0]
+	if row.Status != "ok" || row.HeadroomPercent == nil || *row.HeadroomPercent != 5 || len(row.Windows) != 3 || row.Windows[2].UsedPercent == nil || *row.Windows[2].UsedPercent != 95 || row.Windows[2].ResetsAt == "" {
+		t.Fatalf("scoped limit missing: %+v", row)
+	}
+	encoded, err := json.Marshal(result)
+	if err != nil || bytes.Contains(encoded, []byte("synthetic-")) || bytes.Contains(encoded, []byte("saved-workspace")) {
+		t.Fatal("quota response leaked credential data")
+	}
+	if err := before.Check(); err != nil {
+		t.Fatalf("read-only quota mutated local state: %v", err)
+	}
+}
+
+func TestQuotaKeepsIncompleteAndFailedMeasurementsDistinct(t *testing.T) {
+	for _, tc := range []struct {
+		name, status string
+		info         *usage.UsageInfo
+		err          error
+		windows      int
+	}{
+		{"incomplete measured windows", "degraded", &usage.UsageInfo{Provider: "claude", QuotaStatus: usage.QuotaDegraded, Error: "synthetic-provider-secret", PrimaryWindow: &usage.UsageWindow{UsedPercent: 40, Utilization: .4}, ScopedWindows: []*usage.UsageWindow{{Label: "Opus", Unmeasured: true}}}, errors.New("synthetic-provider-secret"), 2},
+		{"explicit zero measurement", "ok", &usage.UsageInfo{Provider: "claude", PrimaryWindow: &usage.UsageWindow{UsedPercent: 0}}, nil, 1},
+		{"missing windows", "degraded", &usage.UsageInfo{Provider: "claude"}, nil, 0},
+		{"provider failure", "unavailable", &usage.UsageInfo{Provider: "claude", Error: "synthetic-provider-secret", HTTPStatus: 401, PrimaryWindow: &usage.UsageWindow{}}, errors.New("synthetic-provider-secret"), 0},
+		{"nil provider reply", "unavailable", nil, errors.New("synthetic-provider-secret"), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := apiQuotaFixture(t, "claude", "work")
+			h.quotaFetch = func(context.Context, *usage.SavedQuotaCredential) (*usage.UsageInfo, error) { return tc.info, tc.err }
+			result, err := h.QueryQuota(context.Background(), QuotaRequest{Source: "vault", Tool: "claude", Profiles: []string{"work"}})
+			if err != nil || len(result.Results) != 1 {
+				t.Fatalf("quota: %+v, %v", result, err)
+			}
+			row := result.Results[0]
+			if row.Status != tc.status || len(row.Windows) != tc.windows || (row.HeadroomPercent != nil) != (tc.status == "ok") {
+				t.Fatalf("incorrect measurement: %+v", row)
+			}
+			if tc.status == "degraded" && len(row.Windows) == 2 && row.Windows[1].UsedPercent != nil {
+				t.Fatal("unknown model quota became zero usage")
+			}
+			data, err := json.Marshal(result)
+			if err != nil || bytes.Contains(data, []byte("synthetic-provider-secret")) {
+				t.Fatal("provider diagnostic escaped redaction")
+			}
+		})
+	}
+}
+
+func TestQuotaRefusesChangedSourcesAndSameNamedDecoys(t *testing.T) {
+	for _, change := range []string{"credential", "directory", "storage policy"} {
+		t.Run(change, func(t *testing.T) {
+			h := apiQuotaFixture(t, "codex", "work")
+			path := h.vault.BackupPath("codex", "work", "auth.json")
+			original, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			isolated, err := h.profiles.Create("codex", "work", "api-key")
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeAPIActivationFile(t, filepath.Join(isolated.BasePath, "codex_home", "auth.json"), []byte(`{"OPENAI_API_KEY":"synthetic-isolated-decoy"}`))
+			h.quotaFetch = func(context.Context, *usage.SavedQuotaCredential) (*usage.UsageInfo, error) {
+				switch change {
+				case "credential":
+					if err := os.WriteFile(path, []byte(`{"OPENAI_API_KEY":"synthetic-independent-replacement"}`), 0600); err != nil {
+						return nil, err
+					}
+				case "directory":
+					if err := os.Rename(filepath.Dir(path), filepath.Dir(path)+"-retained"); err != nil {
+						return nil, err
+					}
+					if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+						return nil, err
+					}
+					if err := os.WriteFile(path, original, 0600); err != nil {
+						return nil, err
+					}
+				case "storage policy":
+					if err := os.WriteFile(filepath.Join(filepath.Dir(path), "config.toml"), []byte("cli_auth_credentials_store = \"keyring\"\n"), 0600); err != nil {
+						return nil, err
+					}
+				}
+				return &usage.UsageInfo{Provider: "codex", PrimaryWindow: &usage.UsageWindow{UsedPercent: 10, Utilization: .1}}, nil
+			}
+			result, err := h.QueryQuota(context.Background(), QuotaRequest{Source: "vault", Tool: "codex", Profiles: []string{"work"}})
+			if err != nil || result.Results[0].Status != "changed" || result.Results[0].HeadroomPercent != nil || len(result.Results[0].Windows) != 0 {
+				t.Fatalf("changed source retained quota: %+v, %v", result, err)
+			}
+		})
+	}
+	h := apiQuotaFixture(t, "codex", "key-only")
+	writeAPIActivationFile(t, h.vault.BackupPath("codex", "key-only", "auth.json"), []byte(`{"auth_mode":"apikey","OPENAI_API_KEY":"synthetic-saved-key","tokens":{"access_token":"unused-oauth"}}`))
+	_, err := h.profiles.Create("codex", "isolated-only", "oauth")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.quotaFetch = func(context.Context, *usage.SavedQuotaCredential) (*usage.UsageInfo, error) {
+		t.Error("unsupported or missing source reached provider")
+		return nil, nil
+	}
+	result, err := h.QueryQuota(context.Background(), QuotaRequest{Source: "vault", Tool: "codex", Profiles: []string{"key-only", "isolated-only"}})
+	if err != nil || result.Results[0].Status != "unsupported" || result.Results[1].Code != "credential_unavailable" {
+		t.Fatalf("namespace/mode confusion: %+v, %v", result, err)
+	}
+}
+
+func TestQuotaConcurrencyAndCancellationAcrossRequests(t *testing.T) {
+	names := []string{"one", "two", "three", "four", "five", "six"}
+	h := apiQuotaFixture(t, "codex", names...)
+	var active, maximum atomic.Int32
+	entered := make(chan struct{}, len(names)*2)
+	h.quotaFetch = func(ctx context.Context, _ *usage.SavedQuotaCredential) (*usage.UsageInfo, error) {
+		now := active.Add(1)
+		defer active.Add(-1)
+		for old := maximum.Load(); now > old && !maximum.CompareAndSwap(old, now); old = maximum.Load() {
+		}
+		entered <- struct{}{}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan *QuotaResponse, 2)
+	for range 2 {
+		go func() {
+			result, _ := h.QueryQuota(ctx, QuotaRequest{Source: "vault", Tool: "codex", Profiles: names})
+			done <- result
+		}()
+	}
+	for range quotaConcurrency {
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("quota workers did not start")
+		}
+	}
+	cancel()
+	for range 2 {
+		select {
+		case result := <-done:
+			if result == nil || len(result.Results) != len(names) {
+				t.Fatalf("canceled batch incomplete: %+v", result)
+			}
+			for _, row := range result.Results {
+				if row.Code != "quota_canceled" || row.HeadroomPercent != nil {
+					t.Fatalf("canceled probe claimed quota: %+v", row)
+				}
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("quota cancellation did not join workers")
+		}
+	}
+	if maximum.Load() != quotaConcurrency || active.Load() != 0 || len(h.quotaSlots) != 0 {
+		t.Fatalf("quota concurrency leaked or exceeded bound: max=%d active=%d slots=%d", maximum.Load(), active.Load(), len(h.quotaSlots))
+	}
+	h.quotaFetch = func(context.Context, *usage.SavedQuotaCredential) (*usage.UsageInfo, error) {
+		return &usage.UsageInfo{Provider: "codex", PrimaryWindow: &usage.UsageWindow{}}, nil
+	}
+	result, err := h.QueryQuota(context.Background(), QuotaRequest{Source: "vault", Tool: "codex", Profiles: []string{"one"}})
+	if err != nil || result.Results[0].Status != "ok" {
+		t.Fatalf("canceled requests consumed later capacity: %+v, %v", result, err)
+	}
+}
 
 func TestCursorAPIHealthReadsCurrentCustomVault(t *testing.T) {
 	root := t.TempDir()
@@ -286,10 +487,10 @@ func TestIsolatedInventoryAvailability(t *testing.T) {
 			}
 		})
 	}
-	for _, scenario := range []string{"locked", "malformed registration", "redirected registration", "missing vault", "claude api key", "gemini external"} {
+	for _, scenario := range []string{"locked", "malformed registration", "redirected registration", "missing vault", "claude external", "gemini external"} {
 		t.Run(scenario, func(t *testing.T) {
 			tool := "codex"
-			if scenario == "claude api key" {
+			if scenario == "claude external" {
 				tool = "claude"
 			} else if scenario == "gemini external" {
 				tool = "gemini"
@@ -309,8 +510,8 @@ func TestIsolatedInventoryAvailability(t *testing.T) {
 				writeAPIActivationFile(t, h.profiles.ProfilePath(tool, "work")+string(filepath.Separator)+"profile.json", data)
 			case "missing vault":
 				h.vault = nil
-			case "claude api key", "gemini external":
-				registered.AuthMode = "api-key"
+			case "claude external", "gemini external":
+				registered.AuthMode = "external"
 				if tool == "gemini" {
 					registered.AuthMode = "vertex-adc"
 				}
@@ -451,6 +652,45 @@ func TestIsolatedBackupRefusesUnsafeRequests(t *testing.T) {
 				} else if _, err := os.Lstat(h.vault.ProfilePath("codex", "destination")); !os.IsNotExist(err) {
 					t.Fatalf("refused backup published a destination: %v", err)
 				}
+			}
+		})
+	}
+}
+
+func TestIsolatedClaudeModernAndStoredKeyDashboardBridge(t *testing.T) {
+	for _, mode := range []string{"oauth", "api-key"} {
+		t.Run(mode, func(t *testing.T) {
+			h, registered, credentialPath, credential := apiIsolatedFixture(t, "claude")
+			configDir := filepath.Dir(credentialPath)
+			registered.AuthMode = mode
+			if err := registered.Save(); err != nil {
+				t.Fatal(err)
+			}
+			writeAPIActivationFile(t, filepath.Join(configDir, ".claude.json"), []byte(`{"hasCompletedOnboarding":true}`))
+			if mode == "api-key" {
+				if err := os.Rename(credentialPath, credentialPath+".previous"); err != nil {
+					t.Fatal(err)
+				}
+				credentialPath += ".previous"
+				writeAPIActivationFile(t, filepath.Join(configDir, "settings.json"), []byte(`{"env":{"ANTHROPIC_API_KEY":"synthetic-isolated-key"}}`))
+			}
+			inventory, err := h.GetIsolatedProfiles(context.Background(), "claude")
+			if err != nil || len(inventory.Profiles) != 1 || !inventory.Profiles[0].SnapshotAvailable {
+				t.Fatalf("supported Claude source is not actionable: %+v, %v", inventory, err)
+			}
+			result, err := h.BackupIsolated(context.Background(), IsolatedBackupRequest{Source: "isolated", Tool: "claude", SourceProfile: "work", Profile: "saved"})
+			if err != nil || !result.Success || !result.Published {
+				t.Fatalf("dashboard bridge refused supported Claude source: %+v, %v", result, err)
+			}
+			assertAPIActivationFile(t, credentialPath, credential)
+			if mode == "api-key" {
+				assertAPIActivationFile(t, h.vault.BackupPath("claude", "saved", "settings.json"), []byte(`{"env":{"ANTHROPIC_API_KEY":"synthetic-isolated-key"}}`))
+			} else {
+				assertAPIActivationFile(t, h.vault.BackupPath("claude", "saved", ".credentials.json"), credential)
+			}
+			encoded, err := json.Marshal(result)
+			if err != nil || bytes.Contains(encoded, []byte("synthetic-isolated-key")) || bytes.Contains(encoded, credential) {
+				t.Fatal("dashboard snapshot response disclosed a credential")
 			}
 		})
 	}

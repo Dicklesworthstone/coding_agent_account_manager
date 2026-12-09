@@ -819,6 +819,25 @@ exercise actual process replacement, exact token delivery, stdin and exit
 status preservation, subsequent-launch isolation, unchanged stored profiles,
 invalid inputs, cancellation, descriptor lifetime, and secret-free errors.
 
+#### 5.5 Measured subscription quota in the dashboard
+
+The Usage page can explicitly measure selected Claude and Codex vault accounts
+through `POST /api/v1/actions/quota`. Each observation is bound to the complete
+saved profile generation and its selected subscription credential, with fixed
+provider endpoints and unchanged-source checks before and after the request.
+Native and isolated same-named accounts cannot substitute for that source.
+
+The dashboard shows reported general and model limits, reset times, observation
+timestamps, and conservative remaining headroom. Unsupported, unavailable,
+changed, and degraded results remain distinct; valid windows in a degraded
+response are retained without a headroom claim. Requests are cancelable, accept
+up to 32 explicit vault names, share four concurrent provider slots, and use a
+15-second deadline for queue waits and network work. Existing synchronous local
+snapshot inspection is bounded by artifact limits, not by that deadline.
+Source notifications invalidate displayed measurements without automatically
+contacting providers. Measurements do not activate or renew credentials, mutate
+health, or persist a quota cache.
+
 ---
 
 ## Dependency Graph
