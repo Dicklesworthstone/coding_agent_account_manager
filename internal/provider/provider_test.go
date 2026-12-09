@@ -12,7 +12,9 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/keychain"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/testutil"
 )
 
 // testProvider is a minimal Provider implementation for testing the Registry.
@@ -101,6 +103,205 @@ func TestAgyStorageSelectionFollowsTheChildHome(t *testing.T) {
 	}
 	if got := os.Getenv(AgyFileStorageEnv); got != "0" {
 		t.Fatalf("parent storage selection changed to %q", got)
+	}
+}
+
+func TestNativeAgyLaunchUsesSelectedTokenStorage(t *testing.T) {
+	const fileToken = `{"auth_method":"oauth","id_token_email":"file@example.com","token":"synthetic-file-login"}`
+	const desktopToken = `{"auth_method":"oauth","id_token_email":"desktop@example.com","token":"synthetic-desktop-login"}`
+	for _, tc := range []struct {
+		name         string
+		homeOverride string
+		disabled     bool
+		forceFile    string
+		wantKeychain bool
+	}{
+		{name: "explicit default home", homeOverride: "default", forceFile: "0"},
+		{name: "explicit custom home", homeOverride: "custom", forceFile: "0"},
+		{name: "bridge disabled", disabled: true, forceFile: "0"},
+		{name: "forced file", forceFile: "1"},
+		{name: "normalized true", forceFile: "  TrUe \t"},
+		{name: "normalized yes", forceFile: "YeS"},
+		{name: "normalized on", forceFile: " On "},
+		{name: "default keychain", wantKeychain: true},
+		{name: "file storage false", forceFile: "0", wantKeychain: true},
+	} {
+		for _, locked := range []bool{false, true} {
+			if tc.wantKeychain && locked {
+				continue
+			}
+			name := tc.name + "/readable keychain"
+			if locked {
+				name = tc.name + "/locked keychain"
+			}
+			t.Run(name, func(t *testing.T) {
+				items := testutil.FakeKeychain(t)
+				home := t.TempDir()
+				t.Setenv("HOME", home)
+				t.Setenv("GEMINI_HOME", "")
+				t.Setenv(AgyFileStorageEnv, tc.forceFile)
+				t.Setenv("EDITOR", "nano")
+				geminiHome := filepath.Join(home, ".gemini")
+				if tc.homeOverride == "custom" {
+					geminiHome = filepath.Join(home, "custom-gemini")
+				}
+				if tc.homeOverride != "" {
+					t.Setenv("GEMINI_HOME", geminiHome)
+				}
+				if tc.disabled {
+					t.Setenv("CAAM_KEYCHAIN", "0")
+				}
+				if locked {
+					t.Setenv("CAAM_FAKE_KEYCHAIN_LOCKED", "1")
+				}
+				storedDesktop := string(keychain.EncodeGoKeyringSecret([]byte(desktopToken)))
+				testutil.FakeKeychainStore(t, items, keychain.AgyService, keychain.AgyAccount, storedDesktop)
+				tokenPath := filepath.Join(geminiHome, "antigravity-cli", "antigravity-oauth-token")
+				if err := os.MkdirAll(filepath.Dir(tokenPath), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(tokenPath, []byte(fileToken), 0600); err != nil {
+					t.Fatal(err)
+				}
+				selected, err := authfile.CaptureLiveIdentity(authfile.AntigravityAuthFiles())
+				if err != nil || selected == nil {
+					t.Fatalf("capture selected native login: %v", err)
+				}
+				parent := os.Environ()
+				for _, managed := range []bool{false, true} {
+					var expected *authfile.AccountIdentity
+					if managed {
+						expected = selected
+					}
+					explicit := map[string]string{"EDITOR": "vim"}
+					plan, err := NativeEnvironment(context.Background(), "agy", home, expected, explicit)
+					if err != nil {
+						t.Fatalf("native launch (managed=%v): %v", managed, err)
+					}
+					child := environmentTestMap(MergeEnvironment(parent, plan.Environment, explicit))
+					wantFlag := "1"
+					if tc.wantKeychain {
+						wantFlag = tc.forceFile
+					}
+					if child[AgyFileStorageEnv] != wantFlag {
+						t.Fatalf("native launch (managed=%v) selected child storage %q, want %q", managed, child[AgyFileStorageEnv], wantFlag)
+					}
+					if child["EDITOR"] != "vim" || child["HOME"] != home || child["GEMINI_HOME"] != os.Getenv("GEMINI_HOME") {
+						t.Fatal("native storage selection changed the child home or lost unrelated caller input")
+					}
+					if plan.ExplicitOverride || managed && !selected.SameCredential(plan.Identity) || !managed && plan.Identity != nil {
+						t.Fatal("native launch lost its account attribution")
+					}
+					if err := plan.CheckUnchanged(context.Background()); err != nil {
+						t.Fatalf("unchanged native login refused: %v", err)
+					}
+				}
+				if !reflect.DeepEqual(os.Environ(), parent) {
+					t.Fatal("native launch changed the parent environment")
+				}
+				if data, err := os.ReadFile(tokenPath); err != nil || string(data) != fileToken {
+					t.Fatal("native launch replaced the file login with desktop credentials")
+				}
+				if data, ok := testutil.FakeKeychainRead(t, items, keychain.AgyService); !ok || data != storedDesktop {
+					t.Fatal("native launch modified the separate desktop login")
+				}
+			})
+		}
+	}
+}
+
+func TestNativeAgyStorageOverrideKeepsCallerPriorityWithoutAttribution(t *testing.T) {
+	const token = `{"auth_method":"oauth","token":"synthetic-native-login"}`
+	for _, tc := range []struct {
+		name     string
+		parent   string
+		explicit string
+	}{
+		{name: "file to keychain", parent: "1", explicit: "0"},
+		{name: "file to default", parent: "1", explicit: ""},
+		{name: "keychain to file", parent: "", explicit: "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			items := testutil.FakeKeychain(t)
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("GEMINI_HOME", "")
+			t.Setenv(AgyFileStorageEnv, tc.parent)
+			stored := string(keychain.EncodeGoKeyringSecret([]byte(token)))
+			testutil.FakeKeychainStore(t, items, keychain.AgyService, keychain.AgyAccount, stored)
+			tokenPath := filepath.Join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+			if err := os.MkdirAll(filepath.Dir(tokenPath), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(tokenPath, []byte(token), 0600); err != nil {
+				t.Fatal(err)
+			}
+			selected, err := authfile.CaptureLiveIdentity(authfile.AntigravityAuthFiles())
+			if err != nil || selected == nil {
+				t.Fatalf("capture native login: %v", err)
+			}
+			// The explicit child selects its own backend. An unavailable native
+			// backend must not block it or lend it the previous account's identity.
+			t.Setenv("CAAM_FAKE_KEYCHAIN_LOCKED", "1")
+			parent := os.Environ()
+			explicit := map[string]string{AgyFileStorageEnv: tc.explicit, "EDITOR": "vim"}
+			plan, err := NativeEnvironment(context.Background(), "agy", home, selected, explicit)
+			if err != nil {
+				t.Fatalf("explicit storage launch: %v", err)
+			}
+			if !plan.ExplicitOverride || plan.Identity != nil || plan.nativeSnapshot != nil {
+				t.Fatal("explicit child storage was attributed to the native account")
+			}
+			child := environmentTestMap(MergeEnvironment(parent, plan.Environment, explicit))
+			if value, present := child[AgyFileStorageEnv]; !present || value != tc.explicit || child["EDITOR"] != "vim" {
+				t.Fatal("explicit child storage lost final priority")
+			}
+			if err := plan.CheckUnchanged(context.Background()); err != nil {
+				t.Fatalf("explicit child was bound to the unavailable native keychain: %v", err)
+			}
+			if !reflect.DeepEqual(os.Environ(), parent) {
+				t.Fatal("explicit launch changed the parent environment")
+			}
+			if data, err := os.ReadFile(tokenPath); err != nil || string(data) != token {
+				t.Fatal("explicit storage selection modified native credentials")
+			}
+			if data, ok := testutil.FakeKeychainRead(t, items, keychain.AgyService); !ok || data != stored {
+				t.Fatal("explicit storage selection modified the desktop login")
+			}
+		})
+	}
+}
+
+func TestNativeAgyLaunchRejectsChangedStorageAuthority(t *testing.T) {
+	testutil.FakeKeychain(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("GEMINI_HOME", "")
+	t.Setenv(AgyFileStorageEnv, "1")
+	const token = `{"auth_method":"oauth","token":"synthetic-selected-login"}`
+	tokenPath := filepath.Join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+	if err := os.MkdirAll(filepath.Dir(tokenPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tokenPath, []byte(token), 0600); err != nil {
+		t.Fatal(err)
+	}
+	selected, err := authfile.CaptureLiveIdentity(authfile.AntigravityAuthFiles())
+	if err != nil || selected == nil {
+		t.Fatalf("capture native login: %v", err)
+	}
+	plan, err := NativeEnvironment(context.Background(), "agy", home, selected, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The empty keychain falls back to identical file bytes, but it is a
+	// different storage authority from the one captured for this launch.
+	t.Setenv(AgyFileStorageEnv, "0")
+	if err := plan.CheckUnchanged(context.Background()); err == nil {
+		t.Fatal("native launch accepted a changed credential backend")
+	}
+	if data, err := os.ReadFile(tokenPath); err != nil || string(data) != token {
+		t.Fatal("storage-change refusal modified the file credential")
 	}
 }
 

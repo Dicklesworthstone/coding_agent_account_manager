@@ -1849,6 +1849,80 @@ func TestSmartRunner_AGYQuotaUpdatesCooldownBeforeTerminalEOF(t *testing.T) {
 	}
 }
 
+func TestSmartRunnerAGYExplicitStorageDoesNotCoolNativeAccount(t *testing.T) {
+	for _, storage := range []string{"1", "0", ""} {
+		t.Run(fmt.Sprintf("storage=%q", storage), func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("GEMINI_HOME", filepath.Join(root, "gemini"))
+			t.Setenv("CAAM_KEYCHAIN", "0")
+			t.Setenv(provider.AgyFileStorageEnv, "1")
+			vault := authfile.NewVault(filepath.Join(root, "vault"))
+			credential := []byte(`{"token":"synthetic-native-agy","id_token_email":"native@example.com"}`)
+			savedPath := vault.BackupPath("agy", "native", "antigravity-oauth-token")
+			livePath := authfile.AntigravityAuthFiles().Files[0].Path
+			writeSmartSwitchFile(t, savedPath, credential)
+			writeSmartSwitchFile(t, livePath, credential)
+			database, err := caamdb.OpenAt(filepath.Join(root, "usage.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer database.Close()
+			pool := authpool.NewAuthPool()
+			pool.AddProfile("agy", "native")
+			reportPath := filepath.Join(root, "child-storage.txt")
+			oldExec := ExecCommand
+			ExecCommand = func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+				return exec.CommandContext(ctx, "sh", "-c", `printf '%s:%s' "${AGY_CLI_FORCE_FILE_TOKEN_STORAGE+present}" "${AGY_CLI_FORCE_FILE_TOKEN_STORAGE-}" > "$1"
+printf '%s\n' 'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 104h54m45s.' >&2
+exit 23`, "agy-storage-test", reportPath)
+			}
+			t.Cleanup(func() { ExecCommand = oldExec })
+			notifier := &mockNotifier{}
+			sr := NewSmartRunner(&Runner{}, SmartRunnerOptions{
+				Vault: vault, DB: database, AuthPool: pool, Notifier: notifier,
+				RetryConfig: smartRetryPolicy(3, 0), CooldownDuration: time.Minute,
+				BeforeSelection: func(context.Context, []string) error {
+					t.Error("explicit Antigravity credentials queried native recovery accounts")
+					return errors.New("unexpected selection")
+				},
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			err = sr.Run(ctx, RunOptions{
+				Profile:  &profile.Profile{Name: "native", Provider: "agy"},
+				Provider: &mockProvider{id: "agy", defaultBin: "agy"}, UseGlobalEnv: true,
+				Env: map[string]string{provider.AgyFileStorageEnv: storage},
+			})
+			var exitErr *ExitCodeError
+			if !errors.As(err, &exitErr) || exitErr.Code != 23 {
+				t.Fatalf("explicit-storage child exit changed: %v", err)
+			}
+			assertSmartSwitchFile(t, reportPath, []byte("present:"+storage))
+			if !sr.rateLimitHit || sr.handoffAttempts != 0 || len(notifier.alerts) != 1 {
+				t.Fatalf("explicit-storage quota observation changed: hit=%v attempts=%d alerts=%d", sr.rateLimitHit, sr.handoffAttempts, len(notifier.alerts))
+			}
+			if sr.currentProfile != "" || sr.currentIdentity != nil || sr.identityError == nil {
+				t.Error("explicit child storage borrowed the native account's attribution")
+			}
+			if until := pool.GetProfile("agy", "native").CooldownUntil; !until.IsZero() {
+				t.Errorf("another storage backend cooled the native account in memory until %v", until)
+			}
+			if cooldown, err := database.ActiveCooldown("agy", "native", time.Now()); err != nil || cooldown != nil {
+				t.Errorf("another storage backend persisted a native cooldown: %+v, %v", cooldown, err)
+			}
+			sessions, err := database.GetWrapSessions("agy", time.Now().Add(-time.Hour), 10)
+			if err != nil || len(sessions) != 0 {
+				t.Errorf("explicit-storage session borrowed native account history: %+v, %v", sessions, err)
+			}
+			assertSmartSwitchFile(t, livePath, credential)
+			assertSmartSwitchFile(t, savedPath, credential)
+			if os.Getenv(provider.AgyFileStorageEnv) != "1" {
+				t.Fatal("explicit child selection changed the parent's storage backend")
+			}
+		})
+	}
+}
+
 func TestSmartRunner_LoginOutputFragments(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -2668,6 +2742,31 @@ func TestCaptureHandoffIdentityHonorsClaudeConfigDirOverride(t *testing.T) {
 	identity, err = captureHandoffIdentity(opts)
 	if err == nil || identity != nil || !strings.Contains(err.Error(), "CLAUDE_CONFIG_DIR") {
 		t.Fatalf("explicit Claude home borrowed native credentials: %v", err)
+	}
+	assertSmartSwitchFile(t, path, credential)
+}
+
+func TestCaptureHandoffIdentityRejectsAgyStorageOverride(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("GEMINI_HOME", filepath.Join(root, "gemini"))
+	t.Setenv("CAAM_KEYCHAIN", "0")
+	credential := []byte(`{"token":"synthetic-native-agy","id_token_email":"native@example.com"}`)
+	path := authfile.AntigravityAuthFiles().Files[0].Path
+	writeSmartSwitchFile(t, path, credential)
+	opts := RunOptions{
+		Provider: &mockProvider{id: "agy"}, UseGlobalEnv: true,
+		Env: map[string]string{"EDITOR": "vim"},
+	}
+	identity, err := captureHandoffIdentity(opts)
+	if err != nil || identity == nil {
+		t.Fatalf("unrelated caller input lost the native account: %v", err)
+	}
+	for _, storage := range []string{"1", "0", ""} {
+		opts.Env[provider.AgyFileStorageEnv] = storage
+		identity, err := captureHandoffIdentity(opts)
+		if err == nil || identity != nil {
+			t.Errorf("explicit storage %q borrowed native credentials: %v", storage, err)
+		}
 	}
 	assertSmartSwitchFile(t, path, credential)
 }

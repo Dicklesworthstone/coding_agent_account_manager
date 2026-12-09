@@ -1171,6 +1171,10 @@ the file under `~/.gemini/antigravity-cli/`. An existing desktop Keychain
 login can stay separate. Changing this setting selects a storage location and
 does not migrate credentials between locations.
 
+Managed native runs and sign-ins pass file-storage selection to `agy` when
+`GEMINI_HOME` or `CAAM_KEYCHAIN=0` makes CAAM use token files. Explicit child
+authentication or storage overrides keep their priority; their quota reports
+are not attributed to the native vault account.
 
 On Linux, `caam limits agy` reads the native CLI's five-hour and weekly quota
 for each model group. Use `--model gemini` or `--model claude` to select the

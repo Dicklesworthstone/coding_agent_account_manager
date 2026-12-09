@@ -230,7 +230,8 @@ func (r *SmartRunner) Run(ctx context.Context, opts RunOptions) (err error) {
 	r.triedIdentities = nil
 	r.identityError = nil
 	r.geminiLaunch = nil
-	if opts.UseGlobalEnv && opts.Provider.ID() == "gemini" && provider.GeminiExplicitAuthOverride(opts.Env) {
+	if opts.UseGlobalEnv && (opts.Provider.ID() == "gemini" && provider.GeminiExplicitAuthOverride(opts.Env) ||
+		opts.Provider.ID() == "agy" && provider.AgyExplicitAuthOverride(opts.Env)) {
 		r.currentProfile = "" // The explicit caller input no longer identifies this vault account.
 	}
 	r.state = Running
@@ -462,6 +463,9 @@ func captureHandoffIdentity(opts RunOptions) (*authfile.AccountIdentity, error) 
 	}
 	if opts.Provider.ID() == "gemini" && provider.GeminiExplicitAuthOverride(opts.Env) {
 		return nil, fmt.Errorf("automatic vault handoff is unavailable with an explicit Gemini authentication override")
+	}
+	if opts.Provider.ID() == "agy" && provider.AgyExplicitAuthOverride(opts.Env) {
+		return nil, fmt.Errorf("automatic vault handoff is unavailable with an explicit Antigravity authentication override")
 	}
 	// Explicit caller overrides are honored at launch. A different home or
 	// credential would make both our native observation and vault swap apply

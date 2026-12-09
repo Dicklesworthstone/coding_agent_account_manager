@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/keychain"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 )
 
@@ -58,6 +59,18 @@ func NativeEnvironment(ctx context.Context, providerID, workDir string, expected
 		return nil, err
 	}
 	plan := &NativeLaunchPlan{Environment: CredentialEnvironment(providerID, AuthModeOAuth, nil)}
+	if providerID == "agy" {
+		if AgyExplicitAuthOverride(explicit) {
+			plan.ExplicitOverride = true
+			return plan, nil
+		}
+		// Native capture treats an explicit home or disabled bridge as file
+		// storage too. AGY needs its own selector in the child environment;
+		// otherwise it can still use a different desktop keychain account.
+		if !keychain.AgyEnabled() {
+			plan.Environment.Set[AgyFileStorageEnv] = "1"
+		}
+	}
 	if providerID != "gemini" {
 		// A plain global-environment execution has no selected vault grant.
 		// When a caller did select one, capture its actual native authority
@@ -150,6 +163,24 @@ func GeminiExplicitAuthOverride(explicit map[string]string) bool {
 			"GEMINI_CLI_CUSTOM_HEADERS", "GEMINI_API_KEY_AUTH_MECHANISM", "CLOUD_SHELL", "GEMINI_CLI_USE_COMPUTE_ADC",
 			"CLOUDSDK_CONFIG", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID", "GCLOUD_PROJECT",
 			"CLOUDSDK_CORE_PROJECT", "GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_CLOUD_LOCATION":
+			return true
+		}
+	}
+	return false
+}
+
+// AgyExplicitAuthOverride identifies child authentication that cannot be
+// attributed to the captured native account. Even an empty storage selector
+// can switch a file-backed parent to the desktop keychain in the child.
+func AgyExplicitAuthOverride(explicit map[string]string) bool {
+	for key := range explicit {
+		if runtime.GOOS == "windows" {
+			key = strings.ToUpper(key)
+		}
+		switch key {
+		case AgyFileStorageEnv, "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
+			"XDG_CONFIG_HOME", "GEMINI_HOME", "GEMINI_CLI_HOME", "GEMINI_API_KEY", "GOOGLE_API_KEY",
+			"GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA":
 			return true
 		}
 	}
