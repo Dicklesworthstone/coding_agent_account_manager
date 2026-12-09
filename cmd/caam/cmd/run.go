@@ -195,7 +195,11 @@ func runWrap(cmd *cobra.Command, args []string) error {
 	precheck, _ := cmd.Flags().GetBool("precheck")
 	precheckThreshold, _ := cmd.Flags().GetFloat64("precheck-threshold")
 	if precheck && isLimitsProvider(tool) {
-		if switched := runPrecheck(ctx, cmd.ErrOrStderr(), tool, precheckThreshold, quiet, db, algorithm, spmCfg, modelFromArgs(cliArgs)); switched && !quiet {
+		switched, err := runPrecheck(ctx, cmd.ErrOrStderr(), tool, precheckThreshold, quiet, db, algorithm, spmCfg, modelFromArgs(cliArgs))
+		if err != nil {
+			return err
+		}
+		if switched && !quiet {
 			fmt.Fprintf(cmd.ErrOrStderr(), "caam: switched profile before running (usage was near limit)\n")
 		}
 	} else if precheck {
@@ -517,7 +521,7 @@ func runUsesHeadless(tool string, args []string, stdinTerminal bool) bool {
 // arguments, so a spent per-model quota counts as "near limit" even when the
 // account's general windows are idle (issue #97); "" means unknown, and then
 // every model-scoped quota counts.
-func runPrecheck(ctx context.Context, stderr io.Writer, tool string, threshold float64, quiet bool, db *caamdb.DB, algorithm rotation.Algorithm, spmCfg *config.SPMConfig, model string) bool {
+func runPrecheck(ctx context.Context, stderr io.Writer, tool string, threshold float64, quiet bool, db *caamdb.DB, algorithm rotation.Algorithm, spmCfg *config.SPMConfig, model string) (didSwitch bool, err error) {
 	// Get current profile's access token
 	vaultDir := authfile.DefaultVaultPath()
 	if vault != nil {
@@ -525,15 +529,28 @@ func runPrecheck(ctx context.Context, stderr io.Writer, tool string, threshold f
 	}
 	vaultInst := authfile.NewVault(vaultDir)
 
-	// Get the currently active profile
+	// Bind the decision to the native login observed before any quota probes.
 	fileSet := tools[tool]()
+	original, err := authfile.CaptureLiveAuth(fileSet)
+	if err != nil {
+		return false, fmt.Errorf("capture native %s authentication for quota precheck: %w", tool, err)
+	}
+	defer func() {
+		// An advisory fallback may otherwise launch under another login or
+		// automatically select a saved account over a new, unnamed login.
+		if !didSwitch && err == nil {
+			if changed := original.CheckUnchanged(fileSet); changed != nil {
+				err = fmt.Errorf("native %s authentication changed during quota precheck; retry the run: %w", tool, changed)
+			}
+		}
+	}()
 	currentProfile, err := vaultInst.CurrentProfile(fileSet)
 	if err != nil {
 		fmt.Fprintf(stderr, "caam: precheck could not read current %s auth: %v\n", tool, err)
-		return false
+		return false, nil
 	}
 	if currentProfile == "" {
-		return false // No active profile
+		return false, nil // No active profile
 	}
 
 	// Fetch current usage. A Grok billing read starts the grok CLI, which
@@ -544,12 +561,12 @@ func runPrecheck(ctx context.Context, stderr io.Writer, tool string, threshold f
 
 	results := fetchSavedProfileUsage(queryCtx, vaultInst, tool, []string{currentProfile})
 	if ctx.Err() != nil {
-		return false
+		return false, nil
 	}
 
 	if len(results) == 0 || results[0].Usage == nil {
 		fmt.Fprintf(stderr, "caam: precheck could not read %s/%s quota; running without switching\n", tool, currentProfile)
-		return false
+		return false, nil
 	}
 
 	currentUsage := results[0].Usage
@@ -560,18 +577,25 @@ func runPrecheck(ctx context.Context, stderr io.Writer, tool string, threshold f
 		// account (the historical behaviour) but say so, rather than letting
 		// the flag look like it checked something.
 		fmt.Fprintf(stderr, "caam: precheck could not measure %s/%s quota (status %s); running without switching\n",
-			tool, currentProfile, precheckQuotaStatus(currentUsage))
-		return false
+			tool, currentProfile, precheckQuotaStatus(currentUsage, model))
+		return false, nil
 	}
 	if !nearLimit {
-		return false // All good, no switch needed
+		return false, nil // All good, no switch needed
+	}
+
+	// The saved name can be independently replaced between owner lookup and
+	// quota capture. Its measurement may only trigger a switch for that owner.
+	if !original.MatchesAccount(currentUsage.CredentialIdentity) {
+		fmt.Fprintf(stderr, "caam: precheck could not confirm the measured %s/%s account is still active; running without switching\n", tool, currentProfile)
+		return false, nil
 	}
 
 	// Need to switch - find all profiles
 	allProfiles, err := vaultInst.ListCandidates(tool)
 	if err != nil {
 		fmt.Fprintf(stderr, "caam: precheck could not list saved %s profiles; running without switching\n", tool)
-		return false
+		return false, nil
 	}
 	alternatives := make([]string, 0, len(allProfiles))
 	for _, name := range allProfiles {
@@ -581,7 +605,7 @@ func runPrecheck(ctx context.Context, stderr io.Writer, tool string, threshold f
 	}
 	if len(alternatives) == 0 {
 		fmt.Fprintf(stderr, "caam: precheck found no other selectable %s profile; running without switching\n", tool)
-		return false
+		return false, nil
 	}
 
 	// Fetch usage for all profiles, on a fresh deadline: the read above may
@@ -590,7 +614,7 @@ func runPrecheck(ctx context.Context, stderr io.Writer, tool string, threshold f
 	defer allCancel()
 	allResults := fetchSavedProfileUsage(allCtx, vaultInst, tool, alternatives)
 	if ctx.Err() != nil {
-		return false
+		return false, nil
 	}
 
 	// Convert to rotation.UsageInfo format
@@ -629,7 +653,7 @@ func runPrecheck(ctx context.Context, stderr io.Writer, tool string, threshold f
 		fmt.Fprintf(stderr, "caam: %s/%s is near its quota limit, but no other %s profile has measured quota below the precheck threshold; not switching\n",
 			tool, currentProfile, tool)
 		fmt.Fprint(stderr, strings.Join(excluded, ""))
-		return false
+		return false, nil
 	}
 
 	// Use rotation selector with usage data
@@ -641,22 +665,26 @@ func runPrecheck(ctx context.Context, stderr io.Writer, tool string, threshold f
 	result, err := selector.Select(tool, candidates, currentProfile)
 	if err != nil {
 		fmt.Fprintf(stderr, "caam: precheck could not select a replacement: %v\n%s", err, strings.Join(excluded, ""))
-		return false
+		return false, nil
 	}
 	if result == nil || result.Selected == "" || result.Selected == currentProfile {
-		return false // Couldn't find better alternative
+		return false, nil // Couldn't find better alternative
 	}
 
 	// Switch to the better profile
 	if ctx.Err() != nil {
-		return false
+		return false, nil
 	}
 	switchOptions := switchOptionsFromConfig(spmCfg)
 	switchOptions.ExpectedIncoming = result.QuotaIdentity
+	switchOptions.ExpectedLive = original
 	switched, err := vaultInst.Switch(fileSet, result.Selected, switchOptions)
 	if err != nil {
+		if switched != nil && switched.RestoreStarted {
+			return false, fmt.Errorf("precheck could not finish activating %s/%s: %w", tool, result.Selected, err)
+		}
 		fmt.Fprintf(stderr, "caam: precheck could not switch %s to %s: %v\n", tool, result.Selected, err)
-		return false
+		return false, nil
 	}
 
 	if !quiet {
@@ -665,7 +693,7 @@ func runPrecheck(ctx context.Context, stderr io.Writer, tool string, threshold f
 			tool, currentProfile, tool, result.Selected)
 	}
 
-	return true
+	return true, nil
 }
 
 // precheckNearLimit decides whether the account about to run is near its
@@ -675,7 +703,7 @@ func precheckNearLimit(tool string, u *usage.UsageInfo, threshold float64, model
 	if u != nil && (tool == "grok" || tool == "cursor") && u.LimitStage != "" {
 		return true, true
 	}
-	if !u.NumericQuotaKnown() {
+	if !u.NumericQuotaKnown() || (tool == "agy" && u.ScopedLimit(model) == nil) {
 		return false, false
 	}
 	return u.IsNearLimitForModel(threshold, model), true
@@ -683,9 +711,12 @@ func precheckNearLimit(tool string, u *usage.UsageInfo, threshold float64, model
 
 // precheckQuotaStatus names a quota row's state for a notice without
 // repeating provider error text, which can carry credential material.
-func precheckQuotaStatus(u *usage.UsageInfo) string {
+func precheckQuotaStatus(u *usage.UsageInfo, model string) string {
 	if u == nil || u.QuotaStatus == "" {
 		return usage.QuotaUnavailable
+	}
+	if u.Provider == "agy" && u.QuotaStatus == usage.QuotaOK && u.ScopedLimit(model) == nil {
+		return "model group unavailable"
 	}
 	return u.QuotaStatus
 }

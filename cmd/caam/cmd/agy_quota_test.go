@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -12,6 +13,8 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/config"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/rotation"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/usage"
 )
 
@@ -145,5 +148,39 @@ func TestAgyQuotaRotationNeverBorrowsAnotherModelGroup(t *testing.T) {
 	}
 	if info := toRotationUsageInfo("seat", u, "unknown-model"); info.Error == "" || info.AvailScore != 0 {
 		t.Fatalf("unknown model became available capacity: %+v", info)
+	}
+}
+
+func TestAgyPrecheckRequiresMeasuredCurrentModel(t *testing.T) {
+	for _, missing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("missing=%t", missing), func(t *testing.T) {
+			setupAgyQuotaProfiles(t)
+			t.Setenv("GEMINI_HOME", t.TempDir())
+			files := authfile.AntigravityAuthFiles()
+			if err := vault.Restore(files, "spent"); err != nil {
+				t.Fatal(err)
+			}
+			if missing {
+				// The current account only reports the third-party pool. The
+				// replacement still reports ample Gemini quota in either case.
+				t.Setenv("CAAM_TEST_AGY_SPENT", `{"status":"SUCCESS","num_turns":0,"usage":{"total_tokens":0},"command":{"data":{"groups":[
+					{"name":"Claude and GPT models","buckets":[{"id":"3p-5h","window":"5h","remaining_fraction":0,"reset_time":"2099-01-01T03:00:00Z"},{"id":"3p-weekly","window":"weekly","remaining_fraction":0,"reset_time":"2099-01-06T00:00:00Z"}]}]}}}`)
+			}
+			var stderr bytes.Buffer
+			switched, err := runPrecheck(context.Background(), &stderr, "agy", 0.8, true, nil, rotation.AlgorithmRoundRobin, config.DefaultSPMConfig(), "gemini")
+			if err != nil || switched == missing {
+				t.Fatalf("precheck switched=%v err=%v notice=%s", switched, err, stderr.String())
+			}
+			want := "ready"
+			if missing {
+				want = "spent"
+				if !strings.Contains(stderr.String(), "model group unavailable") {
+					t.Fatalf("missing model had no advisory notice: %s", stderr.String())
+				}
+			}
+			if active, err := vault.CurrentProfile(files); err != nil || active != want {
+				t.Fatalf("active account %q, want %q: %v", active, want, err)
+			}
+		})
 	}
 }

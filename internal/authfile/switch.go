@@ -547,6 +547,13 @@ func (s *LiveAuthSnapshot) CheckRenewal(vault *Vault) error {
 	return vault.checkSelectedRenewalState(s.state)
 }
 
+// MatchesAccount compares an observed account to the selected credentials in
+// this capture. A later native login cannot change which account it identifies.
+func (s *LiveAuthSnapshot) MatchesAccount(account *AccountIdentity) bool {
+	return s != nil && account != nil && validateSelectionState(s.fileSet, s.state) == nil &&
+		account.SameAccount(accountIdentity(s.state))
+}
+
 // HasFiles includes policy-only artifacts, so enrollment can avoid deleting
 // an existing configuration when no restorable login was captured.
 func (s *LiveAuthSnapshot) HasFiles() bool {

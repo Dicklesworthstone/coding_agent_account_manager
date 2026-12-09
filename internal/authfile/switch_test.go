@@ -1954,6 +1954,25 @@ func switchRecoveryFixture(t *testing.T, tool string) (*Vault, AuthFileSet, stri
 	return v, fs, liveDir, prior, target
 }
 
+func TestCapturedAccountDoesNotFollowNativeLogin(t *testing.T) {
+	_, files, liveDir, prior, target := switchRecoveryFixture(t, "codex")
+	captured, err := CaptureLiveAuth(files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(liveDir, "auth.json")
+	writeFixtureFile(t, path, target["auth.json"])
+	transient, err := CaptureLiveIdentity(files)
+	if err != nil || transient == nil || captured.MatchesAccount(transient) {
+		t.Fatalf("a transient native login matched the captured account: %v", err)
+	}
+	writeFixtureFile(t, path, prior["auth.json"])
+	original, err := CaptureLiveIdentity(files)
+	if err != nil || !captured.MatchesAccount(original) || captured.MatchesAccount(transient) {
+		t.Fatalf("returning to the original account rebound the capture: %v", err)
+	}
+}
+
 func TestSwitchRecoveryRestoresExactNativeState(t *testing.T) {
 	var missing *SwitchRecovery
 	if missing.PreviousIdentity() != nil || (&SwitchRecovery{}).PreviousIdentity() != nil {
