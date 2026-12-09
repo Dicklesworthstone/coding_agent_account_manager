@@ -39,10 +39,12 @@ type claudeConfigImportReport struct {
 
 func newClaudeImportConfigDirsCommand() *cobra.Command {
 	command := &cobra.Command{
-		Use:   "import-config-dirs <directory> [directory...]",
+		Use:   "import-config-dirs [directory...]",
 		Short: "Import existing Claude config directories as isolated profiles",
-		Long: `Preview imports of explicitly selected Claude configuration directories.
-Use --apply to create the profiles. No directories are scanned implicitly.
+		Long: `Preview imports of Claude configuration directories. Pass one or more paths,
+or use --discover to find directories named ~/.claude-* directly under your home.
+Discovery skips symlinks and files, and reports directories in name order.
+Use --apply to create the profiles shown by the preview.
 
 The default profile name is the directory basename with a .claude- prefix
 removed; --name overrides it for one directory. The selected credential and
@@ -56,10 +58,21 @@ Existing profiles imported from the same directory are kept unchanged,
 including credentials renewed since import. Other name conflicts are errors.
 Imports are independent: a failed directory does not discard successful ones.
 
+  caam claude import-config-dirs --discover
+  caam claude import-config-dirs --discover --apply
   caam claude import-config-dirs ~/.claude-work ~/.claude-personal
   caam claude import-config-dirs ~/.claude-work --apply
   caam claude import-config-dirs /path/to/config --name work --apply --json`,
-		Args:         cobra.MinimumNArgs(1),
+		Args: func(cmd *cobra.Command, args []string) error {
+			discover, _ := cmd.Flags().GetBool("discover")
+			switch {
+			case discover && (len(args) > 0 || cmd.Flags().Changed("name")):
+				return fmt.Errorf("--discover cannot be combined with directory arguments or --name")
+			case !discover && len(args) == 0:
+				return fmt.Errorf("supply at least one source directory or use --discover")
+			}
+			return nil
+		},
 		SilenceUsage: true,
 		// Neither preview nor explicit import needs legacy-store migration or
 		// token checks against the native host login.
@@ -69,6 +82,7 @@ Imports are independent: a failed directory does not discard successful ones.
 		},
 		RunE: runClaudeImportConfigDirs,
 	}
+	command.Flags().Bool("discover", false, "find ~/.claude-* directories in your home")
 	command.Flags().Bool("apply", false, "create the displayed profiles without changing the source directories")
 	command.Flags().Bool("dry-run", false, "preview imports without creating profiles (default)")
 	command.Flags().Bool("json", false, "print the import report as JSON")
@@ -91,6 +105,23 @@ func runClaudeImportConfigDirs(cmd *cobra.Command, directories []string) error {
 	}
 	if profileStore == nil {
 		return fmt.Errorf("profile store is unavailable")
+	}
+	discover, _ := cmd.Flags().GetBool("discover")
+	if discover {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return fmt.Errorf("locate home for discovery: %w", err)
+		}
+		entries, err := os.ReadDir(home)
+		if err != nil {
+			return fmt.Errorf("discover Claude config directories: %w", err)
+		}
+		// ReadDir returns entries in name order; IsDir excludes symlinks.
+		for _, entry := range entries {
+			if entry.IsDir() && strings.HasPrefix(entry.Name(), ".claude-") {
+				directories = append(directories, filepath.Join(home, entry.Name()))
+			}
+		}
 	}
 	// Resolve names before publishing anything: two inputs cannot race to
 	// become the same logical account within one invocation.
@@ -183,6 +214,9 @@ func runClaudeImportConfigDirs(cmd *cobra.Command, directories []string) error {
 			return err
 		}
 	} else {
+		if discover && len(report.Results) == 0 {
+			fmt.Fprintln(cmd.OutOrStdout(), "No ~/.claude-* configuration directories found.")
+		}
 		for _, result := range report.Results {
 			fmt.Fprintf(cmd.OutOrStdout(), "%s  %s -> claude/%s\n", result.Status, result.Directory, result.Profile)
 			if result.Error != "" {

@@ -242,16 +242,22 @@ Bring file-backed accounts from existing `~/.claude-*` directories into isolated
 CAAM profiles without changing the source directories:
 
 ```bash
-# Preview only; name each directory explicitly.
+# Preview all ~/.claude-* account directories, or supply individual paths.
+caam claude import-config-dirs --discover
 caam claude import-config-dirs ~/.claude-work ~/.claude-personal
 
-# Create the isolated profiles after reviewing the preview.
+# Import discovered accounts, or apply a specific list.
+caam claude import-config-dirs --discover --apply
 caam claude import-config-dirs ~/.claude-work ~/.claude-personal --apply
 
 # Choose a destination name and receive a structured per-directory report.
 caam claude import-config-dirs /path/to/config --name work --apply --json
 caam exec claude work
 ```
+
+Discovery scans the immediate children of your home in name order and skips files,
+symlinks, nested directories, and the native `~/.claude` directory. Preview and
+apply each scan the directories present when that command runs.
 
 A directory named `.claude-work` maps to profile `work`; `--name` applies to one
 source. The command validates credentials and settings inside an unpublished
