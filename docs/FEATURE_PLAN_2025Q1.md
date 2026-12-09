@@ -188,6 +188,15 @@ keychain. Both import entrypoints can capture a keychain-only login directly
 into the unpublished profile, preserving native files and surfacing denied
 keychain reads instead of importing a stale account.
 
+The isolated Claude snapshot bridge accepts modern OAuth credentials without
+requiring legacy account labels or a `.claude.json` file. Account and organization
+ownership still comes from the existing grant-bound proof or provider verifier;
+missing labels never become a fabricated identity. Explicit stored API-key
+profiles use the same captured key selection and routing checks as execution and
+verification. External key helpers remain unsupported. Source registration,
+both possible config layouts, settings, credentials and session locks stay
+guarded through publication, and existing vault names are never replaced.
+
 Imported Claude, Codex, and Gemini registrations are now visible in the local
 dashboard's separate isolated-account inventory. A source-specific snapshot
 action bridges a stopped registration into a new vault account through the

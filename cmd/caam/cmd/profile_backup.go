@@ -12,7 +12,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const isolatedBackupWarning = "This is a snapshot, not an independent OAuth login. Keep the isolated session stopped while using the vault copy; refreshing either copy can invalidate the other. No tokens were refreshed."
+const isolatedBackupWarning = "The snapshot shares the isolated profile's credential. For OAuth, it is not an independent OAuth login: keep the isolated session stopped while using the vault copy because refreshing either copy can invalidate the other. No tokens were refreshed."
 
 func init() {
 	profileCmd.AddCommand(newProfileBackupCommand())
@@ -111,8 +111,10 @@ Unlike 'caam backup' without --from-profile, this command reads the named
 isolated profile, not the currently active login. For Claude it captures .credentials.json,
 .claude.json, settings.json and auth.json from its selected config directory.
 XDG authentication takes precedence; legacy-only home/.claude logins are also
-supported without migrating or mixing the two stores. It does not clear,
-replace, refresh or activate the live Claude login.
+supported without migrating or mixing the two stores. Modern OAuth credentials
+do not need an account label in .claude.json. Stored API keys use the same
+selection and routing rules as isolated execution; external key helpers are
+unsupported. It does not clear, replace, refresh or activate the live Claude login.
 
 Finish /login and exit the isolated session first. Other agents using the live
 login may keep running. Existing vault names are never overwritten; use --as to
@@ -129,8 +131,8 @@ Example:
   # Later, when you intend to switch the live login:
   caam activate claude second
 
-The two saved copies share an OAuth grant, not independent refresh tokens.
-Do not keep using the isolated session after handing its snapshot to the vault.
+For OAuth, the two saved copies share a grant, not independent refresh tokens.
+Keep the isolated OAuth session stopped while using its vault snapshot.
 'caam auth import' creates isolated profiles; this command creates vault entries.`,
 		Args: cobra.ExactArgs(2),
 		// The root hook runs live token warnings (which may mirror a keychain)

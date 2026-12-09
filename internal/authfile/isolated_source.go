@@ -3,6 +3,7 @@ package authfile
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -356,16 +357,20 @@ func (s *isolatedClaudeLayout) accountID() string {
 }
 
 // selectIsolatedClaudeLayout follows the provider's XDG-first selection for
-// file-backed OAuth profiles, without calling provider code that may follow
+// file-backed profiles, without calling provider code that may follow
 // adoption links or update state. Malformed/alternate-auth settings fail closed;
 // an expired, empty, or incomplete XDG credential never falls back to legacy.
 // The caller must keep EVERY returned capture unchanged through publication.
-func selectIsolatedClaudeLayout(root string, credentialLimit, settingsLimit int64) (*isolatedClaudeLayout, []*isolatedClaudeLayout, error) {
+func selectIsolatedClaudeLayout(root string, credentialLimit, settingsLimit int64, mode string) (*isolatedClaudeLayout, []*isolatedClaudeLayout, error) {
+	validate := validateIsolatedClaudeOAuthSelection
+	if mode == "api-key" {
+		validate = ValidateClaudeAPIKeySelection
+	}
 	xdg, err := readIsolatedClaudeLayout(root, false, credentialLimit, settingsLimit)
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := validateIsolatedClaudeOAuthSelection(xdg.data()); err != nil {
+	if err := validate(xdg.data()); err != nil {
 		return nil, nil, err
 	}
 	legacy, err := readIsolatedClaudeLayout(root, true, credentialLimit, settingsLimit)
@@ -373,7 +378,7 @@ func selectIsolatedClaudeLayout(root string, credentialLimit, settingsLimit int6
 		return nil, nil, err
 	}
 	captures := []*isolatedClaudeLayout{xdg, legacy}
-	if xdg.hasPrimary() {
+	if xdg.hasPrimary() || mode == "api-key" && xdg.hasAuth() {
 		// caam exec rejects known conflicting accounts even when XDG would
 		// otherwise win. Capture legacy as a guard, not as exported material,
 		// and keep its absence/identity stable through final publication.
@@ -385,10 +390,10 @@ func selectIsolatedClaudeLayout(root string, credentialLimit, settingsLimit int6
 		}
 		return xdg, captures, nil
 	}
-	if err := validateIsolatedClaudeOAuthSelection(legacy.data()); err != nil {
+	if err := validate(legacy.data()); err != nil {
 		return nil, nil, err
 	}
-	if legacy.hasPrimary() {
+	if legacy.hasPrimary() || mode == "api-key" && legacy.hasAuth() {
 		return legacy, captures, nil
 	}
 	return xdg, captures, nil // Neither store has a login; validation will fail.
@@ -418,16 +423,16 @@ func (s *isolatedClaudeLayout) unchanged() error {
 
 // validateIsolatedClaudeMetadata checks the registered source before any
 // credential is read. A complete OAuth cache is not evidence that the profile
-// selects OAuth: an API-key profile may retain credentials from an older login
-// while caam exec deliberately permits API-key environment/helper inputs.
-// Never reinterpret those leftovers as the account the user asked to save.
+// selects OAuth: an API-key profile may retain credentials from an older login.
+// Only these two explicit modes have supported captured sources; their readers
+// separately validate that stored files select the registered mode.
 func validateIsolatedClaudeMetadata(data []byte, root string) error {
 	mode, err := isolatedRegistrationMode(data, root, "claude")
 	if err != nil {
 		return err
 	}
-	if mode != "oauth" {
-		return fmt.Errorf("isolated source must select OAuth (auth_mode=oauth); cached OAuth files in other profile modes cannot be imported")
+	if mode != "oauth" && mode != "api-key" {
+		return fmt.Errorf("isolated source must explicitly select OAuth or a stored API key; cached files in other profile modes cannot be imported")
 	}
 	return nil
 }
@@ -563,6 +568,129 @@ func ValidateClaudeOAuthSettings(data []byte) error {
 // primary, so they must not lend that primary's quota to another execution path.
 func ValidateClaudeOAuthState(data []byte) error {
 	return validateClaudeOAuthSelection(map[string][]byte{".claude.json": data}, true)
+}
+
+// ClaudeStoredAPIKey inspects captured documents for one consistent direct key
+// and reports whether a helper is also selected. It never executes a helper or
+// reads ambient credentials. Callers must separately validate the selected
+// profile mode, authoritative primary file and supported execution route.
+func ClaudeStoredAPIKey(files map[string][]byte) (key string, helper bool, err error) {
+	add := func(raw json.RawMessage) error {
+		var value *string
+		if json.Unmarshal(raw, &value) != nil || value == nil {
+			return errors.New("Claude stored API-key selector must be a string")
+		}
+		if *value == "" {
+			return nil
+		}
+		if strings.TrimSpace(*value) != *value || strings.ContainsAny(*value, "\r\n") {
+			return errors.New("Claude stored API key has an invalid format")
+		}
+		if key != "" && key != *value {
+			return errors.New("Claude documents contain conflicting stored API keys")
+		}
+		key = *value
+		return nil
+	}
+	for _, name := range []string{"settings.json", "auth.json", ".claude.json"} {
+		data, present := files[name]
+		if !present {
+			continue
+		}
+		var object map[string]json.RawMessage
+		if json.Unmarshal(data, &object) != nil || object == nil {
+			return "", false, errors.New("Claude credential settings must contain JSON objects")
+		}
+		if raw, exists := object["apiKeyHelper"]; exists {
+			var command *string
+			if json.Unmarshal(raw, &command) != nil || command == nil {
+				return "", false, errors.New("Claude apiKeyHelper must be a string")
+			}
+			helper = helper || strings.TrimSpace(*command) != ""
+		}
+		for _, field := range []string{"apiKey", "api_key", "primaryApiKey"} {
+			if field == "primaryApiKey" && name != ".claude.json" {
+				continue
+			}
+			if raw, exists := object[field]; exists {
+				if err := add(raw); err != nil {
+					return "", false, err
+				}
+			}
+		}
+		if raw, exists := object["env"]; exists {
+			var env map[string]json.RawMessage
+			if json.Unmarshal(raw, &env) != nil || env == nil {
+				return "", false, errors.New("Claude settings env must contain a JSON object")
+			}
+			for field, raw := range env {
+				if strings.EqualFold(field, "ANTHROPIC_API_KEY") {
+					if field != "ANTHROPIC_API_KEY" {
+						return "", false, errors.New("Claude stored API-key selector must use its canonical spelling")
+					}
+					if err := add(raw); err != nil {
+						return "", false, err
+					}
+				}
+			}
+		}
+	}
+	return key, helper, nil
+}
+
+// ValidateClaudeAPIKeySelection rejects saved settings that route a direct key
+// to another authentication source or endpoint. The snapshot bridge and active
+// verification share this boundary; input documents remain unchanged.
+func ValidateClaudeAPIKeySelection(files map[string][]byte) error {
+	for _, name := range []string{"settings.json", "auth.json", ".claude.json"} {
+		data, present := files[name]
+		if !present {
+			continue
+		}
+		var object map[string]json.RawMessage
+		if json.Unmarshal(data, &object) != nil || object == nil {
+			return errors.New("Claude credential settings must contain JSON objects")
+		}
+		for _, field := range []string{"accessToken", "access_token", "oauthToken", "sessionKey", "claudeAiOauth"} {
+			if raw, exists := object[field]; exists && string(bytes.TrimSpace(raw)) != `""` && string(bytes.TrimSpace(raw)) != "null" {
+				return errors.New("Claude API-key selection also declares another authentication source")
+			}
+		}
+		for _, field := range []string{"apiKey", "api_key", "primaryApiKey"} {
+			if field == "primaryApiKey" && name != ".claude.json" {
+				continue
+			}
+			delete(object, field)
+		}
+		if raw, exists := object["forceLoginMethod"]; exists {
+			var method string
+			if json.Unmarshal(raw, &method) != nil || (method != "" && method != "console") {
+				return errors.New("Claude forceLoginMethod does not select a direct API key")
+			}
+			delete(object, "forceLoginMethod")
+		}
+		if raw, exists := object["env"]; exists {
+			var env map[string]json.RawMessage
+			if json.Unmarshal(raw, &env) != nil || env == nil {
+				return errors.New("Claude settings env must contain a JSON object")
+			}
+			for field := range env {
+				if strings.EqualFold(field, "ANTHROPIC_WORKSPACE_ID") {
+					return errors.New("Claude workspace overrides are not supported by stored-key verification")
+				}
+			}
+			delete(env, "ANTHROPIC_API_KEY")
+			object["env"], _ = json.Marshal(env)
+		}
+		// Only positively selected key fields are removed from this in-memory
+		// view. Reuse the OAuth routing and secure-storage guard for everything
+		// else without changing the captured source.
+		filtered, _ := json.Marshal(object)
+		if err := ValidateClaudeOAuthSettings(filtered); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Never embed JSON values or decoder errors in diagnostics: selectors may hold

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -482,18 +483,241 @@ func TestBackupIsolatedClaudeUsesCallerVerifierForFreshSource(t *testing.T) {
 	}
 }
 
+func TestBackupIsolatedClaudeNeedsNoLegacyAccountLabel(t *testing.T) {
+	for _, legacy := range []string{"absent", "empty", "preferences"} {
+		for _, verified := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/verified=%t", legacy, verified), func(t *testing.T) {
+				root, vault, files := isolatedClaudeFixture(t)
+				config := filepath.Join(root, "xdg_config", "claude-code")
+				state := filepath.Join(config, ".claude.json")
+				switch legacy {
+				case "absent":
+					if err := os.Rename(state, state+".previous"); err != nil {
+						t.Fatal(err)
+					}
+					delete(files, ".claude.json")
+				case "empty":
+					files[".claude.json"] = `{}`
+				case "preferences":
+					files[".claude.json"] = `{"hasCompletedOnboarding":true,"numStartups":7}`
+				}
+				if legacy != "absent" {
+					putIsolatedTestFile(t, state, files[".claude.json"])
+				}
+				var binding *identity.ClaudeIdentityBinding
+				if verified {
+					files[".credentials.json"] = fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"unlabelled-access","refreshToken":"unlabelled-refresh","expiresAt":%d}}`, time.Now().Add(time.Hour).UnixMilli())
+					putIsolatedTestFile(t, filepath.Join(config, ".credentials.json"), files[".credentials.json"])
+					binding = isolatedClaudeTeamBinding(t, files[".credentials.json"])
+				}
+				verifications := 0
+				vault.ClaudeIdentityVerifier = func(_ context.Context, data []byte) (*identity.ClaudeIdentityBinding, error) {
+					verifications++
+					if string(data) != files[".credentials.json"] {
+						t.Fatal("verification did not use the selected unlabelled grant")
+					}
+					if !verified {
+						// The injected strategy models the default verifier's local
+						// expired-token result; no provider request can supply proof.
+						return nil, identity.ErrClaudeTokenExpired
+					}
+					return binding, nil
+				}
+				before, err := readIsolatedSourceFile(state, false, MaxSettingsDocumentBytes)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := vault.BackupIsolatedClaude(root, "saved"); err != nil {
+					t.Fatalf("valid modern login required an unrelated account label: %v", err)
+				}
+				if err := before.unchanged(); err != nil {
+					t.Fatalf("snapshot created or rewrote source legacy state: %v", err)
+				}
+				assertIsolatedUnchanged(t, root, files)
+				if verified {
+					if verifications != 1 {
+						t.Fatalf("wanted one captured-grant verification, got %d", verifications)
+					}
+					assertIsolatedSavedBinding(t, vault, "saved", binding)
+				} else {
+					if verifications != 1 {
+						t.Fatalf("unverified grant bypassed the shared verification strategy: %d calls", verifications)
+					}
+					data, err := os.ReadFile(vault.BackupPath("claude", "saved", "meta.json"))
+					if err != nil {
+						t.Fatal(err)
+					}
+					var metadata map[string]json.RawMessage
+					if err := json.Unmarshal(data, &metadata); err != nil {
+						t.Fatal(err)
+					}
+					for _, field := range []string{"identity", "identity_keys", "claude_identity"} {
+						if _, present := metadata[field]; present {
+							t.Fatalf("unverified grant acquired %s", field)
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestBackupIsolatedClaudeStoredKeySelection(t *testing.T) {
+	for _, layout := range []string{"xdg", "legacy"} {
+		for _, document := range []string{"auth.json", "settings.json", ".claude.json"} {
+			t.Run(layout+"/"+document, func(t *testing.T) {
+				root := filepath.Join(t.TempDir(), "profiles", "claude", "source")
+				putIsolatedTestFile(t, filepath.Join(root, "profile.json"), `{"provider":"claude","name":"source","auth_mode":"api-key"}`)
+				config := filepath.Join(root, "xdg_config", "claude-code")
+				if layout == "legacy" {
+					config = filepath.Join(root, "home", ".claude")
+				}
+				key := `{"api_key":"synthetic-stored-key"}`
+				if document == "settings.json" {
+					key = `{"env":{"ANTHROPIC_API_KEY":"synthetic-stored-key"},"model":"opus"}`
+				} else if document == ".claude.json" {
+					key = `{"primaryApiKey":"synthetic-stored-key","numStartups":3}`
+				}
+				path := filepath.Join(config, document)
+				if layout == "legacy" && document == ".claude.json" {
+					path = filepath.Join(root, "home", ".claude.json")
+				}
+				putIsolatedTestFile(t, path, key)
+				source, err := readIsolatedSourceFile(path, true, MaxSettingsDocumentBytes)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("ANTHROPIC_API_KEY", "unrelated-ambient-key")
+				vault := NewVault(filepath.Join(t.TempDir(), "vault"))
+				vault.ClaudeIdentityVerifier = func(context.Context, []byte) (*identity.ClaudeIdentityBinding, error) {
+					t.Fatal("API-key snapshot invoked OAuth identity verification")
+					return nil, nil
+				}
+				if err := vault.BackupIsolatedClaude(root, "saved"); err != nil {
+					t.Fatalf("stored key cannot enter the vault: %v", err)
+				}
+				if err := source.unchanged(); err != nil {
+					t.Fatal(err)
+				}
+				data, err := os.ReadFile(vault.BackupPath("claude", "saved", document))
+				if err != nil {
+					t.Fatal(err)
+				}
+				selected, helper, err := ClaudeStoredAPIKey(map[string][]byte{document: data})
+				if err != nil || helper || selected != "synthetic-stored-key" {
+					t.Fatalf("snapshot did not preserve the selected stored key: helper=%t, error=%v", helper, err)
+				}
+			})
+		}
+	}
+}
+
+func TestBackupIsolatedClaudeStoredKeyRefusesUncapturedSelections(t *testing.T) {
+	for _, fault := range []string{"helper", "helper-input", "ambient-only", "oauth-cache", "malformed-oauth-cache", "mixed-auth", "empty-primary", "conflicting-key", "route", "workspace", "lowercase-key", "credential-link"} {
+		t.Run(fault, func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), "profiles", "claude", "source")
+			putIsolatedTestFile(t, filepath.Join(root, "profile.json"), `{"provider":"claude","name":"source","auth_mode":"api-key"}`)
+			config := filepath.Join(root, "xdg_config", "claude-code")
+			settings := `{"env":{"ANTHROPIC_API_KEY":"synthetic-selected-key"}}`
+			switch fault {
+			case "helper":
+				settings = `{"apiKeyHelper":"never-execute-synthetic-secret"}`
+			case "helper-input":
+				settings = `{"apiKeyHelper":"never-execute-synthetic-secret","env":{"ANTHROPIC_API_KEY":"synthetic-selected-key"}}`
+			case "ambient-only":
+				settings = `{}`
+				t.Setenv("ANTHROPIC_API_KEY", "never-capture-synthetic-secret")
+			case "oauth-cache":
+				putIsolatedTestFile(t, filepath.Join(config, ".credentials.json"), `{"claudeAiOauth":{"accessToken":"unused-access","refreshToken":"unused-refresh"}}`)
+			case "malformed-oauth-cache":
+				putIsolatedTestFile(t, filepath.Join(config, ".credentials.json"), `{broken`)
+			case "mixed-auth":
+				putIsolatedTestFile(t, filepath.Join(config, "auth.json"), `{"accessToken":"unused-access","apiKey":"synthetic-selected-key"}`)
+			case "empty-primary":
+				putIsolatedTestFile(t, filepath.Join(config, "auth.json"), `{}`)
+			case "conflicting-key":
+				putIsolatedTestFile(t, filepath.Join(config, "auth.json"), `{"apiKey":"never-capture-synthetic-secret"}`)
+			case "route":
+				settings = `{"env":{"ANTHROPIC_API_KEY":"synthetic-selected-key","ANTHROPIC_BASE_URL":"https://unselected.example.invalid"}}`
+			case "workspace":
+				settings = `{"env":{"ANTHROPIC_API_KEY":"synthetic-selected-key","ANTHROPIC_WORKSPACE_ID":"other"}}`
+			case "lowercase-key":
+				settings = `{"env":{"anthropic_api_key":"never-capture-synthetic-secret"}}`
+			}
+			path := filepath.Join(config, "settings.json")
+			putIsolatedTestFile(t, path, settings)
+			if fault == "credential-link" {
+				if err := os.Rename(path, path+".previous"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(path+".previous", path); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+			}
+			vault := NewVault(filepath.Join(t.TempDir(), "vault"))
+			err := vault.BackupIsolatedClaude(root, "saved")
+			if err == nil {
+				t.Fatal("snapshot accepted an unsupported or ambiguous account")
+			}
+			if strings.Contains(err.Error(), "synthetic-secret") || strings.Contains(err.Error(), "synthetic-selected-key") {
+				t.Fatal("snapshot failure exposed saved or ambient credentials")
+			}
+			if _, err := os.Lstat(vault.ProfilePath("claude", "saved")); !os.IsNotExist(err) {
+				t.Fatalf("rejected source published a vault account: %v", err)
+			}
+		})
+	}
+}
+
+func TestBackupIsolatedClaudeStoredKeyGuardsPublication(t *testing.T) {
+	for _, change := range []string{"key", "oauth-created", "legacy-state-created", "registration", "layout-replaced", "locked"} {
+		t.Run(change, func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), "profiles", "claude", "source")
+			putIsolatedTestFile(t, filepath.Join(root, "profile.json"), `{"provider":"claude","name":"source","auth_mode":"api-key"}`)
+			config := filepath.Join(root, "xdg_config", "claude-code")
+			putIsolatedTestFile(t, filepath.Join(config, "settings.json"), `{"env":{"ANTHROPIC_API_KEY":"selected-key"}}`)
+			vault := NewVault(filepath.Join(t.TempDir(), "vault"))
+			err := vault.backupIsolated("claude", root, "saved", func(prepared *Vault, files AuthFileSet, name string) error {
+				if err := prepared.BackupWithOptions(files, name, BackupOptions{}); err != nil {
+					return err
+				}
+				switch change {
+				case "key":
+					putIsolatedTestFile(t, filepath.Join(config, "settings.json"), `{"env":{"ANTHROPIC_API_KEY":"changed-key"}}`)
+				case "oauth-created":
+					putIsolatedTestFile(t, filepath.Join(config, ".credentials.json"), `{"claudeAiOauth":{"accessToken":"new-access","refreshToken":"new-refresh"}}`)
+				case "legacy-state-created":
+					putIsolatedTestFile(t, filepath.Join(config, ".claude.json"), `{"primaryApiKey":"different-key"}`)
+				case "registration":
+					putIsolatedTestFile(t, filepath.Join(root, "profile.json"), `{"provider":"claude","name":"source","auth_mode":"oauth"}`)
+				case "layout-replaced":
+					if err := os.Rename(config, config+".previous"); err != nil {
+						return err
+					}
+					putIsolatedTestFile(t, filepath.Join(config, "settings.json"), `{"env":{"ANTHROPIC_API_KEY":"selected-key"}}`)
+				case "locked":
+					putIsolatedTestFile(t, filepath.Join(root, ".lock"), `{"pid":1}`)
+				}
+				return nil
+			})
+			if err == nil {
+				t.Fatal("changed API-key source was published")
+			}
+			if _, err := os.Lstat(vault.ProfilePath("claude", "saved")); !os.IsNotExist(err) {
+				t.Fatalf("source conflict left a published snapshot: %v", err)
+			}
+		})
+	}
+}
+
 func TestBackupIsolatedClaudeRejectsInvalidSources(t *testing.T) {
-	for _, fault := range []string{"missing-credentials", "missing-identity", "malformed-credentials", "malformed-settings", "null-settings", "no-refresh", "no-identity", "locked", "metadata-redirect", "metadata-malformed", "credential-link", "identity-link", "directory-link"} {
+	for _, fault := range []string{"missing-credentials", "malformed-credentials", "malformed-settings", "null-settings", "no-refresh", "locked", "metadata-redirect", "metadata-malformed", "credential-link", "identity-link", "directory-link"} {
 		t.Run(fault, func(t *testing.T) {
 			root, vault, _ := isolatedClaudeFixture(t)
 			config := filepath.Join(root, "xdg_config", "claude-code")
 			switch fault {
-			case "missing-credentials", "missing-identity":
-				name := ".credentials.json"
-				if fault == "missing-identity" {
-					name = ".claude.json"
-				}
-				if err := os.Rename(filepath.Join(config, name), filepath.Join(config, name+".old")); err != nil {
+			case "missing-credentials":
+				if err := os.Rename(filepath.Join(config, ".credentials.json"), filepath.Join(config, ".credentials.json.old")); err != nil {
 					t.Fatal(err)
 				}
 			case "malformed-credentials":
@@ -504,8 +728,6 @@ func TestBackupIsolatedClaudeRejectsInvalidSources(t *testing.T) {
 				putIsolatedTestFile(t, filepath.Join(config, "settings.json"), "null")
 			case "no-refresh":
 				putIsolatedTestFile(t, filepath.Join(config, ".credentials.json"), `{"claudeAiOauth":{"accessToken":"access"}}`)
-			case "no-identity":
-				putIsolatedTestFile(t, filepath.Join(config, ".claude.json"), `{}`)
 			case "locked":
 				putIsolatedTestFile(t, filepath.Join(root, ".lock"), `{"pid":1}`)
 			case "metadata-redirect":

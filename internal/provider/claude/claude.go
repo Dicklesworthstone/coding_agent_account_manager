@@ -428,18 +428,18 @@ func claudeAPIKeyForLaunch(configDir, statePath string) (string, error) {
 		return "", errors.New("Claude API-key profile selects an OAuth credential store; re-import the selected login")
 	}
 	if data, present := files["auth.json"]; present {
-		key, _, err := claudeStoredAPIKey(map[string][]byte{"auth.json": data})
+		key, _, err := authfile.ClaudeStoredAPIKey(map[string][]byte{"auth.json": data})
 		if err != nil || key == "" {
 			return "", errors.New("selected Claude auth.json contains no valid API key; re-import the selected login")
 		}
 	}
-	key, helper, err := claudeStoredAPIKey(files)
+	key, helper, err := authfile.ClaudeStoredAPIKey(files)
 	if err != nil {
 		return "", err
 	}
 	for name, data := range files {
 		var object map[string]json.RawMessage
-		// claudeStoredAPIKey already required an object for every document.
+		// ClaudeStoredAPIKey already required an object for every document.
 		_ = json.Unmarshal(data, &object)
 		if key != "" && helper {
 			for _, field := range []string{"apiKey", "api_key", "primaryApiKey"} {
@@ -1844,7 +1844,7 @@ func selectClaudeVerificationCredential(files map[string][]byte, mode provider.A
 		failClaudeVerification(result, provider.VerificationUnsupported, "unsupported_auth_mode", "Claude active verification does not support this authentication mode")
 		return nil
 	}
-	key, helper, err := claudeStoredAPIKey(files)
+	key, helper, err := authfile.ClaudeStoredAPIKey(files)
 	if err != nil {
 		failClaudeVerification(result, provider.VerificationInvalid, "invalid_selection", err.Error())
 		return nil
@@ -1859,7 +1859,7 @@ func selectClaudeVerificationCredential(files map[string][]byte, mode provider.A
 			failClaudeVerification(result, provider.VerificationUnsupported, "ambiguous_auth_selection", "Claude settings and stored credentials do not select one unambiguous authentication mode")
 			return nil
 		}
-		if err := validateClaudeAPIKeySelection(files); err != nil {
+		if err := authfile.ValidateClaudeAPIKeySelection(files); err != nil {
 			failClaudeVerification(result, provider.VerificationUnsupported, "unsupported_auth_selection", err.Error())
 			return nil
 		}
@@ -1920,122 +1920,6 @@ func selectClaudeVerificationCredential(files map[string][]byte, mode provider.A
 // the same key fields as passive validation, but never execute apiKeyHelper or
 // resolve a key from the process environment. Disagreeing declarations are not
 // resolved by guessing which native Claude version would prefer them.
-func claudeStoredAPIKey(files map[string][]byte) (key string, helper bool, err error) {
-	add := func(raw json.RawMessage) error {
-		var value *string
-		if json.Unmarshal(raw, &value) != nil || value == nil {
-			return errors.New("Claude stored API-key selector must be a string")
-		}
-		if *value == "" {
-			return nil
-		}
-		if strings.TrimSpace(*value) != *value || strings.ContainsAny(*value, "\r\n") {
-			return errors.New("Claude stored API key has an invalid format")
-		}
-		if key != "" && key != *value {
-			return errors.New("Claude documents contain conflicting stored API keys")
-		}
-		key = *value
-		return nil
-	}
-	for _, name := range []string{"settings.json", "auth.json", ".claude.json"} {
-		data, present := files[name]
-		if !present {
-			continue
-		}
-		var object map[string]json.RawMessage
-		if json.Unmarshal(data, &object) != nil || object == nil {
-			return "", false, errors.New("Claude credential settings must contain JSON objects")
-		}
-		if raw, exists := object["apiKeyHelper"]; exists {
-			var command *string
-			if json.Unmarshal(raw, &command) != nil || command == nil {
-				return "", false, errors.New("Claude apiKeyHelper must be a string")
-			}
-			helper = helper || strings.TrimSpace(*command) != ""
-		}
-		for _, field := range []string{"apiKey", "api_key", "primaryApiKey"} {
-			if field == "primaryApiKey" && name != ".claude.json" {
-				continue
-			}
-			if raw, exists := object[field]; exists {
-				if err := add(raw); err != nil {
-					return "", false, err
-				}
-			}
-		}
-		if raw, exists := object["env"]; exists {
-			var env map[string]json.RawMessage
-			if json.Unmarshal(raw, &env) != nil || env == nil {
-				return "", false, errors.New("Claude settings env must contain a JSON object")
-			}
-			for field, raw := range env {
-				if strings.EqualFold(field, "ANTHROPIC_API_KEY") {
-					if field != "ANTHROPIC_API_KEY" {
-						return "", false, errors.New("Claude stored API-key selector must use its canonical spelling")
-					}
-					if err := add(raw); err != nil {
-						return "", false, err
-					}
-				}
-			}
-		}
-	}
-	return key, helper, nil
-}
-
-func validateClaudeAPIKeySelection(files map[string][]byte) error {
-	for _, name := range []string{"settings.json", "auth.json", ".claude.json"} {
-		data, present := files[name]
-		if !present {
-			continue
-		}
-		var object map[string]json.RawMessage
-		if json.Unmarshal(data, &object) != nil || object == nil {
-			return errors.New("Claude credential settings must contain JSON objects")
-		}
-		for _, field := range []string{"accessToken", "access_token", "oauthToken", "sessionKey", "claudeAiOauth"} {
-			if raw, exists := object[field]; exists && string(bytes.TrimSpace(raw)) != `""` && string(bytes.TrimSpace(raw)) != "null" {
-				return errors.New("Claude API-key selection also declares another authentication source")
-			}
-		}
-		for _, field := range []string{"apiKey", "api_key", "primaryApiKey"} {
-			if field == "primaryApiKey" && name != ".claude.json" {
-				continue
-			}
-			delete(object, field)
-		}
-		if raw, exists := object["forceLoginMethod"]; exists {
-			var method string
-			if json.Unmarshal(raw, &method) != nil || (method != "" && method != "console") {
-				return errors.New("Claude forceLoginMethod does not select a direct API key")
-			}
-			delete(object, "forceLoginMethod")
-		}
-		if raw, exists := object["env"]; exists {
-			var env map[string]json.RawMessage
-			if json.Unmarshal(raw, &env) != nil || env == nil {
-				return errors.New("Claude settings env must contain a JSON object")
-			}
-			for field := range env {
-				if strings.EqualFold(field, "ANTHROPIC_WORKSPACE_ID") {
-					return errors.New("Claude workspace overrides are not supported by stored-key verification")
-				}
-			}
-			delete(env, "ANTHROPIC_API_KEY")
-			object["env"], _ = json.Marshal(env)
-		}
-		// Only the positively selected key fields are removed from this
-		// in-memory view. Reuse the existing routing/secure-storage guard for
-		// everything else; the original saved files remain byte-for-byte intact.
-		filtered, _ := json.Marshal(object)
-		if err := authfile.ValidateClaudeOAuthSettings(filtered); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 type claudeVerificationTransport struct {
 	base     http.RoundTripper
 	status   int

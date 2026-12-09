@@ -2257,6 +2257,149 @@ func writeClaudeImportTestBinding(t *testing.T, path string, credentials []byte,
 	return metadata
 }
 
+func TestImportedClaudeAccountCanSnapshotActivateAndExecute(t *testing.T) {
+	for _, document := range []string{".credentials.json", "auth.json", "settings.json", ".claude.json"} {
+		t.Run(document, func(t *testing.T) {
+			home, _ := claudeLifecycleFixture(t)
+			ctx := context.Background()
+			p := New()
+			store := profile.NewStore(filepath.Join(t.TempDir(), "profiles"))
+			prof, err := store.Create("claude", "imported", "oauth")
+			if err != nil {
+				t.Fatal(err)
+			}
+			credentials := claudeImportTestCredential(t, "selected-team", time.Now().Add(time.Hour))
+			sourceData := string(credentials)
+			switch document {
+			case "auth.json":
+				sourceData = `{"apiKey":"synthetic-imported-key"}`
+			case "settings.json":
+				sourceData = `{"env":{"ANTHROPIC_API_KEY":"synthetic-imported-key"},"permissions":{"allow":["Read"]}}`
+			case ".claude.json":
+				sourceData = `{"primaryApiKey":"synthetic-imported-key","hasCompletedOnboarding":true}`
+			}
+			source := filepath.Join(t.TempDir(), document)
+			writeClaudeLifecycleJSON(t, source, sourceData)
+			if _, err := p.ImportAuth(ctx, source, prof); err != nil {
+				t.Fatal(err)
+			}
+			if err := prof.Save(); err != nil {
+				t.Fatal(err)
+			}
+			configDir, err := prof.ClaudeConfigDir()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if document == ".credentials.json" {
+				legacy, err := os.ReadFile(filepath.Join(configDir, ".claude.json"))
+				if err != nil && !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
+				if bytes.Contains(legacy, []byte("oauthAccount")) {
+					t.Fatal("fixture unexpectedly imported a legacy account label")
+				}
+			} else if prof.AuthMode != "api-key" {
+				t.Fatal("stored key import did not select API-key execution")
+			}
+			observed := map[string][]byte{}
+			for _, name := range []string{".credentials.json", "auth.json", "settings.json", ".claude.json", identity.ClaudeIdentityCacheFile} {
+				data, err := os.ReadFile(filepath.Join(configDir, name))
+				if err != nil && !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
+				observed[name] = data
+			}
+			liveCredential := filepath.Join(home, ".claude", ".credentials.json")
+			liveData := string(claudeImportTestCredential(t, "unrelated-native", time.Now().Add(-time.Hour)))
+			writeClaudeLifecycleJSON(t, liveCredential, liveData)
+			vault := authfile.NewVault(filepath.Join(t.TempDir(), "vault"))
+			snapshotPublished := false
+			nativeVerifications, selectedVerifications := 0, 0
+			vault.ClaudeIdentityVerifier = func(_ context.Context, data []byte) (*identity.ClaudeIdentityBinding, error) {
+				if string(data) == liveData && snapshotPublished {
+					// Ordinary activation preserves outgoing native credentials
+					// through the same identity strategy. This is allowed only
+					// after the isolated snapshot has finished without reading it.
+					nativeVerifications++
+					return nil, identity.ErrClaudeTokenExpired
+				}
+				if document != ".credentials.json" || !bytes.Equal(data, credentials) {
+					t.Fatal("snapshot verified another account or an API key as OAuth")
+				}
+				selectedVerifications++
+				fingerprint, err := identity.ClaudeCredentialFingerprint(data)
+				if err != nil {
+					return nil, err
+				}
+				return &identity.ClaudeIdentityBinding{
+					Identity:              identity.Identity{Provider: "claude", AccountID: "selected-account", OrganizationID: "selected-team", Email: "selected@example.invalid", Verified: true},
+					CredentialFingerprint: fingerprint, VerifiedAt: time.Now().UTC(),
+				}, nil
+			}
+			if err := store.BackupToVault(vault, "claude", "imported", "portable"); err != nil {
+				t.Fatalf("imported account could not reach the vault: %v", err)
+			}
+			if got, err := os.ReadFile(liveCredential); err != nil || string(got) != liveData {
+				t.Fatalf("snapshot changed unrelated native account: %v", err)
+			}
+			if nativeVerifications != 0 || (selectedVerifications == 1) != (document == ".credentials.json") {
+				t.Fatalf("snapshot used wrong verification sources: native=%d, selected=%d", nativeVerifications, selectedVerifications)
+			}
+			snapshotPublished = true
+			if _, err := vault.Switch(authfile.ClaudeAuthFiles(), "portable", authfile.SwitchOptions{BackupMode: "always"}); err != nil {
+				t.Fatalf("snapshot could not activate: %v", err)
+			}
+			if nativeVerifications == 0 {
+				t.Fatal("activation did not inspect its outgoing native recovery source")
+			}
+			if document == ".credentials.json" {
+				if got, err := os.ReadFile(liveCredential); err != nil || !bytes.Equal(got, credentials) {
+					t.Fatalf("activation did not select the imported OAuth grant: %v", err)
+				}
+			} else {
+				if _, err := os.Lstat(liveCredential); !os.IsNotExist(err) {
+					t.Fatalf("API-key activation retained a native OAuth primary: %v", err)
+				}
+				name, data, err := authfile.ReadLiveCredential(authfile.ClaudeAuthFiles())
+				if err != nil {
+					t.Fatal(err)
+				}
+				key, helper, err := authfile.ClaudeStoredAPIKey(map[string][]byte{name: data})
+				if err != nil || helper || key != "synthetic-imported-key" {
+					t.Fatalf("activation selected another key: helper=%t, error=%v", helper, err)
+				}
+			}
+			for name, before := range observed {
+				got, err := os.ReadFile(filepath.Join(configDir, name))
+				if err != nil && !os.IsNotExist(err) || !bytes.Equal(got, before) || before == nil && !os.IsNotExist(err) {
+					t.Fatalf("snapshot/activation changed isolated artifact %s: %v", name, err)
+				}
+			}
+			// The original isolated account still selects its own credential
+			// after snapshot and native activation, even with a competing shell key.
+			t.Setenv("ANTHROPIC_API_KEY", "unrelated-ambient-key")
+			env, err := provider.ProfileEnvironment(ctx, p, prof)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if runtime.GOOS != "windows" {
+				script := `printf '%s' "$ANTHROPIC_API_KEY"`
+				want := []byte("synthetic-imported-key")
+				if document == ".credentials.json" {
+					script = `test -z "$ANTHROPIC_API_KEY" && cat "$CLAUDE_CONFIG_DIR/.credentials.json"`
+					want = credentials
+				}
+				child := exec.CommandContext(ctx, "sh", "-c", script)
+				child.Env = provider.MergeEnvironment(os.Environ(), env, nil)
+				got, err := child.Output()
+				if err != nil || !bytes.Equal(got, want) {
+					t.Fatalf("isolated child did not retain the imported account: %v", err)
+				}
+			}
+		})
+	}
+}
+
 func TestImportAuthCarriesVerifiedOrganizationOffline(t *testing.T) {
 	for _, metadataName := range []string{"meta.json", identity.ClaudeIdentityCacheFile} {
 		t.Run(metadataName, func(t *testing.T) {

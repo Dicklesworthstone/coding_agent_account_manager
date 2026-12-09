@@ -1579,6 +1579,24 @@ When `stealth.rotation.enabled` is true, `caam activate <tool>` automatically fa
 
 ### Replacing a Saved Credential Snapshot
 
+To save an imported or isolated Claude account into the vault, stop its isolated
+session and run:
+
+```bash
+caam profile backup claude work --as work-snapshot
+# The ordinary backup command accepts the same explicit source:
+caam backup claude work-snapshot --from-profile work
+```
+
+Modern OAuth credentials do not need an email or account record in
+`.claude.json`. The snapshot uses grant-bound ownership evidence when available
+and omits unverified account labels. A profile registered in `api-key` mode can
+also save its stored key, using the same credential selection and routing rules
+as isolated execution. External key helpers cannot be copied through this bridge.
+Neither command changes the native login or the source profile, and the vault
+destination must be new. OAuth snapshots share the original grant; keep that
+isolated session stopped while using its vault copy.
+
 `caam backup <tool> <profile>` captures and validates a complete snapshot before
 replacing a saved profile. Optional credential files that no longer exist are
 absent from the new snapshot, so an old OAuth login cannot survive a later

@@ -14,7 +14,7 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 )
 
-// BackupIsolatedClaude saves a registered isolated OAuth login to a NEW vault
+// BackupIsolatedClaude saves a registered isolated OAuth login or stored API key to a NEW vault
 // name. It never reads the native login, changes environment
 // variables, refreshes tokens, or modifies the isolated profile. Stop the source
 // session first; two copies of an OAuth grant are not independent logins.
@@ -120,7 +120,7 @@ func (v *Vault) backupIsolated(tool, profileRoot, target string, prepare func(*V
 	if err := os.Mkdir(captureDir, 0700); err != nil {
 		return err
 	}
-	files := AuthFileSet{Tool: tool}
+	files := AuthFileSet{Tool: tool, AllowOptionalOnly: tool == "claude"}
 	var originalPaths []string
 	for _, file := range source.files {
 		name := file.name
@@ -295,7 +295,11 @@ func captureIsolatedClaude(profileRoot string) (*isolatedBackupSource, error) {
 	if err := validateIsolatedClaudeMetadata(s.metadata.data, s.root); err != nil {
 		return nil, err
 	}
-	selected, layouts, err := selectIsolatedClaudeLayout(s.root, MaxDiscoveryFileBytes, MaxSettingsDocumentBytes)
+	mode, err := isolatedRegistrationMode(s.metadata.data, s.root, "claude")
+	if err != nil {
+		return nil, err
+	}
+	selected, layouts, err := selectIsolatedClaudeLayout(s.root, MaxDiscoveryFileBytes, MaxSettingsDocumentBytes, mode)
 	if err != nil {
 		return nil, fmt.Errorf("%w: capture isolated Claude source: %w", ErrInvalidCredentials, err)
 	}
@@ -305,7 +309,7 @@ func captureIsolatedClaude(profileRoot string) (*isolatedBackupSource, error) {
 		name := filepath.Base(file.path)
 		s.files = append(s.files, isolatedSnapshotFile{name, file.path, file.data})
 		if file.info == nil {
-			if name == claudeCredentialsFile || name == claudeSettingsFile {
+			if mode == "oauth" && name == claudeCredentialsFile {
 				return nil, fmt.Errorf("%w: selected isolated Claude source is missing %s; finish /login first", ErrNoCredentials, name)
 			}
 			continue
@@ -315,6 +319,31 @@ func captureIsolatedClaude(profileRoot string) (*isolatedBackupSource, error) {
 			return nil, fmt.Errorf("%w: isolated %s must contain a JSON object", ErrInvalidCredentials, name)
 		}
 		state.files[name] = file.data
+	}
+	if mode == "api-key" {
+		if _, present := state.files[claudeCredentialsFile]; present {
+			return nil, fmt.Errorf("%w: isolated Claude API-key profile selects an OAuth credential store; re-import the selected login", ErrInvalidCredentials)
+		}
+		key, helper, err := ClaudeStoredAPIKey(state.files)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidCredentials, err)
+		}
+		if helper {
+			return nil, fmt.Errorf("isolated Claude snapshots require a stored API key; credential helpers are not executed or transferred")
+		}
+		if key == "" {
+			return nil, fmt.Errorf("%w: isolated Claude API-key profile has no stored key; ambient and keychain credentials are not captured", ErrNoCredentials)
+		}
+		if data, present := state.files["auth.json"]; present {
+			selectedKey, _, err := ClaudeStoredAPIKey(map[string][]byte{"auth.json": data})
+			if err != nil || selectedKey == "" {
+				return nil, fmt.Errorf("%w: selected isolated Claude auth.json contains no valid API key", ErrInvalidCredentials)
+			}
+		}
+		if err := s.unchanged(); err != nil {
+			return nil, err
+		}
+		return s, nil
 	}
 	state.identify(AuthFileSet{Tool: "claude"})
 	s.identityCache, err = readIsolatedSourceFile(filepath.Join(s.configDir, identity.ClaudeIdentityCacheFile), false, MaxDiscoveryFileBytes)
@@ -333,11 +362,9 @@ func captureIsolatedClaude(profileRoot string) (*isolatedBackupSource, error) {
 	if !state.complete {
 		return nil, fmt.Errorf("%w: isolated Claude login needs both access and refresh tokens; finish /login first", ErrNoCredentials)
 	}
-	var settings map[string]interface{}
-	_ = json.Unmarshal(state.files[claudeSettingsFile], &settings)
-	if len(claudeIdentityKeys(settings)) == 0 {
-		return nil, fmt.Errorf("%w: isolated .claude.json has no account identity; finish /login first", ErrNoCredentials)
-	}
+	// Modern opaque grants need no independently mutable legacy account label.
+	// The ordinary backup engine below verifies ownership or preserves the
+	// unverified grant without promoting settings to account identity evidence.
 	if err := s.unchanged(); err != nil {
 		return nil, err
 	}

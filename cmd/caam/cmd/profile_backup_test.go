@@ -187,6 +187,74 @@ func TestIsolatedBackupQueuesDestinationAndPreservesSource(t *testing.T) {
 	}
 }
 
+func TestProfileBackupClaudeModernAndStoredKeySources(t *testing.T) {
+	for _, sourceKind := range []string{"oauth without labels", "oauth without legacy state", "stored api key"} {
+		t.Run(sourceKind, func(t *testing.T) {
+			configDir, live := setupProfileBackupCommand(t)
+			statePath := filepath.Join(configDir, ".claude.json")
+			switch sourceKind {
+			case "oauth without labels":
+				if err := os.WriteFile(statePath, []byte(`{"numStartups":3}`), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "oauth without legacy state":
+				if err := os.Rename(statePath, statePath+".previous"); err != nil {
+					t.Fatal(err)
+				}
+			case "stored api key":
+				credentialPath := filepath.Join(configDir, ".credentials.json")
+				if err := os.Rename(credentialPath, credentialPath+".previous"); err != nil {
+					t.Fatal(err)
+				}
+				store := profile.NewStore(profile.DefaultStorePath())
+				registered, err := store.Load("claude", "isolated")
+				if err != nil {
+					t.Fatal(err)
+				}
+				registered.AuthMode = "api-key"
+				if err := registered.Save(); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(configDir, "settings.json"), []byte(`{"env":{"ANTHROPIC_API_KEY":"synthetic-selected-isolated-key"},"model":"opus"}`), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, err := captureBackupTree(filepath.Dir(filepath.Dir(configDir)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, stderr, err := executeProfileBackupTest(t, "claude", "isolated", "--as", "modern-snapshot", "--json")
+			var result profileBackupResult
+			if err != nil || json.Unmarshal([]byte(out), &result) != nil || !result.Success || !result.Published || stderr != "" {
+				t.Fatalf("source %s did not publish through CLI: %v; %s; %s", sourceKind, err, out, stderr)
+			}
+			assertBackupTreeUnchanged(t, filepath.Dir(filepath.Dir(configDir)), before)
+			liveAfter, err := os.ReadFile(live)
+			if err != nil || string(liveAfter) != "live credential must not even be probed" {
+				t.Fatalf("isolated backup changed native authentication: %v", err)
+			}
+			if strings.Contains(out, "synthetic-selected-isolated-key") || strings.Contains(out, "new-access") {
+				t.Fatal("backup result disclosed the selected credential")
+			}
+			if sourceKind == "stored api key" {
+				data, err := os.ReadFile(filepath.Join(result.Path, "settings.json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				key, helper, err := authfile.ClaudeStoredAPIKey(map[string][]byte{"settings.json": data})
+				if err != nil || helper || key != "synthetic-selected-isolated-key" {
+					t.Fatalf("snapshot lost the selected API key: %v", err)
+				}
+			} else {
+				data, err := os.ReadFile(filepath.Join(result.Path, ".credentials.json"))
+				if err != nil || !bytes.Contains(data, []byte("new-access")) {
+					t.Fatalf("snapshot lost modern OAuth credentials: %v", err)
+				}
+			}
+		})
+	}
+}
+
 func TestProfileBackupCommandDefaultsAndFailures(t *testing.T) {
 	_, _ = setupProfileBackupCommand(t)
 	out, stderr, err := executeProfileBackupTest(t, "claude", "isolated")
