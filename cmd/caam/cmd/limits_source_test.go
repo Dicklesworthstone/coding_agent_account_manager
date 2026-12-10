@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -739,8 +740,8 @@ func TestResolveLiveCredentialFailsClosed(t *testing.T) {
 		{"grok", "unsaved", "saved credential is missing"},
 		{"grok", "", "requires a saved account"},
 		{"grok", "_original", "requires a saved account"},
-		{"claude", "work", "grok and cursor only"},
-		{"codex", "work", "grok and cursor only"},
+		{"claude", "work", "grok, cursor and agy only"},
+		{"codex", "work", "grok, cursor and agy only"},
 	} {
 		t.Run(tc.provider+"/"+tc.name, func(t *testing.T) {
 			_, err := resolveProfileCredential(f.lookup, tc.provider, tc.name, credNamespaceLive)
@@ -751,6 +752,66 @@ func TestResolveLiveCredentialFailsClosed(t *testing.T) {
 	}
 	if _, err := namespaceProfileNames(f.lookup, credNamespaceLive, "grok"); err == nil {
 		t.Fatal("live source listed unnamed or unverified accounts")
+	}
+}
+
+func TestResolveAgyLiveCredentialFollowsNativeHomeAndRenewal(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("native quota probes require Linux file-backed credential isolation")
+	}
+	for _, custom := range []bool{false, true} {
+		t.Run(fmt.Sprintf("custom-home=%t", custom), func(t *testing.T) {
+			f := newNamespaceFixture(t)
+			f.lookup.LiveEnv = os.Getenv
+			t.Setenv("HOME", f.lookup.LiveHome)
+			t.Setenv("GEMINI_HOME", "")
+			nativeHome := filepath.Join(f.lookup.LiveHome, ".gemini")
+			if custom {
+				nativeHome = filepath.Join(f.root, "custom-gemini")
+				t.Setenv("GEMINI_HOME", nativeHome)
+				// Neither another native root nor the shared Google account
+				// cache may substitute for the selected Antigravity grant.
+				writeNativeTestCredential(t, filepath.Join(f.lookup.LiveHome, ".gemini", "antigravity-cli", "antigravity-oauth-token"), `{"access_token":"synthetic-other"}`)
+			}
+			livePath := filepath.Join(nativeHome, "antigravity-cli", "antigravity-oauth-token")
+			savedPath := filepath.Join(f.vaultDir, "agy", "work", "antigravity-oauth-token")
+			saved := `{"token":{"access_token":"synthetic-old","refresh_token":"synthetic-renewal","expiry":"2000-01-01T00:00:00Z"}}`
+			live := `{"token":{"access_token":"synthetic-fresh","refresh_token":"synthetic-renewal","expiry":"2099-01-01T00:00:00Z"}}`
+			writeNativeTestCredential(t, savedPath, saved)
+			writeNativeTestCredential(t, livePath, live)
+			writeNativeTestCredential(t, filepath.Join(nativeHome, "google_accounts.json"), `{"active":"unrelated@example.invalid"}`)
+			res, err := resolveProfileCredential(f.lookup, "agy", "work", credNamespaceLive)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Selected.Path != livePath || res.Selected.State != credStateHealthy || !res.Explicit || res.Selected.Namespace != credNamespaceLive {
+				t.Fatalf("live source resolution lost the selected renewed grant: %+v", res.report())
+			}
+			if len(res.Alternatives) != 1 || res.Alternatives[0].Namespace != credNamespaceVault || res.Alternatives[0].State != credStateExpired {
+				t.Fatalf("expired saved credential was not retained as separate source metadata: %+v", res.report())
+			}
+			defaultSource, err := resolveProfileCredential(f.lookup, "agy", "work", "")
+			if err != nil || defaultSource.Selected.Namespace != credNamespaceVault || defaultSource.Selected.State != credStateExpired {
+				t.Fatalf("live source changed default vault resolution: %+v %v", defaultSource, err)
+			}
+			for path, want := range map[string]string{savedPath: saved, livePath: live} {
+				data, err := os.ReadFile(path)
+				if err != nil || string(data) != want {
+					t.Fatal("source selection changed a native or saved credential")
+				}
+			}
+		})
+	}
+}
+
+func TestResolveAgyLiveCredentialRejectsUnqualifiedPlatformsBeforeReading(t *testing.T) {
+	f := newNamespaceFixture(t)
+	for _, goos := range []string{"darwin", "windows"} {
+		f.lookup.LiveOS = goos
+		_, err := resolveProfileCredential(f.lookup, "agy", "work", credNamespaceLive)
+		if err == nil || !strings.Contains(err.Error(), "requires Linux") {
+			t.Fatalf("%s attempted a missing credential or keychain read: %v", goos, err)
+		}
 	}
 }
 

@@ -213,6 +213,113 @@ func TestAgyQuotaFetcherUsesPrivateSelectedCredential(t *testing.T) {
 	}
 }
 
+func TestAgyLiveQuotaFollowsRenewalWithoutUpdatingSavedCredential(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("native quota probes require Linux file-backed credential isolation")
+	}
+	dir := t.TempDir()
+	savedPath, livePath := filepath.Join(dir, "saved", agyCredentialName), filepath.Join(dir, "live", agyCredentialName)
+	saved := []byte(`{"token":{"access_token":"synthetic-old","refresh_token":"synthetic-renewal","expiry":"2000-01-01T00:00:00Z"},"id_token_email":"seat@example.invalid"}`)
+	live := []byte(`{"token":{"access_token":"synthetic-initial","refresh_token":"synthetic-renewal","expiry":"2099-01-01T00:00:00Z"},"id_token_email":"seat@example.invalid"}`)
+	writeNativeLiveFixture(t, savedPath, saved)
+	writeNativeLiveFixture(t, livePath, live)
+	locator, err := NativeLiveCredentialLocator("agy", livePath, savedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A same-family renewal before capture is legitimate. The complete
+	// selected generation is then fixed for this one native quota command.
+	live = []byte(`{"token":{"access_token":"synthetic-renewed","refresh_token":"synthetic-renewal","expiry":"2099-01-01T00:00:00Z"},"id_token_email":"seat@example.invalid"}`)
+	writeNativeLiveFixture(t, livePath, live)
+	captured := filepath.Join(dir, "private-credential")
+	action := "cat \"$GEMINI_HOME/antigravity-cli/antigravity-oauth-token\" > " + agyShellQuote(captured) + "\n" +
+		"printf '%s' " + agyShellQuote(agyQuotaFixture(time.Now()))
+	bin, calls := fakeAgyQuotaCLI(t, "1.5.22", action)
+	info, err := (&AgyFetcher{Bin: bin}).Fetch(context.Background(), locator)
+	if err != nil || !info.NumericQuotaKnown() || info.AvailabilityScoreForModel("gemini") != 40 {
+		t.Fatalf("renewed native quota unavailable: %+v %v", info, err)
+	}
+	staged, err := os.ReadFile(captured)
+	if err != nil || !strings.Contains(string(staged), "synthetic-renewed") ||
+		strings.Contains(string(staged), "synthetic-old") || strings.Contains(string(staged), "synthetic-renewal") || strings.Contains(string(staged), "refresh") {
+		t.Fatal("quota child did not receive only the captured renewed access credential")
+	}
+	for path, want := range map[string][]byte{savedPath: saved, livePath: live} {
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != string(want) {
+			t.Fatal("live quota read changed a native or saved credential")
+		}
+	}
+	// A later account switch must stop before even probing the CLI version.
+	writeNativeLiveFixture(t, livePath, []byte(`{"access_token":"synthetic-other","refresh_token":"synthetic-other-renewal","expiry":"2099-01-01T00:00:00Z"}`))
+	info, err = (&AgyFetcher{Bin: bin}).Fetch(context.Background(), locator)
+	if err != nil || info.NumericQuotaKnown() || !strings.Contains(info.Error, "does not match") {
+		t.Fatalf("switched account was measured as the original: %+v %v", info, err)
+	}
+	invocations, err := os.ReadFile(calls)
+	if err != nil || string(invocations) != "--version\nusage --output-format json\n" {
+		t.Fatalf("native probe ran for an unbound account: %q %v", invocations, err)
+	}
+}
+
+func TestAgyLiveQuotaRejectsSourceChangesThroughoutProbe(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("native quota probes require Linux file-backed credential isolation")
+	}
+	for _, phase := range []string{"version", "quota"} {
+		for _, source := range []string{"saved", "live"} {
+			t.Run(phase+"/"+source, func(t *testing.T) {
+				dir := t.TempDir()
+				savedPath, livePath := filepath.Join(dir, "saved", agyCredentialName), filepath.Join(dir, "live", agyCredentialName)
+				original := []byte(`{"access_token":"synthetic-original","refresh_token":"synthetic-renewal","expiry":"2099-01-01T00:00:00Z"}`)
+				writeNativeLiveFixture(t, savedPath, original)
+				writeNativeLiveFixture(t, livePath, original)
+				locator, err := NativeLiveCredentialLocator("agy", livePath, savedPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				changedPath := livePath
+				if source == "saved" {
+					changedPath = savedPath
+				}
+				// Even another generation of the same renewal family invalidates
+				// an in-flight reading. The independent writer's bytes survive.
+				replacement := `{"access_token":"synthetic-replacement","refresh_token":"synthetic-renewal","expiry":"2099-01-01T00:00:00Z"}`
+				change := "printf '%s' " + agyShellQuote(replacement) + " > " + agyShellQuote(changedPath) + "\n"
+				bin, calls := filepath.Join(dir, "agy"), filepath.Join(dir, "calls")
+				script := "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$*\" >> " + agyShellQuote(calls) + "\nif [ \"$1\" = --version ]; then\n"
+				if phase == "version" {
+					script += change
+				}
+				script += "printf '1.5.22\\n'\nexit 0\nfi\n"
+				if phase == "quota" {
+					script += change
+				}
+				script += "printf '%s' " + agyShellQuote(agyQuotaFixture(time.Now())) + "\n"
+				if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
+					t.Fatal(err)
+				}
+				info, err := (&AgyFetcher{Bin: bin}).Fetch(context.Background(), locator)
+				if err != nil || info.NumericQuotaKnown() || !strings.Contains(info.Error, "changed") {
+					t.Fatalf("changed source retained measured quota: %+v %v", info, err)
+				}
+				wantCalls := "--version\n"
+				if phase == "quota" {
+					wantCalls += "usage --output-format json\n"
+				}
+				gotCalls, err := os.ReadFile(calls)
+				if err != nil || string(gotCalls) != wantCalls {
+					t.Fatalf("unsafe native probe order: %q %v", gotCalls, err)
+				}
+				got, err := os.ReadFile(changedPath)
+				if err != nil || string(got) != replacement {
+					t.Fatal("probe overwrote a concurrent credential update")
+				}
+			})
+		}
+	}
+}
+
 func TestAgyQuotaFetcherFailsClosed(t *testing.T) {
 	for _, tc := range []struct{ name, version, action, want string }{
 		{"old CLI", "1.1.10", "exit 91", "recognized agy version"},

@@ -61,6 +61,7 @@ Examples:
   caam limits claude --profile work --source isolated   # Read a specific credential store
   caam limits grok --profile work --source live         # Read the same account's current host login
   caam limits cursor --profile work --source live --format json
+  caam limits agy --profile work --source live --model gemini  # Linux: follow native renewal
 
 Claude reports a separate weekly allowance per model on top of the 5-hour and
 weekly windows. The SCOPED column shows the per-model allowance closest to its
@@ -85,12 +86,16 @@ name, and refuses to report a verdict when an unselected namespace holds a
 strictly healthier credential. Pass --source vault|isolated|shallow to choose
 explicitly. Credentials are never copied between namespaces.
 
-For Grok and Cursor, --source live reads the host's current file-backed login.
+For Grok, Cursor and Antigravity, --source live reads the host's current file-backed login.
 It requires a provider and --profile, and verifies that the live credential
 belongs to that saved account. Unknown or different identities are refused.
 This follows native token rotation without repeatedly backing up the login.
 It does not change the vault or the live credential. Cursor uses its platform
-credential path; Grok honors GROK_HOME.
+credential path; Grok honors GROK_HOME. Antigravity honors GEMINI_HOME on Linux
+and requires the same selected grant or an unchanged renewal token, with no
+conflicting account evidence. Matching email labels alone are insufficient.
+The saved source and the captured live credential must remain unchanged while
+the quota command runs; a newer native renewal requires retrying the read.
 
 Offline mode (--cached)
 -----------------------
@@ -143,7 +148,7 @@ func init() {
 	limitsCmd.Flags().Bool("recommend", false, "show smart rotation recommendations")
 	limitsCmd.Flags().Bool("forecast", false, "show usage forecasts and optimal switch times")
 	limitsCmd.Flags().String("model", "", "model the work will run on (e.g. opus, fable); scores and eligibility then honor that model's own quota")
-	limitsCmd.Flags().String("source", "", "credential namespace: vault (default), isolated, shallow, or live (grok/cursor; requires --profile)")
+	limitsCmd.Flags().String("source", "", "credential namespace: vault (default), isolated, shallow, or live (grok/cursor/agy; requires --profile; agy is Linux-only)")
 	limitsCmd.Flags().Bool("cached", false, "read the usage snapshot Claude Code cached on disk instead of querying the API (offline, presents no token; claude only)")
 	addLimitsRankFlags(limitsCmd)
 }
@@ -181,14 +186,14 @@ func runLimitsWithFetcher(cmd *cobra.Command, args []string, fetcher *usage.Mult
 		return fmt.Errorf("unknown --source %q (want one of: %s)", source, credentialSourceNames)
 	}
 	if source == credNamespaceLive {
-		if len(args) != 1 || (strings.ToLower(args[0]) != "grok" && strings.ToLower(args[0]) != "cursor") {
-			return fmt.Errorf("--source live requires one provider: grok or cursor")
+		if len(args) != 1 || (strings.ToLower(args[0]) != "grok" && strings.ToLower(args[0]) != "cursor" && strings.ToLower(args[0]) != "agy") {
+			return fmt.Errorf("--source live requires one provider: grok, cursor or agy")
 		}
 		if strings.TrimSpace(profileArg) == "" {
 			return fmt.Errorf("--source live requires --profile to verify the live account against its saved identity")
 		}
 		if cached {
-			return fmt.Errorf("--source live is unavailable with --cached: Grok and Cursor have no offline usage cache")
+			return fmt.Errorf("--source live is unavailable with --cached: Grok, Cursor and Antigravity have no offline usage cache")
 		}
 	}
 

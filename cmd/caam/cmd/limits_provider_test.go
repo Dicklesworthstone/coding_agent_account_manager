@@ -352,7 +352,7 @@ func TestLimitsLiveSourceRequiresProviderAndSavedProfile(t *testing.T) {
 		cached                           bool
 	}{
 		{"provider required", "", "work", "one provider", false},
-		{"unsupported provider", "claude", "work", "grok or cursor", false},
+		{"unsupported provider", "claude", "work", "grok, cursor or agy", false},
 		{"saved profile required", "cursor", "", "requires --profile", false},
 		{"offline unsupported", "grok", "work", "unavailable with --cached", true},
 	} {

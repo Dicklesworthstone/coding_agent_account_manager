@@ -154,6 +154,146 @@ func writeNativeLiveFixture(t *testing.T, path string, data []byte) {
 	}
 }
 
+func TestAgyLiveCredentialRequiresGrantContinuity(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("native quota probes require Linux file-backed credential isolation")
+	}
+	jwt := func(subject string) string {
+		return "e30." + base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"sub":%q,"email":"seat@example.test"}`, subject))) + ".SYNTHETIC"
+	}
+	for _, tc := range []struct {
+		name, saved, live string
+		wantOK            bool
+	}{
+		{"identical opaque grant", `{"access_token":"SYNTHETIC-SAME"}`, `{"access_token":"SYNTHETIC-SAME"}`, true},
+		{"native renewal", `{"token":{"access_token":"SYNTHETIC-OLD","refresh_token":"SYNTHETIC-RENEWAL","expiry":"2000-01-01T00:00:00Z"}}`, `{"token":{"access_token":"SYNTHETIC-NEW","refresh_token":"SYNTHETIC-RENEWAL","expiry":"2099-01-01T00:00:00Z"}}`, true},
+		{"flat and nested aliases", `{"accessToken":"SYNTHETIC-OLD","refreshToken":"SYNTHETIC-RENEWAL","id_token_email":"Seat@example.test"}`, `{"token":{"access_token":"SYNTHETIC-NEW","refresh_token":"SYNTHETIC-RENEWAL"},"id_token_email":"seat@example.test"}`, true},
+		{"native OAuth method aliases", `{"access_token":"SYNTHETIC-OLD","refresh_token":"SYNTHETIC-RENEWAL"}`, `{"auth_method":"oauth-personal","token":{"auth_method":"oauth","access_token":"SYNTHETIC-NEW","refresh_token":"SYNTHETIC-RENEWAL"}}`, true},
+		{"labels do not prove ownership", `{"access_token":"SYNTHETIC-OLD","id_token_email":"seat@example.test"}`, `{"access_token":"SYNTHETIC-OTHER","id_token_email":"seat@example.test"}`, false},
+		{"renewal family changed", `{"access_token":"SYNTHETIC-OLD","refresh_token":"SYNTHETIC-OLD-RENEWAL","id_token_email":"seat@example.test"}`, `{"access_token":"SYNTHETIC-NEW","refresh_token":"SYNTHETIC-NEW-RENEWAL","id_token_email":"seat@example.test"}`, false},
+		{"unsigned claims cannot prove ownership", fmt.Sprintf(`{"access_token":%q}`, jwt("same")), fmt.Sprintf(`{"access_token":%q}`, jwt("same")+"OTHER"), false},
+		{"conflicting emails", `{"access_token":"SYNTHETIC-OLD","refresh_token":"SYNTHETIC-RENEWAL","id_token_email":"first@example.test"}`, `{"access_token":"SYNTHETIC-NEW","refresh_token":"SYNTHETIC-RENEWAL","id_token_email":"other@example.test"}`, false},
+		{"conflicting token subjects", fmt.Sprintf(`{"access_token":%q,"refresh_token":"SYNTHETIC-RENEWAL"}`, jwt("first")), fmt.Sprintf(`{"access_token":%q,"refresh_token":"SYNTHETIC-RENEWAL"}`, jwt("other")), false},
+		{"conflicting OAuth clients", `{"access_token":"SYNTHETIC-OLD","refresh_token":"SYNTHETIC-RENEWAL","client_id":"client-A"}`, `{"access_token":"SYNTHETIC-NEW","refresh_token":"SYNTHETIC-RENEWAL","client_id":"client-B"}`, false},
+		{"unknown saved OAuth client", `{"access_token":"SYNTHETIC-OLD","refresh_token":"SYNTHETIC-RENEWAL"}`, `{"access_token":"SYNTHETIC-NEW","refresh_token":"SYNTHETIC-RENEWAL","client_id":"client-B"}`, false},
+		{"unknown live OAuth client", `{"access_token":"SYNTHETIC-OLD","refresh_token":"SYNTHETIC-RENEWAL","client_id":"client-A"}`, `{"access_token":"SYNTHETIC-NEW","refresh_token":"SYNTHETIC-RENEWAL"}`, false},
+		{"conflicting methods", `{"access_token":"SYNTHETIC-OLD","refresh_token":"SYNTHETIC-RENEWAL","auth_method":"oauth-personal"}`, `{"access_token":"SYNTHETIC-NEW","refresh_token":"SYNTHETIC-RENEWAL","auth_method":"oauth-other"}`, false},
+		{"missing native grant", `{"access_token":"SYNTHETIC-OLD"}`, `{}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			savedPath, livePath := filepath.Join(dir, "saved", agyCredentialName), filepath.Join(dir, "live", agyCredentialName)
+			writeNativeLiveFixture(t, savedPath, []byte(tc.saved))
+			writeNativeLiveFixture(t, livePath, []byte(tc.live))
+			locator, err := NativeLiveCredentialLocator("agy", livePath, savedPath)
+			if (err == nil) != tc.wantOK {
+				t.Fatalf("live selection accepted=%t, want %t: %v", err == nil, tc.wantOK, err)
+			}
+			if err != nil && strings.Contains(err.Error(), "SYNTHETIC") {
+				t.Fatal("source error disclosed credential contents")
+			}
+			if tc.wantOK {
+				encoded, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(locator, agyLivePrefix))
+				if err != nil || strings.Contains(string(encoded), "SYNTHETIC") {
+					t.Fatal("source locator contains credentials")
+				}
+				data, check, err := captureAgyLiveCredential(locator)
+				if err != nil || string(data) != tc.live || check() != nil {
+					t.Fatalf("live capture selected another grant: %v", err)
+				}
+			}
+			for path, want := range map[string]string{savedPath: tc.saved, livePath: tc.live} {
+				data, err := os.ReadFile(path)
+				if err != nil || string(data) != want {
+					t.Fatal("source selection modified saved or native authentication")
+				}
+			}
+		})
+	}
+}
+
+func TestAgyLiveCredentialRejectsAmbiguousGrant(t *testing.T) {
+	for _, body := range []string{
+		`{"access_token":"SYNTHETIC-A","accessToken":"SYNTHETIC-B"}`,
+		`{"token":{"access_token":"SYNTHETIC-A","refresh_token":"SYNTHETIC-R"},"access_token":"SYNTHETIC-B"}`,
+		`{"token":{"access_token":"SYNTHETIC-A","refresh_token":"SYNTHETIC-R"},"refresh_token":"SYNTHETIC-OTHER"}`,
+		`{"access_token":"SYNTHETIC-A","refresh_token":"SYNTHETIC-R","refreshToken":"SYNTHETIC-OTHER"}`,
+		`{"access_token":"SYNTHETIC-A","access_token":"SYNTHETIC-A"}`,
+		`{"token":{"access_token":"SYNTHETIC-A","access_token":"SYNTHETIC-A"}}`,
+		`{"access_token":"SYNTHETIC-A","id_token":"malformed"}`,
+		`{"access_token":"SYNTHETIC-A","id_token_email":42}`,
+		`{"token":{"access_token":"SYNTHETIC-A","email":"other@example.test"},"id_token_email":"first@example.test"}`,
+		`{"token":{"access_token":"SYNTHETIC-A","auth_method":"different"},"auth_method":"oauth-personal"}`,
+	} {
+		if _, err := parseAgyLiveGrant([]byte(body)); err == nil {
+			t.Fatalf("ambiguous local grant was accepted: %s", body)
+		} else if strings.Contains(err.Error(), "SYNTHETIC") {
+			t.Fatal("invalid grant error disclosed a credential")
+		}
+	}
+}
+
+func TestAgyLiveCredentialRejectsChangedSourcesAndKeychainAuthority(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("native quota probes require Linux file-backed credential isolation")
+	}
+	for _, change := range []string{"native account", "native renewal", "saved account", "saved symlink", "native symlink", "keychain authority"} {
+		t.Run(change, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("GEMINI_HOME", "")
+			t.Setenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
+			t.Setenv("CAAM_KEYCHAIN", "0")
+			savedPath, livePath := filepath.Join(home, "saved", agyCredentialName), filepath.Join(home, ".gemini", "antigravity-cli", agyCredentialName)
+			original := []byte(`{"token":{"access_token":"SYNTHETIC-OLD","refresh_token":"SYNTHETIC-RENEWAL"}}`)
+			writeNativeLiveFixture(t, savedPath, original)
+			writeNativeLiveFixture(t, livePath, original)
+			locator, err := NativeLiveCredentialLocator("agy", livePath, savedPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, check, err := captureAgyLiveCredential(locator)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch change {
+			case "native account":
+				writeNativeLiveFixture(t, livePath, []byte(`{"access_token":"SYNTHETIC-OTHER","refresh_token":"SYNTHETIC-OTHER-RENEWAL"}`))
+			case "native renewal":
+				writeNativeLiveFixture(t, livePath, []byte(`{"access_token":"SYNTHETIC-NEW","refresh_token":"SYNTHETIC-RENEWAL"}`))
+			case "saved account":
+				writeNativeLiveFixture(t, savedPath, []byte(`{"access_token":"SYNTHETIC-OTHER","refresh_token":"SYNTHETIC-OTHER-RENEWAL"}`))
+			case "saved symlink", "native symlink":
+				path := savedPath
+				if change == "native symlink" {
+					path = livePath
+				}
+				if err := os.Rename(path, path+".original"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(path+".original", path); err != nil {
+					t.Fatal(err)
+				}
+			case "keychain authority":
+				t.Setenv("CAAM_KEYCHAIN", "1")
+				t.Setenv("CAAM_KEYCHAIN_BIN", filepath.Join(home, "must-not-run"))
+				t.Setenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "0")
+			}
+			if check() == nil {
+				t.Fatal("changed credential source retained a valid capture")
+			}
+			_, _, err = captureAgyLiveCredential(locator)
+			if change == "native renewal" {
+				if err != nil {
+					t.Fatalf("a fresh read could not follow the same native renewal family: %v", err)
+				}
+			} else if err == nil {
+				t.Fatal("new capture accepted changed ownership or authority")
+			}
+		})
+	}
+}
+
 func TestNativeLiveCredentialRequiresSameAccount(t *testing.T) {
 	for _, provider := range []string{"grok", "cursor"} {
 		t.Run(provider, func(t *testing.T) {

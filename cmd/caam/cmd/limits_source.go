@@ -157,6 +157,12 @@ func (l credentialLookup) candidatePaths(namespace, provider, name string) []str
 			getenv = os.Getenv
 		}
 		switch provider {
+		case "agy":
+			home := getenv("GEMINI_HOME")
+			if home == "" {
+				home = filepath.Join(l.LiveHome, ".gemini")
+			}
+			return []string{filepath.Join(home, "antigravity-cli", "antigravity-oauth-token")}
 		case "grok":
 			home := getenv("GROK_HOME")
 			if home == "" {
@@ -539,17 +545,29 @@ func resolveProfileCredential(l credentialLookup, provider, name, source string)
 // explicit saved profile by account identity, never by the active marker or
 // a filename; native CLIs can rotate credentials or switch logins themselves.
 func resolveLiveCredential(l credentialLookup, provider, name string) (*resolvedCredential, error) {
-	if provider != "grok" && provider != "cursor" {
-		return nil, fmt.Errorf("--source live supports grok and cursor only")
+	if provider != "grok" && provider != "cursor" && provider != "agy" {
+		return nil, fmt.Errorf("--source live supports grok, cursor and agy only")
 	}
 	if name == "" || authfile.IsSystemProfile(name) {
 		return nil, fmt.Errorf("--source live requires a saved account selected with --profile")
+	}
+	if provider == "agy" {
+		goos := l.LiveOS
+		if goos == "" {
+			goos = runtime.GOOS
+		}
+		if goos != "linux" {
+			return nil, fmt.Errorf("agy live quota inspection requires Linux file-backed credentials; use /usage inside the selected agy account")
+		}
 	}
 	paths := l.candidatePaths(credNamespaceLive, provider, name)
 	if len(paths) == 0 {
 		return nil, fmt.Errorf("cannot resolve live %s credential path", provider)
 	}
 	vaultPath := filepath.Join(l.VaultDir, provider, name, "auth.json")
+	if provider == "agy" {
+		vaultPath = filepath.Join(l.VaultDir, provider, name, "antigravity-oauth-token")
+	}
 	locator, err := usage.NativeLiveCredentialLocator(provider, paths[0], vaultPath)
 	if err != nil {
 		return nil, fmt.Errorf("%s/%s: --source live (%s): %w", provider, name, paths[0], err)

@@ -44,13 +44,23 @@ func (f *AgyFetcher) Fetch(ctx context.Context, locator string) (*UsageInfo, err
 	if runtime.GOOS != "linux" {
 		return fail("agy quota inspection cannot yet isolate the native system keyring on this platform; use /usage inside the selected agy account")
 	}
-	path, ok := strings.CutPrefix(locator, "agy-file:")
-	if !ok || path == "" || filepath.Base(path) != agyCredentialName {
-		return fail("agy quota requires the selected Antigravity credential file")
-	}
-	auth, unchanged, err := authfile.CaptureIsolatedFile(path, authfile.MaxDiscoveryFileBytes)
-	if err != nil || auth == nil {
-		return fail("agy credential is missing or unreadable")
+	var auth []byte
+	var unchanged func() error
+	var err error
+	if strings.HasPrefix(locator, agyLivePrefix) {
+		auth, unchanged, err = captureAgyLiveCredential(locator)
+		if err != nil {
+			return fail(err.Error())
+		}
+	} else {
+		path, ok := strings.CutPrefix(locator, "agy-file:")
+		if !ok || path == "" || filepath.Base(path) != agyCredentialName {
+			return fail("agy quota requires the selected Antigravity credential file")
+		}
+		auth, unchanged, err = authfile.CaptureIsolatedFile(path, authfile.MaxDiscoveryFileBytes)
+		if err != nil || auth == nil {
+			return fail("agy credential is missing or unreadable")
+		}
 	}
 	accessOnly, err := agyAccessOnlyAuth(auth, time.Now())
 	if err != nil {

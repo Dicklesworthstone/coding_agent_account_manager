@@ -113,6 +113,46 @@ func TestLimitsAgyNativeQuotaAndModelSelection(t *testing.T) {
 	}
 }
 
+func TestLimitsAgyLiveReadsRenewedNativeGrant(t *testing.T) {
+	setupAgyQuotaProfiles(t)
+	nativeHome := t.TempDir()
+	t.Setenv("GEMINI_HOME", nativeHome)
+	livePath := filepath.Join(nativeHome, "antigravity-cli", "antigravity-oauth-token")
+	savedPath := filepath.Join(vault.ProfilePath("agy", "ready"), "antigravity-oauth-token")
+	saved := `{"token":{"access_token":"synthetic-old-ready","refresh_token":"synthetic-renewal","expiry":"2000-01-01T00:00:00Z"},"id_token_email":"ready@example.invalid"}`
+	live := `{"token":{"access_token":"synthetic-ready-renewed","refresh_token":"synthetic-renewal","expiry":"2099-01-01T00:00:00Z"},"id_token_email":"ready@example.invalid"}`
+	writeNativeTestCredential(t, savedPath, saved)
+	writeNativeTestCredential(t, livePath, live)
+	cmd := quotaAdviceCommand("", "gemini", false)
+	cmd.RunE = runLimits
+	cmd.SetArgs([]string{"agy", "--profile", "ready", "--source", "live", "--format", "json"})
+	var output bytes.Buffer
+	cmd.SetOut(&output)
+	if err := cmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	var rows []usage.ProfileUsage
+	if err := json.Unmarshal(output.Bytes(), &rows); err != nil || len(rows) != 1 {
+		t.Fatalf("live CLI quota response = %s, %v", output.String(), err)
+	}
+	row := rows[0]
+	if row.Provider != "agy" || row.ProfileName != "ready" || row.Usage == nil || !row.Usage.NumericQuotaKnown() || row.Usage.AvailabilityScoreForModel("gemini") != 75 {
+		t.Fatalf("live CLI did not measure the renewed selected account: %+v", row)
+	}
+	if row.CredentialSource == nil || row.CredentialSource.Namespace != "live" || row.CredentialSource.Path != livePath || !row.CredentialSource.Explicit {
+		t.Fatalf("live CLI omitted explicit credential source: %+v", row.CredentialSource)
+	}
+	if strings.Contains(output.String(), "synthetic-") || strings.Contains(output.String(), "agy-live:") {
+		t.Fatal("live quota response disclosed credentials or the private source locator")
+	}
+	for path, want := range map[string]string{savedPath: saved, livePath: live} {
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != want {
+			t.Fatal("live quota command modified stored authentication")
+		}
+	}
+}
+
 func TestAgyQuotaCredentialNamespacesAndExpiredGrant(t *testing.T) {
 	f := limitsSourceFixture(t)
 	t.Setenv("GEMINI_HOME", t.TempDir())
