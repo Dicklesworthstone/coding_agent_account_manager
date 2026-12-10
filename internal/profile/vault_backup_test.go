@@ -89,7 +89,7 @@ func TestVaultBackupHoldsSourceAgainstManagedWriters(t *testing.T) {
 
 func TestVaultBackupRejectsBusySourceBeforeCapture(t *testing.T) {
 	store := NewStore(filepath.Join(t.TempDir(), "profiles"))
-	for _, tool := range []string{"claude", "codex", "gemini"} {
+	for _, tool := range []string{"claude", "codex", "gemini", "agy"} {
 		t.Run(tool, func(t *testing.T) {
 			unlock, err := store.lockMutation(tool, "source")
 			if err != nil {

@@ -703,7 +703,7 @@ func (s *Server) handleIsolatedProfiles(w http.ResponseWriter, r *http.Request) 
 	}
 	tool := r.URL.Query().Get("tool")
 	if tool != "" && !supportsIsolatedSnapshot(tool) {
-		s.jsonError(w, http.StatusBadRequest, "isolated snapshots support claude, codex and gemini")
+		s.jsonError(w, http.StatusBadRequest, "isolated snapshots support claude, codex, gemini and agy")
 		return
 	}
 	profiles, err := s.handlers.GetIsolatedProfiles(r.Context(), tool)

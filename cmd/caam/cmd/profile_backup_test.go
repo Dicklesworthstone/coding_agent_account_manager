@@ -94,6 +94,53 @@ func executeProfileBackupTest(t *testing.T, args ...string) (string, string, err
 	return out.String(), stderr.String(), err
 }
 
+func TestProfileBackupAgySelectedIsolatedSource(t *testing.T) {
+	for _, command := range []string{"profile-backup", "backup-from-profile"} {
+		t.Run(command, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("CAAM_HOME", filepath.Join(home, "caam"))
+			t.Setenv("GEMINI_HOME", filepath.Join(home, "native-gemini"))
+			source, err := profile.NewStore(profile.DefaultStorePath()).Create("agy", "isolated", "oauth")
+			if err != nil {
+				t.Fatal(err)
+			}
+			tokenPath := filepath.Join(source.HomePath(), ".gemini", "antigravity-cli", "antigravity-oauth-token")
+			if err := os.MkdirAll(filepath.Dir(tokenPath), 0700); err != nil {
+				t.Fatal(err)
+			}
+			const token = `{"auth_method":"oauth","token":{"access_token":"synthetic-isolated-agy","refresh_token":"synthetic-isolated-refresh"}}`
+			if err := os.WriteFile(tokenPath, []byte(token), 0600); err != nil {
+				t.Fatal(err)
+			}
+			before, err := captureBackupTree(source.BasePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var out, stderr string
+			if command == "profile-backup" {
+				out, stderr, err = executeProfileBackupTest(t, "agy", "isolated", "--as", "saved", "--json")
+			} else {
+				out, stderr, err = executeBackupSourceTest(t, "agy", "saved", "--from-profile", "isolated", "--json")
+			}
+			var result profileBackupResult
+			if err != nil || json.Unmarshal([]byte(out), &result) != nil || !result.Success || !result.Published || result.Tool != "agy" || result.SourceProfile != "isolated" || stderr != "" {
+				t.Fatalf("isolated Antigravity CLI backup failed: %v; %s; %s", err, out, stderr)
+			}
+			if got, err := os.ReadFile(filepath.Join(result.Path, "antigravity-oauth-token")); err != nil || string(got) != token {
+				t.Fatalf("CLI saved the wrong Antigravity source: %v", err)
+			}
+			if strings.Contains(out, "synthetic-") || strings.Contains(stderr, "synthetic-") {
+				t.Fatal("snapshot result disclosed a credential")
+			}
+			assertBackupTreeUnchanged(t, source.BasePath, before)
+			if _, err := os.Lstat(os.Getenv("GEMINI_HOME")); !os.IsNotExist(err) {
+				t.Fatalf("isolated backup initialized the native login: %v", err)
+			}
+		})
+	}
+}
+
 func TestProfileBackupCommandNonDisruptiveJSON(t *testing.T) {
 	config, live := setupProfileBackupCommand(t)
 	marker := filepath.Join(t.TempDir(), "keychain-called")

@@ -50,6 +50,182 @@ func isolatedCodexFixture(t *testing.T, mode, auth string) (string, *Vault) {
 	return root, NewVault(filepath.Join(t.TempDir(), "vault"))
 }
 
+func isolatedAgyFixture(t *testing.T, token string) (string, *Vault) {
+	t.Helper()
+	root := filepath.Join(t.TempDir(), "profiles", "agy", "isolated")
+	metadata, err := json.Marshal(map[string]string{"name": "isolated", "provider": "agy", "auth_mode": "oauth", "base_path": root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	putIsolatedTestFile(t, filepath.Join(root, "profile.json"), string(metadata))
+	putIsolatedTestFile(t, filepath.Join(root, "home", ".gemini", "antigravity-cli", agyTokenFile), token)
+	return root, NewVault(filepath.Join(t.TempDir(), "vault"))
+}
+
+func TestIsolatedAgyVaultHandoff(t *testing.T) {
+	for _, token := range []string{
+		`{"auth_method":"oauth","id_token_email":"isolated@example.test","token":{"access_token":"isolated-access","refresh_token":"isolated-refresh","expiry":"2020-01-01T00:00:00Z"}}`,
+		`{"auth_method":"oauth-personal","id_token_email":"isolated@example.test","token":{"access_token":"isolated-access","refresh_token":"isolated-refresh"}}`,
+		`{"auth_method":"oauth","token":"isolated-legacy-access"}`,
+		"isolated-opaque-access",
+	} {
+		t.Run(fmt.Sprintf("format-%d", len(token)), func(t *testing.T) {
+			root, vault := isolatedAgyFixture(t, token)
+			geminiHome := filepath.Join(root, "home", ".gemini")
+			unselected := map[string]string{
+				"google_accounts.json":          `{"active":"different-gemini@example.test"}`,
+				"oauth_creds.json":              "unrelated Gemini cache need not be readable as JSON",
+				"antigravity-cli/settings.json": `{"permissions":{"allow":["command(ls)"]},"model":"local-model"}`,
+			}
+			for path, data := range unselected {
+				putIsolatedTestFile(t, filepath.Join(geminiHome, path), data)
+			}
+			live := t.TempDir()
+			t.Setenv("GEMINI_HOME", live)
+			liveToken := filepath.Join(live, "antigravity-cli", agyTokenFile)
+			putIsolatedTestFile(t, liveToken, "native-login")
+			marker := filepath.Join(t.TempDir(), "keychain-called")
+			if runtime.GOOS != "windows" {
+				bin := filepath.Join(t.TempDir(), "security")
+				putIsolatedTestFile(t, bin, "#!/bin/sh\nprintf called > \"$CAAM_AGY_SNAPSHOT_MARKER\"\nexit 36\n")
+				if err := os.Chmod(bin, 0700); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("CAAM_KEYCHAIN", "1")
+				t.Setenv("CAAM_KEYCHAIN_BIN", bin)
+				t.Setenv("CAAM_AGY_SNAPSHOT_MARKER", marker)
+			}
+			if err := vault.BackupIsolatedAgy(root, "saved"); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(geminiHome, "antigravity-cli", agyTokenFile)
+			for _, source := range []string{path, vault.BackupPath("agy", "saved", agyTokenFile)} {
+				if got, err := os.ReadFile(source); err != nil || string(got) != token {
+					t.Fatalf("selected token was not preserved: %v", err)
+				}
+			}
+			for name, data := range unselected {
+				if got, err := os.ReadFile(filepath.Join(geminiHome, name)); err != nil || string(got) != data {
+					t.Fatalf("unselected source %s was modified: %v", name, err)
+				}
+				if _, err := os.Lstat(vault.BackupPath("agy", "saved", filepath.Base(name))); !os.IsNotExist(err) {
+					t.Fatalf("unselected source %s was copied: %v", name, err)
+				}
+			}
+			if got, err := os.ReadFile(liveToken); err != nil || string(got) != "native-login" {
+				t.Fatalf("snapshot changed native login: %v", err)
+			}
+			if _, err := os.Lstat(marker); !os.IsNotExist(err) {
+				t.Fatalf("snapshot consulted native keychain: %v", err)
+			}
+			metadata, err := os.ReadFile(vault.BackupPath("agy", "saved", "meta.json"))
+			var provenance struct {
+				Type  string   `json:"source_type"`
+				Paths []string `json:"original_paths"`
+			}
+			if err != nil || json.Unmarshal(metadata, &provenance) != nil || provenance.Type != "isolated-profile" || !reflect.DeepEqual(provenance.Paths, []string{path}) {
+				t.Fatalf("snapshot lost isolated source provenance: %v", err)
+			}
+			if bytes.Contains(metadata, []byte("different-gemini")) {
+				t.Fatal("shared Gemini account relabelled the Antigravity grant")
+			}
+			if err := vault.BackupIsolatedAgy(root, "saved"); !errors.Is(err, os.ErrExist) {
+				t.Fatalf("existing snapshot was not protected: %v", err)
+			}
+			if err := vault.Restore(AntigravityAuthFiles(), "saved"); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := os.ReadFile(liveToken); err != nil || string(got) != token {
+				t.Fatalf("snapshot could not activate its selected token: %v", err)
+			}
+		})
+	}
+}
+
+func TestIsolatedAgyVaultRejectsInvalidOrChangingSources(t *testing.T) {
+	const token = `{"auth_method":"oauth","token":{"access_token":"isolated-access","refresh_token":"isolated-refresh"}}`
+	for _, fault := range []string{"missing-token", "invalid-token", "conflicting-aliases", "wrong-mode", "wrong-registration", "locked", "linked-token", "linked-directory", "oversized-token", "vault-in-source", "token-changed", "registration-changed", "directory-replaced", "session-started", "destination-created"} {
+		t.Run(fault, func(t *testing.T) {
+			root, vault := isolatedAgyFixture(t, token)
+			dir := filepath.Join(root, "home", ".gemini", "antigravity-cli")
+			path := filepath.Join(dir, agyTokenFile)
+			metadata := filepath.Join(root, "profile.json")
+			switch fault {
+			case "missing-token":
+				if err := os.Rename(path, path+".previous"); err != nil {
+					t.Fatal(err)
+				}
+				putIsolatedTestFile(t, filepath.Join(root, "home", ".gemini", "oauth_creds.json"), `{"access_token":"not-the-agy-login"}`)
+			case "invalid-token":
+				putIsolatedTestFile(t, path, `{}`)
+			case "conflicting-aliases":
+				putIsolatedTestFile(t, path, `{"token":{"access_token":"one","accessToken":"two"}}`)
+			case "wrong-mode":
+				putIsolatedTestFile(t, metadata, `{"name":"isolated","provider":"agy","auth_mode":"api-key"}`)
+			case "wrong-registration":
+				putIsolatedTestFile(t, metadata, `{"name":"other","provider":"agy","auth_mode":"oauth"}`)
+			case "locked":
+				putIsolatedTestFile(t, filepath.Join(root, ".lock"), `{}`)
+			case "linked-token", "linked-directory":
+				linked := path
+				if fault == "linked-directory" {
+					linked = dir
+				}
+				if err := os.Rename(linked, linked+".previous"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(linked+".previous", linked); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+			case "oversized-token":
+				if err := os.Truncate(path, MaxDiscoveryFileBytes+1); err != nil {
+					t.Fatal(err)
+				}
+			case "vault-in-source":
+				vault = NewVault(filepath.Join(dir, "vault"))
+			}
+			err := vault.backupIsolated("agy", root, "saved", func(staged *Vault, files AuthFileSet, name string) error {
+				if err := staged.BackupWithOptions(files, name, BackupOptions{}); err != nil {
+					return err
+				}
+				switch fault {
+				case "token-changed":
+					putIsolatedTestFile(t, path, "independently-renewed-token")
+				case "registration-changed":
+					putIsolatedTestFile(t, metadata, `{"name":"isolated","provider":"agy","auth_mode":"api-key"}`)
+				case "directory-replaced":
+					if err := os.Rename(dir, dir+".previous"); err != nil {
+						t.Fatal(err)
+					}
+					putIsolatedTestFile(t, path, token)
+				case "session-started":
+					putIsolatedTestFile(t, filepath.Join(root, ".lock"), `{}`)
+				case "destination-created":
+					putIsolatedTestFile(t, vault.BackupPath("agy", name, agyTokenFile), "independent-destination")
+				default:
+					t.Fatalf("invalid source reached preparation: %s", fault)
+				}
+				return nil
+			})
+			if err == nil {
+				t.Fatal("invalid or changed source was published")
+			}
+			if fault == "destination-created" {
+				if got, err := os.ReadFile(vault.BackupPath("agy", "saved", agyTokenFile)); err != nil || string(got) != "independent-destination" {
+					t.Fatalf("independent destination was overwritten: %v", err)
+				}
+			} else if _, err := os.Lstat(vault.ProfilePath("agy", "saved")); !os.IsNotExist(err) {
+				t.Fatalf("failed snapshot published a destination: %v", err)
+			}
+			if fault == "vault-in-source" {
+				if _, err := os.Lstat(vault.BasePath()); !os.IsNotExist(err) {
+					t.Fatalf("snapshot wrote inside its source: %v", err)
+				}
+			}
+		})
+	}
+}
+
 func TestIsolatedCodexVaultHandoff(t *testing.T) {
 	const oauth = `{"auth_mode":"chatgpt","tokens":{"access_token":"isolated-access","refresh_token":"isolated-refresh","account_id":"isolated-team"}}`
 	const key = `{"auth_mode":"apikey","OPENAI_API_KEY":"isolated-key"}`

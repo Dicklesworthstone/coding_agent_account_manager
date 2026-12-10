@@ -72,10 +72,12 @@ describe("isolated source contract", () => {
 
   it("keeps empty, unavailable, and available registrations distinct", () => {
     for (const available of [true, false]) {
-      expect(parseIsolatedProfiles({ available, supported_tools: ["claude", "codex", "gemini"], profiles: [] }))
+      expect(parseIsolatedProfiles({ available, supported_tools: ["claude", "codex", "gemini", "agy"], profiles: [] }))
         .toMatchObject({ available, count: 0, profiles: [] });
     }
     expect(parseIsolatedProfiles({ available: true, supported_tools: ["codex"], profiles: [source] }).profiles[0].source).toBe("isolated");
+    expect(parseIsolatedProfiles({ available: true, supported_tools: ["agy"], profiles: [{ ...source, tool: "agy" }] }))
+      .toMatchObject({ count: 1, profiles: [{ source: "isolated", tool: "agy", name: "work" }] });
   });
 
   it.each([

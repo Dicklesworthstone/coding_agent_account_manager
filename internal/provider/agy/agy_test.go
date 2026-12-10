@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/keychain"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
@@ -601,6 +602,39 @@ func TestAgyKeychainAuthorityAndExplicitHome(t *testing.T) {
 // =============================================================================
 // ImportAuth (round-trip: import preserves bytes exactly)
 // =============================================================================
+
+func TestImportedAgyProfileCanSnapshotToVault(t *testing.T) {
+	store := profile.NewStore(filepath.Join(t.TempDir(), "profiles"))
+	source := filepath.Join(t.TempDir(), "antigravity-oauth-token")
+	if err := os.WriteFile(source, []byte(fakeTokenJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	p := New()
+	imported, err := store.Import(ctx, "agy", "imported", "oauth", false, func(prof *profile.Profile) error {
+		if err := p.PrepareProfile(ctx, prof); err != nil {
+			return err
+		}
+		_, err := p.ImportAuth(ctx, source, prof)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	registered := imported.Profile
+	vault := authfile.NewVault(filepath.Join(t.TempDir(), "vault"))
+	if err := store.BackupToVault(vault, "agy", registered.Name, "saved"); err != nil {
+		t.Fatalf("imported Antigravity account could not enter vault: %v", err)
+	}
+	for _, path := range []string{source, filepath.Join(registered.HomePath(), ".gemini", "antigravity-cli", "antigravity-oauth-token"), vault.BackupPath("agy", "saved", "antigravity-oauth-token")} {
+		if got, err := os.ReadFile(path); err != nil || string(got) != fakeTokenJSON {
+			t.Fatalf("import-to-vault changed the selected grant: %v", err)
+		}
+	}
+	if _, err := os.Lstat(registered.LockPath()); !os.IsNotExist(err) {
+		t.Fatalf("snapshot left its isolated source locked: %v", err)
+	}
+}
 
 func TestImportAuth(t *testing.T) {
 	hashBytes := func(b []byte) string {

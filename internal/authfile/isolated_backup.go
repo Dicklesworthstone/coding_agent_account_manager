@@ -44,6 +44,15 @@ func (v *Vault) BackupIsolatedGemini(profileRoot, target string) error {
 	})
 }
 
+// BackupIsolatedAgy saves the authoritative file-backed Antigravity login of
+// a stopped isolated profile. Managed profiles force file storage, so neither
+// the native keychain nor the shared Gemini credential cache is a source.
+func (v *Vault) BackupIsolatedAgy(profileRoot, target string) error {
+	return v.backupIsolated("agy", profileRoot, target, func(prepared *Vault, files AuthFileSet, name string) error {
+		return prepared.BackupWithOptions(files, name, BackupOptions{})
+	})
+}
+
 // Preparation is injected for deterministic failure/concurrent-write tests.
 // Production always uses BackupWithOptions: credential validation, account
 // conflict checks, metadata generation and snapshot format have one owner.
@@ -70,6 +79,8 @@ func (v *Vault) backupIsolated(tool, profileRoot, target string, prepare func(*V
 		source, err = captureIsolatedCodex(profileRoot)
 	case "gemini":
 		source, err = captureIsolatedGemini(profileRoot)
+	case "agy":
+		source, err = captureIsolatedAgy(profileRoot)
 	default:
 		return fmt.Errorf("isolated backup does not support %q", tool)
 	}
@@ -126,7 +137,7 @@ func (v *Vault) backupIsolated(tool, profileRoot, target string, prepare func(*V
 		name := file.name
 		path := filepath.Join(captureDir, name)
 		files.Files = append(files.Files, AuthFileSpec{
-			Tool: tool, Path: path, Required: tool == "codex" || name == claudeCredentialsFile || (tool == "gemini" && name == "settings.json"),
+			Tool: tool, Path: path, Required: tool == "codex" || name == claudeCredentialsFile || (tool == "gemini" && name == "settings.json") || (tool == "agy" && name == agyTokenFile),
 		})
 		if file.data != nil {
 			if err := writeSwitchFile(path, file.data, true); err != nil {
@@ -281,6 +292,50 @@ func captureIsolatedCodex(profileRoot string) (*isolatedBackupSource, error) {
 	}
 	s.observed = []*isolatedSourceFile{storeConfig, auth}
 	s.files = []isolatedSnapshotFile{{"auth.json", auth.path, auth.data}}
+	if err := s.unchanged(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func captureIsolatedAgy(profileRoot string) (*isolatedBackupSource, error) {
+	s, err := readIsolatedBackupRegistration(profileRoot)
+	if err != nil {
+		return nil, err
+	}
+	mode, err := isolatedRegistrationMode(s.metadata.data, s.root, "agy")
+	if err != nil {
+		return nil, err
+	}
+	if mode != "oauth" {
+		return nil, fmt.Errorf("isolated Antigravity source must explicitly select OAuth")
+	}
+	home := filepath.Join(s.root, "home")
+	geminiHome := filepath.Join(home, ".gemini")
+	s.configDir = filepath.Join(geminiHome, "antigravity-cli")
+	for _, path := range []string{home, geminiHome, s.configDir} {
+		dir, err := inspectIsolatedSourceDir(path)
+		if err != nil {
+			return nil, err
+		}
+		s.dirs = append(s.dirs, dir)
+	}
+	token, err := readIsolatedSourceFile(filepath.Join(s.configDir, agyTokenFile), true, MaxDiscoveryFileBytes)
+	if err != nil {
+		return nil, err
+	}
+	account, err := agyStatusAccount(token.data)
+	if err != nil {
+		return nil, fmt.Errorf("%w: isolated Antigravity credential: %w", ErrInvalidCredentials, err)
+	}
+	if account.Method != "oauth" && account.Method != "oauth-personal" && account.Method != "opaque" {
+		return nil, fmt.Errorf("%w: isolated Antigravity credential selects an unsupported authentication method", ErrInvalidCredentials)
+	}
+	// This token alone authenticates agy. The shared google_accounts.json and
+	// oauth_creds.json may belong to a separate Gemini login; settings.json is
+	// machine policy. None can supply, relabel, or supplement this grant.
+	s.observed = []*isolatedSourceFile{token}
+	s.files = []isolatedSnapshotFile{{agyTokenFile, token.path, token.data}}
 	if err := s.unchanged(); err != nil {
 		return nil, err
 	}

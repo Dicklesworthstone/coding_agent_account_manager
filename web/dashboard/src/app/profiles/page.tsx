@@ -237,14 +237,14 @@ function Profiles() {
     </Panel>
     <Panel title="Isolated profiles">
       <div className="space-y-3 px-6 py-4">
-        <p className="text-sm text-muted">Claude, Codex, and Gemini accounts created by setup, auth import, or profile add appear here. These registrations run in their own directories. Saving a snapshot copies the selected isolated login into a new vault entry so you can activate it later.</p>
+        <p className="text-sm text-muted">Claude, Codex, Gemini, and Antigravity accounts created by setup, auth import, or profile add appear here. These registrations run in their own directories. Saving a snapshot copies the selected isolated login into a new vault entry so you can activate it later.</p>
         <p className="text-xs text-muted">This inventory shows registrations; saving checks the selected credentials. Stop the isolated session first and choose a new vault name. Other providers remain CLI workflows.</p>
         <ErrorBanner error={isolated.error} stale={!!isolated.data} />
       </div>
       {!isolated.data ? (isolated.loading ? <Loading /> : <EmptyState>Isolated profiles are unavailable. Refresh to try again.</EmptyState>)
         : !isolated.data.available ? <EmptyState>The isolated profile store is unavailable.</EmptyState>
         : shownIsolated.length === 0 ? <EmptyState>{isolatedProfiles.length === 0
-          ? "No isolated Claude, Codex, or Gemini profiles are registered. Use caam setup or caam auth import to add one."
+          ? "No isolated Claude, Codex, Gemini, or Antigravity profiles are registered. Use caam setup or caam auth import to add one."
           : "No isolated profiles match the filter."}</EmptyState>
         : <div className="overflow-x-auto"><table className="w-full text-left text-sm">
           <caption className="sr-only">Isolated profiles</caption>

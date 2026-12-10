@@ -388,7 +388,7 @@ func apiIsolatedFixture(t *testing.T, tool string) (*Handlers, *profile.Profile,
 	t.Setenv("CAAM_KEYCHAIN", "0")
 	store := profile.NewStore(profile.DefaultStorePath())
 	mode := "api-key"
-	if tool == "claude" {
+	if tool == "claude" || tool == "agy" {
 		mode = "oauth"
 	}
 	registered, err := store.Create(tool, "work", mode)
@@ -416,6 +416,9 @@ func apiIsolatedFixture(t *testing.T, tool string) (*Handlers, *profile.Profile,
 		path = filepath.Join(directory, ".env")
 		data = []byte("GEMINI_API_KEY=synthetic-isolated-B\n")
 		writeAPIActivationFile(t, filepath.Join(directory, "settings.json"), []byte(`{"security":{"auth":{"selectedType":"gemini-api-key"}}}`))
+	case "agy":
+		path = filepath.Join(registered.HomePath(), ".gemini", "antigravity-cli", "antigravity-oauth-token")
+		data = []byte(`{"auth_method":"oauth-personal","token":{"access_token":"synthetic-isolated-B","refresh_token":"synthetic-isolated-B-refresh"}}`)
 	default:
 		t.Fatalf("unsupported fixture tool %q", tool)
 	}
@@ -439,7 +442,7 @@ func TestIsolatedInventoryIsReadOnlyAndSeparateFromVault(t *testing.T) {
 		t.Fatal(err)
 	}
 	isolated, err := h.GetIsolatedProfiles(context.Background(), "")
-	if err != nil || !isolated.Available || isolated.Count != 1 || strings.Join(isolated.SupportedTools, ",") != "claude,codex,gemini" {
+	if err != nil || !isolated.Available || isolated.Count != 1 || strings.Join(isolated.SupportedTools, ",") != "claude,codex,gemini,agy" {
 		t.Fatalf("isolated inventory = %+v, err = %v", isolated, err)
 	}
 	got := isolated.Profiles[0]
@@ -487,13 +490,15 @@ func TestIsolatedInventoryAvailability(t *testing.T) {
 			}
 		})
 	}
-	for _, scenario := range []string{"locked", "malformed registration", "redirected registration", "missing vault", "claude external", "gemini external"} {
+	for _, scenario := range []string{"locked", "malformed registration", "redirected registration", "missing vault", "claude external", "gemini external", "agy external"} {
 		t.Run(scenario, func(t *testing.T) {
 			tool := "codex"
 			if scenario == "claude external" {
 				tool = "claude"
 			} else if scenario == "gemini external" {
 				tool = "gemini"
+			} else if scenario == "agy external" {
+				tool = "agy"
 			}
 			h, registered, _, _ := apiIsolatedFixture(t, tool)
 			switch scenario {
@@ -510,7 +515,7 @@ func TestIsolatedInventoryAvailability(t *testing.T) {
 				writeAPIActivationFile(t, h.profiles.ProfilePath(tool, "work")+string(filepath.Separator)+"profile.json", data)
 			case "missing vault":
 				h.vault = nil
-			case "claude external", "gemini external":
+			case "claude external", "gemini external", "agy external":
 				registered.AuthMode = "external"
 				if tool == "gemini" {
 					registered.AuthMode = "vertex-adc"
@@ -576,6 +581,15 @@ func TestIsolatedBackupUsesSelectedSourceAndQueuesDestination(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if tool == "agy" {
+				// AGY credential replication is outside the guarded automatic
+				// transfer protocol. Explicit host-local policy can queue metadata.
+				policy := config.DefaultConfig()
+				policy.SyncPolicy.Providers = map[string]string{"agy": "host-local"}
+				if err := policy.Save(); err != nil {
+					t.Fatal(err)
+				}
+			}
 			machine := caamsync.NewMachine("configured-peer", "localhost")
 			if err := caamsync.UpdateSyncState(context.Background(), caamsync.SyncDataDir(), func(state *caamsync.SyncState) error {
 				state.Pool.Enabled, state.Pool.AutoSync = true, true
@@ -607,6 +621,29 @@ func TestIsolatedBackupUsesSelectedSourceAndQueuesDestination(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestIsolatedAgySnapshotReportsUnavailableAutomaticCredentialSync(t *testing.T) {
+	h, registered, sourcePath, credential := apiIsolatedFixture(t, "agy")
+	machine := caamsync.NewMachine("configured-peer", "localhost")
+	if err := caamsync.UpdateSyncState(context.Background(), caamsync.SyncDataDir(), func(state *caamsync.SyncState) error {
+		state.Pool.Enabled, state.Pool.AutoSync = true, true
+		state.Pool.Machines[machine.ID] = machine
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := h.BackupIsolated(context.Background(), IsolatedBackupRequest{Source: "isolated", Tool: "agy", SourceProfile: registered.Name, Profile: "saved"})
+	if err != nil || result == nil || !result.Success || !result.Published ||
+		!strings.Contains(strings.Join(result.Warnings, "\n"), "automatic credential transfer is unavailable for agy") {
+		t.Fatalf("saved snapshot lost its sync limitation or publication acknowledgement: %+v, %v", result, err)
+	}
+	state, err := caamsync.ReadSyncState(context.Background(), caamsync.SyncDataDir())
+	if err != nil || len(state.Queue.Entries) != 0 {
+		t.Fatalf("unsupported automatic AGY credential transfer entered the queue: %v", err)
+	}
+	assertAPIActivationFile(t, sourcePath, credential)
+	assertAPIActivationFile(t, h.vault.BackupPath("agy", "saved", "antigravity-oauth-token"), credential)
 }
 
 func TestIsolatedBackupRefusesUnsafeRequests(t *testing.T) {

@@ -66,7 +66,7 @@ beforeEach(() => {
     if (path === "/api/v1/status") return json({ version: "1", timestamp: "2026-10-07T18:00:00Z",
       tools: ["claude", "codex", "cursor", "gemini", "grok", "opencode", "agy"].map((tool) => ({ tool, logged_in: tool === "claude" })) });
     if (path === "/api/v1/isolated-profiles") return isolatedFailure ? json({ error: "isolated store unavailable" }, 503)
-      : json({ available: true, supported_tools: ["claude", "codex", "gemini"], count: isolatedSaved.length, profiles: isolatedSaved });
+      : json({ available: true, supported_tools: ["claude", "codex", "gemini", "agy"], count: isolatedSaved.length, profiles: isolatedSaved });
     profileReads += 1;
     return profileFailure ? json({ error: "vault unavailable" }, 503) : json({ count: saved.length, profiles: saved });
   }));
@@ -263,6 +263,23 @@ describe("ProfilesPage", () => {
     }]);
     expect(screen.queryByLabelText("New vault snapshot name")).not.toBeInTheDocument();
     expect(await within(screen.getByRole("table", { name: "Saved profiles" })).findByText("isolated-copy")).toBeInTheDocument();
+  });
+
+  it("saves a selected isolated Antigravity account into a new vault entry", async () => {
+    isolatedSaved = [{ source: "isolated", tool: "agy", name: "work", locked: false, snapshot_available: true }];
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    await loaded();
+    fireEvent.change(screen.getByRole("textbox", { name: "Filter profiles" }), { target: { value: "" } });
+    fireEvent.click(await screen.findByRole("button", { name: "Prepare snapshot of isolated agy profile work" }));
+    fireEvent.change(screen.getByLabelText("New vault snapshot name"), { target: { value: "agy-saved" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save isolated snapshot" }));
+    expect(await screen.findByText("Saved isolated agy/work to vault agy/agy-saved")).toBeInTheDocument();
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("stopped isolated agy/work"));
+    expect(posts.map(({ path, body }) => ({ path, body }))).toEqual([{
+      path: "/api/v1/actions/backup-isolated",
+      body: { source: "isolated", tool: "agy", source_profile: "work", profile: "agy-saved" },
+    }]);
+    expect(await within(screen.getByRole("table", { name: "Saved profiles" })).findByText("agy-saved")).toBeInTheDocument();
   });
 
   it("keeps locked and unsupported isolated accounts visible with unavailable actions", async () => {

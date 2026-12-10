@@ -55,13 +55,14 @@ func configureClaudeLoginVaultGuidance(cmd *cobra.Command) {
 // the flag is absent. An explicitly empty flag must fail, never fall back to
 // reading the live account. Both isolated interfaces use the same store API.
 func configureBackupSource(cmd *cobra.Command) {
-	cmd.Flags().String("from-profile", "", "Read an isolated Claude, Codex, or Gemini profile instead of the live login; destination must be new")
+	cmd.Flags().String("from-profile", "", "Read an isolated Claude, Codex, Gemini, or Antigravity profile instead of the live login; destination must be new")
 	cmd.Long += `
 
-To save a stopped, isolated Claude, Codex, or Gemini login without touching the live account:
+To save a stopped, isolated Claude, Codex, Gemini, or Antigravity login without touching the live account:
   caam backup claude new-vault-name --from-profile isolated-name
   caam backup codex new-vault-name --from-profile isolated-name
   caam backup gemini new-vault-name --from-profile isolated-name
+  caam backup agy new-vault-name --from-profile isolated-name
 
 Existing vault names are never overwritten in this mode. For OAuth logins,
 keep the isolated session stopped while using the vault copy because refreshing
@@ -94,8 +95,8 @@ either can invalidate the other.`
 func newProfileBackupCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "backup <tool> <profile-name>",
-		Short: "Save an isolated Claude, Codex, or Gemini login to a new vault entry without switching accounts",
-		Long: `Save an existing isolated Claude, Codex, or Gemini login to the account vault.
+		Short: "Save an isolated Claude, Codex, Gemini, or Antigravity login to a new vault entry without switching accounts",
+		Long: `Save an existing isolated Claude, Codex, Gemini, or Antigravity login to the account vault.
 
 For Codex, exit the isolated session and run:
   caam profile backup codex work --as work-snapshot
@@ -106,6 +107,11 @@ For Gemini, exit the isolated session and run:
   caam profile backup gemini work --as work-snapshot
 The snapshot saves the selected OAuth login or stored Gemini API key.
 Vertex AI profiles use external application default credentials.
+
+For Antigravity, exit the isolated session and run:
+  caam profile backup agy work --as work-snapshot
+The snapshot saves only the selected antigravity-oauth-token. The native
+keychain, shared Gemini credentials, and machine settings are not imported.
 
 Unlike 'caam backup' without --from-profile, this command reads the named
 isolated profile, not the currently active login. For Claude it captures .credentials.json,
