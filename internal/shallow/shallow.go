@@ -54,6 +54,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/claudesettings"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/codexconfig"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
@@ -103,6 +104,7 @@ const codexMCPCredentialsFile = ".credentials.json"
 // private (never symlinked to the real HOME's copy).
 type providerLayout struct {
 	provider          string
+	hostKeychain      bool     // explicit Claude policy; launch still requires a setup token
 	realDirs          []string // relpaths created as real 0700 dirs, excluded from the farm
 	realEntries       []string // relpaths of managed real files (never symlinked)
 	innerSymlinkRoots []string // real dirs whose non-managed children are symlinked through
@@ -335,6 +337,9 @@ type Meta struct {
 	CredentialFrom string    `json:"credential_from,omitempty"`
 	RealHome       string    `json:"real_home"`
 	Version        int       `json:"version"`
+	// HostKeychain is an explicit opt-in for Claude setup-token seats on macOS.
+	// It never supplies a credential: every launch must provide its own token.
+	HostKeychain bool `json:"host_keychain,omitempty"`
 }
 
 // Manager handles creation, listing, deletion, and inspection of shallow
@@ -407,6 +412,10 @@ type CreateOptions struct {
 	// for backward compatibility.
 	Provider string
 
+	// HostKeychain shares the host macOS Keychain for a Claude setup-token seat.
+	// The recorded choice requires an explicit token on every subsequent launch.
+	HostKeychain bool
+
 	// CredentialSource is a path to a file whose contents will be copied to the
 	// provider's PRIMARY credential file (claude .claude/.credentials.json,
 	// codex .codex/auth.json, agy .gemini/antigravity-cli/antigravity-oauth-token).
@@ -455,6 +464,10 @@ func (m *Manager) Create(name string, opts CreateOptions) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if opts.HostKeychain && layout.provider != "claude" {
+		return "", fmt.Errorf("host-keychain mode requires a Claude shallow profile")
+	}
+	layout.hostKeychain = opts.HostKeychain
 
 	clean, err := validateProfileName(name)
 	if err != nil {
@@ -573,6 +586,7 @@ func (m *Manager) buildProfile(dir, name string, layout *providerLayout, opts Cr
 		CredentialFrom: opts.CredentialFromLabel,
 		RealHome:       m.realHome,
 		Version:        1,
+		HostKeychain:   opts.HostKeychain,
 	}
 	if err := writeMeta(dir, &meta); err != nil {
 		return fmt.Errorf("write metadata: %w", err)
@@ -1142,7 +1156,7 @@ func (m *Manager) populateInnerSymlinks(home, dirName string, layout *providerLa
 		}
 		return fmt.Errorf("stat %s: %w", srcDir, err)
 	}
-	if layout.provider == "claude" && dirName == "Library/Preferences" {
+	if layout.provider == "claude" && !layout.hostKeychain && dirName == "Library/Preferences" {
 		if err := m.validateClaudeLibrarySource(srcDir); err != nil {
 			return err
 		}
@@ -1154,8 +1168,9 @@ func (m *Manager) populateInnerSymlinks(home, dirName string, layout *providerLa
 			skip[c] = true
 		}
 	}
-	// The host login Keychain is never part of a Claude shallow HOME.
-	if runtime.GOOS == "darwin" && layout.provider == "claude" && dirName == "Library" {
+	// The default Claude policy withholds the host login Keychain. A recorded
+	// setup-token seat may share it for gh, git, and its credential launcher.
+	if runtime.GOOS == "darwin" && layout.provider == "claude" && !layout.hostKeychain && dirName == "Library" {
 		skip["Keychains"] = true
 	}
 	// Never symlink a nested realDir (e.g. .gemini/antigravity-cli inside
@@ -1186,7 +1201,7 @@ func (m *Manager) populateInnerSymlinks(home, dirName string, layout *providerLa
 		// Only macOS Claude layouts populate this private directory. A
 		// security preference can name the host Keychain by absolute path,
 		// bypassing the absence of Library/Keychains (issue #138).
-		if layout.provider == "claude" && dirName == "Library/Preferences" &&
+		if layout.provider == "claude" && !layout.hostKeychain && dirName == "Library/Preferences" &&
 			strings.EqualFold(name, "com.apple.security.plist") {
 			continue
 		}
@@ -1203,7 +1218,7 @@ func (m *Manager) populateInnerSymlinks(home, dirName string, layout *providerLa
 			// Keep the existing Library-level alias guard. Ordinary
 			// preference entries, including temporarily dangling app links,
 			// retain their existing passthrough behavior.
-			if dirName == "Library" {
+			if dirName == "Library" && !layout.hostKeychain {
 				if err := m.validateClaudeLibrarySource(src); err != nil {
 					return err
 				}
@@ -1261,11 +1276,375 @@ func (m *Manager) claudeKeychainHome(name string) (string, error) {
 // repairing it or adding links. Environment exporters must use this before
 // printing a HOME that another process could otherwise launch unsafely.
 func (m *Manager) ValidateClaudeKeychainBoundary(name string) error {
-	home, err := m.claudeKeychainHome(name)
-	if err != nil || home == "" {
+	policy, err := m.CaptureHostKeychainPolicy(name)
+	if err != nil {
 		return err
 	}
-	return m.validateClaudeLibrary(home)
+	return policy.Validate()
+}
+
+// HostKeychainPolicy holds one launch's immutable choice. Library preparation
+// and validation use this captured choice, never a later reread that could
+// promote an ordinary launch to host access without its setup-token check.
+type HostKeychainPolicy struct {
+	manager *Manager
+	name    string
+	enabled bool
+	check   func() error
+}
+
+func (p *HostKeychainPolicy) Enabled() bool { return p.enabled }
+func (p *HostKeychainPolicy) Check() error  { return p.check() }
+
+// Validate inspects the captured policy's Library boundary without changes.
+func (p *HostKeychainPolicy) Validate() error {
+	if err := p.Check(); err != nil {
+		return err
+	}
+	home, err := p.manager.claudeKeychainHome(p.name)
+	if err != nil {
+		return err
+	}
+	if home != "" {
+		if p.enabled {
+			err = p.manager.validateHostKeychainLibrary(home)
+		} else {
+			err = p.manager.validateClaudeLibrary(home)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return p.Check()
+}
+
+// CaptureHostKeychainPolicy grants the exception only from a valid, private
+// profile sidecar. Legacy or unreadable metadata retains the default policy.
+// Callers must require an explicit setup token before preparing or exporting a
+// host-keychain HOME, and recheck this captured choice immediately before use.
+func (m *Manager) CaptureHostKeychainPolicy(name string) (*HostKeychainPolicy, error) {
+	prof, err := m.Get(name)
+	if err != nil {
+		return nil, err
+	}
+	policy := &HostKeychainPolicy{manager: m, name: name}
+	if prof.Meta == nil || !prof.Meta.HostKeychain {
+		info, err := os.Stat(prof.Path)
+		if err != nil {
+			return nil, err
+		}
+		_, checkFile, captureErr := authfile.CaptureIsolatedFile(filepath.Join(prof.Path, ProfileMetaFilename), 1<<20)
+		policy.check = func() error {
+			current, err := os.Stat(prof.Path)
+			if err != nil || !os.SameFile(info, current) {
+				return fmt.Errorf("shallow profile directory changed; retry")
+			}
+			// Preserve legacy inference for missing, invalid or linked sidecars.
+			// None can grant host access. Guard exact readable generations too.
+			if captureErr == nil {
+				if err := checkFile(); err != nil {
+					return fmt.Errorf("shallow host-keychain policy changed; retry")
+				}
+			}
+			currentProfile, err := m.Get(name)
+			if err != nil || currentProfile.Meta != nil && currentProfile.Meta.HostKeychain {
+				return fmt.Errorf("shallow host-keychain policy changed; retry")
+			}
+			return nil
+		}
+		if err := policy.Check(); err != nil {
+			return nil, err
+		}
+		return policy, nil
+	}
+	captured, err := m.captureHostKeychainMeta(name)
+	if err != nil {
+		return nil, err
+	}
+	if !captured.meta.HostKeychain {
+		return nil, fmt.Errorf("shallow host-keychain policy changed; retry the launch")
+	}
+	policy.enabled, policy.check = true, captured.check
+	return policy, nil
+}
+
+// SetHostKeychain records a deliberate choice for an existing Claude profile.
+// It changes only the sidecar, preserves unknown metadata, and never edits the
+// host Keychain or existing profile resources. Disabling the exception restores
+// the ordinary layout checks; it does not delete previously shared paths.
+func (m *Manager) SetHostKeychain(name string, enabled bool) (*Meta, error) {
+	captured, err := m.captureHostKeychainMeta(name)
+	if err != nil {
+		return nil, err
+	}
+	meta := captured.meta
+	if meta.HostKeychain == enabled {
+		return meta, captured.check()
+	}
+	var document map[string]json.RawMessage
+	if err := json.Unmarshal(captured.data, &document); err != nil || document == nil {
+		return nil, fmt.Errorf("invalid shallow profile metadata")
+	}
+	if enabled {
+		document["host_keychain"] = json.RawMessage("true")
+	} else {
+		document["host_keychain"] = json.RawMessage("false")
+	}
+	updated, err := json.MarshalIndent(document, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	home, _ := m.HomeFor(name)
+	if err := saveHostKeychainPolicy(home, append(updated, '\n'), captured); err != nil {
+		return nil, fmt.Errorf("save shallow host-keychain policy: %w", err)
+	}
+	meta.HostKeychain = enabled
+	return meta, nil
+}
+
+type capturedHostKeychainMeta struct {
+	data     []byte
+	meta     *Meta
+	homeInfo os.FileInfo
+	check    func() error
+}
+
+func (m *Manager) captureHostKeychainMeta(name string) (*capturedHostKeychainMeta, error) {
+	home, err := m.HomeFor(name)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.assertSafeProfileHome(home); err != nil {
+		return nil, err
+	}
+	info, err := os.Lstat(home)
+	if err != nil || !info.IsDir() {
+		return nil, fmt.Errorf("host-keychain policy requires a private shallow profile directory")
+	}
+	data, checkFile, err := authfile.CaptureIsolatedFile(filepath.Join(home, ProfileMetaFilename), 1<<20)
+	if err != nil {
+		return nil, fmt.Errorf("inspect shallow host-keychain policy: %w", err)
+	}
+	var meta Meta
+	if json.Unmarshal(data, &meta) != nil || meta.Name != filepath.Base(home) || meta.RealHome == "" ||
+		canonical(meta.RealHome) != canonical(m.realHome) {
+		return nil, fmt.Errorf("host-keychain policy requires matching profile and real-home metadata")
+	}
+	provider, err := m.resolveProviderForHome(home, name)
+	if err != nil || provider != "claude" {
+		return nil, fmt.Errorf("host-keychain mode requires a Claude shallow profile")
+	}
+	check := func() error {
+		current, err := os.Lstat(home)
+		if err != nil || !current.IsDir() || !os.SameFile(info, current) {
+			return fmt.Errorf("shallow host-keychain profile directory changed; retry")
+		}
+		if err := checkFile(); err != nil {
+			return fmt.Errorf("shallow host-keychain policy changed; retry")
+		}
+		return nil
+	}
+	if err := check(); err != nil {
+		return nil, err
+	}
+	return &capturedHostKeychainMeta{data: data, meta: &meta, homeInfo: info, check: check}, nil
+}
+
+// Pin writes to the captured directory, so a concurrent replacement of the
+// profile's parent path cannot redirect temporary files into the real home.
+func saveHostKeychainPolicy(home string, data []byte, captured *capturedHostKeychainMeta) error {
+	directory, err := os.OpenRoot(home)
+	if err != nil {
+		return err
+	}
+	defer directory.Close()
+	opened, err := directory.Stat(".")
+	if err != nil || !os.SameFile(captured.homeInfo, opened) {
+		return fmt.Errorf("shallow host-keychain profile directory changed; retry")
+	}
+	if err := captured.check(); err != nil {
+		return err
+	}
+	name := ".caam-keychain-policy-" + rand.Text()
+	temporary, err := directory.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer directory.Remove(name)
+	defer temporary.Close()
+	if _, err := temporary.Write(data); err != nil {
+		return err
+	}
+	if err := temporary.Sync(); err != nil {
+		return err
+	}
+	if err := temporary.Close(); err != nil {
+		return err
+	}
+	if err := captured.check(); err != nil {
+		return err
+	}
+	return directory.Rename(name, ProfileMetaFilename)
+}
+
+// CaptureHostKeychainTokenSettings rejects profile settings that would replace
+// the caller's setup token or route it elsewhere. It reads no host credentials,
+// executes no helper, and guards the selected documents through child startup.
+func (m *Manager) CaptureHostKeychainTokenSettings(name string) (func() error, error) {
+	if err := m.ValidateClaudeConfigBoundary(name); err != nil {
+		return nil, err
+	}
+	home, err := m.HomeFor(name)
+	if err != nil {
+		return nil, err
+	}
+	var checks []func() error
+	for _, relative := range []string{".claude/settings.json", ".claude.json", ".claude/.claude.json"} {
+		path := filepath.Join(home, relative)
+		data, check, err := authfile.CaptureIsolatedFile(path, authfile.CredentialFileSizeLimit("claude", path))
+		if err != nil {
+			return nil, err
+		}
+		if data != nil {
+			if err := authfile.ValidateClaudeOAuthSettings(data); err != nil {
+				return nil, fmt.Errorf("host-keychain setup token conflicts with %s: %w", relative, err)
+			}
+			var document struct {
+				Env map[string]json.RawMessage `json:"env"`
+			}
+			if err := json.Unmarshal(data, &document); err != nil {
+				return nil, fmt.Errorf("host-keychain %s must contain valid settings", relative)
+			}
+			for key, raw := range document.Env {
+				switch strings.ToUpper(key) {
+				case "CLAUDE_CODE_OAUTH_TOKEN":
+					// Even an empty settings value can clear the admitted token.
+					return nil, fmt.Errorf("host-keychain %s must not declare env.CLAUDE_CODE_OAUTH_TOKEN; supply the setup token only at launch", relative)
+				case "CLAUDE_CODE_DISABLE_AGENT_VIEW":
+					var value string
+					if json.Unmarshal(raw, &value) != nil || value != "1" {
+						return nil, fmt.Errorf("host-keychain %s must not enable Agent View; remove env.CLAUDE_CODE_DISABLE_AGENT_VIEW or set it to 1", relative)
+					}
+				}
+			}
+		}
+		checks = append(checks, check)
+	}
+	return func() error {
+		if err := m.ValidateClaudeConfigBoundary(name); err != nil {
+			return err
+		}
+		for _, check := range checks {
+			if err := check(); err != nil {
+				return fmt.Errorf("host-keychain setup-token settings changed; retry")
+			}
+		}
+		return nil
+	}, nil
+}
+
+// validateHostKeychainLibrary permits the ordinary host resource paths for an
+// explicitly selected seat, including the older whole-Library/Preferences
+// links. Unrelated replacements and profile-owned keychains are left untouched.
+func (m *Manager) validateHostKeychainLibrary(home string) error {
+	for _, entry := range []struct {
+		relative     string
+		directory    bool
+		allowPrivate bool
+	}{
+		{"Library", true, true},
+		{"Library/Preferences", true, true},
+		{"Library/Keychains", true, false},
+		{"Library/Preferences/com.apple.security.plist", false, true},
+	} {
+		path := filepath.Join(home, entry.relative)
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("inspect host-keychain %s: %w", entry.relative, err)
+		}
+		host := filepath.Join(m.realHome, entry.relative)
+		if info.Mode()&os.ModeSymlink != 0 {
+			actual, err := filepath.EvalSymlinks(path)
+			expected, hostErr := filepath.EvalSymlinks(host)
+			if err != nil || hostErr != nil || actual != expected {
+				return fmt.Errorf("host-keychain %s must refer to the recorded real home", entry.relative)
+			}
+			info, err = os.Stat(path)
+			if err != nil {
+				return fmt.Errorf("inspect host-keychain %s: %w", entry.relative, err)
+			}
+		} else if !entry.allowPrivate {
+			hostInfo, err := os.Stat(host)
+			if err != nil || !os.SameFile(info, hostInfo) {
+				return fmt.Errorf("host-keychain %s is profile-owned; it was left untouched", entry.relative)
+			}
+		}
+		if (entry.directory && !info.IsDir()) || (!entry.directory && !info.Mode().IsRegular()) {
+			return fmt.Errorf("unexpected host-keychain resource type at %s", entry.relative)
+		}
+	}
+	return nil
+}
+
+func (m *Manager) prepareHostKeychainLibrary(home string, check func() error) error {
+	if err := m.validateHostKeychainLibrary(home); err != nil {
+		return err
+	}
+	if info, err := os.Lstat(filepath.Join(home, "Library")); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return check() // Already shared: never write through this host link.
+	}
+	directory, err := os.OpenRoot(home)
+	if err != nil {
+		return err
+	}
+	defer directory.Close()
+	for _, relative := range []string{"Library", "Library/Preferences"} {
+		if err := check(); err != nil {
+			return err
+		}
+		if _, err := directory.Lstat(relative); errors.Is(err, os.ErrNotExist) {
+			if err := directory.Mkdir(relative, 0o700); err != nil {
+				return fmt.Errorf("prepare host-keychain %s: %w", relative, err)
+			}
+		} else if err != nil {
+			return err
+		}
+	}
+	links := []string{"Library/Keychains"}
+	preferences, err := directory.Lstat("Library/Preferences")
+	if err != nil {
+		return err
+	}
+	if preferences.IsDir() {
+		links = append(links, "Library/Preferences/com.apple.security.plist")
+	}
+	for _, relative := range links {
+		if err := check(); err != nil {
+			return err
+		}
+		host := filepath.Join(m.realHome, relative)
+		if _, err := directory.Lstat(relative); err == nil {
+			continue
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if _, err := os.Lstat(host); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return err
+		}
+		// Symlink creation cannot replace an independently installed resource.
+		if err := directory.Symlink(host, relative); err != nil {
+			return fmt.Errorf("share host-keychain %s: %w", relative, err)
+		}
+	}
+	if err := m.validateHostKeychainLibrary(home); err != nil {
+		return err
+	}
+	return check()
 }
 
 // validateClaudeKeychainPreferences deliberately does not parse or print the
@@ -1360,9 +1739,29 @@ func (m *Manager) missingClaudeLibraryPassthrough(link string) bool {
 // first, then rename the original symlink aside without resolving its target.
 // A suspicious existing Keychains entry fails closed rather than being deleted.
 func (m *Manager) RepairClaudeKeychainBoundary(name string) error {
-	home, err := m.claudeKeychainHome(name)
-	if err != nil || home == "" {
+	policy, err := m.CaptureHostKeychainPolicy(name)
+	if err != nil {
 		return err
+	}
+	return policy.Prepare()
+}
+
+// Prepare repairs only the captured mode, after the caller has admitted any
+// required setup token. A concurrent metadata edit cannot widen its access.
+func (p *HostKeychainPolicy) Prepare() error {
+	if err := p.Check(); err != nil {
+		return err
+	}
+	m := p.manager
+	home, err := m.claudeKeychainHome(p.name)
+	if err != nil {
+		return err
+	}
+	if home == "" {
+		return p.Check()
+	}
+	if p.enabled {
+		return m.prepareHostKeychainLibrary(home, p.Check)
 	}
 	// Refuse the absolute-path bypass before changing a legacy Library
 	// symlink or backfilling resources. Never edit the host's preferences.
@@ -1448,7 +1847,10 @@ func (m *Manager) RepairClaudeKeychainBoundary(name string) error {
 			return fmt.Errorf("populate noncredential Library preferences: %w", err)
 		}
 	}
-	return m.validateClaudeLibrary(home)
+	if err := m.validateClaudeLibrary(home); err != nil {
+		return err
+	}
+	return p.Check()
 }
 
 // RepairSkillShare backfills user-installed skills from the real HOME into an

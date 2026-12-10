@@ -4,14 +4,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/config"
 	caamexec "github.com/Dicklesworthstone/coding_agent_account_manager/internal/exec"
 	providerapi "github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/shallow"
@@ -25,6 +28,8 @@ import (
 // "Shallow" because each profile shares everything with the user's real HOME
 // EXCEPT credentials and managed configuration. See internal/shallow for the
 // provider-specific layout rationale.
+
+const shallowClaudeOAuthTokenMaxSize = 16 * 1024
 
 // resolveShallowManager returns a shallow.Manager rooted at the path implied by
 // (in priority order): --base flag, $CAAM_SHALLOW_HOMES_DIR, $CAAM_HOME/shallow-homes,
@@ -82,6 +87,7 @@ func init() {
 	shallowProfileCmd.AddCommand(shallowProfileListCmd)
 	shallowProfileCmd.AddCommand(shallowProfileDeleteCmd)
 	shallowProfileCmd.AddCommand(shallowProfileSyncConfigCmd)
+	shallowProfileCmd.AddCommand(newShallowKeychainCommand())
 	rootCmd.AddCommand(shallowProfileCmd)
 	rootCmd.AddCommand(shallowSpawnCmd)
 }
@@ -110,8 +116,16 @@ Examples:
   caam shallow-profile create agy-carol --from-vault agy/carol --json
   caam shallow-profile create codex-x --tool codex --from-file /tmp/auth.json
   caam shallow-profile create scratch                 # empty credentials (claude)
+  caam shallow-profile create seat --tool claude --host-keychain
   caam shallow-profile create alice --force           # overwrite existing
-  caam shallow-profile create alice --base /tmp/test-orch-homes`,
+  caam shallow-profile create alice --base /tmp/test-orch-homes
+
+--host-keychain records an explicit Claude setup-token seat. On macOS it shares
+the host Keychain for gh, git and credential launchers. Every spawn or environment
+export then requires CLAUDE_CODE_OAUTH_TOKEN, or a direct launch may use
+--claude-oauth-token-fd. The default continues to isolate the host Keychain.
+To opt an existing profile in without replacing it, use:
+  caam shallow-profile keychain <name> --host-keychain`,
 	Args: cobra.ExactArgs(1),
 	RunE: runShallowProfileCreate,
 }
@@ -123,6 +137,7 @@ func init() {
 	shallowProfileCreateCmd.Flags().String("from-claude-json", "", "optional path to copy as <home>/.claude.json (claude only; defaults to ~/.claude.json)")
 	shallowProfileCreateCmd.Flags().Bool("force", false, "overwrite an existing shallow profile")
 	shallowProfileCreateCmd.Flags().Bool("json", false, "output as JSON")
+	shallowProfileCreateCmd.Flags().Bool("host-keychain", false, "for Claude setup-token seats: record host Keychain sharing and require a token on every launch")
 }
 
 type shallowCreateOutput struct {
@@ -132,6 +147,7 @@ type shallowCreateOutput struct {
 	Path           string `json:"path"`
 	CredentialPath string `json:"credential_path,omitempty"`
 	CredentialFrom string `json:"credential_from,omitempty"`
+	HostKeychain   bool   `json:"host_keychain,omitempty"`
 	Error          string `json:"error,omitempty"`
 }
 
@@ -144,6 +160,7 @@ func runShallowProfileCreate(cmd *cobra.Command, args []string) error {
 	fromVault, _ := cmd.Flags().GetString("from-vault")
 	fromFile, _ := cmd.Flags().GetString("from-file")
 	fromClaudeJSON, _ := cmd.Flags().GetString("from-claude-json")
+	hostKeychain, _ := cmd.Flags().GetBool("host-keychain")
 
 	output := shallowCreateOutput{Name: name}
 	emit := func(err error) error {
@@ -171,6 +188,7 @@ func runShallowProfileCreate(cmd *cobra.Command, args []string) error {
 	opts := shallow.CreateOptions{
 		Force:            force,
 		SourceClaudeJSON: fromClaudeJSON,
+		HostKeychain:     hostKeychain,
 	}
 
 	// Determine the provider and resolve the credential source(s).
@@ -215,7 +233,11 @@ func runShallowProfileCreate(cmd *cobra.Command, args []string) error {
 		// No credential source — terse stderr nudge unless json.
 		if !jsonOut {
 			fmt.Fprintln(cmd.ErrOrStderr(), "note: no --from-vault/--from-file given; the primary credential will be empty.")
-			fmt.Fprintln(cmd.ErrOrStderr(), "      Populate it before running 'shallow-spawn' (e.g. by signing in inside the shallow HOME).")
+			if hostKeychain {
+				fmt.Fprintln(cmd.ErrOrStderr(), "      Provide a setup token through CLAUDE_CODE_OAUTH_TOKEN or --claude-oauth-token-fd on each launch.")
+			} else {
+				fmt.Fprintln(cmd.ErrOrStderr(), "      Populate it before running 'shallow-spawn' (e.g. by signing in inside the shallow HOME).")
+			}
 		}
 	}
 	opts.Provider = provider
@@ -228,6 +250,7 @@ func runShallowProfileCreate(cmd *cobra.Command, args []string) error {
 
 	output.Path = home
 	output.CredentialFrom = opts.CredentialFromLabel
+	output.HostKeychain = hostKeychain
 	if credPath, perr := mgr.CredentialPath(name); perr == nil {
 		output.CredentialPath = credPath
 	}
@@ -243,10 +266,94 @@ func runShallowProfileCreate(cmd *cobra.Command, args []string) error {
 	if opts.CredentialFromLabel != "" {
 		fmt.Fprintf(cmd.OutOrStdout(), "  Credentials: %s\n", opts.CredentialFromLabel)
 	}
+	if hostKeychain {
+		fmt.Fprintln(cmd.OutOrStdout(), "  Keychain: host (explicit setup token required on every launch)")
+	}
 	fmt.Fprintf(cmd.OutOrStdout(), "\nNext steps:\n")
 	fmt.Fprintf(cmd.OutOrStdout(), "  caam shallow-spawn %s              # opens %s under this profile\n", name, shallowSpawnHintBin(provider))
 	fmt.Fprintf(cmd.OutOrStdout(), "  caam shallow-spawn %s -- <cmd>     # or any other command\n", name)
 	return nil
+}
+
+func newShallowKeychainCommand() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "keychain <name>",
+		Short: "Inspect or record host Keychain access for a Claude setup-token seat",
+		Long: `Inspect a Claude shallow profile's recorded Keychain policy.
+With --host-keychain, opt this profile into using the host macOS Keychain for
+tools such as gh and git. Every later spawn or environment export requires an
+explicit setup token; CAAM never saves that token in the profile.
+
+This changes only .caam-shallow.json. Existing credentials, preferences, and
+Keychains are preserved. Missing host Keychain links are added on the next
+successful launch on macOS. Existing whole-Preferences links remain usable.
+
+--host-keychain=false restores the default launch checks without removing any
+shared resources. If those checks refuse a shared layout, create a new default
+profile before using stored Claude credentials.
+
+  caam shallow-profile keychain seat
+  caam shallow-profile keychain seat --host-keychain
+  caam shallow-profile keychain seat --host-keychain=false`,
+		Args:         cobra.ExactArgs(1),
+		SilenceUsage: true,
+		// A policy inspection/change does not need legacy migration or access to
+		// any live credential store.
+		PersistentPreRunE: func(*cobra.Command, []string) error { return nil },
+		RunE: func(cmd *cobra.Command, args []string) error {
+			mgr, err := resolveShallowManager(cmd)
+			if err != nil {
+				return err
+			}
+			prof, err := mgr.Get(args[0])
+			if err != nil {
+				return err
+			}
+			provider, err := mgr.ResolveProvider(args[0])
+			if err != nil {
+				return err
+			}
+			if provider != "claude" {
+				return fmt.Errorf("host-keychain policy requires a Claude shallow profile")
+			}
+			policy, err := mgr.CaptureHostKeychainPolicy(args[0])
+			if err != nil {
+				return err
+			}
+			host := policy.Enabled()
+			changed := false
+			if cmd.Flags().Changed("host-keychain") {
+				next, _ := cmd.Flags().GetBool("host-keychain")
+				if _, err := mgr.SetHostKeychain(args[0], next); err != nil {
+					return err
+				}
+				changed, host = host != next, next
+			} else if err := policy.Check(); err != nil {
+				return err
+			}
+			asJSON, _ := cmd.Flags().GetBool("json")
+			if asJSON {
+				return json.NewEncoder(cmd.OutOrStdout()).Encode(struct {
+					Name         string `json:"name"`
+					Path         string `json:"path"`
+					HostKeychain bool   `json:"host_keychain"`
+					Changed      bool   `json:"changed"`
+				}{args[0], prof.Path, host, changed})
+			}
+			if host {
+				fmt.Fprintf(cmd.OutOrStdout(), "%s: host Keychain enabled; a setup token is required on every launch or environment export.\n", args[0])
+			} else {
+				fmt.Fprintf(cmd.OutOrStdout(), "%s: default Keychain isolation.\n", args[0])
+				if changed {
+					fmt.Fprintln(cmd.OutOrStdout(), "Existing shared Library paths were left untouched; ordinary isolation checks apply on the next launch.")
+				}
+			}
+			return nil
+		},
+	}
+	cmd.Flags().Bool("host-keychain", false, "record host Keychain sharing; pass =false to restore the default launch checks")
+	cmd.Flags().Bool("json", false, "print the recorded policy as JSON")
+	return cmd
 }
 
 // shallowSpawnHintBin maps a provider to the binary a user most likely wants to
@@ -362,6 +469,7 @@ type shallowListItem struct {
 	Path           string    `json:"path"`
 	CredentialFrom string    `json:"credential_from,omitempty"`
 	CreatedAt      time.Time `json:"created_at,omitempty"`
+	HostKeychain   bool      `json:"host_keychain,omitempty"`
 }
 
 type shallowListOutput struct {
@@ -388,6 +496,7 @@ func runShallowProfileList(cmd *cobra.Command, _ []string) error {
 			if p.Meta != nil {
 				item.CredentialFrom = p.Meta.CredentialFrom
 				item.CreatedAt = p.Meta.CreatedAt
+				item.HostKeychain = p.Meta.HostKeychain
 			}
 			out.Profiles = append(out.Profiles, item)
 		}
@@ -404,10 +513,11 @@ func runShallowProfileList(cmd *cobra.Command, _ []string) error {
 		return nil
 	}
 	fmt.Fprintf(cmd.OutOrStdout(), "Shallow profiles (base: %s)\n", mgr.BaseDir())
-	fmt.Fprintf(cmd.OutOrStdout(), "%-22s  %-32s  %s\n", "NAME", "CREDENTIALS", "CREATED")
+	fmt.Fprintf(cmd.OutOrStdout(), "%-22s  %-32s  %-15s  %s\n", "NAME", "CREDENTIALS", "KEYCHAIN", "CREATED")
 	for _, p := range profiles {
 		credFrom := "(none)"
 		created := "?"
+		keychain := "default"
 		if p.Meta != nil {
 			if p.Meta.CredentialFrom != "" {
 				credFrom = p.Meta.CredentialFrom
@@ -415,8 +525,11 @@ func runShallowProfileList(cmd *cobra.Command, _ []string) error {
 			if !p.Meta.CreatedAt.IsZero() {
 				created = p.Meta.CreatedAt.Local().Format("2006-01-02 15:04")
 			}
+			if p.Meta.HostKeychain {
+				keychain = "host (explicit)"
+			}
 		}
-		fmt.Fprintf(cmd.OutOrStdout(), "%-22s  %-32s  %s\n", p.Name, credFrom, created)
+		fmt.Fprintf(cmd.OutOrStdout(), "%-22s  %-32s  %-15s  %s\n", p.Name, credFrom, keychain, created)
 	}
 	return nil
 }
@@ -594,13 +707,37 @@ This flag requires a Claude profile and a direct claude command (the default
 or a path whose basename is claude). Shell/env wrappers, other providers, and
 --print-env are rejected. Native Windows handles are not Unix descriptors;
 this option is unsupported there (use CAAM inside WSL). Ambient OAuth tokens
-remain filtered, including from nested shallow launches for other providers.`,
+remain filtered, including from nested shallow launches for other providers.
+
+A Claude profile explicitly recorded with --host-keychain is a setup-token seat:
+it may instead inherit a valid CLAUDE_CODE_OAUTH_TOKEN. It cannot launch without
+that token or --claude-oauth-token-fd, and Agent View is disabled. Its macOS host
+Keychain remains available to gh, git and credential launchers. Other profiles
+continue to scrub inherited tokens. Use 'caam shallow-profile keychain <name>'
+to inspect this choice.
+
+For host-keychain seats, --print-env preserves the caller's token without
+printing it. Shell output also requires the token when evaluated. JSON includes
+required_environment; consumers must retain those nonempty variables when
+applying the set/unset changes. Exports never contain token values.`,
 	Args: func(cmd *cobra.Command, args []string) error {
 		if err := cobra.MinimumNArgs(1)(cmd, args); err != nil {
 			if isEnvironmentExport(cmd) {
 				emitEvalFailure(cmd)
 			}
 			return err
+		}
+		return nil
+	},
+	// Shallow launches manage their own profile and load their own policy.
+	// Keep config validation, but do not migrate stores or inspect unrelated
+	// native credentials before the setup-token admission and layout checks.
+	PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
+		if _, err := config.Load(); err != nil {
+			if isEnvironmentExport(cmd) {
+				emitEvalFailure(cmd)
+			}
+			return fmt.Errorf("load config: %w", err)
 		}
 		return nil
 	},
@@ -993,6 +1130,29 @@ func runShallowSpawn(cmd *cobra.Command, args []string) (runErr error) {
 		return fmt.Errorf("shallow profile %q is a %s profile; --tool %s does not apply (drop --tool, or create a separate profile with `caam shallow-profile create <name> --tool %s`)",
 			name, provider, wantTool, wantTool)
 	}
+	keychainPolicy, err := mgr.CaptureHostKeychainPolicy(name)
+	if err != nil {
+		cmd.SilenceUsage = true
+		return err
+	}
+	hostKeychain := keychainPolicy.Enabled()
+	var setupToken string
+	if hostKeychain {
+		cmd.SilenceUsage = true
+		// Authorize before Library repair, settings sync, or any other profile
+		// mutation. A numeric descriptor alone is not a usable credential.
+		if explicitToken {
+			setupToken, err = readShallowClaudeOAuthToken(cmd.Context(), tokenFD)
+			if err != nil {
+				return err
+			}
+		} else {
+			setupToken = os.Getenv("CLAUDE_CODE_OAUTH_TOKEN")
+			if err := validateShallowClaudeOAuthToken(setupToken, "host-keychain CLAUDE_CODE_OAUTH_TOKEN"); err != nil {
+				return fmt.Errorf("%w; provide a setup token in the environment or use --claude-oauth-token-fd for a direct Claude launch", err)
+			}
+		}
+	}
 	// Check the credential store and daemon endpoints before any sync, daemon
 	// reload, child launch, or read-only environment export.
 	if shallow.NormalizeProvider(provider) == "codex" {
@@ -1005,26 +1165,72 @@ func runShallowSpawn(cmd *cobra.Command, args []string) (runErr error) {
 	// --allow-agent-view or has already exported CLAUDE_CODE_DISABLE_AGENT_VIEW
 	// themselves (an explicit user choice we never override).
 	allowAgentView, _ := cmd.Flags().GetBool("allow-agent-view")
+	if hostKeychain && allowAgentView {
+		return fmt.Errorf("--allow-agent-view cannot be used with a host-keychain setup-token seat")
+	}
 	_, disableAgentViewSet := os.LookupEnv("CLAUDE_CODE_DISABLE_AGENT_VIEW")
 	set, scrub := shallow.SpawnEnv(provider, prof.Path, name, allowAgentView, disableAgentViewSet)
+	if hostKeychain {
+		// A cross-session supervisor cannot establish which seat's setup token
+		// it retained. Keep these explicit seats bound to their foreground CLI.
+		set["CLAUDE_CODE_DISABLE_AGENT_VIEW"] = "1"
+	}
 	// Apply one credential policy to both direct launches and shell exports.
 	// Inherited credentials and home/vault overrides cannot substitute the
 	// parent account for the selected shallow profile.
 	changes := providerapi.CredentialEnvironment(shallow.NormalizeProvider(provider), providerapi.AuthModeOAuth, set)
 	changes.Unset = append(changes.Unset, scrub...)
+	if hostKeychain {
+		// Keep the caller's already validated token on a read-only export.
+		// Direct launches pass the captured value as an explicit override below.
+		changes.Unset = slices.DeleteFunc(changes.Unset, func(key string) bool { return key == "CLAUDE_CODE_OAUTH_TOKEN" })
+	}
 
 	if printEnv {
 		// Exporting an unsafe HOME would let wrappers bypass normal spawn's
 		// repair guard. Inspect without modifying the profile or printing a
 		// partial environment; legacy layouts still require a normal spawn.
 		if shallow.NormalizeProvider(provider) == "claude" {
-			if err := mgr.ValidateClaudeKeychainBoundary(name); err != nil {
+			if err := keychainPolicy.Validate(); err != nil {
 				cmd.SilenceUsage = true
 				return fmt.Errorf("cannot use --print-env for %q: %w", name, err)
 			}
 			if err := mgr.ValidateClaudeConfigBoundary(name); err != nil {
 				return fmt.Errorf("cannot use --print-env for %q: %w", name, err)
 			}
+		}
+		if err := keychainPolicy.Check(); err != nil {
+			return err
+		}
+		if hostKeychain {
+			checkSettings, err := mgr.CaptureHostKeychainTokenSettings(name)
+			if err != nil {
+				return err
+			}
+			if err := checkSettings(); err != nil {
+				return err
+			}
+			if err := keychainPolicy.Check(); err != nil {
+				return err
+			}
+			if jsonOutput {
+				return json.NewEncoder(cmd.OutOrStdout()).Encode(struct {
+					providerapi.EnvironmentChanges
+					RequiredEnvironment []string `json:"required_environment"`
+				}{changes, []string{"CLAUDE_CODE_OAUTH_TOKEN"}})
+			}
+			out := cmd.OutOrStdout()
+			if _, err := fmt.Fprintln(out, `if [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] &&
+  [ "${#CLAUDE_CODE_OAUTH_TOKEN}" -le 16384 ] &&
+  (LC_ALL=C; export LC_ALL; case "$CLAUDE_CODE_OAUTH_TOKEN" in *[![:graph:]]*) false;; *) true;; esac); then
+  export CLAUDE_CODE_OAUTH_TOKEN`); err != nil {
+				return err
+			}
+			if err := writeEnvironmentChanges(out, changes, "export", false); err != nil {
+				return err
+			}
+			_, err = io.WriteString(out, "else\n  printf '%s\\n' 'caam: host-keychain environment requires CLAUDE_CODE_OAUTH_TOKEN' >&2\n  false\nfi\n")
+			return err
 		}
 		if jsonOutput {
 			return json.NewEncoder(cmd.OutOrStdout()).Encode(changes)
@@ -1041,7 +1247,7 @@ func runShallowSpawn(cmd *cobra.Command, args []string) (runErr error) {
 	// closed on unsafe Keychain paths before any child process can start.
 	// This guard is mandatory even with --no-sync-config.
 	if shallow.NormalizeProvider(provider) == "claude" {
-		if err := mgr.RepairClaudeKeychainBoundary(name); err != nil {
+		if err := keychainPolicy.Prepare(); err != nil {
 			// A refusal of the profile's layout, not a usage error: print the
 			// recovery guidance alone, as the --print-env path does (#138).
 			cmd.SilenceUsage = true
@@ -1103,6 +1309,13 @@ func runShallowSpawn(cmd *cobra.Command, args []string) (runErr error) {
 			return fmt.Errorf("prepare private Claude settings in %q: %w", name, err)
 		}
 	}
+	var checkHostKeychainSettings func() error
+	if hostKeychain {
+		checkHostKeychainSettings, err = mgr.CaptureHostKeychainTokenSettings(name)
+		if err != nil {
+			return err
+		}
+	}
 
 	// Codex daemon caveat (#21, #45): a long-lived `codex app-server`/`mcp-server`
 	// caches auth.json in memory, so a shallow codex session could be served by a
@@ -1136,17 +1349,32 @@ func runShallowSpawn(cmd *cobra.Command, args []string) (runErr error) {
 	}
 
 	var explicit map[string]string
-	if explicitToken {
+	if explicitToken && !hostKeychain {
 		// Read only after profile/command validation and preparation succeed.
 		// The reader closes the descriptor on every path BEFORE syscall.Exec:
 		// deferred cleanup alone cannot run when exec replaces this process.
-		token, err := readShallowClaudeOAuthToken(cmd.Context(), tokenFD)
+		setupToken, err = readShallowClaudeOAuthToken(cmd.Context(), tokenFD)
 		if err != nil {
 			return err
 		}
-		explicit = map[string]string{"CLAUDE_CODE_OAUTH_TOKEN": token}
+	}
+	if explicitToken || hostKeychain {
+		explicit = map[string]string{"CLAUDE_CODE_OAUTH_TOKEN": setupToken}
 	}
 	envSlice := providerapi.MergeEnvironment(os.Environ(), changes, explicit)
+	if err := keychainPolicy.Check(); err != nil {
+		return err
+	}
+	if hostKeychain {
+		if err := checkHostKeychainSettings(); err != nil {
+			return err
+		}
+	}
+	if shallow.NormalizeProvider(provider) == "claude" {
+		if err := keychainPolicy.Validate(); err != nil {
+			return err
+		}
+	}
 
 	// On Unix, exec the target so signals/exit propagate naturally without a
 	// stray caam process; on Windows, run as a child process and propagate its
@@ -1158,6 +1386,21 @@ func runShallowSpawn(cmd *cobra.Command, args []string) (runErr error) {
 		cmd.SilenceErrors = true
 	}
 	return err
+}
+
+func validateShallowClaudeOAuthToken(token, source string) error {
+	if len(token) == 0 {
+		return fmt.Errorf("%s: token is empty", source)
+	}
+	if len(token) > shallowClaudeOAuthTokenMaxSize {
+		return fmt.Errorf("%s: token exceeds 16384 bytes", source)
+	}
+	for _, b := range []byte(token) {
+		if b < 0x21 || b > 0x7e {
+			return fmt.Errorf("%s: expected one token with no whitespace or control characters", source)
+		}
+	}
+	return nil
 }
 
 // parseShallowTokenFD deliberately never quotes input in errors. The flag
