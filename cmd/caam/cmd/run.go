@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -63,6 +64,9 @@ Use --precheck for proactive switching and quota-aware recovery:
   interactive handoffs require fresh, measured quota with headroom. The chosen
   backup is checked again after backoff, before changing accounts. Weekly and
   applicable model limits remain binding when no session limit is reported.
+  On Linux, Antigravity checks the current native grant after same-account
+  renewal; saved alternatives keep their own credentials. Neither quota read
+  renews credentials or updates the saved current account.
 
 Examples:
   caam run claude -- -p "explain this code"
@@ -539,12 +543,15 @@ func runPrecheck(ctx context.Context, stderr io.Writer, tool string, threshold f
 	if err != nil {
 		return false, fmt.Errorf("capture native %s authentication for quota precheck: %w", tool, err)
 	}
+	var checkCurrentSource func() error
 	defer func() {
 		// An advisory fallback may otherwise launch under another login or
 		// automatically select a saved account over a new, unnamed login.
 		if !didSwitch && err == nil {
 			if changed := original.CheckUnchanged(fileSet); changed != nil {
 				err = fmt.Errorf("native %s authentication changed during quota precheck; retry the run: %w", tool, changed)
+			} else if checkCurrentSource != nil {
+				err = checkCurrentSource()
 			}
 		}
 	}()
@@ -563,17 +570,23 @@ func runPrecheck(ctx context.Context, stderr io.Writer, tool string, threshold f
 	queryCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	results := fetchSavedProfileUsage(queryCtx, vaultInst, tool, []string{currentProfile})
+	var currentUsage *usage.UsageInfo
+	if tool == "agy" {
+		currentUsage, checkCurrentSource = fetchAgyCurrentQuota(queryCtx, vaultInst, fileSet, currentProfile, original)
+	} else {
+		results := fetchSavedProfileUsage(queryCtx, vaultInst, tool, []string{currentProfile})
+		if len(results) != 0 {
+			currentUsage = results[0].Usage
+		}
+	}
 	if ctx.Err() != nil {
 		return false, nil
 	}
 
-	if len(results) == 0 || results[0].Usage == nil {
+	if currentUsage == nil {
 		fmt.Fprintf(stderr, "caam: precheck could not read %s/%s quota; running without switching\n", tool, currentProfile)
 		return false, nil
 	}
-
-	currentUsage := results[0].Usage
 
 	nearLimit, measured := precheckNearLimit(tool, currentUsage, threshold, model)
 	if !measured {
@@ -680,6 +693,11 @@ func runPrecheck(ctx context.Context, stderr io.Writer, tool string, threshold f
 	if ctx.Err() != nil {
 		return false, nil
 	}
+	if checkCurrentSource != nil {
+		if err := checkCurrentSource(); err != nil {
+			return false, err
+		}
+	}
 	switchOptions := switchOptionsFromConfig(spmCfg)
 	switchOptions.ExpectedIncoming = result.QuotaIdentity
 	switchOptions.ExpectedLive = original
@@ -711,6 +729,50 @@ func runPrecheck(ctx context.Context, stderr io.Writer, tool string, threshold f
 	}
 
 	return true, nil
+}
+
+// fetchAgyCurrentQuota measures the captured native login after a renewal,
+// while the saved account supplies only the strict grant-continuity anchor.
+// Keep its source guard until the precheck finishes: if that name is replaced,
+// an advisory fallback could otherwise launch a newly selected saved account.
+func fetchAgyCurrentQuota(ctx context.Context, v *authfile.Vault, fileSet authfile.AuthFileSet, name string, original *authfile.LiveAuthSnapshot) (*usage.UsageInfo, func() error) {
+	unavailable := func() *usage.UsageInfo {
+		return &usage.UsageInfo{Provider: "agy", QuotaStatus: usage.QuotaUnavailable, Error: "current Antigravity quota is unavailable for the captured native and saved credentials"}
+	}
+	savedPath := filepath.Join(v.ProfilePath("agy", name), "antigravity-oauth-token")
+	saved, unchanged, err := authfile.CaptureIsolatedFile(savedPath, authfile.MaxDiscoveryFileBytes)
+	checkSaved := func() error {
+		if err != nil || len(saved) == 0 || unchanged() != nil {
+			return fmt.Errorf("saved agy/%s credential changed or became unavailable during quota precheck; retry the run", name)
+		}
+		return nil
+	}
+	if checkSaved() != nil {
+		return unavailable(), checkSaved
+	}
+	var livePath string
+	for _, spec := range fileSet.Files {
+		if filepath.Base(spec.Path) == "antigravity-oauth-token" {
+			livePath = spec.Path
+			break
+		}
+	}
+	locator, locatorErr := usage.NativeLiveCredentialLocator("agy", livePath, savedPath)
+	if locatorErr != nil {
+		return unavailable(), checkSaved
+	}
+	account, identityErr := authfile.CaptureLiveIdentity(fileSet)
+	if identityErr != nil || !original.MatchesAccount(account) || original.CheckUnchanged(fileSet) != nil || checkSaved() != nil {
+		return unavailable(), checkSaved
+	}
+	info, fetchErr := usage.NewAgyFetcher().Fetch(ctx, locator)
+	if fetchErr != nil || info == nil || original.CheckUnchanged(fileSet) != nil || checkSaved() != nil {
+		return unavailable(), checkSaved
+	}
+	// Quota belongs to the actual access grant used by the probe, not the old
+	// saved grant or a later lookup of the same profile name.
+	info.CredentialIdentity = account
+	return info, checkSaved
 }
 
 // precheckNearLimit decides whether the account about to run is near its

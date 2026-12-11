@@ -1663,6 +1663,14 @@ precheck threshold. If the active account cannot be measured, or no replacement
 qualifies, the run keeps the current account and prints a notice. Weekly-only
 accounts remain eligible when their session limit is legitimately absent.
 
+On Linux, an Antigravity precheck measures the current native login after a
+same-account token renewal, even when its saved access token has expired. The
+saved grant must prove continuity with that native login; matching email labels
+alone are insufficient. Alternative accounts are still measured from their own
+saved credentials. If the native login or saved current account changes during
+probing, the run stops before rotation or launch so the decision cannot apply
+to another account. Reading current quota never renews or updates the saved login.
+
 With `--precheck`, automatic recovery also requires fresh, measured quota.
 Headless retries and supported interactive handoffs query the remaining
 candidates before selection, then recheck the chosen account after backoff and

@@ -42,14 +42,23 @@ func setupAgyQuotaProfiles(t *testing.T) {
 	dir := t.TempDir()
 	script := `#!/bin/sh
 set -eu
+if [ -n "${CAAM_TEST_AGY_PROBE_LOG:-}" ]; then
+  printf '%s\n' "$1" >> "$CAAM_TEST_AGY_PROBE_LOG"
+fi
+change_source() {
+  if [ "${CAAM_TEST_AGY_CHANGE_PHASE:-}" = "$1" ]; then
+    printf '%s' "$CAAM_TEST_AGY_REPLACEMENT" > "$CAAM_TEST_AGY_CHANGE_PATH"
+  fi
+}
 if [ "$1" = --version ]; then
+  change_source version
   printf '1.5.22\n'
   exit 0
 fi
 [ "$*" = 'usage --output-format json' ] || exit 80
 case "$(cat "$GEMINI_HOME/antigravity-cli/antigravity-oauth-token")" in
-  *synthetic-ready*) printf '%s' "$CAAM_TEST_AGY_READY" ;;
-  *synthetic-spent*) printf '%s' "$CAAM_TEST_AGY_SPENT" ;;
+  *synthetic-ready*) change_source alternative; printf '%s' "$CAAM_TEST_AGY_READY" ;;
+  *synthetic-spent*) change_source current; printf '%s' "$CAAM_TEST_AGY_SPENT" ;;
   *synthetic-malformed*) printf '{}' ;;
   *) exit 81 ;;
 esac
@@ -150,6 +159,174 @@ func TestLimitsAgyLiveReadsRenewedNativeGrant(t *testing.T) {
 		if err != nil || string(got) != want {
 			t.Fatal("live quota command modified stored authentication")
 		}
+	}
+}
+
+func setupAgyRenewedCurrent(t *testing.T) (authfile.AuthFileSet, string, string) {
+	t.Helper()
+	setupAgyQuotaProfiles(t)
+	t.Setenv("GEMINI_HOME", t.TempDir())
+	livePath := filepath.Join(os.Getenv("GEMINI_HOME"), "antigravity-cli", "antigravity-oauth-token")
+	savedPath := vault.BackupPath("agy", "spent", "antigravity-oauth-token")
+	writeNativeTestCredential(t, savedPath, `{"token":{"access_token":"synthetic-spent-expired","refresh_token":"synthetic-renewal","expiry":"2000-01-01T00:00:00Z"},"id_token_email":"spent@example.invalid"}`)
+	writeNativeTestCredential(t, livePath, `{"token":{"access_token":"synthetic-spent-renewed","refresh_token":"synthetic-renewal","expiry":"2099-01-01T00:00:00Z"},"id_token_email":"spent@example.invalid"}`)
+	files := authfile.AntigravityAuthFiles()
+	if active, err := vault.CurrentProfile(files); err != nil || active != "spent" {
+		t.Fatalf("renewed native account lost its saved label: %q, %v", active, err)
+	}
+	return files, livePath, savedPath
+}
+
+func TestAgyCurrentQuotaBindsRenewedNativeCredential(t *testing.T) {
+	files, livePath, savedPath := setupAgyRenewedCurrent(t)
+	before := make(map[string][]byte)
+	for _, path := range []string{livePath, savedPath} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		before[path] = data
+	}
+	original, err := authfile.CaptureLiveAuth(files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nativeIdentity, err := authfile.CaptureLiveIdentity(files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	savedIdentity, err := vault.CaptureProfileIdentity(files, "spent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, checkSaved := fetchAgyCurrentQuota(context.Background(), vault, files, "spent", original)
+	if info == nil || !info.QuotaKnownForModel("gemini", time.Now()) || !info.IsNearLimitForModel(0.8, "gemini") {
+		t.Fatalf("expired snapshot prevented measuring its renewed native grant: %+v", info)
+	}
+	if !info.CredentialIdentity.SameCredential(nativeIdentity) || info.CredentialIdentity.SameCredential(savedIdentity) {
+		t.Fatal("current quota was attributed to the old saved grant instead of the measured native generation")
+	}
+	if err := original.CheckUnchanged(files); err != nil {
+		t.Fatalf("quota inspection changed native authentication: %v", err)
+	}
+	if err := checkSaved(); err != nil {
+		t.Fatalf("quota inspection changed the saved account: %v", err)
+	}
+	for path, want := range before {
+		got, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatal("current quota read modified native or saved authentication")
+		}
+	}
+	writeNativeTestCredential(t, savedPath, `{"token":{"access_token":"synthetic-independent","refresh_token":"synthetic-independent-renewal","expiry":"2099-01-01T00:00:00Z"},"id_token_email":"independent@example.invalid"}`)
+	replacement, err := vault.CaptureProfileIdentity(files, "spent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if checkSaved() == nil || !info.CredentialIdentity.SameCredential(nativeIdentity) || info.CredentialIdentity.SameCredential(replacement) {
+		t.Fatal("replacing the saved name rebound the measured native account or escaped its source guard")
+	}
+}
+
+func TestAgyPrecheckUsesRenewedCurrentQuota(t *testing.T) {
+	for _, exhausted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("exhausted=%t", exhausted), func(t *testing.T) {
+			files, livePath, savedPath := setupAgyRenewedCurrent(t)
+			if !exhausted {
+				t.Setenv("CAAM_TEST_AGY_SPENT", os.Getenv("CAAM_TEST_AGY_READY"))
+			}
+			beforeLive, err := os.ReadFile(livePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			beforeSaved, err := os.ReadFile(savedPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var stderr bytes.Buffer
+			selector := rotation.NewSelector(rotation.AlgorithmRoundRobin, nil, nil)
+			switched, err := runPrecheck(context.Background(), &stderr, "agy", 0.8, true, selector, config.DefaultSPMConfig(), "gemini")
+			if err != nil || switched != exhausted || strings.Contains(stderr.String(), "could not measure") {
+				t.Fatalf("renewed native quota did not drive precheck: switched=%v err=%v notice=%s", switched, err, stderr.String())
+			}
+			want := "spent"
+			if exhausted {
+				want = "ready"
+			} else {
+				requireSwitchCredential(t, livePath, string(beforeLive))
+				requireSwitchCredential(t, savedPath, string(beforeSaved))
+			}
+			if active, err := vault.CurrentProfile(files); err != nil || active != want {
+				t.Fatalf("precheck left account %q, want %q: %v", active, want, err)
+			}
+		})
+	}
+}
+
+func TestAgyPrecheckDoesNotProbeUnrelatedLiveGrant(t *testing.T) {
+	_, livePath, savedPath := setupAgyRenewedCurrent(t)
+	// The native status label can match after renewal, but an equal email
+	// cannot authorize a quota request for a different refresh-token family.
+	saved := `{"token":{"access_token":"synthetic-spent-saved","refresh_token":"synthetic-renewal","expiry":"2099-01-01T00:00:00Z"},"id_token_email":"spent@example.invalid"}`
+	live := `{"token":{"access_token":"synthetic-spent-unrelated","refresh_token":"synthetic-different-renewal","expiry":"2099-01-01T00:00:00Z"},"id_token_email":"spent@example.invalid"}`
+	writeNativeTestCredential(t, savedPath, saved)
+	writeNativeTestCredential(t, livePath, live)
+	probeLog := filepath.Join(t.TempDir(), "native-probes")
+	t.Setenv("CAAM_TEST_AGY_PROBE_LOG", probeLog)
+	var stderr bytes.Buffer
+	switched, err := runPrecheck(context.Background(), &stderr, "agy", 0.8, true, rotation.NewSelector(rotation.AlgorithmSmart, nil, nil), config.DefaultSPMConfig(), "gemini")
+	if err != nil || switched || !strings.Contains(stderr.String(), "could not measure") {
+		t.Fatalf("unrelated native grant was treated as measured quota: switched=%v err=%v notice=%s", switched, err, stderr.String())
+	}
+	if _, err := os.Stat(probeLog); !os.IsNotExist(err) {
+		t.Fatal("a mismatched live grant reached the native quota process")
+	}
+	requireSwitchCredential(t, livePath, live)
+	requireSwitchCredential(t, savedPath, saved)
+	if strings.Contains(stderr.String(), "synthetic-") {
+		t.Fatal("precheck diagnostics disclosed a credential")
+	}
+}
+
+func TestAgyPrecheckStopsOnCapturedSourceChanges(t *testing.T) {
+	for _, tc := range []struct{ source, phase string }{
+		{"native", "version"},
+		{"native", "current"},
+		{"native", "alternative"},
+		{"saved", "current"},
+		{"saved", "alternative"},
+	} {
+		t.Run(tc.source+"/"+tc.phase, func(t *testing.T) {
+			_, livePath, savedPath := setupAgyRenewedCurrent(t)
+			changedPath, untouchedPath := livePath, savedPath
+			if tc.source == "saved" {
+				changedPath, untouchedPath = savedPath, livePath
+			}
+			untouched, err := os.ReadFile(untouchedPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			readyPath := vault.BackupPath("agy", "ready", "antigravity-oauth-token")
+			ready, err := os.ReadFile(readyPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			replacement := `{"token":{"access_token":"synthetic-independent","refresh_token":"synthetic-independent-renewal","expiry":"2099-01-01T00:00:00Z"},"id_token_email":"independent@example.invalid"}`
+			t.Setenv("CAAM_TEST_AGY_CHANGE_PHASE", tc.phase)
+			t.Setenv("CAAM_TEST_AGY_CHANGE_PATH", changedPath)
+			t.Setenv("CAAM_TEST_AGY_REPLACEMENT", replacement)
+			var stderr bytes.Buffer
+			switched, err := runPrecheck(context.Background(), &stderr, "agy", 0.8, true, rotation.NewSelector(rotation.AlgorithmRoundRobin, nil, nil), config.DefaultSPMConfig(), "gemini")
+			if switched || err == nil || !strings.Contains(err.Error(), "quota precheck") {
+				t.Fatalf("source replacement allowed rotation or advisory launch: switched=%v err=%v notice=%s", switched, err, stderr.String())
+			}
+			requireSwitchCredential(t, changedPath, replacement)
+			requireSwitchCredential(t, untouchedPath, string(untouched))
+			requireSwitchCredential(t, readyPath, string(ready))
+			if strings.Contains(stderr.String()+err.Error(), "synthetic-") {
+				t.Fatal("source-change diagnostics disclosed a credential")
+			}
+		})
 	}
 }
 

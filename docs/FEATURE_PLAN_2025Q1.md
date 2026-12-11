@@ -876,6 +876,14 @@ checked again after it exits. No renewal, backup, activation, or mutation occurs
 Native macOS and Windows quota probes remain unavailable pending system-keyring
 isolation qualification.
 
+The Linux `run --precheck` path now uses the same strict live-grant reader for
+the current Antigravity account, so an expired saved access token does not hide
+usable quota after native renewal. Its quota identity belongs to the measured
+native generation. The original native capture and saved-source guard survive
+alternative probes and advisory fallback; changing either source stops the run.
+Alternatives keep their own saved credentials, and a successful switch still
+uses the existing guarded activation transaction.
+
 ---
 
 ## Dependency Graph
