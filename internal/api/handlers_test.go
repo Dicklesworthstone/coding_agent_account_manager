@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -456,6 +457,9 @@ func apiIsolatedFixture(t *testing.T, tool string) (*Handlers, *profile.Profile,
 	case "grok":
 		path = filepath.Join(registered.HomePath(), ".grok", "auth.json")
 		data = []byte(`{"https://auth.x.ai::native":{"auth_mode":"sso","key":"synthetic-isolated-B","refresh_token":"synthetic-isolated-B-refresh","expires_at":"2099-01-01T00:00:00Z"}}`)
+	case "cursor":
+		path = authfile.ResolveCursorPaths(registered.HomePath(), runtime.GOOS, func(string) string { return "" }).AuthFile
+		data = []byte(`{"apiKey":"synthetic-isolated-B","accessToken":"synthetic-unused-session"}`)
 	default:
 		t.Fatalf("unsupported fixture tool %q", tool)
 	}
@@ -467,7 +471,7 @@ func TestIsolatedInventoryIsReadOnlyAndSeparateFromVault(t *testing.T) {
 	h, registered, credentialPath, credential := apiIsolatedFixture(t, "codex")
 	writeAPIActivationFile(t, h.vault.BackupPath("codex", "work", "auth.json"), []byte(`{"OPENAI_API_KEY":"synthetic-vault-C"}`))
 	writeAPIActivationFile(t, h.vault.BackupPath("codex", "work", "meta.json"), []byte(`{"description":"Vault C","tags":["vault"]}`))
-	if _, err := h.profiles.Create("cursor", "other-provider", "api-key"); err != nil {
+	if _, err := h.profiles.Create("unsupported", "other-provider", "api-key"); err != nil {
 		t.Fatal(err)
 	}
 	before, err := os.Stat(registered.MetaPath())
@@ -479,7 +483,7 @@ func TestIsolatedInventoryIsReadOnlyAndSeparateFromVault(t *testing.T) {
 		t.Fatal(err)
 	}
 	isolated, err := h.GetIsolatedProfiles(context.Background(), "")
-	if err != nil || !isolated.Available || isolated.Count != 1 || strings.Join(isolated.SupportedTools, ",") != "claude,codex,gemini,agy,grok" {
+	if err != nil || !isolated.Available || isolated.Count != 1 || strings.Join(isolated.SupportedTools, ",") != "claude,codex,gemini,agy,grok,cursor" {
 		t.Fatalf("isolated inventory = %+v, err = %v", isolated, err)
 	}
 	got := isolated.Profiles[0]
@@ -527,7 +531,7 @@ func TestIsolatedInventoryAvailability(t *testing.T) {
 			}
 		})
 	}
-	for _, scenario := range []string{"locked", "malformed registration", "redirected registration", "missing vault", "claude external", "gemini external", "agy external", "grok external"} {
+	for _, scenario := range []string{"locked", "malformed registration", "redirected registration", "missing vault", "claude external", "gemini external", "agy external", "grok external", "cursor external"} {
 		t.Run(scenario, func(t *testing.T) {
 			tool := "codex"
 			if scenario == "claude external" {
@@ -538,6 +542,8 @@ func TestIsolatedInventoryAvailability(t *testing.T) {
 				tool = "agy"
 			} else if scenario == "grok external" {
 				tool = "grok"
+			} else if scenario == "cursor external" {
+				tool = "cursor"
 			}
 			h, registered, _, _ := apiIsolatedFixture(t, tool)
 			switch scenario {
@@ -554,7 +560,7 @@ func TestIsolatedInventoryAvailability(t *testing.T) {
 				writeAPIActivationFile(t, h.profiles.ProfilePath(tool, "work")+string(filepath.Separator)+"profile.json", data)
 			case "missing vault":
 				h.vault = nil
-			case "claude external", "gemini external", "agy external", "grok external":
+			case "claude external", "gemini external", "agy external", "grok external", "cursor external":
 				registered.AuthMode = "external"
 				if tool == "gemini" {
 					registered.AuthMode = "vertex-adc"
@@ -620,7 +626,7 @@ func TestIsolatedBackupUsesSelectedSourceAndQueuesDestination(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if tool == "agy" || tool == "grok" {
+			if tool == "agy" || tool == "grok" || tool == "cursor" {
 				// These providers' credential replication is outside the guarded automatic
 				// transfer protocol. Explicit host-local policy can queue metadata.
 				policy := config.DefaultConfig()
@@ -663,7 +669,7 @@ func TestIsolatedBackupUsesSelectedSourceAndQueuesDestination(t *testing.T) {
 }
 
 func TestIsolatedNativeSnapshotReportsUnavailableAutomaticCredentialSync(t *testing.T) {
-	for _, tool := range []string{"agy", "grok"} {
+	for _, tool := range []string{"agy", "grok", "cursor"} {
 		t.Run(tool, func(t *testing.T) {
 			h, registered, sourcePath, credential := apiIsolatedFixture(t, tool)
 			machine := caamsync.NewMachine("configured-peer", "localhost")
@@ -703,7 +709,7 @@ func TestIsolatedBackupRefusesUnsafeRequests(t *testing.T) {
 			case "wrong source":
 				req.Source = "vault"
 			case "unsupported provider":
-				req.Tool = "cursor"
+				req.Tool = "unsupported"
 			case "locked":
 				writeAPIActivationFile(t, registered.LockPath(), []byte(`{}`))
 			case "invalid credential":

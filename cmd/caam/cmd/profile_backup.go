@@ -55,15 +55,16 @@ func configureClaudeLoginVaultGuidance(cmd *cobra.Command) {
 // the flag is absent. An explicitly empty flag must fail, never fall back to
 // reading the live account. Both isolated interfaces use the same store API.
 func configureBackupSource(cmd *cobra.Command) {
-	cmd.Flags().String("from-profile", "", "Read an isolated Claude, Codex, Gemini, Antigravity, or Grok profile instead of the live login; destination must be new")
+	cmd.Flags().String("from-profile", "", "Read an isolated Claude, Codex, Gemini, Antigravity, Grok, or Cursor profile instead of the live login; destination must be new")
 	cmd.Long += `
 
-To save a stopped, isolated Claude, Codex, Gemini, Antigravity, or Grok login without touching the live account:
+To save a stopped, isolated Claude, Codex, Gemini, Antigravity, Grok, or Cursor login without touching the live account:
   caam backup claude new-vault-name --from-profile isolated-name
   caam backup codex new-vault-name --from-profile isolated-name
   caam backup gemini new-vault-name --from-profile isolated-name
   caam backup agy new-vault-name --from-profile isolated-name
   caam backup grok new-vault-name --from-profile isolated-name
+  caam backup cursor new-vault-name --from-profile isolated-name
 
 Existing vault names are never overwritten in this mode. For OAuth logins,
 keep the isolated session stopped while using the vault copy because refreshing
@@ -96,8 +97,8 @@ either can invalidate the other.`
 func newProfileBackupCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "backup <tool> <profile-name>",
-		Short: "Save an isolated Claude, Codex, Gemini, Antigravity, or Grok login to a new vault entry without switching accounts",
-		Long: `Save an existing isolated Claude, Codex, Gemini, Antigravity, or Grok login to the account vault.
+		Short: "Save a stopped isolated login to a new vault entry without switching accounts",
+		Long: `Save an existing isolated Claude, Codex, Gemini, Antigravity, Grok, or Cursor login to the account vault.
 
 For Codex, exit the isolated session and run:
   caam profile backup codex work --as work-snapshot
@@ -119,6 +120,13 @@ For Grok, exit the isolated session and run:
 The snapshot preserves auth.json from the profile's home/.grok directory.
 It requires one native OAuth grant. Machine config.toml, community CLI stores,
 and deployment keys from the environment are not imported.
+
+For Cursor, exit the isolated session and run:
+  caam profile backup cursor work --as work-snapshot
+The snapshot preserves the selected auth.json session or saved API key.
+Canonical credentials take precedence over the legacy profile location.
+Only file-backed sessions or saved keys can be snapshotted; native keychain
+contents are not exported.
 
 Unlike 'caam backup' without --from-profile, this command reads the named
 isolated profile, not the currently active login. For Claude it captures .credentials.json,

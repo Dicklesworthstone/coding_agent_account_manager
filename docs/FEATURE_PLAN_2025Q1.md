@@ -197,7 +197,7 @@ verification. External key helpers remain unsupported. Source registration,
 both possible config layouts, settings, credentials and session locks stay
 guarded through publication, and existing vault names are never replaced.
 
-Imported Claude, Codex, Gemini, and Antigravity registrations are now visible in the local
+Imported Claude, Codex, Gemini, Antigravity, Grok, and Cursor registrations are now visible in the local
 dashboard's separate isolated-account inventory. A source-specific snapshot
 action bridges a stopped registration into a new vault account through the
 same guarded publication used by `caam profile backup`. It preserves native
@@ -926,6 +926,27 @@ runner overrides remain explicit, and inherited `CURSOR_AUTH_TOKEN` is cleared.
 Cleanup can restore paths after credentials are removed or damaged, and its
 recovery context stores key variable names without key values. Exported saved
 keys remain credentials, just as they do for the other API-key providers.
+
+#### 5.9 Cursor isolated accounts in the vault
+
+`profile backup cursor` and `backup cursor --from-profile` now publish a stopped
+isolated session or stored API-key account under a new vault name. The dashboard
+and HTTP API expose the same source-specific action. Capture requires explicit
+`oauth` or `api-key` registration and the corresponding selected credential in
+`auth.json`; an API key retains precedence over cached session fields. Canonical
+platform paths take precedence, with the legacy isolated path used only while
+canonical authority remains absent. Machine settings and authentication labels
+cannot select or supplement the source.
+
+The bridge retains exact credential bytes, including an expired offline session,
+without keychain reads, renewal or native activation. It reserves the source,
+rejects running sessions, conflicting aliases, duplicate keys and redirected
+files, and rechecks registration, paths and contents through atomic no-replace
+publication. CLI, HTTP and dashboard tests cover both selected credential modes;
+backend tests cover all platform layouts, imported accounts, source changes,
+and activation without replacing machine preferences. Automatic credential
+replication remains unavailable until Cursor joins the guarded peer protocol;
+explicit host-local policy can queue metadata after publication.
 
 ---
 

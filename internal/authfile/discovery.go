@@ -1348,7 +1348,7 @@ func ValidateGrokOAuthGrant(data []byte) error {
 	if int64(len(data)) > MaxDiscoveryFileBytes {
 		return fmt.Errorf("Grok credential exceeds size limit")
 	}
-	entry, err := grokOAuthObject(data)
+	entry, err := strictCredentialObject(data)
 	if err != nil {
 		return fmt.Errorf("auth.json must contain a credential object")
 	}
@@ -1360,7 +1360,7 @@ func ValidateGrokOAuthGrant(data []byte) error {
 			return fmt.Errorf("auth.json must select exactly one native OAuth grant")
 		}
 		for _, raw := range entry {
-			entry, err = grokOAuthObject(raw)
+			entry, err = strictCredentialObject(raw)
 			if err != nil {
 				return fmt.Errorf("auth.json must contain a native OAuth grant")
 			}
@@ -1393,8 +1393,8 @@ func ValidateGrokOAuthGrant(data []byte) error {
 
 // Decode the selected objects strictly: a native JSON reader must not be
 // able to select a different grant by resolving duplicate keys differently.
-func grokOAuthObject(data []byte) (map[string]json.RawMessage, error) {
-	invalid := fmt.Errorf("invalid Grok credential object")
+func strictCredentialObject(data []byte) (map[string]json.RawMessage, error) {
+	invalid := fmt.Errorf("invalid credential object")
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	first, err := decoder.Token()
 	if err != nil || first != json.Delim('{') {

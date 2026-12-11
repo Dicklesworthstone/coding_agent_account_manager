@@ -66,7 +66,7 @@ beforeEach(() => {
     if (path === "/api/v1/status") return json({ version: "1", timestamp: "2026-10-07T18:00:00Z",
       tools: ["claude", "codex", "cursor", "gemini", "grok", "opencode", "agy"].map((tool) => ({ tool, logged_in: tool === "claude" })) });
     if (path === "/api/v1/isolated-profiles") return isolatedFailure ? json({ error: "isolated store unavailable" }, 503)
-      : json({ available: true, supported_tools: ["claude", "codex", "gemini", "agy", "grok"], count: isolatedSaved.length, profiles: isolatedSaved });
+      : json({ available: true, supported_tools: ["claude", "codex", "gemini", "agy", "grok", "cursor"], count: isolatedSaved.length, profiles: isolatedSaved });
     profileReads += 1;
     return profileFailure ? json({ error: "vault unavailable" }, 503) : json({ count: saved.length, profiles: saved });
   }));
@@ -265,7 +265,7 @@ describe("ProfilesPage", () => {
     expect(await within(screen.getByRole("table", { name: "Saved profiles" })).findByText("isolated-copy")).toBeInTheDocument();
   });
 
-  it.each(["agy", "grok"] as const)("saves a selected isolated %s account into a new vault entry", async (tool) => {
+  it.each(["agy", "grok", "cursor"] as const)("saves a selected isolated %s account into a new vault entry", async (tool) => {
     isolatedSaved = [{ source: "isolated", tool, name: "work", locked: false, snapshot_available: true }];
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
     await loaded();

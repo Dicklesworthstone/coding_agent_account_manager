@@ -2585,6 +2585,23 @@ native-keychain compatibility applies when the credential file is absent;
 it supplies no expiry or proof that the provider still accepts the login.
 Passive checks make no provider request.
 
+To save a stopped isolated Cursor account for vault activation, use either form:
+
+```bash
+caam profile backup cursor work --as work-snapshot
+caam backup cursor work-snapshot --from-profile work
+```
+
+The source must explicitly select `oauth` or `api-key` and contain file-backed
+credentials. The snapshot preserves the selected `auth.json` exactly, including
+an API key that takes precedence over a cached session. It excludes machine
+settings and `cli-config.json`. The canonical platform path wins; the legacy
+isolated `home/.cursor/auth.json` is used only when the canonical file is absent.
+Neither ambient keys nor a native-keychain-only login can supply this snapshot.
+The operation leaves both the isolated source and current native login unchanged
+and requires a new vault name. It can preserve an expired session offline, but
+does not renew it or establish that a native keychain selects the saved account.
+
 #### Provider verification
 
 The signals above come from the credential file: its expiry and whether a
@@ -3058,7 +3075,7 @@ snapshot; replacing an existing snapshot requires a separate opt-in and a
 confirmation naming that account. Failed or uncertain actions remain visible,
 and successful actions refresh the displayed state.
 
-The **Isolated profiles** section shows Claude, Codex, Gemini, Antigravity, and Grok registrations
+The **Isolated profiles** section shows Claude, Codex, Gemini, Antigravity, Grok, and Cursor registrations
 created by setup, `caam auth import`, or `caam profile add`. Choose a stopped
 registration and a new vault name to save that account's login for later
 activation. This action reads the selected isolated account and leaves the
@@ -3068,7 +3085,8 @@ The snapshot shares its source credential; keep the isolated OAuth session
 stopped while using the vault copy. Unsupported authentication modes are shown
 with an explanation. Claude registrations support modern OAuth without legacy
 account labels and unambiguous stored API keys. Listing registrations does not
-verify their login health.
+verify their login health. Cursor registrations support explicit sessions and
+saved API keys from their file-backed credential store.
 
 Integrations can use `GET /api/v1/isolated-profiles` and
 `POST /api/v1/actions/backup-isolated` with `source: "isolated"`, `tool`,
@@ -3076,7 +3094,7 @@ Integrations can use `GET /api/v1/isolated-profiles` and
 `published: true` with `success: false` when the complete snapshot was saved
 but its durability could not be confirmed. Inspect the refreshed inventory
 before retrying. Published snapshots are queued for enabled automatic sync when
-the provider's transfer policy supports it. Antigravity and Grok credential
+the provider's transfer policy supports it. Antigravity, Grok, and Cursor automatic credential
 replication are not yet supported; explicit `host-local` policy can queue metadata, while an
 unsupported automatic transfer produces a warning without losing the local snapshot.
 

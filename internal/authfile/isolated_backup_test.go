@@ -74,6 +74,296 @@ func isolatedGrokFixture(t *testing.T, auth string) (string, *Vault) {
 	return root, NewVault(filepath.Join(t.TempDir(), "vault"))
 }
 
+func isolatedCursorFixture(t *testing.T, mode, auth string) (string, *Vault, string) {
+	t.Helper()
+	root := filepath.Join(t.TempDir(), "profiles", "cursor", "isolated")
+	metadata, err := json.Marshal(map[string]string{"name": "isolated", "provider": "cursor", "auth_mode": mode, "base_path": root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	putIsolatedTestFile(t, filepath.Join(root, "profile.json"), string(metadata))
+	path := filepath.Join(root, "home", ".config", "cursor", "auth.json")
+	switch runtime.GOOS {
+	case "darwin":
+		path = filepath.Join(root, "home", ".cursor", "auth.json")
+	case "windows":
+		path = filepath.Join(root, "home", "AppData", "Roaming", "Cursor", "auth.json")
+	}
+	putIsolatedTestFile(t, path, auth)
+	return root, NewVault(filepath.Join(t.TempDir(), "vault")), path
+}
+
+func TestIsolatedCursorVaultHandoff(t *testing.T) {
+	for _, tc := range []struct{ name, mode, auth string }{
+		{"session", "oauth", "{\n  \"accessToken\":\"synthetic-selected-session\", \"refreshToken\":\"synthetic-session-alias\", \"email\":\"isolated@example.test\"\n}\n"},
+		{"expired-session", "oauth", `{"accessToken":"synthetic-expired-session","expiresAt":"2020-01-01T00:00:00Z","apiKey":null}`},
+		{"stored-key", "api-key", `{"apiKey":"synthetic-selected-key","accessToken":null}`},
+		{"key-with-cache", "api-key", `{"apiKey":"synthetic-selected-key","accessToken":"synthetic-ignored-session","refreshToken":"synthetic-session-alias"}`},
+	} {
+		for _, legacy := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/legacy=%t", tc.name, legacy), func(t *testing.T) {
+				root, vault, path := isolatedCursorFixture(t, tc.mode, tc.auth)
+				legacyPath := filepath.Join(root, "home", ".cursor", "auth.json")
+				if legacy && path != legacyPath {
+					if err := os.Rename(path, path+".previous"); err != nil {
+						t.Fatal(err)
+					}
+					putIsolatedTestFile(t, legacyPath, tc.auth)
+					path = legacyPath
+				} else if path != legacyPath {
+					putIsolatedTestFile(t, legacyPath, `{"accessToken":"synthetic-unselected-legacy-session"}`)
+				}
+				config := filepath.Join(root, "home", ".cursor", "cli-config.json")
+				settings := filepath.Join(root, "home", ".cursor", "settings.json")
+				putIsolatedTestFile(t, config, `{"authInfo":{"email":"unrelated-keychain@example.test"},"model":"machine-model","permissions":{"allow":["Shell"]}}`)
+				putIsolatedTestFile(t, settings, `{"theme":"machine-specific"}`)
+				before := make(map[string][]byte)
+				for _, file := range []string{path, legacyPath, config, settings, filepath.Join(root, "profile.json")} {
+					data, err := os.ReadFile(file)
+					if err != nil {
+						t.Fatal(err)
+					}
+					before[file] = data
+				}
+				liveDir := t.TempDir()
+				t.Setenv("HOME", liveDir)
+				t.Setenv("USERPROFILE", liveDir)
+				t.Setenv("XDG_CONFIG_HOME", filepath.Join(liveDir, "native-xdg"))
+				t.Setenv("CURSOR_CONFIG_DIR", filepath.Join(liveDir, "native-config"))
+				t.Setenv("APPDATA", filepath.Join(liveDir, "AppData", "Roaming"))
+				t.Setenv("CURSOR_API_KEY", "synthetic-ambient-key")
+				t.Setenv("CURSOR_AUTH_TOKEN", "synthetic-ambient-session")
+				livePaths := ResolveCursorPaths(liveDir, runtime.GOOS, os.Getenv)
+				liveAuth := livePaths.AuthFile
+				putIsolatedTestFile(t, liveAuth, `{"accessToken":"synthetic-native-session"}`)
+				nativeSettings := map[string]string{
+					filepath.Join(livePaths.ConfigDir, "cli-config.json"): `{"authInfo":{"email":"native@example.test"},"model":"native-model"}`,
+					filepath.Join(liveDir, ".cursor", "settings.json"):    `{"theme":"native-theme"}`,
+				}
+				for file, data := range nativeSettings {
+					putIsolatedTestFile(t, file, data)
+				}
+				if err := vault.BackupIsolatedCursor(root, "saved"); err != nil {
+					t.Fatal(err)
+				}
+				for file, data := range before {
+					if got, err := os.ReadFile(file); err != nil || !bytes.Equal(got, data) {
+						t.Fatalf("snapshot changed the isolated Cursor account: %v", err)
+					}
+				}
+				if got, err := os.ReadFile(vault.BackupPath("cursor", "saved", "auth.json")); err != nil || string(got) != tc.auth {
+					t.Fatalf("snapshot did not retain selected Cursor bytes: %v", err)
+				}
+				for _, name := range []string{"cli-config.json", "settings.json"} {
+					if _, err := os.Lstat(vault.BackupPath("cursor", "saved", name)); !os.IsNotExist(err) {
+						t.Fatalf("snapshot included unselected machine document %s: %v", name, err)
+					}
+				}
+				if got, err := os.ReadFile(liveAuth); err != nil || string(got) != `{"accessToken":"synthetic-native-session"}` {
+					t.Fatalf("snapshot changed native Cursor authentication: %v", err)
+				}
+				metadata, err := os.ReadFile(vault.BackupPath("cursor", "saved", "meta.json"))
+				var provenance struct {
+					Type  string   `json:"source_type"`
+					Paths []string `json:"original_paths"`
+				}
+				if err != nil || json.Unmarshal(metadata, &provenance) != nil || provenance.Type != "isolated-profile" || !reflect.DeepEqual(provenance.Paths, []string{path}) {
+					t.Fatalf("snapshot lost Cursor source provenance: %v", err)
+				}
+				if bytes.Contains(metadata, []byte("synthetic-")) {
+					t.Fatal("snapshot metadata disclosed a Cursor credential")
+				}
+				if err := vault.BackupIsolatedCursor(root, "saved"); !errors.Is(err, os.ErrExist) {
+					t.Fatalf("existing Cursor snapshot was not protected: %v", err)
+				}
+				set := CursorAuthFiles()
+				if err := vault.Restore(set, "saved"); err != nil {
+					t.Fatal(err)
+				}
+				if got, err := os.ReadFile(liveAuth); err != nil || string(got) != tc.auth {
+					t.Fatalf("Cursor snapshot could not activate its selected credential: %v", err)
+				}
+				if active, err := vault.ActiveProfile(set); err != nil || active != "saved" {
+					t.Fatalf("activated Cursor snapshot did not identify its account: %q, %v", active, err)
+				}
+				for file, data := range nativeSettings {
+					if got, err := os.ReadFile(file); err != nil || string(got) != data {
+						t.Fatalf("Cursor activation replaced native machine settings: %v", err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestIsolatedCursorSourcePlatformLayouts(t *testing.T) {
+	for _, platform := range []struct{ name, relative string }{
+		{"linux", filepath.Join(".config", "cursor", "auth.json")},
+		{"darwin", filepath.Join(".cursor", "auth.json")},
+		{"windows", filepath.Join("AppData", "Roaming", "Cursor", "auth.json")},
+	} {
+		t.Run(platform.name, func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), "profiles", "cursor", "isolated")
+			putIsolatedTestFile(t, filepath.Join(root, "profile.json"), `{"name":"isolated","provider":"cursor","auth_mode":"oauth"}`)
+			path := filepath.Join(root, "home", platform.relative)
+			putIsolatedTestFile(t, path, `{"accessToken":"synthetic-platform-session"}`)
+			legacy := filepath.Join(root, "home", ".cursor", "auth.json")
+			if path != legacy {
+				putIsolatedTestFile(t, legacy, `{"apiKey":"synthetic-unselected-legacy-key"}`)
+			}
+			source, err := captureIsolatedCursorForOS(root, platform.name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(source.files) != 1 || source.files[0].source != path || string(source.files[0].data) != `{"accessToken":"synthetic-platform-session"}` {
+				t.Fatal("platform capture selected another credential")
+			}
+			if err := os.Rename(filepath.Dir(path), filepath.Dir(path)+".previous"); err != nil {
+				t.Fatal(err)
+			}
+			putIsolatedTestFile(t, path, `{"accessToken":"synthetic-platform-session"}`)
+			if err := source.unchanged(); err == nil {
+				t.Fatal("platform capture accepted replacement of its credential directory")
+			}
+		})
+	}
+}
+
+func TestIsolatedCursorVaultRejectsInvalidOrChangingSources(t *testing.T) {
+	const auth = `{"accessToken":"synthetic-selected-session","refreshToken":"synthetic-session-alias"}`
+	for _, fault := range []string{"missing-auth", "invalid-auth", "duplicate-key", "key-selected-as-oauth", "key-profile-with-session", "alias-key", "conflicting-key", "conflicting-access", "conflicting-refresh", "refresh-only", "wrong-mode", "wrong-registration", "external-registration", "locked", "linked-auth", "linked-directory", "nonregular-auth", "oversized-auth", "credential-whitespace", "vault-in-source", "auth-changed", "registration-changed", "directory-replaced", "session-started", "destination-created", "canonical-appeared", "canonical-directory-appeared"} {
+		t.Run(fault, func(t *testing.T) {
+			root, vault, path := isolatedCursorFixture(t, "oauth", auth)
+			dir := filepath.Dir(path)
+			metadata := filepath.Join(root, "profile.json")
+			legacy := filepath.Join(root, "home", ".cursor", "auth.json")
+			switch fault {
+			case "missing-auth":
+				if err := os.Rename(path, path+".previous"); err != nil {
+					t.Fatal(err)
+				}
+				putIsolatedTestFile(t, filepath.Join(root, "home", ".cursor", "cli-config.json"), `{"authInfo":{"email":"keychain-only@example.test"}}`)
+				putIsolatedTestFile(t, filepath.Join(root, "xdg_config", "cursor", "auth.json"), auth)
+				t.Setenv("CURSOR_API_KEY", "synthetic-ambient-key")
+				t.Setenv("CURSOR_AUTH_TOKEN", "synthetic-ambient-token")
+			case "invalid-auth":
+				putIsolatedTestFile(t, path, `{}`)
+				if path != legacy {
+					putIsolatedTestFile(t, legacy, auth)
+				}
+			case "duplicate-key":
+				putIsolatedTestFile(t, path, `{"accessToken":"synthetic-first","accessToken":"synthetic-second"}`)
+			case "key-selected-as-oauth":
+				putIsolatedTestFile(t, path, `{"apiKey":"synthetic-selected-key","accessToken":"synthetic-cached-session"}`)
+			case "key-profile-with-session":
+				putIsolatedTestFile(t, metadata, `{"name":"isolated","provider":"cursor","auth_mode":"api-key"}`)
+			case "alias-key":
+				putIsolatedTestFile(t, path, `{"accessToken":"synthetic-session","api_key":"synthetic-other-key"}`)
+			case "conflicting-key":
+				putIsolatedTestFile(t, metadata, `{"name":"isolated","provider":"cursor","auth_mode":"api-key"}`)
+				putIsolatedTestFile(t, path, `{"apiKey":"synthetic-selected-key","accessToken":"synthetic-cached-session","OPENAI_API_KEY":"synthetic-other-key"}`)
+			case "conflicting-access":
+				putIsolatedTestFile(t, path, `{"accessToken":"synthetic-session","access_token":"synthetic-other-session"}`)
+			case "conflicting-refresh":
+				putIsolatedTestFile(t, path, `{"accessToken":"synthetic-session","refreshToken":"synthetic-alias","refresh_token":"synthetic-other-alias"}`)
+			case "refresh-only":
+				putIsolatedTestFile(t, path, `{"refreshToken":"synthetic-session-alias"}`)
+			case "wrong-mode":
+				putIsolatedTestFile(t, metadata, `{"name":"isolated","provider":"cursor","auth_mode":"keychain"}`)
+			case "wrong-registration":
+				putIsolatedTestFile(t, metadata, `{"name":"another","provider":"cursor","auth_mode":"oauth"}`)
+			case "external-registration":
+				putIsolatedTestFile(t, metadata, `{"name":"isolated","provider":"cursor","auth_mode":"oauth","base_path":"/another/account"}`)
+			case "locked":
+				putIsolatedTestFile(t, filepath.Join(root, ".lock"), `{}`)
+			case "linked-auth", "linked-directory":
+				linked := path
+				if fault == "linked-directory" {
+					linked = dir
+				}
+				if err := os.Rename(linked, linked+".previous"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(linked+".previous", linked); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+			case "nonregular-auth":
+				if err := os.Rename(path, path+".previous"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(path, 0700); err != nil {
+					t.Fatal(err)
+				}
+			case "oversized-auth":
+				if err := os.Truncate(path, MaxDiscoveryFileBytes+1); err != nil {
+					t.Fatal(err)
+				}
+			case "credential-whitespace":
+				putIsolatedTestFile(t, path, `{"accessToken":"synthetic-session with-space"}`)
+			case "vault-in-source":
+				vault = NewVault(filepath.Join(dir, "vault"))
+			case "canonical-appeared", "canonical-directory-appeared":
+				if path == legacy {
+					t.Skip("canonical and legacy Cursor paths coincide on this platform")
+				}
+				if fault == "canonical-directory-appeared" {
+					if err := os.Rename(dir, dir+".previous"); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := os.Rename(path, path+".previous"); err != nil {
+					t.Fatal(err)
+				}
+				putIsolatedTestFile(t, legacy, auth)
+			}
+			err := vault.backupIsolated("cursor", root, "saved", func(staged *Vault, files AuthFileSet, name string) error {
+				if err := staged.BackupWithOptions(files, name, BackupOptions{}); err != nil {
+					return err
+				}
+				switch fault {
+				case "auth-changed", "canonical-appeared":
+					putIsolatedTestFile(t, path, `{"accessToken":"synthetic-independent-login"}`)
+				case "registration-changed":
+					putIsolatedTestFile(t, metadata, `{"name":"isolated","provider":"cursor","auth_mode":"api-key"}`)
+				case "directory-replaced":
+					if err := os.Rename(dir, dir+".previous"); err != nil {
+						t.Fatal(err)
+					}
+					putIsolatedTestFile(t, path, auth)
+				case "canonical-directory-appeared":
+					if err := os.MkdirAll(dir, 0700); err != nil {
+						t.Fatal(err)
+					}
+				case "session-started":
+					putIsolatedTestFile(t, filepath.Join(root, ".lock"), `{}`)
+				case "destination-created":
+					putIsolatedTestFile(t, vault.BackupPath("cursor", name, "auth.json"), "independent-destination")
+				default:
+					t.Fatalf("invalid Cursor source reached preparation: %s", fault)
+				}
+				return nil
+			})
+			if err == nil {
+				t.Fatal("invalid or changed Cursor source was published")
+			}
+			if strings.Contains(err.Error(), "synthetic-") {
+				t.Fatal("Cursor snapshot diagnostic disclosed a credential")
+			}
+			if fault == "destination-created" {
+				if got, err := os.ReadFile(vault.BackupPath("cursor", "saved", "auth.json")); err != nil || string(got) != "independent-destination" {
+					t.Fatalf("independent destination was overwritten: %v", err)
+				}
+			} else if _, err := os.Lstat(vault.ProfilePath("cursor", "saved")); !os.IsNotExist(err) {
+				t.Fatalf("failed Cursor snapshot published a destination: %v", err)
+			}
+			if fault == "auth-changed" || fault == "canonical-appeared" {
+				if got, err := os.ReadFile(path); err != nil || string(got) != `{"accessToken":"synthetic-independent-login"}` {
+					t.Fatalf("snapshot rolled back an independent Cursor login: %v", err)
+				}
+			}
+		})
+	}
+}
+
 func TestIsolatedGrokVaultHandoff(t *testing.T) {
 	for _, tc := range []struct{ name, auth string }{
 		{"native-sso", "{\n  \"https://auth.x.ai::isolated\": {\"key\":\"synthetic-isolated-key\",\"auth_mode\":\"sso\",\"email\":\"isolated@example.test\",\"user_id\":\"isolated-user\"}\n}\n"},

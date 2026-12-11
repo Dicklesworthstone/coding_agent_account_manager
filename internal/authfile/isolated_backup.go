@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -62,6 +63,15 @@ func (v *Vault) BackupIsolatedGrok(profileRoot, target string) error {
 	})
 }
 
+// BackupIsolatedCursor saves the selected file-backed session or API key of a
+// stopped Cursor profile. Native keychain metadata and machine settings cannot
+// supply or relabel that credential, and existing vault names are preserved.
+func (v *Vault) BackupIsolatedCursor(profileRoot, target string) error {
+	return v.backupIsolated("cursor", profileRoot, target, func(prepared *Vault, files AuthFileSet, name string) error {
+		return prepared.BackupWithOptions(files, name, BackupOptions{})
+	})
+}
+
 // Preparation is injected for deterministic failure/concurrent-write tests.
 // Production always uses BackupWithOptions: credential validation, account
 // conflict checks, metadata generation and snapshot format have one owner.
@@ -92,6 +102,8 @@ func (v *Vault) backupIsolated(tool, profileRoot, target string, prepare func(*V
 		source, err = captureIsolatedAgy(profileRoot)
 	case "grok":
 		source, err = captureIsolatedGrok(profileRoot)
+	case "cursor":
+		source, err = captureIsolatedCursor(profileRoot)
 	default:
 		return fmt.Errorf("isolated backup does not support %q", tool)
 	}
@@ -148,7 +160,7 @@ func (v *Vault) backupIsolated(tool, profileRoot, target string, prepare func(*V
 		name := file.name
 		path := filepath.Join(captureDir, name)
 		files.Files = append(files.Files, AuthFileSpec{
-			Tool: tool, Path: path, Required: tool == "codex" || tool == "grok" || name == claudeCredentialsFile || (tool == "gemini" && name == "settings.json") || (tool == "agy" && name == agyTokenFile),
+			Tool: tool, Path: path, Required: tool == "codex" || tool == "grok" || tool == "cursor" || name == claudeCredentialsFile || (tool == "gemini" && name == "settings.json") || (tool == "agy" && name == agyTokenFile),
 		})
 		if file.data != nil {
 			if err := writeSwitchFile(path, file.data, true); err != nil {
@@ -390,6 +402,121 @@ func captureIsolatedGrok(profileRoot string) (*isolatedBackupSource, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+func captureIsolatedCursor(profileRoot string) (*isolatedBackupSource, error) {
+	return captureIsolatedCursorForOS(profileRoot, runtime.GOOS)
+}
+
+func captureIsolatedCursorForOS(profileRoot, goos string) (*isolatedBackupSource, error) {
+	s, err := readIsolatedBackupRegistration(profileRoot)
+	if err != nil {
+		return nil, err
+	}
+	mode, err := isolatedRegistrationMode(s.metadata.data, s.root, "cursor")
+	if err != nil {
+		return nil, err
+	}
+	if mode != "oauth" && mode != "api-key" {
+		return nil, fmt.Errorf("isolated Cursor source must explicitly select OAuth or a stored API key")
+	}
+	home := filepath.Join(s.root, "home")
+	homeDir, err := inspectIsolatedSourceDir(home)
+	if err != nil {
+		return nil, err
+	}
+	s.dirs = append(s.dirs, homeDir)
+	// Match the provider's pinned environment, never the caller's native
+	// HOME, XDG_CONFIG_HOME, CURSOR_CONFIG_DIR or APPDATA selection.
+	paths := ResolveCursorPaths(home, goos, func(key string) string {
+		switch key {
+		case "XDG_CONFIG_HOME":
+			return filepath.Join(home, ".config")
+		case "CURSOR_CONFIG_DIR":
+			return filepath.Join(home, ".cursor")
+		case "APPDATA":
+			return filepath.Join(home, "AppData", "Roaming")
+		}
+		return ""
+	})
+	seen := map[string]bool{home: true}
+	for _, path := range []string{paths.AuthFile, filepath.Join(home, ".cursor", "auth.json")} {
+		if len(s.observed) > 0 && s.observed[0].path == path {
+			continue // macOS already uses the legacy location as canonical.
+		}
+		var parents []string
+		for dir := filepath.Dir(path); dir != home; dir = filepath.Dir(dir) {
+			parents = append(parents, dir)
+		}
+		for i := len(parents) - 1; i >= 0; i-- {
+			dir := parents[i]
+			if seen[dir] {
+				continue
+			}
+			captured, err := inspectOptionalIsolatedSourceDir(dir)
+			if err != nil {
+				return nil, err
+			}
+			s.dirs = append(s.dirs, captured)
+			seen[dir] = true
+		}
+		auth, err := readIsolatedSourceFile(path, false, MaxDiscoveryFileBytes)
+		if err != nil {
+			return nil, err
+		}
+		s.observed = append(s.observed, auth)
+		if auth.info == nil {
+			continue
+		}
+		if err := validateIsolatedCursorSelection(auth.data, mode); err != nil {
+			return nil, fmt.Errorf("%w: isolated Cursor credential: %w", ErrInvalidCredentials, err)
+		}
+		s.configDir = filepath.Dir(path)
+		s.files = []isolatedSnapshotFile{{"auth.json", auth.path, auth.data}}
+		if err := s.unchanged(); err != nil {
+			return nil, err
+		}
+		return s, nil
+	}
+	return nil, fmt.Errorf("%w: isolated Cursor profile has no file-backed credential; native keychain metadata and ambient keys cannot be snapshotted", ErrNoCredentials)
+}
+
+func validateIsolatedCursorSelection(data []byte, mode string) error {
+	fields, err := strictCredentialObject(data)
+	if err != nil {
+		return err
+	}
+	if err := ValidateCredentialData("cursor", "auth.json", data); err != nil {
+		return err
+	}
+	var access, key string
+	_ = json.Unmarshal(fields["accessToken"], &access)
+	_ = json.Unmarshal(fields["apiKey"], &key)
+	// apiKey wins over a cached accessToken in native Cursor. Never export
+	// that cached session as an OAuth account or substitute an alternate key.
+	for _, alias := range []string{"api_key", "OPENAI_API_KEY"} {
+		raw, present := fields[alias]
+		if !present || strings.TrimSpace(string(raw)) == "null" {
+			continue
+		}
+		var value string
+		if json.Unmarshal(raw, &value) != nil || value != "" && value != key {
+			return fmt.Errorf("saved API key fields conflict with the selected native credential")
+		}
+	}
+	selected := access
+	if mode == "api-key" {
+		selected = key
+	} else if strings.TrimSpace(key) != "" {
+		return fmt.Errorf("OAuth registration selects a stored API key; re-import the selected login")
+	}
+	if strings.TrimSpace(selected) == "" {
+		return fmt.Errorf("saved credential does not match the registered authentication mode")
+	}
+	if strings.ContainsAny(selected, " \t\r\n\x00") {
+		return fmt.Errorf("selected credential contains invalid whitespace or control bytes")
+	}
+	return nil
 }
 
 func captureIsolatedClaude(profileRoot string) (*isolatedBackupSource, error) {

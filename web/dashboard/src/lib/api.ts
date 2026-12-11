@@ -86,7 +86,7 @@ export interface ProfilesResponse {
 
 export interface IsolatedProfileInfo {
   source: "isolated";
-  tool: "claude" | "codex" | "gemini" | "agy" | "grok";
+  tool: "claude" | "codex" | "gemini" | "agy" | "grok" | "cursor";
   name: string;
   description?: string;
   tags?: string[];
@@ -480,10 +480,10 @@ export function parseProfiles(value: unknown): ProfilesResponse {
 export function parseIsolatedProfiles(value: unknown): IsolatedProfilesResponse {
   if (!record(value) || typeof value.available !== "boolean" ||
     !Array.isArray(value.supported_tools) || !value.supported_tools.every((tool) =>
-      typeof tool === "string" && ["claude", "codex", "gemini", "agy", "grok"].includes(tool)) ||
+      typeof tool === "string" && ["claude", "codex", "gemini", "agy", "grok", "cursor"].includes(tool)) ||
     !Array.isArray(value.profiles) || (!value.available && value.profiles.length > 0) ||
     !value.profiles.every((profile) => record(profile) && profile.source === "isolated" &&
-      typeof profile.tool === "string" && ["claude", "codex", "gemini", "agy", "grok"].includes(profile.tool) &&
+      typeof profile.tool === "string" && ["claude", "codex", "gemini", "agy", "grok", "cursor"].includes(profile.tool) &&
       typeof profile.name === "string" && profile.name.length > 0 &&
       typeof profile.locked === "boolean" && typeof profile.snapshot_available === "boolean" &&
       !(profile.locked && profile.snapshot_available) &&

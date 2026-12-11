@@ -173,7 +173,7 @@ type IsolatedProfileInfo struct {
 	SnapshotReason    string   `json:"snapshot_reason,omitempty"`
 }
 
-var isolatedSnapshotTools = []string{"claude", "codex", "gemini", "agy", "grok"}
+var isolatedSnapshotTools = []string{"claude", "codex", "gemini", "agy", "grok", "cursor"}
 
 func supportsIsolatedSnapshot(tool string) bool {
 	for _, supported := range isolatedSnapshotTools {
@@ -591,7 +591,7 @@ func (h *Handlers) GetProfiles(tool string) (*ProfilesResponse, error) {
 // means the action can be attempted; the backup engine validates the credential.
 func (h *Handlers) GetIsolatedProfiles(ctx context.Context, tool string) (*IsolatedProfilesResponse, error) {
 	if tool != "" && !supportsIsolatedSnapshot(tool) {
-		return nil, fmt.Errorf("isolated snapshots support claude, codex, gemini, agy and grok")
+		return nil, fmt.Errorf("isolated snapshots support claude, codex, gemini, agy, grok and cursor")
 	}
 	resp := &IsolatedProfilesResponse{
 		Available: h.profiles != nil && strings.TrimSpace(h.profiles.BasePath()) != "", SupportedTools: append([]string(nil), isolatedSnapshotTools...),
@@ -644,6 +644,8 @@ func (h *Handlers) GetIsolatedProfiles(ctx context.Context, tool string) (*Isola
 				info.SnapshotReason = "This Antigravity profile does not explicitly select OAuth."
 			case selectedTool == "grok" && registered.AuthMode != "oauth":
 				info.SnapshotReason = "This Grok profile does not explicitly select native OAuth."
+			case selectedTool == "cursor" && registered.AuthMode != "oauth" && registered.AuthMode != "api-key":
+				info.SnapshotReason = "This Cursor profile does not explicitly select a session or saved API key."
 			case h.vault == nil:
 				info.SnapshotReason = "The vault is unavailable."
 			default:
@@ -1181,7 +1183,7 @@ func (h *Handlers) Backup(req BackupRequest) (*BackupResponse, error) {
 // in the same guarded bridge used by caam profile backup.
 func (h *Handlers) BackupIsolated(ctx context.Context, req IsolatedBackupRequest) (*IsolatedBackupResponse, error) {
 	if req.Source != "isolated" || !supportsIsolatedSnapshot(req.Tool) {
-		return nil, fmt.Errorf("source must be isolated and tool must be claude, codex, gemini, agy or grok")
+		return nil, fmt.Errorf("source must be isolated and tool must be claude, codex, gemini, agy, grok or cursor")
 	}
 	if req.SourceProfile == "" || req.Profile == "" || strings.TrimSpace(req.SourceProfile) != req.SourceProfile || strings.TrimSpace(req.Profile) != req.Profile {
 		return nil, fmt.Errorf("source_profile and profile must be nonempty names without surrounding whitespace")

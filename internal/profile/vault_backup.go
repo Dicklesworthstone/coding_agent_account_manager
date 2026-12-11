@@ -26,8 +26,10 @@ func (s *Store) BackupToVault(vault *authfile.Vault, tool, name, target string) 
 		backup = vault.BackupIsolatedAgy
 	case "grok":
 		backup = vault.BackupIsolatedGrok
+	case "cursor":
+		backup = vault.BackupIsolatedCursor
 	default:
-		return fmt.Errorf("isolated-to-vault backup supports claude, codex, gemini, agy and grok")
+		return fmt.Errorf("isolated-to-vault backup supports claude, codex, gemini, agy, grok and cursor")
 	}
 	return s.withVaultBackupSource(tool, name, func(root string) error {
 		return backup(root, target)

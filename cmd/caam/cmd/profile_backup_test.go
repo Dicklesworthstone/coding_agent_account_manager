@@ -214,6 +214,78 @@ func TestProfileBackupGrokSelectedIsolatedSource(t *testing.T) {
 	}
 }
 
+func TestProfileBackupCursorSelectedIsolatedSource(t *testing.T) {
+	for _, mode := range []string{"oauth", "api-key"} {
+		for _, command := range []string{"profile-backup", "backup-from-profile"} {
+			t.Run(mode+"/"+command, func(t *testing.T) {
+				home := t.TempDir()
+				t.Setenv("HOME", home)
+				t.Setenv("USERPROFILE", home)
+				t.Setenv("CAAM_HOME", filepath.Join(home, "caam"))
+				t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "native-config"))
+				t.Setenv("XDG_DATA_HOME", filepath.Join(home, "native-data"))
+				t.Setenv("APPDATA", filepath.Join(home, "native-appdata"))
+				t.Setenv("CURSOR_CONFIG_DIR", filepath.Join(home, "native-cursor"))
+				t.Setenv("CURSOR_API_KEY", "synthetic-ambient-cursor-key")
+				t.Setenv("CURSOR_AUTH_TOKEN", "synthetic-ambient-cursor-session")
+				source, err := profile.NewStore(profile.DefaultStorePath()).Create("cursor", "isolated", mode)
+				if err != nil {
+					t.Fatal(err)
+				}
+				path := authfile.ResolveCursorPaths(source.HomePath(), runtime.GOOS, func(string) string { return "" }).AuthFile
+				auth := `{"accessToken":"synthetic-isolated-cursor-session","refreshToken":"synthetic-isolated-cursor-refresh"}`
+				if mode == "api-key" {
+					auth = `{"apiKey":"synthetic-isolated-cursor-key","accessToken":"synthetic-unused-cursor-session"}`
+				}
+				for name, content := range map[string]string{
+					path: auth,
+					filepath.Join(source.HomePath(), ".cursor", "cli-config.json"): `{"authInfo":{"email":"unverified@example.test"},"permissions":{"allow":["Shell(*)"]}}`,
+					filepath.Join(source.HomePath(), ".cursor", "settings.json"):   `{"model":"isolated-machine-setting"}`,
+				} {
+					if err := os.MkdirAll(filepath.Dir(name), 0700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(name, []byte(content), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				before, err := captureBackupTree(source.BasePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var out, stderr string
+				if command == "profile-backup" {
+					out, stderr, err = executeProfileBackupTest(t, "cursor", "isolated", "--as", "saved", "--json")
+				} else {
+					out, stderr, err = executeBackupSourceTest(t, "cursor", "saved", "--from-profile", "isolated", "--json")
+				}
+				var result profileBackupResult
+				if err != nil || json.Unmarshal([]byte(out), &result) != nil || !result.Success || !result.Published || result.Tool != "cursor" || result.SourceProfile != "isolated" || stderr != "" {
+					t.Fatalf("isolated Cursor CLI backup failed: %v; %s; %s", err, out, stderr)
+				}
+				if got, err := os.ReadFile(filepath.Join(result.Path, "auth.json")); err != nil || string(got) != auth {
+					t.Fatalf("CLI saved the wrong Cursor account: %v", err)
+				}
+				for _, name := range []string{"cli-config.json", "settings.json"} {
+					if _, err := os.Lstat(filepath.Join(result.Path, name)); !os.IsNotExist(err) {
+						t.Fatalf("CLI copied Cursor machine configuration %s: %v", name, err)
+					}
+				}
+				if strings.Contains(out, "synthetic-") || strings.Contains(stderr, "synthetic-") {
+					t.Fatal("snapshot result disclosed a Cursor credential")
+				}
+				assertBackupTreeUnchanged(t, source.BasePath, before)
+				native := authfile.ResolveCursorPaths(home, runtime.GOOS, os.Getenv)
+				for _, name := range []string{native.AuthFile, filepath.Join(native.ConfigDir, "cli-config.json")} {
+					if _, err := os.Lstat(name); !os.IsNotExist(err) {
+						t.Fatalf("isolated snapshot initialized a native Cursor store: %v", err)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestProfileBackupCommandNonDisruptiveJSON(t *testing.T) {
 	config, live := setupProfileBackupCommand(t)
 	marker := filepath.Join(t.TempDir(), "keychain-called")

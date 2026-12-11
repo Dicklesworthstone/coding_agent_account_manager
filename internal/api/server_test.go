@@ -1406,7 +1406,7 @@ func TestIsolatedProfileRoutesRequireExplicitSourceAndAuthorization(t *testing.T
 		status             int
 	}{
 		{http.MethodPost, "/api/v1/isolated-profiles", `{}`, http.StatusMethodNotAllowed},
-		{http.MethodGet, "/api/v1/isolated-profiles?tool=cursor", "", http.StatusBadRequest},
+		{http.MethodGet, "/api/v1/isolated-profiles?tool=unsupported", "", http.StatusBadRequest},
 		{http.MethodGet, "/api/v1/actions/backup-isolated", "", http.StatusMethodNotAllowed},
 		{http.MethodPost, "/api/v1/actions/backup-isolated", `{"tool":"codex","source_profile":"work","profile":"saved"}`, http.StatusBadRequest},
 		{http.MethodPost, "/api/v1/actions/backup-isolated", `{"source":"native","tool":"codex","source_profile":"work","profile":"saved"}`, http.StatusBadRequest},
@@ -1440,6 +1440,57 @@ func TestIsolatedProfileRoutesRequireExplicitSourceAndAuthorization(t *testing.T
 		t.Fatalf("existing destination was overwritten: %d %s", got.Code, got.Body.String())
 	}
 	assertAPIActivationFile(t, h.vault.BackupPath("codex", "saved", "auth.json"), credential)
+}
+
+func TestIsolatedCursorRoutesPublishSelectedAccount(t *testing.T) {
+	for _, mode := range []string{"oauth", "api-key"} {
+		t.Run(mode, func(t *testing.T) {
+			h, registered, sourcePath, credential := apiIsolatedFixture(t, "cursor")
+			if mode == "oauth" {
+				registered.AuthMode = mode
+				if err := registered.Save(); err != nil {
+					t.Fatal(err)
+				}
+				credential = []byte(`{"accessToken":"synthetic-isolated-B-session","refreshToken":"synthetic-isolated-B-refresh"}`)
+				writeAPIActivationFile(t, sourcePath, credential)
+			}
+			server, err := NewServer(Config{TokenPath: filepath.Join(t.TempDir(), "api-token")}, h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := func(method, path, body string) *httptest.ResponseRecorder {
+				r := httptest.NewRequest(method, path, strings.NewReader(body))
+				r.Header.Set("Content-Type", "application/json")
+				r.Header.Set("Authorization", "Bearer "+server.Token())
+				w := httptest.NewRecorder()
+				server.handler().ServeHTTP(w, r)
+				return w
+			}
+			got := request(http.MethodGet, "/api/v1/isolated-profiles?tool=cursor", "")
+			var inventory IsolatedProfilesResponse
+			if got.Code != http.StatusOK || json.Unmarshal(got.Body.Bytes(), &inventory) != nil || inventory.Count != 1 || !inventory.Profiles[0].SnapshotAvailable || inventory.Profiles[0].Tool != "cursor" {
+				t.Fatalf("Cursor isolated inventory failed: %d %s", got.Code, got.Body.String())
+			}
+			got = request(http.MethodPost, "/api/v1/actions/backup-isolated", `{"source":"isolated","tool":"cursor","source_profile":"work","profile":"saved"}`)
+			var result IsolatedBackupResponse
+			if got.Code != http.StatusOK || json.Unmarshal(got.Body.Bytes(), &result) != nil || !result.Success || !result.Published || result.Tool != "cursor" || result.SourceProfile != "work" || result.Profile != "saved" {
+				t.Fatalf("Cursor snapshot route failed: %d %s", got.Code, got.Body.String())
+			}
+			if strings.Contains(got.Body.String(), "synthetic-") {
+				t.Fatal("Cursor snapshot response disclosed a credential")
+			}
+			assertAPIActivationFile(t, h.vault.BackupPath("cursor", "saved", "auth.json"), credential)
+			assertAPIActivationFile(t, sourcePath, credential)
+			select {
+			case event := <-server.eventCh:
+				if event.Type != "profile_backed_up" {
+					t.Fatalf("Cursor publication notification = %+v", event)
+				}
+			default:
+				t.Fatal("Cursor publication did not refresh saved profiles")
+			}
+		})
+	}
 }
 
 func TestIsolatedRegistrationWatchesExcludePrivateHomes(t *testing.T) {

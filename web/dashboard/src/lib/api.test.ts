@@ -85,7 +85,7 @@ describe("isolated source contract", () => {
 
   it("keeps empty, unavailable, and available registrations distinct", () => {
     for (const available of [true, false]) {
-      expect(parseIsolatedProfiles({ available, supported_tools: ["claude", "codex", "gemini", "agy", "grok"], profiles: [] }))
+      expect(parseIsolatedProfiles({ available, supported_tools: ["claude", "codex", "gemini", "agy", "grok", "cursor"], profiles: [] }))
         .toMatchObject({ available, count: 0, profiles: [] });
     }
     expect(parseIsolatedProfiles({ available: true, supported_tools: ["codex"], profiles: [source] }).profiles[0].source).toBe("isolated");
@@ -93,10 +93,12 @@ describe("isolated source contract", () => {
       .toMatchObject({ count: 1, profiles: [{ source: "isolated", tool: "agy", name: "work" }] });
     expect(parseIsolatedProfiles({ available: true, supported_tools: ["grok"], profiles: [{ ...source, tool: "grok" }] }))
       .toMatchObject({ count: 1, profiles: [{ source: "isolated", tool: "grok", name: "work" }] });
+    expect(parseIsolatedProfiles({ available: true, supported_tools: ["cursor"], profiles: [{ ...source, tool: "cursor" }] }))
+      .toMatchObject({ count: 1, profiles: [{ source: "isolated", tool: "cursor", name: "work" }] });
   });
 
   it.each([
-    { ...source, source: "vault" }, { ...source, tool: "cursor" }, { ...source, locked: true },
+    { ...source, source: "vault" }, { ...source, tool: "unsupported" }, { ...source, locked: true },
     { ...source, snapshot_available: "true" }, { ...source, name: "" },
   ])("rejects ambiguous or inconsistent isolated profile data %j", (profile) => {
     expect(() => parseIsolatedProfiles({ available: true, supported_tools: ["codex"], profiles: [profile] })).toThrow(/invalid isolated profile/);

@@ -6,11 +6,78 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 )
+
+func TestVaultBackupCursorImportedSource(t *testing.T) {
+	for _, tc := range []struct{ mode, auth string }{
+		{"oauth", "{\n  \"accessToken\":\"synthetic-imported-session\", \"refreshToken\":\"synthetic-session-alias\", \"email\":\"imported@example.test\"\n}\n"},
+		{"api-key", `{"apiKey":"synthetic-imported-key","accessToken":"synthetic-cached-session"}`},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			store := NewStore(filepath.Join(t.TempDir(), "profiles"))
+			relative := filepath.Join(".config", "cursor", "auth.json")
+			switch runtime.GOOS {
+			case "darwin":
+				relative = filepath.Join(".cursor", "auth.json")
+			case "windows":
+				relative = filepath.Join("AppData", "Roaming", "Cursor", "auth.json")
+			}
+			result, err := store.Import(context.Background(), "cursor", "source", tc.mode, false, func(p *Profile) error {
+				path := filepath.Join(p.HomePath(), relative)
+				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+					return err
+				}
+				return os.WriteFile(path, []byte(tc.auth), 0600)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			source := result.Profile
+			before, err := os.ReadFile(source.MetaPath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			vault := authfile.NewVault(filepath.Join(t.TempDir(), "vault"))
+			if err := source.Lock(); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.BackupToVault(vault, "cursor", "source", "saved"); err == nil {
+				t.Fatal("running imported Cursor source was snapshotted")
+			}
+			if !source.IsLocked() {
+				t.Fatal("snapshot cleared the source session lock")
+			}
+			if _, err := os.Lstat(vault.ProfilePath("cursor", "saved")); !os.IsNotExist(err) {
+				t.Fatalf("busy Cursor source published a destination: %v", err)
+			}
+			if err := source.Unlock(); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.BackupToVault(vault, "cursor", "source", "saved"); err != nil {
+				t.Fatal(err)
+			}
+			for _, path := range []string{filepath.Join(source.HomePath(), relative), vault.BackupPath("cursor", "saved", "auth.json")} {
+				if got, err := os.ReadFile(path); err != nil || string(got) != tc.auth {
+					t.Fatalf("imported Cursor account did not survive the vault handoff: %v", err)
+				}
+			}
+			if after, err := os.ReadFile(source.MetaPath()); err != nil || string(after) != string(before) {
+				t.Fatalf("Cursor source registration changed during backup: %v", err)
+			}
+			if err := source.Lock(); err != nil {
+				t.Fatalf("snapshot retained the source mutation lock: %v", err)
+			}
+			if err := source.Unlock(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
 
 func TestVaultBackupGrokRequiresStoppedRegisteredSource(t *testing.T) {
 	store := NewStore(filepath.Join(t.TempDir(), "profiles"))
@@ -144,7 +211,7 @@ func TestVaultBackupHoldsSourceAgainstManagedWriters(t *testing.T) {
 
 func TestVaultBackupRejectsBusySourceBeforeCapture(t *testing.T) {
 	store := NewStore(filepath.Join(t.TempDir(), "profiles"))
-	for _, tool := range []string{"claude", "codex", "gemini", "agy", "grok"} {
+	for _, tool := range []string{"claude", "codex", "gemini", "agy", "grok", "cursor"} {
 		t.Run(tool, func(t *testing.T) {
 			unlock, err := store.lockMutation(tool, "source")
 			if err != nil {
