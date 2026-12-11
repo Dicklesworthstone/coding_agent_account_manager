@@ -283,7 +283,7 @@ credential store. Keychain-only native logins use `caam auth import claude`.
 
 ### 3. Shallow Profiles (Concurrent Multi-Account Multiplexing)
 
-A "shallow" `$HOME` per identity: provider authentication files stay private while development tools and shared resources are linked back to your real `~/`. On macOS, Claude profiles also keep `Library` private to exclude Keychains. Designed for orchestrators that fan N parallel agent sessions across N accounts on the same machine.
+A "shallow" `$HOME` per identity: provider authentication files stay private while development tools and shared resources are linked back to your real `~/`. By default, Claude profiles on macOS also keep `Library` private to exclude Keychains; explicitly configured [host-Keychain setup-token seats](#claude-setup-token-seats-with-the-host-keychain) can share them. Designed for orchestrators that fan N parallel agent sessions across N accounts on the same machine.
 
 **Supported providers:** `claude`, `codex`, and `agy` (Antigravity). Each provider keeps its own identity files real and private, using the layouts below. The provider is inferred from `--from-vault <tool>/<profile>`, or set explicitly with `--tool claude|codex|agy` (defaults to `claude`). On spawn, caam repoints `HOME` at the shallow profile and pins the provider's home var (`CODEX_HOME` / `GEMINI_HOME`) so a stray inherited value can't pull the real identity back in.
 
@@ -307,7 +307,7 @@ caam shallow-spawn carol &   # session 3, carol's Antigravity identity
 wait
 ```
 
-Layout under `~/orch-homes/<name>/` — **claude** (the `codex` and `agy` real-file sets are listed below):
+Default layout under `~/orch-homes/<name>/` — **claude** (the `codex` and `agy` real-file sets are listed below):
 
 | Path | Real or symlink? | Why |
 |------|------------------|-----|
@@ -396,8 +396,9 @@ repairing them.
 **Subcommands:**
 
 ```bash
-caam shallow-profile create <name> [--tool claude|codex|agy] [--from-vault <tool>/<profile>] [--from-file <path>] [--force] [--json]
+caam shallow-profile create <name> [--tool claude|codex|agy] [--from-vault <tool>/<profile>] [--from-file <path>] [--host-keychain] [--force] [--json]
 caam shallow-profile list [--json]
+caam shallow-profile keychain <name> [--host-keychain[=false]] [--json]
 caam shallow-profile delete <name> [--force] [--json]
 caam shallow-profile sync-config <name>|--all [--json]   # reconcile shared config with your real HOME
 caam shallow-spawn <name>                     # open the profile's own provider CLI (claude / codex / agy) in this terminal
@@ -443,11 +444,13 @@ or malformed documents are refused before any environment is printed. Run
 preparation, resolving any reported configuration errors before exporting.
 Missing private settings remain absent. On errors, shell output contains a
 failing `false` command; JSON mode leaves stdout empty and returns an error.
-Explicit setup-token input cannot be combined with environment export.
+Descriptor-based setup-token input cannot be combined with environment export.
+Recorded host-Keychain seats instead require an environment token as described
+below.
 
 #### One-launch Claude setup tokens
 
-Shallow launches remove inherited `CLAUDE_CODE_OAUTH_TOKEN` and
+Ordinary shallow launches remove inherited `CLAUDE_CODE_OAUTH_TOKEN` and
 `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR` values. An ambient credential must
 never silently replace the selected profile's identity. To deliberately use a
 `claude setup-token` credential for one launch, pass it through a dedicated
@@ -487,9 +490,10 @@ before reading the credential. An explicitly authorized token is placed in
 that child's `CLAUDE_CODE_OAUTH_TOKEN`; CAAM never stores it in profile
 metadata, settings, or the vault, and never adds it to arguments or prints
 it. The next launch again uses the profile's stored identity unless it
-receives its own explicit descriptor. Every nested shallow launch, including
-Codex and agy, removes the outer launch's Claude OAuth token and descriptor
-variable.
+receives its own explicit descriptor. Nested ordinary shallow launches,
+including Codex and agy, remove the outer launch's Claude OAuth token and
+descriptor variable. The recorded host-Keychain mode below deliberately
+requires a setup token on every launch instead.
 
 The token is still a credential in Claude's process environment and is
 available to its descendants in the normal way. This feature controls
@@ -502,9 +506,51 @@ so CAAM rejects the flag there. Use the Linux build inside WSL for this
 workflow. There is no fallback to ambient credentials or a persistent token
 store.
 
+#### Claude setup-token seats with the host Keychain
+
+For macOS orchestration that supplies a Claude setup token for each seat and
+needs the host Keychain for tools such as `gh` and git, opt in explicitly
+([issue #138](https://github.com/Dicklesworthstone/coding_agent_account_manager/issues/138)):
+
+```bash
+caam shallow-profile create seat-01 --tool claude --host-keychain
+# Or enable an existing profile, preserving its files and credentials:
+caam shallow-profile keychain seat-01 --host-keychain
+caam shallow-profile keychain seat-01 --json
+caam shallow-profile list
+```
+
+The choice is recorded in the profile's `.caam-shallow.json` metadata and shown
+in list output. Every launch, including a custom command such as `gh`, must
+receive a valid `CLAUDE_CODE_OAUTH_TOKEN` from the caller. A direct Claude launch
+can instead use `--claude-oauth-token-fd` as above; that explicit descriptor wins
+over an inherited token. Missing or invalid tokens stop the command before
+profile preparation. CAAM never prints or stores the token, and it never puts
+the token in command arguments.
+
+On macOS, this mode permits existing host `Library` and `Library/Preferences`
+links, including `com.apple.security.plist`. A normal spawn adds missing host
+Keychain links when needed without changing the host files. Claude Agent View
+is disabled, and private settings that replace the setup token, change its
+authentication route, or reenable Agent View are refused. This deliberately
+shares the host Keychain with the launched process and its descendants.
+
+`--print-env` requires the token in CAAM's environment. Its shell output checks
+and exports the caller's current token when evaluated, without containing the
+token value. JSON output adds
+`"required_environment":["CLAUDE_CODE_OAUTH_TOKEN"]`; wrappers must retain and
+validate that variable as well as applying the `set` and `unset` fields.
+Export remains read-only and does not create missing Keychain links.
+
+To restore the ordinary policy, run
+`caam shallow-profile keychain seat-01 --host-keychain=false`. This changes
+metadata only; it leaves shared files and links intact. If the ordinary checks
+then reject the layout, create a new ordinary profile. Native macOS behavior
+with `security`, `gh`, git and Claude still needs platform qualification.
+
 #### macOS: upgrading existing Claude shallow profiles
 
-New Claude shallow profiles use private `Library` and `Library/Preferences`
+By default, new Claude shallow profiles use private `Library` and `Library/Preferences`
 directories on macOS. Non-Keychain resources and ordinary app preferences
 are linked from your real HOME. `Library/Keychains` and the preference file
 `Library/Preferences/com.apple.security.plist` are excluded: the latter can
@@ -528,7 +574,7 @@ each launch and export if the entry reappears. Existing private files and
 directories keep their contents. Ordinary preference links retain their
 passthrough behavior, including temporarily dangling links.
 
-If an existing profile exposes `Library/Preferences/com.apple.security.plist`,
+Without explicit host-Keychain mode, if an existing profile exposes `Library/Preferences/com.apple.security.plist`,
 normal launch, `--no-sync-config`, and environment export refuse it before
 changing the layout. CAAM neither reads the preference contents nor rewrites or
 removes the file. Create a new Claude shallow profile with this build and seed
@@ -552,15 +598,16 @@ Use the same `--base` or `CAAM_SHALLOW_HOMES_DIR` override as your usual
 launcher, if you have one. Linux and other providers retain their existing
 layouts.
 
-> **macOS Keychain note (#138):** Because macOS Claude shallow profiles withhold
+> **macOS Keychain note (#138):** Ordinary macOS Claude shallow profiles withhold
 > `Library/Keychains` to prevent Claude Code from reading the host login
 > Keychain, tools launched inside a shallow Claude session that rely on the
 > default macOS Keychain (`security default-keychain`, `gh` with keyring
 > storage, `git`'s `osxkeychain` credential helper, and interactive Claude
 > `/login`) can have no default keychain. Pinned host preferences are withheld
 > from new profiles and refused in existing profiles because they bypass
-> account isolation. Full native Keychain support for these tools remains open
-> in [issue #138](https://github.com/Dicklesworthstone/coding_agent_account_manager/issues/138).
+> account isolation. Setup-token seats can explicitly select the host-Keychain
+> mode described above. Native platform qualification remains open in
+> [issue #138](https://github.com/Dicklesworthstone/coding_agent_account_manager/issues/138).
 > Do **not** click "Reset To Defaults" if macOS prompts during `/login`. Instead,
 > seed Claude shallow credentials with
 > `caam shallow-profile create <name> --from-vault claude/<profile>`, and use
@@ -686,7 +733,7 @@ launch. `--print-env` stays read-only.
 - `~/.claude/settings.json` — API key mode via `apiKeyHelper`
 - `~/Library/Application Support/Claude/config.json` — macOS: Claude Desktop's encrypted OAuth token cache (only its `oauth:tokenCache*` fields are tracked, so recent Claude Code builds can't reassert the previous account after a switch)
 
-**macOS login keychain:** on a Mac, Claude Code keeps the OAuth blob as a generic password in the login keychain (service `Claude Code-credentials`) and only falls back to `~/.claude/.credentials.json` when the keychain is unreachable. caam treats the keychain as authoritative and that file as its 0600 mirror: `backup` reads the item into the profile, `activate` writes the profile's token back into it, and `logout` removes it. A locked keychain, or a denied access prompt, fails `backup` and `activate` loudly rather than reporting a switch that did not happen. `caam doctor` reports the item's readability; `CAAM_KEYCHAIN=0` turns the bridge off and falls back to the file. On macOS, new Claude shallow profiles use private `Library` and `Library/Preferences` directories that exclude `Keychains` and `com.apple.security.plist`, keeping the host login Keychain out of HOME-based selection. Normal `shallow-spawn` repairs older whole-Library links when they expose no unsafe preference; profiles exposing the security preference require a new profile. See the [upgrade and environment-export guidance above](#macos-upgrading-existing-claude-shallow-profiles).
+**macOS login keychain:** on a Mac, Claude Code keeps the OAuth blob as a generic password in the login keychain (service `Claude Code-credentials`) and only falls back to `~/.claude/.credentials.json` when the keychain is unreachable. caam treats the keychain as authoritative and that file as its 0600 mirror: `backup` reads the item into the profile, `activate` writes the profile's token back into it, and `logout` removes it. A locked keychain, or a denied access prompt, fails `backup` and `activate` loudly rather than reporting a switch that did not happen. `caam doctor` reports the item's readability; `CAAM_KEYCHAIN=0` turns the bridge off and falls back to the file. By default, new Claude shallow profiles on macOS use private `Library` and `Library/Preferences` directories that exclude `Keychains` and `com.apple.security.plist`, keeping the host login Keychain out of HOME-based selection. Default-mode `shallow-spawn` repairs older whole-Library links when they expose no unsafe preference; profiles exposing the security preference require a new profile for default isolation. Explicit [host-Keychain setup-token seats](#claude-setup-token-seats-with-the-host-keychain) can retain supported host links when the caller supplies a setup token on every launch. See the [upgrade and environment-export guidance above](#macos-upgrading-existing-claude-shallow-profiles).
 
 **Login Command:** Inside Claude Code, type `/login`
 
@@ -1111,7 +1158,7 @@ carol@gmail.com
 | `caam paths [tool]` | Show auth file locations for each tool |
 | `caam clear <tool>` | Remove auth files (logout state) |
 | `caam alias <tool> <profile> <alias>` | Create a short alias for a profile |
-| `caam rename <tool> <old> <new>` | Copy a vault profile to a new name (non-destructive). To save a stopped isolated Claude, Codex, or Gemini account to the vault, run `caam backup <tool> <name> --from-profile <isolated>` |
+| `caam rename <tool> <old> <new>` | Copy a vault profile to a new name (non-destructive). To save a stopped isolated Claude, Codex, Gemini, or Antigravity account to the vault, run `caam backup <tool> <name> --from-profile <isolated>` |
 | `caam keepalive [claude\|grok\|live-profile ...]` | Renew idle native logins in their owning homes; `--dry-run`, `--json`, `--print-systemd` |
 | `caam uninstall` | Restore originals from `_original` and remove caam data/config |
 
@@ -1176,6 +1223,28 @@ Managed native runs and sign-ins pass file-storage selection to `agy` when
 authentication or storage overrides keep their priority; their quota reports
 are not attributed to the native vault account.
 
+An isolated Antigravity account can enter the vault without changing the native
+login. After exiting its `caam exec agy` or `caam login agy` session, run:
+
+```bash
+caam profile backup agy work --as work-snapshot
+# Equivalent source selection through the ordinary backup command:
+caam backup agy work-snapshot --from-profile work
+```
+
+The dashboard's isolated-account list offers the same snapshot action. It saves
+only that registration's `antigravity-oauth-token`; shared Gemini credentials,
+machine settings and the native keychain are outside the snapshot. Existing
+vault names are never replaced, and changed or locked sources are refused.
+The copies share one OAuth grant, so keep the isolated session stopped while
+using the vault copy. Activate the snapshot explicitly when you want to switch
+the native account.
+
+Automatic sync retains its existing provider policy. Antigravity credential
+replication is not yet supported by the automatic transfer protocol: an enabled
+sync pool reports that limitation while preserving the successful local snapshot.
+An explicitly configured `host-local` policy can queue profile metadata.
+
 On Linux, `caam limits agy` reads the native CLI's five-hour and weekly quota
 for each model group. Use `--model gemini` or `--model claude` to select the
 Gemini or Claude/GPT group; without a model, every group constrains account
@@ -1185,17 +1254,29 @@ selection. An exhausted third-party group does not hide usable Gemini capacity.
 caam limits agy --model gemini
 caam limits agy --model claude --best
 caam limits agy --profile work --source isolated --format json
+caam limits agy --profile work --source live --model gemini
 ```
 
 The probe requires a recognized AGY version at least 1.1.11. It uses the native
 read-only `/usage` command, or `agy usage` from version 1.5.22, in a temporary
 home containing only the selected access credential. It does not copy refresh
-tokens, user hooks, plugins, or project configuration. Expired saved access
-tokens need native renewal and a fresh backup; the quota probe never renews a
-saved grant. Missing, incomplete, or failed measurements cannot become available
+tokens, user hooks, plugins, or project configuration. Expired access tokens
+need native renewal; the quota probe never renews a saved grant. For saved-source
+queries, back up the renewed login before measuring it. Missing, incomplete, or
+failed measurements cannot become available
 capacity. macOS and Windows probes report unavailable because their native
 system-keyring selection cannot yet be isolated; use `/usage` inside the selected
 Antigravity account on those platforms.
+
+On Linux, `--source live --profile work` can instead follow the native login's
+renewed access token without replacing the saved `work` snapshot. It honors
+`GEMINI_HOME` and requires either the exact saved token pair or the same renewal
+token, with consistent OAuth method, client and account evidence. Matching email
+labels alone cannot establish that relationship. If the native login belongs to
+another account, its renewal token changed, or either source changes during the
+probe, the reading is refused. A changed renewal token requires a fresh backup
+of the intended login. Shared Gemini account files are not used to identify the
+AGY account, and neither the saved credential nor the native login is modified.
 
 A quota reading expires at the reported reset for the selected model group.
 If that window resets while CAAM is choosing or switching accounts, CAAM
@@ -2941,7 +3022,7 @@ snapshot; replacing an existing snapshot requires a separate opt-in and a
 confirmation naming that account. Failed or uncertain actions remain visible,
 and successful actions refresh the displayed state.
 
-The **Isolated profiles** section shows Claude, Codex, and Gemini registrations
+The **Isolated profiles** section shows Claude, Codex, Gemini, and Antigravity registrations
 created by setup, `caam auth import`, or `caam profile add`. Choose a stopped
 registration and a new vault name to save that account's login for later
 activation. This action reads the selected isolated account and leaves the
@@ -2958,7 +3039,10 @@ Integrations can use `GET /api/v1/isolated-profiles` and
 `source_profile`, and the new destination `profile`. A response can report
 `published: true` with `success: false` when the complete snapshot was saved
 but its durability could not be confirmed. Inspect the refreshed inventory
-before retrying; published snapshots are queued for enabled automatic sync.
+before retrying. Published snapshots are queued for enabled automatic sync when
+the provider's transfer policy supports it. Antigravity credential replication
+is not yet supported; explicit `host-local` policy can queue metadata, while an
+unsupported automatic transfer produces a warning without losing the local snapshot.
 
 The **Usage → Subscription quota** panel measures Claude and Codex quota from
 selected vault accounts. Choose a provider and account, then **Refresh quota**.

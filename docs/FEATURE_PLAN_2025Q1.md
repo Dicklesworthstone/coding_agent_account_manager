@@ -197,15 +197,28 @@ verification. External key helpers remain unsupported. Source registration,
 both possible config layouts, settings, credentials and session locks stay
 guarded through publication, and existing vault names are never replaced.
 
-Imported Claude, Codex, and Gemini registrations are now visible in the local
+Imported Claude, Codex, Gemini, and Antigravity registrations are now visible in the local
 dashboard's separate isolated-account inventory. A source-specific snapshot
 action bridges a stopped registration into a new vault account through the
 same guarded publication used by `caam profile backup`. It preserves native
 credentials and existing vault accounts, distinguishes identical names across
 stores, and reports incomplete publication acknowledgement without claiming
 success or retrying automatically. Published snapshots enter the durable sync
-queue. Registration and session-lock notifications refresh this inventory
+queue when the configured provider transfer policy permits it; unsupported
+automatic credential replication is reported without undoing the local snapshot.
+Registration and session-lock notifications refresh this inventory
 without recursively watching isolated tool caches or reading their credentials.
+
+The Antigravity bridge captures only the managed profile's authoritative
+`home/.gemini/antigravity-cli/antigravity-oauth-token`, using the same stopped
+registration and guarded new-name publication as the other providers. It
+requires an explicit OAuth registration and rejects malformed or conflicting
+credential aliases, linked sources, and changes through publication. Shared
+Gemini credentials and machine settings cannot supplement or relabel the grant.
+Both CLI snapshot commands and the dashboard use this bridge without native
+keychain reads, activation, renewal, or source modification. Antigravity can
+queue metadata under explicit host-local sync policy; automatic credential
+replication remains unavailable pending guarded-transfer support.
 
 #### 2.3 Init Wizard Enhancement
 
@@ -812,12 +825,23 @@ merge supplies the token only to that launch; no token is written to a
 profile, settings, or the vault. Native Windows is refused rather than
 interpreting descriptor numbers as handles.
 
-Ambient OAuth tokens remain rejected. All shallow providers now remove an
+Ordinary shallow profiles reject ambient OAuth tokens and remove an
 outer Claude launch's OAuth token and descriptor variable, so the exception
 cannot silently flow into a nested Codex or agy session. Synthetic tests
 exercise actual process replacement, exact token delivery, stdin and exit
 status preservation, subsequent-launch isolation, unchanged stored profiles,
 invalid inputs, cancellation, descriptor lifetime, and secret-free errors.
+
+For issue #138, Claude profiles can explicitly record `host_keychain` through
+creation or `shallow-profile keychain`. On macOS these setup-token seats permit
+the host Library/Preferences layout and Keychain paths. Every launch requires
+an environment setup token or the direct-Claude token descriptor before any
+preparation. The captured policy is immutable through preparation and execution;
+settings cannot override the token or reenable Agent View. Shell exports guard
+and export the current token by name, while JSON exposes a required-environment
+contract without secret values. Listing and policy inspection show the choice.
+Disabling changes metadata only. Ordinary profiles retain their isolation
+checks, and native macOS qualification remains open.
 
 #### 5.5 Measured subscription quota in the dashboard
 
@@ -837,6 +861,20 @@ snapshot inspection is bounded by artifact limits, not by that deadline.
 Source notifications invalidate displayed measurements without automatically
 contacting providers. Measurements do not activate or renew credentials, mutate
 health, or persist a quota cache.
+
+#### 5.6 Antigravity quota after native token renewal
+
+`limits agy --profile <saved-name> --source live` follows the Linux file-backed
+native login selected by `GEMINI_HOME`. It binds that login to an immutable
+capture of the saved vault grant: the token pair must match exactly, or the
+renewal token must remain the same with consistent method, client and account
+evidence. Email labels and unsigned token claims can reject conflicts but never
+authorize a different grant. Ambiguous aliases and changed source files fail
+the read. The existing bounded, version-gated native quota process receives
+only the selected access credential in a private home, and both sources are
+checked again after it exits. No renewal, backup, activation, or mutation occurs.
+Native macOS and Windows quota probes remain unavailable pending system-keyring
+isolation qualification.
 
 ---
 
