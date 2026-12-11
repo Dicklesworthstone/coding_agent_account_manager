@@ -568,6 +568,123 @@ func TestCodexTransferRejectsChangedAndOversizedSelectedFiles(t *testing.T) {
 	}
 }
 
+func TestCursorTransferInspectsOnlySelectedCapturedCredentials(t *testing.T) {
+	for _, tc := range []struct {
+		name, auth, method string
+		files              map[string]string
+	}{
+		{name: "session", auth: `{"accessToken":"selected-session","refreshToken":"session-alias"}`, method: "oauth"},
+		{name: "opaque session without alias", auth: `{"accessToken":"opaque-session"}`, method: "oauth"},
+		{name: "null optional key", auth: `{"accessToken":"selected-session","apiKey":null}`, method: "oauth"},
+		{name: "null optional access", auth: `{"apiKey":"selected-key","accessToken":null}`, method: "api-key"},
+		{name: "saved key", auth: `{"apiKey":"selected-key"}`, method: "api-key"},
+		{name: "key before expired cache", auth: `{"apiKey":"selected-key","accessToken":"expired-cache","expiresAt":1}`, method: "api-key"},
+		{name: "matching key aliases", auth: `{"apiKey":"selected-key","api_key":"selected-key","OPENAI_API_KEY":"selected-key"}`, method: "api-key"},
+		{name: "ignored case variants", auth: `{"apiKey":"selected-key","APIKEY":"ignored-key","AccessToken":"ignored-session"}`, method: "api-key"},
+		{name: "keychain metadata only", files: map[string]string{"cli-config.json": `{"authInfo":{"email":"same@example.invalid"}}`}},
+		{name: "metadata is not authority", files: map[string]string{"meta.json": `{"apiKey":"uncaptured-key","email":"same@example.invalid"}`}},
+		{name: "malformed authoritative file", auth: `{"apiKey":`, files: map[string]string{"cli-config.json": `{"authInfo":{"email":"same@example.invalid"}}`}},
+		{name: "empty object", auth: `{}`},
+		{name: "refresh only", auth: `{"refreshToken":"session-alias"}`},
+		{name: "array", auth: `[{"apiKey":"selected-key"}]`},
+		{name: "null", auth: `null`},
+		{name: "duplicate key", auth: `{"apiKey":"first-key","apiKey":"second-key"}`},
+		{name: "duplicate unrelated field", auth: `{"apiKey":"selected-key","email":"one","email":"two"}`},
+		{name: "trailing object", auth: `{"apiKey":"selected-key"} {}`},
+		{name: "nonstring native key", auth: `{"apiKey":{},"accessToken":"selected-session"}`},
+		{name: "nonstring native session", auth: `{"apiKey":"selected-key","accessToken":123}`},
+		{name: "nonstring session alias", auth: `{"accessToken":"selected-session","refreshToken":[]}`},
+		{name: "null session alias", auth: `{"accessToken":"selected-session","refreshToken":null}`},
+		{name: "conflicting api key alias", auth: `{"apiKey":"selected-key","api_key":"another-key"}`},
+		{name: "conflicting environment alias", auth: `{"apiKey":"selected-key","OPENAI_API_KEY":"another-key"}`},
+		{name: "uncaptured alias authority", auth: `{"accessToken":"selected-session","OPENAI_API_KEY":"another-key"}`},
+		{name: "nonstring alias", auth: `{"apiKey":"selected-key","api_key":true}`},
+		{name: "whitespace key must not select cache", auth: `{"apiKey":" ","accessToken":"selected-session"}`},
+		{name: "embedded key whitespace", auth: `{"apiKey":"selected key"}`},
+		{name: "embedded session whitespace", auth: `{"accessToken":"selected\nsession"}`},
+		{name: "embedded alias whitespace", auth: `{"accessToken":"selected-session","refreshToken":"session alias"}`},
+		{name: "case variant credential file", files: map[string]string{"Auth.json": `{"apiKey":"selected-key"}`}},
+		{name: "ambiguous native filename", auth: `{"apiKey":"selected-key"}`, files: map[string]string{"AUTH.JSON": `{"apiKey":"other-key"}`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tc.auth != "" {
+				writeProfileFile(t, dir, "auth.json", tc.auth)
+			}
+			for name, data := range tc.files {
+				writeProfileFile(t, dir, name, data)
+			}
+			snapshot := captureTestProfile(t, dir)
+			observed, err := InspectCursor(snapshot)
+			if tc.method == "" {
+				if err == nil {
+					t.Fatal("invalid or uncaptured native selection was admitted")
+				}
+			} else if err != nil || observed.Method != tc.method {
+				t.Fatalf("selected native credential was not inspected: %v", err)
+			}
+			if snapshot.Check() != nil {
+				t.Fatal("credential inspection changed its captured source")
+			}
+		})
+	}
+}
+
+func TestCursorTransferRequiresExactSelectedCredential(t *testing.T) {
+	sameSubject := geminiTransferID("same-subject")
+	for _, tc := range []struct {
+		name, current, incoming string
+		matches                 bool
+	}{
+		{"same key with different cache", `{"apiKey":"selected-key","accessToken":"old-cache","refreshToken":"old-alias"}`, `{"apiKey":"selected-key","accessToken":"new-cache","refreshToken":"new-alias","expiresAt":9999999999}`, true},
+		{"same canonical key ignores case variants", `{"apiKey":"selected-key","APIKEY":"first-decoy"}`, `{"apiKey":"selected-key","APIKEY":"second-decoy"}`, true},
+		{"different canonical keys share case decoy", `{"apiKey":"first-key","APIKEY":"same-decoy"}`, `{"apiKey":"second-key","APIKEY":"same-decoy"}`, false},
+		{"different keys share cached session", `{"apiKey":"first-key","accessToken":"same-cache"}`, `{"apiKey":"second-key","accessToken":"same-cache"}`, false},
+		{"same complete session", `{"accessToken":"selected-session","refreshToken":"session-alias"}`, `{"accessToken":"selected-session","refreshToken":"session-alias","expiresAt":9999999999}`, true},
+		{"session without alias", `{"accessToken":"selected-session"}`, `{"accessToken":"selected-session","refreshToken":""}`, true},
+		{"new session with same unsigned subject", `{"accessToken":"` + sameSubject + `","refreshToken":"same-alias"}`, `{"accessToken":"` + sameSubject + `-new","refreshToken":"same-alias"}`, false},
+		{"changed session alias", `{"accessToken":"selected-session","refreshToken":"first-alias"}`, `{"accessToken":"selected-session","refreshToken":"second-alias"}`, false},
+		{"method switch", `{"accessToken":"same-material"}`, `{"apiKey":"same-material"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			currentDir, incomingDir := t.TempDir(), t.TempDir()
+			writeProfileFile(t, currentDir, "auth.json", tc.current)
+			writeProfileFile(t, incomingDir, "auth.json", tc.incoming)
+			for _, dir := range []string{currentDir, incomingDir} {
+				writeProfileFile(t, dir, "meta.json", `{"email":"same@example.invalid","account_id":"same-unverified-label"}`)
+			}
+			current, err := InspectCursor(captureTestProfile(t, currentDir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			incoming, err := InspectCursor(captureTestProfile(t, incomingDir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := CheckCursorReplacement(current, incoming); (err == nil) != tc.matches {
+				t.Fatalf("incorrect selected credential continuity: %v", err)
+			}
+			if strings.Contains(current.String(), current.fingerprint) || strings.Contains(current.GoString(), current.fingerprint) {
+				t.Fatal("printable identity exposed its private credential fingerprint")
+			}
+		})
+	}
+}
+
+func TestCursorTransferRejectsChangedAndOversizedSelection(t *testing.T) {
+	dir := t.TempDir()
+	writeProfileFile(t, dir, "auth.json", `{"apiKey":"captured-key"}`)
+	source := captureTestProfile(t, dir)
+	writeProfileFile(t, dir, "auth.json", `{"apiKey":"independent-key"}`)
+	if _, err := InspectCursor(source); err == nil {
+		t.Fatal("changed credential generation passed captured inspection")
+	}
+	writeProfileFile(t, dir, "auth.json", strings.Repeat(" ", int(authfile.MaxDiscoveryFileBytes)+1))
+	if _, err := InspectCursor(captureTestProfile(t, dir)); err == nil || !strings.Contains(err.Error(), "supported size") {
+		t.Fatal("oversized credential reached decoding")
+	}
+}
+
 func TestPublicationSourceCheckRollsBackCompleteProfile(t *testing.T) {
 	for _, existing := range []bool{false, true} {
 		t.Run(map[bool]string{false: "new", true: "replacement"}[existing], func(t *testing.T) {

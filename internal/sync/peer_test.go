@@ -688,6 +688,138 @@ func TestGuardedCodexSyncSourceChangesRestoreCompletePredecessor(t *testing.T) {
 	}
 }
 
+func writeCursorPeerProfile(t *testing.T, vault string, files map[string]string) string {
+	t.Helper()
+	dir := filepath.Join(vault, "cursor", "work")
+	for name, data := range files {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func TestGuardedCursorSyncCopiesFirstSelectedLogin(t *testing.T) {
+	for _, credential := range []string{`{"apiKey":"selected-key","accessToken":"expired-cache","expiresAt":1}`, `{"accessToken":"selected-session","refreshToken":"session-alias"}`} {
+		for _, direction := range []SyncDirection{SyncPush, SyncPull} {
+			t.Run(fmt.Sprintf("%s/key=%t", direction, strings.Contains(credential, "apiKey")), func(t *testing.T) {
+				local, remote := t.TempDir(), t.TempDir()
+				sourceVault, destinationVault := local, remote
+				if direction == SyncPull {
+					sourceVault, destinationVault = remote, local
+				}
+				source := capturePeerProfile(t, writeCursorPeerProfile(t, sourceVault, map[string]string{
+					"auth.json": credential, "meta.json": `{"description":"selected Cursor account"}`,
+					"nested/state.json": `{"retained":"complete"}`,
+				}))
+				result, err := runGuardedProviderSync(t, "cursor", local, remote, ModeReplicate, nil, nil)
+				if err != nil || result == nil || !result.Success || result.Operation.Direction != direction {
+					t.Fatalf("first selected Cursor login was not transferred: %v", err)
+				}
+				destination := capturePeerProfile(t, filepath.Join(destinationVault, "cursor", "work"))
+				if source.Check() != nil || destination.Digest() != source.Digest() {
+					t.Fatal("transfer changed the source or omitted part of its complete snapshot")
+				}
+				if err := authfile.NewVault(destinationVault).ValidateProfileForSelection(authfile.CursorAuthFiles(), "work"); err != nil {
+					t.Fatalf("received Cursor snapshot cannot be selected: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestGuardedCursorSyncPreservesMatchingAndIndependentCredentials(t *testing.T) {
+	for _, tc := range []struct {
+		name, local, remote string
+		conflict            bool
+	}{
+		{"same key with newer cached session", `{"apiKey":"same-key","accessToken":"new-cache","expiresAt":9999999999}`, `{"apiKey":"same-key","accessToken":"old-cache","expiresAt":1}`, false},
+		{"same complete session with newer metadata", `{"accessToken":"same-session","refreshToken":"same-alias","expiresAt":9999999999}`, `{"accessToken":"same-session","refreshToken":"same-alias","expiresAt":1}`, false},
+		{"different selected keys with same cache", `{"apiKey":"first-key","accessToken":"same-cache"}`, `{"apiKey":"second-key","accessToken":"same-cache"}`, true},
+		{"different selected sessions with same alias", `{"accessToken":"first-session","refreshToken":"same-alias"}`, `{"accessToken":"second-session","refreshToken":"same-alias"}`, true},
+		{"different aliases with same session", `{"accessToken":"same-session","refreshToken":"first-alias"}`, `{"accessToken":"same-session","refreshToken":"second-alias"}`, true},
+		{"method change", `{"apiKey":"same-material"}`, `{"accessToken":"same-material"}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			local, remote := t.TempDir(), t.TempDir()
+			left := capturePeerProfile(t, writeCursorPeerProfile(t, local, map[string]string{"auth.json": tc.local, "meta.json": `{"email":"same@example.invalid","description":"local preferences"}`}))
+			right := capturePeerProfile(t, writeCursorPeerProfile(t, remote, map[string]string{"auth.json": tc.remote, "meta.json": `{"email":"same@example.invalid","description":"remote preferences"}`}))
+			result, err := runGuardedProviderSync(t, "cursor", local, remote, ModeReplicate, nil, nil)
+			if tc.conflict {
+				if err == nil {
+					t.Fatal("independent selected credentials were treated as one account")
+				}
+			} else if err != nil || result == nil || !result.Success || result.Operation.Direction != SyncSkip {
+				t.Fatalf("matching selected credentials were not an acknowledged no-op: %v", err)
+			}
+			if left.Check() != nil || right.Check() != nil {
+				t.Fatal("sync overwrote an existing profile based on cached or unverified freshness")
+			}
+		})
+	}
+}
+
+func TestGuardedCursorSyncRejectsUncapturedSelection(t *testing.T) {
+	for _, files := range []map[string]string{
+		{"cli-config.json": `{"authInfo":{"email":"keychain@example.invalid"}}`},
+		{"auth.json": `{"apiKey":"first-key","apiKey":"second-key"}`},
+		{"auth.json": `{"accessToken":"session","api_key":"outside-native-selection"}`},
+	} {
+		for _, direction := range []SyncDirection{SyncPush, SyncPull} {
+			local, remote := t.TempDir(), t.TempDir()
+			sourceVault, destinationVault := local, remote
+			if direction == SyncPull {
+				sourceVault, destinationVault = remote, local
+			}
+			source := capturePeerProfile(t, writeCursorPeerProfile(t, sourceVault, files))
+			destination := capturePeerProfile(t, filepath.Join(destinationVault, "cursor", "work"))
+			if _, err := runGuardedProviderSync(t, "cursor", local, remote, ModeReplicate, nil, nil); err == nil || source.Check() != nil || destination.Check() != nil {
+				t.Fatalf("%s admitted an uncaptured or ambiguous Cursor selection: %v", direction, err)
+			}
+		}
+	}
+}
+
+func TestGuardedCursorSyncSourceChangesRestoreLogicalSeed(t *testing.T) {
+	for _, direction := range []SyncDirection{SyncPush, SyncPull} {
+		for _, when := range []int{1, 3} {
+			t.Run(fmt.Sprintf("%s/check-%d", direction, when), func(t *testing.T) {
+				local, remote := t.TempDir(), t.TempDir()
+				sourceVault, destinationVault := local, remote
+				if direction == SyncPull {
+					sourceVault, destinationVault = remote, local
+				}
+				writeGuardedLoginFixture(t, sourceVault, "cursor", "source-session")
+				previous := capturePeerProfile(t, writeLogicalPeerSeed(t, destinationVault, "cursor"))
+				checks := 0
+				change := func(message *peerMessage) error {
+					if message.Kind == "check_source" {
+						checks++
+						if checks == when {
+							writeGuardedLoginFixture(t, sourceVault, "cursor", "independent-session")
+						}
+					}
+					return nil
+				}
+				var send, read peerObserver
+				if direction == SyncPush {
+					read = change
+				} else {
+					send = change
+				}
+				_, err := runGuardedProviderSync(t, "cursor", local, remote, ModeReplicate, send, read)
+				if err == nil || checks < when || previous.Check() != nil {
+					t.Fatalf("changed source did not preserve the complete logical predecessor: %v", err)
+				}
+			})
+		}
+	}
+}
+
 func TestGuardedSyncExplicitHiddenProfilePreservesName(t *testing.T) {
 	local, remote := filepath.Join(t.TempDir(), "local"), filepath.Join(t.TempDir(), "remote")
 	newer := peerGrant("new", time.Now().Add(2*time.Hour))
@@ -968,6 +1100,8 @@ func writeGuardedLoginFixture(t *testing.T, vault, provider, generation string) 
 		files["auth.json"] = codexPeerGrant(generation, "family", "workspace", time.Now().Add(time.Hour))
 	case "gemini":
 		files["oauth_creds.json"] = geminiPeerGrant(generation, "family", time.Now().Add(time.Hour))
+	case "cursor":
+		files["auth.json"] = `{"accessToken":"` + generation + `","refreshToken":"` + generation + `-alias"}`
 	default:
 		t.Fatal("unsupported guarded provider fixture")
 	}
@@ -1001,7 +1135,7 @@ func writeLogicalPeerSeed(t *testing.T, vault, provider string) string {
 }
 
 func TestGuardedSyncPromotesHostLocalSeedAfterExplicitReplication(t *testing.T) {
-	for _, provider := range []string{"claude", "codex", "gemini"} {
+	for _, provider := range []string{"claude", "codex", "gemini", "cursor"} {
 		for _, direction := range []SyncDirection{SyncPush, SyncPull} {
 			t.Run(provider+"/"+string(direction), func(t *testing.T) {
 				local, remote := filepath.Join(t.TempDir(), "local"), filepath.Join(t.TempDir(), "remote")
@@ -1026,7 +1160,7 @@ func TestGuardedSyncPromotesHostLocalSeedAfterExplicitReplication(t *testing.T) 
 				if result.RecoveryPath == "" || seed.CheckAt(result.RecoveryPath) != nil || source.Check() != nil {
 					t.Fatal("promotion lost the logical predecessor or changed its credential source")
 				}
-				credential := map[string]string{"claude": ".credentials.json", "codex": "auth.json", "gemini": "oauth_creds.json"}[provider]
+				credential := map[string]string{"claude": ".credentials.json", "codex": "auth.json", "gemini": "oauth_creds.json", "cursor": "auth.json"}[provider]
 				for _, name := range []string{credential, "nested/source-state.json"} {
 					want, _, err := source.ReadFile(name)
 					got, readErr := os.ReadFile(filepath.Join(destination, name))
@@ -1092,7 +1226,7 @@ func TestLogicalProfileSeedRecognitionRejectsPartialAndAmbiguousProfiles(t *test
 }
 
 func TestGuardedSyncPreservesLogicalProfilesWithoutCredentialSource(t *testing.T) {
-	for _, provider := range []string{"claude", "codex", "gemini"} {
+	for _, provider := range []string{"claude", "codex", "gemini", "cursor"} {
 		for _, remoteExists := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/remote-seed=%t", provider, remoteExists), func(t *testing.T) {
 				local, remote := t.TempDir(), t.TempDir()
@@ -1115,32 +1249,34 @@ func TestGuardedSyncPreservesLogicalProfilesWithoutCredentialSource(t *testing.T
 }
 
 func TestGuardedSyncSeedPromotionPreservesIndependentDestinationLogin(t *testing.T) {
-	for _, direction := range []SyncDirection{SyncPush, SyncPull} {
-		t.Run(string(direction), func(t *testing.T) {
-			local, remote := filepath.Join(t.TempDir(), "local"), filepath.Join(t.TempDir(), "remote")
-			sourceVault, destinationVault := local, remote
-			if direction == SyncPull {
-				sourceVault, destinationVault = remote, local
-			}
-			writeGuardedLoginFixture(t, sourceVault, "codex", "source")
-			writeLogicalPeerSeed(t, destinationVault, "codex")
-			var independent *vaulttransfer.Snapshot
-			change := func(message *peerMessage) error {
-				if message.Kind == string(direction) && independent == nil {
-					independent = capturePeerProfile(t, writeGuardedLoginFixture(t, destinationVault, "codex", "independent-login"))
+	for _, provider := range []string{"codex", "cursor"} {
+		for _, direction := range []SyncDirection{SyncPush, SyncPull} {
+			t.Run(provider+"/"+string(direction), func(t *testing.T) {
+				local, remote := filepath.Join(t.TempDir(), "local"), filepath.Join(t.TempDir(), "remote")
+				sourceVault, destinationVault := local, remote
+				if direction == SyncPull {
+					sourceVault, destinationVault = remote, local
 				}
-				return nil
-			}
-			_, err := runGuardedProviderSync(t, "codex", local, remote, ModeReplicate, change, nil)
-			if err == nil || independent == nil || independent.Check() != nil {
-				t.Fatalf("logical promotion overwrote an independently installed login: %v", err)
-			}
-		})
+				writeGuardedLoginFixture(t, sourceVault, provider, "source")
+				writeLogicalPeerSeed(t, destinationVault, provider)
+				var independent *vaulttransfer.Snapshot
+				change := func(message *peerMessage) error {
+					if message.Kind == string(direction) && independent == nil {
+						independent = capturePeerProfile(t, writeGuardedLoginFixture(t, destinationVault, provider, "independent-login"))
+					}
+					return nil
+				}
+				_, err := runGuardedProviderSync(t, provider, local, remote, ModeReplicate, change, nil)
+				if err == nil || independent == nil || independent.Check() != nil {
+					t.Fatalf("logical promotion overwrote an independently installed login: %v", err)
+				}
+			})
+		}
 	}
 }
 
 func TestGuardedSyncRefusesPartialLogicalDestination(t *testing.T) {
-	for _, provider := range []string{"claude", "codex", "gemini"} {
+	for _, provider := range []string{"claude", "codex", "gemini", "cursor"} {
 		for _, kind := range []string{"empty credential", "unknown artifact", "unknown identity"} {
 			t.Run(provider+"/"+kind, func(t *testing.T) {
 				local, remote := t.TempDir(), t.TempDir()
@@ -1171,7 +1307,7 @@ func TestGuardedSyncRefusesPartialLogicalDestination(t *testing.T) {
 }
 
 func TestSyncPeerNeverPublishesLogicalMetadataAsCredentials(t *testing.T) {
-	for _, provider := range []string{"claude", "codex", "gemini"} {
+	for _, provider := range []string{"claude", "codex", "gemini", "cursor"} {
 		for _, kind := range []string{"seed into existing login", "partial source into seed"} {
 			t.Run(provider+"/"+kind, func(t *testing.T) {
 				local, remote := t.TempDir(), t.TempDir()
@@ -1532,6 +1668,64 @@ func TestCodexSyncPeerIndependentlyChecksSelectedOwnershipAndFreshness(t *testin
 	}
 }
 
+func TestCursorSyncPeerIndependentlyPreservesSelectedCredentials(t *testing.T) {
+	for _, tc := range []struct {
+		name, incoming, current, code string
+	}{
+		{"same key newer cache", `{"apiKey":"same-key","accessToken":"new-cache","expiresAt":9999999999}`, `{"apiKey":"same-key","accessToken":"old-cache","expiresAt":1}`, "freshness_conflict"},
+		{"same session newer hint", `{"accessToken":"same-session","refreshToken":"same-alias","expiresAt":9999999999}`, `{"accessToken":"same-session","refreshToken":"same-alias"}`, "freshness_conflict"},
+		{"different keys common cache", `{"apiKey":"first-key","accessToken":"same-cache"}`, `{"apiKey":"second-key","accessToken":"same-cache"}`, "ownership_conflict"},
+		{"different sessions common alias", `{"accessToken":"first-session","refreshToken":"same-alias"}`, `{"accessToken":"second-session","refreshToken":"same-alias"}`, "ownership_conflict"},
+		{"different native keys common case decoy", `{"apiKey":"first-key","APIKEY":"same-decoy"}`, `{"apiKey":"second-key","APIKEY":"same-decoy"}`, "ownership_conflict"},
+		{"different method", `{"apiKey":"same-material"}`, `{"accessToken":"same-material"}`, "ownership_conflict"},
+		{"duplicate key into seed", `{"apiKey":"first-key","apiKey":"second-key"}`, "", "ownership_conflict"},
+		{"malformed auth into seed", `{"apiKey":`, "", "ownership_conflict"},
+		{"conflicting alias into seed", `{"apiKey":"selected-key","api_key":"different-key"}`, "", "ownership_conflict"},
+		{"keychain metadata into seed", "", "", "ownership_conflict"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			local, remote := t.TempDir(), t.TempDir()
+			files := map[string]string{"meta.json": `{"email":"same@example.invalid","account_id":"same-unverified-account"}`}
+			if tc.incoming == "" {
+				files["cli-config.json"] = `{"authInfo":{"email":"same@example.invalid"}}`
+			} else {
+				files["auth.json"] = tc.incoming
+			}
+			captured := capturePeerProfile(t, writeCursorPeerProfile(t, local, files))
+			var destination string
+			if tc.current == "" {
+				destination = writeLogicalPeerSeed(t, remote, "cursor")
+			} else {
+				destination = writeCursorPeerProfile(t, remote, map[string]string{"auth.json": tc.current, "meta.json": files["meta.json"]})
+			}
+			previous := capturePeerProfile(t, destination)
+			stream, remoteWire := openPeerFixture(t, remote, "cursor", false)
+			// Receiver admission must remain effective when a sender omits its
+			// planner and credential validation but sends a bounded snapshot.
+			wire := &peerSnapshot{Exists: true, Digest: captured.Digest(), source: captured}
+			for _, entry := range captured.Entries() {
+				if entry.Name != "." {
+					wire.Entries = append(wire.Entries, peerEntry{Name: filepath.ToSlash(entry.Name), Dir: entry.Dir, Size: entry.Size, Checksum: entry.Checksum})
+				}
+			}
+			if err := stream.send(peerMessage{Kind: "push", Expected: remoteWire.Digest, Snapshot: wire}); err != nil {
+				t.Fatal(err)
+			}
+			ready, err := stream.receive()
+			if err != nil || ready.Kind != "ready" {
+				t.Fatalf("peer did not accept a structurally bounded snapshot: %v", err)
+			}
+			if err := sendPeerSnapshotData(stream, wire); err != nil {
+				t.Fatal(err)
+			}
+			result, err := stream.receive()
+			if err != nil || result.Kind != "result" || result.OK || result.Code != tc.code || previous.Check() != nil || captured.Check() != nil {
+				t.Fatalf("receiver did not independently preserve account selection: code=%q error=%v", result.Code, err)
+			}
+		})
+	}
+}
+
 func TestSyncPeerRejectsChangedDigestAndUnsafePaths(t *testing.T) {
 	for _, kind := range []string{"digest", "traversal", "device", "trailing-dot", "case-alias", "directory-case"} {
 		t.Run(kind, func(t *testing.T) {
@@ -1760,11 +1954,13 @@ func (p *inertPeer) Read(data []byte) (int, error) { return p.reader.Read(data) 
 func (*inertPeer) Write(data []byte) (int, error)  { return len(data), nil }
 func (*inertPeer) Close() error                    { return nil }
 func TestGuardedSyncUnsupportedPeerNeverFallsBackOrExposesOutput(t *testing.T) {
-	for _, provider := range []string{"claude", "gemini"} {
+	for _, provider := range []string{"claude", "gemini", "cursor"} {
 		t.Run(provider, func(t *testing.T) {
 			local, remote := filepath.Join(t.TempDir(), "local"), filepath.Join(t.TempDir(), "remote")
 			var source string
-			if provider == "gemini" {
+			if provider == "cursor" {
+				source = writeGuardedLoginFixture(t, local, provider, "selected-session")
+			} else if provider == "gemini" {
 				source = writeGeminiPeerProfile(t, local, map[string]string{"oauth_creds.json": geminiPeerGrant("new", "family", time.Now().Add(time.Hour))})
 			} else {
 				source = writePeerProfile(t, local, "work", peerGrant("new", time.Now().Add(time.Hour)), "team", "meta.json")

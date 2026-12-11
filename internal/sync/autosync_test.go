@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -612,7 +613,7 @@ func TestAutomaticSyncNeverUsesLegacyCredentialTransfer(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := TriggerSyncIfEnabledWithConfig(provider, "work", cfg); err == nil || len(automaticStateForTest(t, cfg).Queue.Entries) != 0 {
-				t.Fatal("unsupported automatic credential replication was queued")
+				t.Fatal("invalid or unsupported automatic credential replication was queued")
 			}
 			policy := config.DefaultConfig()
 			policy.SyncPolicy.Providers = map[string]string{provider: "host-local"}
@@ -633,6 +634,96 @@ func TestAutomaticSyncNeverUsesLegacyCredentialTransfer(t *testing.T) {
 			}
 			if _, err := os.Stat(filepath.Join(remote, "auth.json")); !os.IsNotExist(err) {
 				t.Fatal("host-local automatic sync transferred credential payload")
+			}
+		})
+	}
+}
+
+func TestAutomaticCursorSyncReconcilesRestartAndPreservesMatchingSelection(t *testing.T) {
+	for _, credential := range []string{`{"apiKey":"selected-key","accessToken":"old-cache"}`, `{"accessToken":"selected-session","refreshToken":"session-alias"}`} {
+		t.Run(fmt.Sprintf("key=%t", strings.Contains(credential, "apiKey")), func(t *testing.T) {
+			cfg, _ := newAutomaticSyncFixture(t)
+			sourcePath := writeCursorPeerProfile(t, cfg.VaultPath, map[string]string{
+				"auth.json": credential, "meta.json": `{"description":"queued Cursor account"}`,
+				"nested/state.json": `{"retained":"complete"}`,
+			})
+			source := capturePeerProfile(t, sourcePath)
+			// Startup reconciliation must discover saved Cursor snapshots even
+			// when their publisher exited before it could queue delivery.
+			if err := reconcileAutomaticProfiles(context.Background(), cfg); err != nil {
+				t.Fatal(err)
+			}
+			cursorJobs := 0
+			for _, entry := range automaticStateForTest(t, cfg).Queue.Entries {
+				if entry.Provider == "cursor" && entry.Profile == "work" && entry.Generation != "" && entry.VaultPath == cfg.VaultPath {
+					cursorJobs++
+				}
+			}
+			if cursorJobs != 1 {
+				t.Fatal("daemon reconciliation did not durably queue the selected Cursor snapshot")
+			}
+			cfg.attempt = automaticPeerAttempt(t, cfg, nil)
+			if err := DrainAutoSyncQueue(context.Background(), cfg); err != nil {
+				t.Fatal(err)
+			}
+			remote := capturePeerProfile(t, filepath.Join(cfg.RemoteVaultPath, "cursor", "work"))
+			if source.Check() != nil || remote.Digest() != source.Digest() {
+				t.Fatal("automatic Cursor delivery omitted captured files or changed its source")
+			}
+			state := automaticStateForTest(t, cfg)
+			// The fixture also contains one independent Gemini publication.
+			if len(state.Queue.Entries) != 0 || len(state.Queue.Completed) != 2 || len(state.History.Entries) != 2 {
+				t.Fatal("automatic Cursor delivery was not durably acknowledged")
+			}
+			if err := reconcileAutomaticProfiles(context.Background(), cfg); err != nil || len(automaticStateForTest(t, cfg).Queue.Entries) != 0 {
+				t.Fatalf("restart requeued an already completed Cursor generation: %v", err)
+			}
+			writeCursorPeerProfile(t, cfg.VaultPath, map[string]string{"meta.json": `{"description":"new local preference","expires_at":9999999999}`})
+			if strings.Contains(credential, "apiKey") {
+				writeCursorPeerProfile(t, cfg.VaultPath, map[string]string{"auth.json": `{"apiKey":"selected-key","accessToken":"new-cache","expiresAt":9999999999}`})
+			}
+			if err := reconcileAutomaticProfiles(context.Background(), cfg); err != nil {
+				t.Fatal(err)
+			}
+			pending := automaticStateForTest(t, cfg).Queue.Entries
+			if len(pending) != 1 || pending[0].Provider != "cursor" {
+				t.Fatal("a changed Cursor snapshot was hidden by prior completion")
+			}
+			updated := capturePeerProfile(t, sourcePath)
+			if err := DrainAutoSyncQueue(context.Background(), cfg); err != nil {
+				t.Fatal(err)
+			}
+			state = automaticStateForTest(t, cfg)
+			if remote.Check() != nil || updated.Check() != nil || len(state.Queue.Entries) != 0 || len(state.Queue.Completed) != 2 || len(state.History.Entries) != 3 {
+				t.Fatal("matching selection either overwrote independent state or failed durable acknowledgement")
+			}
+			last := state.History.Entries[len(state.History.Entries)-1]
+			if !last.Success || last.Provider != "cursor" || last.Action != string(SyncSkip) {
+				t.Fatal("matching selected credential was not recorded as a successful no-op")
+			}
+		})
+	}
+}
+
+func TestAutomaticCursorSyncRetainsIndependentDestinationAndPendingWork(t *testing.T) {
+	for _, tc := range []struct{ name, local, remote string }{
+		{"keys sharing cached session", `{"apiKey":"local-private-key","accessToken":"same-cache"}`, `{"apiKey":"remote-private-key","accessToken":"same-cache"}`},
+		{"sessions sharing alias", `{"accessToken":"local-private-session","refreshToken":"same-alias"}`, `{"accessToken":"remote-private-session","refreshToken":"same-alias"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, _ := newAutomaticSyncFixture(t)
+			source := capturePeerProfile(t, writeCursorPeerProfile(t, cfg.VaultPath, map[string]string{"auth.json": tc.local}))
+			destination := capturePeerProfile(t, writeCursorPeerProfile(t, cfg.RemoteVaultPath, map[string]string{"auth.json": tc.remote}))
+			if err := TriggerSyncIfEnabledWithConfig("cursor", "work", cfg); err != nil {
+				t.Fatal(err)
+			}
+			cfg.attempt = automaticPeerAttempt(t, cfg, nil)
+			if err := DrainAutoSyncQueue(context.Background(), cfg); err == nil || strings.Contains(err.Error(), "private-") {
+				t.Fatal("independent Cursor selection was not rejected confidentially")
+			}
+			state := automaticStateForTest(t, cfg)
+			if source.Check() != nil || destination.Check() != nil || len(state.Queue.Entries) != 1 || state.Queue.Entries[0].Attempts != 1 || state.Queue.Entries[0].LastError == "" || len(state.Queue.Completed) != 0 || len(state.History.Entries) != 1 || state.History.Entries[0].Success {
+				t.Fatal("rejected Cursor account conflict altered a profile or lost pending work")
 			}
 		})
 	}
@@ -718,85 +809,91 @@ func TestAutomaticCodexReplicationRejectsWorkspaceDrift(t *testing.T) {
 }
 
 func TestAutomaticSyncPolicyTransitionPromotesLogicalSeedDurably(t *testing.T) {
-	for _, direction := range []SyncDirection{SyncPush, SyncPull} {
-		t.Run(string(direction), func(t *testing.T) {
-			cfg, _ := newAutomaticSyncFixture(t)
-			sourceVault, destinationVault := cfg.VaultPath, cfg.RemoteVaultPath
-			if direction == SyncPull {
-				sourceVault, destinationVault = cfg.RemoteVaultPath, cfg.VaultPath
-			}
-			writeGuardedLoginFixture(t, sourceVault, "codex", "selected-source")
-			if direction == SyncPull {
-				result, err := runGuardedProviderSync(t, "codex", cfg.VaultPath, cfg.RemoteVaultPath, ModeHostLocal, nil, nil)
-				if err != nil || result == nil || !result.Success || result.Operation.Direction != SyncPull {
-					t.Fatalf("initial host-local pull did not create a logical seed: %v", err)
-				}
-			}
-			cfg.attempt = automaticPeerAttempt(t, cfg, nil)
-			if err := TriggerSyncIfEnabledWithConfig("codex", "work", cfg); err != nil {
-				t.Fatal(err)
-			}
-			if err := DrainAutoSyncQueue(context.Background(), cfg); err != nil {
-				t.Fatal(err)
-			}
-			initial := automaticStateForTest(t, cfg)
-			if len(initial.Queue.Entries) != 0 || len(initial.Queue.Completed) != 1 {
-				t.Fatal("host-local work was not durably completed before policy change")
-			}
-			var previousWork string
-			for _, digest := range initial.Queue.Completed {
-				previousWork = digest
-			}
-			localBefore := capturePeerProfile(t, filepath.Join(cfg.VaultPath, "codex", "work"))
-			seed := capturePeerProfile(t, filepath.Join(destinationVault, "codex", "work"))
-			if logical, err := isLogicalProfileSeed(seed, ProfileRef{Provider: "codex", Profile: "work"}); err != nil || !logical {
-				t.Fatalf("policy transition did not start from a logical seed: %v", err)
-			}
-			policy := config.DefaultConfig()
-			policy.SyncPolicy.Providers = map[string]string{"codex": "replicate"}
-			if err := policy.Save(); err != nil {
-				t.Fatal(err)
-			}
-			if err := TriggerSyncIfEnabledWithConfig("codex", "work", cfg); err != nil {
-				t.Fatal(err)
-			}
-			queued := automaticStateForTest(t, cfg).Queue.Entries
-			if len(queued) != 1 || queued[0].SourceDigest == previousWork || localBefore.Check() != nil {
-				t.Fatal("policy change did not queue new work for unchanged local contents")
-			}
-			err := DrainAutoSyncQueue(context.Background(), cfg)
-			if direction == SyncPush && err != nil {
-				t.Fatal(err)
-			}
-			if direction == SyncPull {
-				// A successful pull changes the initiating saved generation.
-				// Preserve the queue's existing post-publication guard, then
-				// durably acknowledge the newly published generation next.
-				pending := automaticStateForTest(t, cfg).Queue.Entries
-				if err == nil || !strings.Contains(err.Error(), "newer work remains pending") || len(pending) != 1 || pending[0].Generation != queued[0].Generation {
-					t.Fatalf("pull did not preserve changed-generation work: %v", err)
-				}
-				if err := TriggerSyncIfEnabledWithConfig("codex", "work", cfg); err != nil {
+	for _, provider := range []string{"codex", "cursor"} {
+		for _, direction := range []SyncDirection{SyncPush, SyncPull} {
+			t.Run(provider+"/"+string(direction), func(t *testing.T) {
+				cfg, _ := newAutomaticSyncFixture(t)
+				policy := config.DefaultConfig()
+				policy.SyncPolicy.Providers = map[string]string{provider: "host-local"}
+				if err := policy.Save(); err != nil {
 					t.Fatal(err)
 				}
-				renewed := automaticStateForTest(t, cfg).Queue.Entries
-				if len(renewed) != 1 || renewed[0].Generation == queued[0].Generation {
-					t.Fatal("published login did not replace pending seed-generation work")
+				sourceVault, destinationVault := cfg.VaultPath, cfg.RemoteVaultPath
+				if direction == SyncPull {
+					sourceVault, destinationVault = cfg.RemoteVaultPath, cfg.VaultPath
+				}
+				writeGuardedLoginFixture(t, sourceVault, provider, "selected-source")
+				if direction == SyncPull {
+					result, err := runGuardedProviderSync(t, provider, cfg.VaultPath, cfg.RemoteVaultPath, ModeHostLocal, nil, nil)
+					if err != nil || result == nil || !result.Success || result.Operation.Direction != SyncPull {
+						t.Fatalf("initial host-local pull did not create a logical seed: %v", err)
+					}
+				}
+				cfg.attempt = automaticPeerAttempt(t, cfg, nil)
+				if err := TriggerSyncIfEnabledWithConfig(provider, "work", cfg); err != nil {
+					t.Fatal(err)
 				}
 				if err := DrainAutoSyncQueue(context.Background(), cfg); err != nil {
 					t.Fatal(err)
 				}
-			}
-			want, readErr := os.ReadFile(filepath.Join(sourceVault, "codex", "work", "auth.json"))
-			got, gotErr := os.ReadFile(filepath.Join(destinationVault, "codex", "work", "auth.json"))
-			if readErr != nil || gotErr != nil || !bytes.Equal(want, got) {
-				t.Fatal("policy transition did not publish the selected credential generation")
-			}
-			completed := automaticStateForTest(t, cfg)
-			if len(completed.Queue.Entries) != 0 || len(completed.Queue.Completed) != 1 {
-				t.Fatal("policy transition did not converge to durable completion")
-			}
-		})
+				initial := automaticStateForTest(t, cfg)
+				if len(initial.Queue.Entries) != 0 || len(initial.Queue.Completed) != 1 {
+					t.Fatal("host-local work was not durably completed before policy change")
+				}
+				var previousWork string
+				for _, digest := range initial.Queue.Completed {
+					previousWork = digest
+				}
+				localBefore := capturePeerProfile(t, filepath.Join(cfg.VaultPath, provider, "work"))
+				seed := capturePeerProfile(t, filepath.Join(destinationVault, provider, "work"))
+				if logical, err := isLogicalProfileSeed(seed, ProfileRef{Provider: provider, Profile: "work"}); err != nil || !logical {
+					t.Fatalf("policy transition did not start from a logical seed: %v", err)
+				}
+				policy.SyncPolicy.Providers = map[string]string{provider: "replicate"}
+				if err := policy.Save(); err != nil {
+					t.Fatal(err)
+				}
+				if err := TriggerSyncIfEnabledWithConfig(provider, "work", cfg); err != nil {
+					t.Fatal(err)
+				}
+				queued := automaticStateForTest(t, cfg).Queue.Entries
+				if len(queued) != 1 || queued[0].SourceDigest == previousWork || localBefore.Check() != nil {
+					t.Fatal("policy change did not queue new work for unchanged local contents")
+				}
+				err := DrainAutoSyncQueue(context.Background(), cfg)
+				if direction == SyncPush && err != nil {
+					t.Fatal(err)
+				}
+				if direction == SyncPull {
+					// A successful pull changes the initiating saved generation.
+					// Preserve the queue's existing post-publication guard, then
+					// durably acknowledge the newly published generation next.
+					pending := automaticStateForTest(t, cfg).Queue.Entries
+					if err == nil || !strings.Contains(err.Error(), "newer work remains pending") || len(pending) != 1 || pending[0].Generation != queued[0].Generation {
+						t.Fatalf("pull did not preserve changed-generation work: %v", err)
+					}
+					if err := TriggerSyncIfEnabledWithConfig(provider, "work", cfg); err != nil {
+						t.Fatal(err)
+					}
+					renewed := automaticStateForTest(t, cfg).Queue.Entries
+					if len(renewed) != 1 || renewed[0].Generation == queued[0].Generation {
+						t.Fatal("published login did not replace pending seed-generation work")
+					}
+					if err := DrainAutoSyncQueue(context.Background(), cfg); err != nil {
+						t.Fatal(err)
+					}
+				}
+				want, readErr := os.ReadFile(filepath.Join(sourceVault, provider, "work", "auth.json"))
+				got, gotErr := os.ReadFile(filepath.Join(destinationVault, provider, "work", "auth.json"))
+				if readErr != nil || gotErr != nil || !bytes.Equal(want, got) {
+					t.Fatal("policy transition did not publish the selected credential generation")
+				}
+				completed := automaticStateForTest(t, cfg)
+				if len(completed.Queue.Entries) != 0 || len(completed.Queue.Completed) != 1 {
+					t.Fatal("policy transition did not converge to durable completion")
+				}
+			})
+		}
 	}
 }
 

@@ -626,7 +626,7 @@ func TestIsolatedBackupUsesSelectedSourceAndQueuesDestination(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if tool == "agy" || tool == "grok" || tool == "cursor" {
+			if tool == "agy" || tool == "grok" {
 				// These providers' credential replication is outside the guarded automatic
 				// transfer protocol. Explicit host-local policy can queue metadata.
 				policy := config.DefaultConfig()
@@ -669,7 +669,7 @@ func TestIsolatedBackupUsesSelectedSourceAndQueuesDestination(t *testing.T) {
 }
 
 func TestIsolatedNativeSnapshotReportsUnavailableAutomaticCredentialSync(t *testing.T) {
-	for _, tool := range []string{"agy", "grok", "cursor"} {
+	for _, tool := range []string{"agy", "grok"} {
 		t.Run(tool, func(t *testing.T) {
 			h, registered, sourcePath, credential := apiIsolatedFixture(t, tool)
 			machine := caamsync.NewMachine("configured-peer", "localhost")

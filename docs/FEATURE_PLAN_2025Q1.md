@@ -742,7 +742,7 @@ profile: a later failure can leave earlier profiles imported, with the completed
 count and recovery paths reported. There is no archive-wide transaction or
 crash-recovery promise.
 
-SSH Claude, Codex and Gemini transfers and all metadata-only seeds require guarded sync protocol 1
+SSH Claude, Codex, Gemini and Cursor transfers and all metadata-only seeds require guarded sync protocol 1
 on both hosts and stop with an update error if the peer is unavailable or too old;
 there is no unguarded file-copy fallback. Claude replication compares exact token
 pairs or verified account and organization UUIDs before comparing selected-token
@@ -806,7 +806,7 @@ source, and acknowledges only its queued generation. Newer publications survive
 older completions. Pending work survives restarts and failures with persisted
 backoff and no age eviction; full or malformed state is reported. Legacy retries
 without a vault namespace require explicit manual resolution. Automatic
-credential transfer uses only the guarded Claude/Codex/Gemini exchange; other providers
+credential transfer uses only the guarded Claude/Codex/Gemini/Cursor exchange; other providers
 require host-local metadata policy or an explicit direct manual sync.
 
 Configuration, queue and history saves merge against current state under a
@@ -944,9 +944,27 @@ rejects running sessions, conflicting aliases, duplicate keys and redirected
 files, and rechecks registration, paths and contents through atomic no-replace
 publication. CLI, HTTP and dashboard tests cover both selected credential modes;
 backend tests cover all platform layouts, imported accounts, source changes,
-and activation without replacing machine preferences. Automatic credential
-replication remains unavailable until Cursor joins the guarded peer protocol;
-explicit host-local policy can queue metadata after publication.
+and activation without replacing machine preferences. Published accounts can
+enter the durable queue for guarded credential replication, as described below.
+
+#### 5.10 Cursor guarded peer synchronization
+
+Cursor snapshots now use the guarded peer exchange for explicit sync and
+automatic daemon delivery. Both sender and receiver inspect the captured native
+`auth.json`, reject ambiguous fields and malformed selections, and select the
+saved API key before any cached session. Ownership is the exact selected key or
+access/refresh session pair; labels, unsigned identity claims, file timestamps
+and JWT expiry cannot authorize a different login.
+
+Transfers can seed a missing profile or promote the exact metadata-only layout
+created by host-local sync. Existing identical credentials are acknowledged
+without replacement, even if cached session fields or unrelated settings differ.
+Different selected credentials remain conflicts, including forced transfer
+requests. Both peers retain generation checks, no-replace publication and
+predecessor recovery. No browser-session renewal or native-keychain transfer is
+claimed. Durable queue tests cover publication, delivery, restart deduplication
+and conflict retention; CLI and HTTP tests verify the actual snapshot destination
+is queued with its configured vault namespace.
 
 ---
 

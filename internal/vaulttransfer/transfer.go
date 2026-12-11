@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -475,6 +476,136 @@ func CheckCodexReplacement(current, incoming *CodexIdentity) error {
 		return nil
 	}
 	return fmt.Errorf("codex ownership is unverified for different credentials")
+}
+
+// CursorIdentity identifies the selected saved key or complete session grant.
+// Cursor session tokens do not establish a renewable family. Account labels,
+// unsigned JWT claims and a cached access token beside an API key cannot prove
+// ownership of a different selected credential.
+type CursorIdentity struct {
+	Method string
+
+	fingerprint string
+}
+
+func (c *CursorIdentity) String() string   { return "<Cursor transfer identity>" }
+func (c *CursorIdentity) GoString() string { return c.String() }
+
+// InspectCursor admits only the captured native auth.json credential. Native
+// keychain metadata and machine configuration cannot supply a transferable
+// login. A saved apiKey owns the selection even beside a cached accessToken.
+func InspectCursor(snapshot *Snapshot) (*CursorIdentity, error) {
+	if snapshot == nil {
+		return nil, fmt.Errorf("cursor credential snapshot is unavailable")
+	}
+	for name := range snapshot.entries {
+		for _, canonical := range []string{"auth.json", "cli-config.json", "settings.json", "meta.json"} {
+			if name != canonical && strings.EqualFold(name, canonical) {
+				return nil, fmt.Errorf("cursor account file has noncanonical filename casing")
+			}
+		}
+	}
+	if captured, exists := snapshot.entries["auth.json"]; exists && captured.info.Size() > authfile.MaxDiscoveryFileBytes {
+		return nil, fmt.Errorf("cursor auth.json exceeds its supported size")
+	}
+	data, present, err := snapshot.ReadFile("auth.json")
+	if err != nil {
+		return nil, err
+	}
+	if !present {
+		return nil, fmt.Errorf("selected Cursor auth.json is missing; native keychain metadata cannot be transferred")
+	}
+	fields, err := cursorTransferObject(data)
+	if err != nil || authfile.ValidateCredentialData("cursor", "auth.json", data) != nil {
+		return nil, fmt.Errorf("invalid selected Cursor credentials")
+	}
+	var credential struct {
+		Access  string
+		Refresh string
+		Key     string
+	}
+	// Native property selection is case sensitive. Decoding into a tagged
+	// struct would let an ignored APIKEY or AccessToken field choose an owner.
+	for name, selected := range map[string]*string{
+		"accessToken": &credential.Access, "refreshToken": &credential.Refresh, "apiKey": &credential.Key,
+	} {
+		raw, exists := fields[name]
+		if exists && json.Unmarshal(raw, selected) != nil {
+			return nil, fmt.Errorf("invalid selected Cursor credential fields")
+		}
+	}
+	for _, name := range []string{"api_key", "OPENAI_API_KEY"} {
+		raw, exists := fields[name]
+		if !exists || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			continue
+		}
+		var value string
+		if json.Unmarshal(raw, &value) != nil || value != "" && value != credential.Key {
+			return nil, fmt.Errorf("saved Cursor API key fields conflict with the selected native credential")
+		}
+	}
+	method, selected := "oauth", credential.Access
+	if credential.Key != "" {
+		method, selected = "api-key", credential.Key
+	}
+	if selected == "" || strings.ContainsAny(selected, " \t\r\n\x00") {
+		return nil, fmt.Errorf("selected Cursor credential is empty or contains invalid whitespace")
+	}
+	parts := []string{method, selected}
+	if method == "oauth" {
+		if strings.ContainsAny(credential.Refresh, " \t\r\n\x00") {
+			return nil, fmt.Errorf("saved Cursor session alias contains invalid whitespace")
+		}
+		parts = append(parts, credential.Refresh)
+	}
+	material, _ := json.Marshal(parts)
+	digest := sha256.Sum256(material)
+	return &CursorIdentity{Method: method, fingerprint: hex.EncodeToString(digest[:])}, nil
+}
+
+// Native JSON object keys have one selection meaning. Reject duplicate fields
+// before decoding rather than letting a different parser select another key.
+func cursorTransferObject(data []byte) (map[string]json.RawMessage, error) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	start, err := decoder.Token()
+	if err != nil || start != json.Delim('{') {
+		return nil, fmt.Errorf("invalid Cursor credential object")
+	}
+	fields := make(map[string]json.RawMessage)
+	for decoder.More() {
+		token, err := decoder.Token()
+		name, ok := token.(string)
+		if err != nil || !ok {
+			return nil, fmt.Errorf("invalid Cursor credential object")
+		}
+		if _, exists := fields[name]; exists {
+			return nil, fmt.Errorf("duplicate Cursor credential field")
+		}
+		var raw json.RawMessage
+		if decoder.Decode(&raw) != nil {
+			return nil, fmt.Errorf("invalid Cursor credential object")
+		}
+		fields[name] = raw
+	}
+	end, err := decoder.Token()
+	if err != nil || end != json.Delim('}') || decoder.Decode(&struct{}{}) != io.EOF {
+		return nil, fmt.Errorf("invalid Cursor credential object")
+	}
+	return fields, nil
+}
+
+// CheckCursorReplacement requires an exact selected key or session grant.
+// A new browser login is independent even if its labels or JWT subject match.
+// This check proves continuity only; it does not order otherwise equal keys or
+// grants by unrelated file timestamps, metadata or cached-session expiry.
+func CheckCursorReplacement(current, incoming *CursorIdentity) error {
+	if current == nil || incoming == nil || current.Method != incoming.Method {
+		return fmt.Errorf("cursor authentication methods differ")
+	}
+	if current.fingerprint != "" && current.fingerprint == incoming.fingerprint {
+		return nil
+	}
+	return fmt.Errorf("cursor selected credentials differ; use a separate profile name")
 }
 
 // Prepare copies a captured profile into an empty private directory and binds

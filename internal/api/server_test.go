@@ -21,6 +21,7 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
+	caamsync "github.com/Dicklesworthstone/coding_agent_account_manager/internal/sync"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/usage"
 	"github.com/fsnotify/fsnotify"
 )
@@ -1454,6 +1455,14 @@ func TestIsolatedCursorRoutesPublishSelectedAccount(t *testing.T) {
 				credential = []byte(`{"accessToken":"synthetic-isolated-B-session","refreshToken":"synthetic-isolated-B-refresh"}`)
 				writeAPIActivationFile(t, sourcePath, credential)
 			}
+			machine := caamsync.NewMachine("configured-peer", "localhost")
+			if err := caamsync.UpdateSyncState(context.Background(), caamsync.SyncDataDir(), func(state *caamsync.SyncState) error {
+				state.Pool.Enabled, state.Pool.AutoSync = true, true
+				state.Pool.Machines[machine.ID] = machine
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
 			server, err := NewServer(Config{TokenPath: filepath.Join(t.TempDir(), "api-token")}, h)
 			if err != nil {
 				t.Fatal(err)
@@ -1481,6 +1490,11 @@ func TestIsolatedCursorRoutesPublishSelectedAccount(t *testing.T) {
 			}
 			assertAPIActivationFile(t, h.vault.BackupPath("cursor", "saved", "auth.json"), credential)
 			assertAPIActivationFile(t, sourcePath, credential)
+			state, err := caamsync.ReadSyncState(context.Background(), caamsync.SyncDataDir())
+			canonical, pathErr := filepath.EvalSymlinks(h.vault.BasePath())
+			if err != nil || pathErr != nil || len(state.Queue.Entries) != 1 || state.Queue.Entries[0].Provider != "cursor" || state.Queue.Entries[0].Profile != "saved" || state.Queue.Entries[0].VaultPath != canonical {
+				t.Fatalf("Cursor HTTP publication did not queue the saved account: %v, %v", err, pathErr)
+			}
 			select {
 			case event := <-server.eventCh:
 				if event.Type != "profile_backed_up" {

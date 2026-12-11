@@ -35,7 +35,7 @@ var errPeerUnavailable = errors.New("safe sync requires a peer with sync protoco
 var errPeerFreshness = errors.New("incoming selected credential is not provably newer; existing profile preserved")
 
 func guardedCredentialProvider(provider string) bool {
-	return provider == "claude" || provider == "gemini" || provider == "codex"
+	return provider == "claude" || provider == "gemini" || provider == "codex" || provider == "cursor"
 }
 
 // Credentials travel only within bounded SSH frames, never arguments or errors.
@@ -793,6 +793,10 @@ func inspectPeerCredentials(provider string, snapshot *vaulttransfer.Snapshot) e
 		if _, err := vaulttransfer.InspectCodex(snapshot); err != nil {
 			return errors.New("invalid or externally selected sync Codex credentials")
 		}
+	case "cursor":
+		if _, err := vaulttransfer.InspectCursor(snapshot); err != nil {
+			return errors.New("invalid or uncaptured sync Cursor credentials")
+		}
 	default:
 		return errors.New("unsupported guarded credential provider")
 	}
@@ -813,6 +817,25 @@ func checkGuardedTransfer(ref ProfileRef, source, destination *vaulttransfer.Sna
 		return nil
 	}
 	provider := ref.Provider
+	if provider == "cursor" {
+		incoming, err := vaulttransfer.InspectCursor(source)
+		if err != nil {
+			return errors.New("invalid incoming Cursor credentials")
+		}
+		if !destination.Exists() {
+			return nil
+		}
+		previous, err := vaulttransfer.InspectCursor(destination)
+		if err != nil {
+			return errors.New("invalid destination Cursor credentials")
+		}
+		if err := vaulttransfer.CheckCursorReplacement(previous, incoming); err != nil {
+			return err
+		}
+		// A matching key or session has no proven newer selected generation.
+		// Even a sender bypassing its planner must preserve this destination.
+		return errPeerFreshness
+	}
 	if provider == "codex" {
 		incoming, err := vaulttransfer.InspectCodex(source)
 		if err != nil {
@@ -1151,6 +1174,9 @@ func planGuardedSync(op *SyncOperation, local, remote *vaulttransfer.Snapshot, w
 	if op.Provider == "codex" {
 		return planGuardedCodexSync(op, local, remote, wire.Exists)
 	}
+	if op.Provider == "cursor" {
+		return planGuardedCursorSync(op, local, remote, wire.Exists)
+	}
 	if !local.Exists() {
 		if _, err := vaulttransfer.InspectClaude(remote); err != nil {
 			return errors.New("invalid peer claude identity")
@@ -1201,6 +1227,39 @@ func planGuardedSync(op *SyncOperation, local, remote *vaulttransfer.Snapshot, w
 		return nil
 	}
 	warnIfRotatingReplicate(op)
+	return nil
+}
+
+func planGuardedCursorSync(op *SyncOperation, local, remote *vaulttransfer.Snapshot, remoteExists bool) error {
+	if !local.Exists() {
+		if err := inspectPeerCredentials("cursor", remote); err != nil {
+			return err
+		}
+		op.Direction = SyncPull
+		return nil
+	}
+	if !remoteExists {
+		if err := inspectPeerCredentials("cursor", local); err != nil {
+			return err
+		}
+		op.Direction = SyncPush
+		return nil
+	}
+	localIdentity, err := vaulttransfer.InspectCursor(local)
+	if err != nil {
+		return errors.New("invalid selected local Cursor credentials")
+	}
+	remoteIdentity, err := vaulttransfer.InspectCursor(remote)
+	if err != nil {
+		return errors.New("invalid selected peer Cursor credentials")
+	}
+	if err := vaulttransfer.CheckCursorReplacement(localIdentity, remoteIdentity); err != nil {
+		return err
+	}
+	// Browser sessions do not renew. A saved API key can mint another cached
+	// token, but that cache cannot order or replace the selected key itself.
+	// Matching selected credentials are already synchronized for account use.
+	op.Note = "selected Cursor credentials match; existing profiles preserved"
 	return nil
 }
 

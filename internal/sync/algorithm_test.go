@@ -11,7 +11,7 @@ import (
 
 func TestLegacyPublicationRefusesGuardedCredentialProviders(t *testing.T) {
 	syncer := &Syncer{vaultPath: t.TempDir(), remoteVaultPath: "/unused"}
-	for _, provider := range []string{"claude", "gemini"} {
+	for _, provider := range []string{"claude", "gemini", "codex", "cursor"} {
 		t.Run(provider, func(t *testing.T) {
 			// Nil transports must remain untouched: these providers can only
 			// publish through complete, captured peer generations.

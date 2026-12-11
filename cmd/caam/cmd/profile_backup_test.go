@@ -253,6 +253,14 @@ func TestProfileBackupCursorSelectedIsolatedSource(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				machine := caamsync.NewMachine("configured-peer", "localhost")
+				if err := caamsync.UpdateSyncState(context.Background(), caamsync.SyncDataDir(), func(state *caamsync.SyncState) error {
+					state.Pool.Enabled, state.Pool.AutoSync = true, true
+					state.Pool.Machines[machine.ID] = machine
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
 				var out, stderr string
 				if command == "profile-backup" {
 					out, stderr, err = executeProfileBackupTest(t, "cursor", "isolated", "--as", "saved", "--json")
@@ -273,6 +281,14 @@ func TestProfileBackupCursorSelectedIsolatedSource(t *testing.T) {
 				}
 				if strings.Contains(out, "synthetic-") || strings.Contains(stderr, "synthetic-") {
 					t.Fatal("snapshot result disclosed a Cursor credential")
+				}
+				state, err := caamsync.ReadSyncState(context.Background(), caamsync.SyncDataDir())
+				canonical, pathErr := filepath.EvalSymlinks(authfile.DefaultVaultPath())
+				if err != nil || pathErr != nil || len(state.Queue.Entries) != 1 || state.Queue.Entries[0].Provider != "cursor" || state.Queue.Entries[0].Profile != "saved" || state.Queue.Entries[0].VaultPath != canonical || state.Queue.Entries[0].Trigger != "backup" {
+					t.Fatalf("Cursor snapshot did not enter the durable replication queue: %v, %v", err, pathErr)
+				}
+				if strings.Contains(strings.Join(result.Warnings, "\n"), "automatic sync could not be queued") {
+					t.Fatal("Cursor snapshot reported a failed replication handoff")
 				}
 				assertBackupTreeUnchanged(t, source.BasePath, before)
 				native := authfile.ResolveCursorPaths(home, runtime.GOOS, os.Getenv)

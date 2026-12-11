@@ -1968,9 +1968,9 @@ caam sync log --errors
 `--remote-path` specifies the remote CAAM **data directory**. Both discovery and
 transfer append `vault`, so `/srv/caam` selects `/srv/caam/vault`.
 
-Claude, Codex and Gemini credential transfers, and all metadata-only transfers,
+Claude, Codex, Gemini and Cursor credential transfers, and all metadata-only transfers,
 require CAAM with **sync protocol 1 on both hosts**, with `caam` available to
-the remote SSH session. Codex and Gemini also require a peer build that supports
+the remote SSH session. Codex, Gemini and Cursor also require a peer build that supports
 the corresponding provider's credential exchange.
 An older or unavailable peer produces an update error; these transfers never
 fall back to unguarded file copying.
@@ -2022,6 +2022,18 @@ older grant win. Equal or unknown expiry preserves existing profiles. A valid
 saved API key can seed a missing destination, but a different existing key
 is a conflict. Vertex ADC outside the saved profile is not transferred.
 
+Cursor also uses the guarded exchange for explicit and automatic replication.
+The selected `apiKey`, or the exact session `accessToken` and `refreshToken`
+pair, determines which credential is being copied. A saved API key takes
+precedence over cached session fields. Replication can populate a missing
+profile or an earlier host-local metadata seed. When both profiles already
+contain the same selected credential, synchronization leaves them unchanged;
+machine settings and cached-token changes do not force a replacement. A
+different key or session is a conflict, including when `--force` is requested.
+Modification times, account labels and later JWT expiry cannot prove continuity
+between different Cursor logins. This does not renew browser sessions or copy
+native keychains.
+
 The guarded exchange transfers complete profiles and holds the managed vault
 locks while checking both source and destination generations through publication.
 Replacements retain the complete previous profile in a private recovery directory;
@@ -2060,9 +2072,9 @@ or renewal; existing pending jobs are never evicted to make room.
 
 Automatic transfers retain the provider policies above. Claude and Codex default
 to host-local metadata; credential replication uses the guarded
-Claude/Codex/Gemini exchange. Cursor and OpenCode require explicit host-local policy for automatic
-sync; their existing credential transfers remain available through explicit
-`caam sync`. Both hosts need the corresponding guarded peer support.
+Claude/Codex/Gemini/Cursor exchange. OpenCode requires explicit host-local policy
+for automatic sync; its existing credential transfers remain available through
+explicit `caam sync`. Both hosts need the corresponding guarded peer support.
 
 `caam sync disable` pauses automatic dispatch while preserving pending jobs.
 Run `caam sync queue --process` for an explicit drain, including when automatic
@@ -3094,9 +3106,11 @@ Integrations can use `GET /api/v1/isolated-profiles` and
 `published: true` with `success: false` when the complete snapshot was saved
 but its durability could not be confirmed. Inspect the refreshed inventory
 before retrying. Published snapshots are queued for enabled automatic sync when
-the provider's transfer policy supports it. Antigravity, Grok, and Cursor automatic credential
+the provider's transfer policy supports it. Antigravity and Grok automatic credential
 replication are not yet supported; explicit `host-local` policy can queue metadata, while an
 unsupported automatic transfer produces a warning without losing the local snapshot.
+Cursor snapshots can queue guarded credential replication under the default
+replicate policy; peers preserve a different existing account as a conflict.
 
 The **Usage → Subscription quota** panel measures Claude, Codex, Grok, Cursor,
 and Antigravity quota from selected vault accounts. Choose a provider and
@@ -3311,7 +3325,7 @@ Run `caam paths` to see current locations. If they change in a tool update, we'l
 
 **Q: Can I sync the vault across machines?**
 
-With care — and `caam sync` is now provider-aware about what is safe to move. Claude and Codex subscription OAuth uses a **rotating refresh-token family**: every refresh consumes the current refresh token, and replaying a stale copy from another machine can trip the provider's reuse detection and revoke the whole family (this bricked a real account — see issue #19). So by default those providers are **host-local**: `caam sync` can seed a missing logical profile with its description and tags, without copying credentials or identity proof. Each machine keeps its own independent grant via `caam add`; existing profiles are preserved. Gemini defaults to guarded bidirectional replication with selected-grant ownership and expiry checks. OpenCode and Cursor retain their existing `replicate` behavior. You can override per provider or per profile in `~/.config/caam/config.json`:
+With care — and `caam sync` is now provider-aware about what is safe to move. Claude and Codex subscription OAuth uses a **rotating refresh-token family**: every refresh consumes the current refresh token, and replaying a stale copy from another machine can trip the provider's reuse detection and revoke the whole family (this bricked a real account — see issue #19). So by default those providers are **host-local**: `caam sync` can seed a missing logical profile with its description and tags, without copying credentials or identity proof. Each machine keeps its own independent grant via `caam add`; existing profiles are preserved. Gemini defaults to guarded bidirectional replication with selected-grant ownership and expiry checks. Cursor also defaults to guarded replication, which seeds missing profiles and preserves different existing keys or sessions as conflicts. OpenCode retains its existing explicit `replicate` behavior. You can override per provider or per profile in `~/.config/caam/config.json`:
 
 ```json
 {
@@ -3324,7 +3338,7 @@ With care — and `caam sync` is now provider-aware about what is safe to move. 
 
 Forcing `replicate` for a rotating provider prints a loud warning whenever both machines already hold diverged copies, because converging them is exactly the revocation hazard. `caam sync status` shows the resolved policy per provider.
 
-Claude, Codex and Gemini replication and metadata-only transfers require the guarded protocol on
+Claude, Codex, Gemini and Cursor replication and metadata-only transfers require the guarded protocol on
 both hosts. See [Synchronizing Profiles over SSH](#synchronizing-profiles-over-ssh)
 for compatibility, account ownership checks and recovery reporting.
 
