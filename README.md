@@ -941,7 +941,7 @@ file-backed login. For example, a Claude OAuth profile clears an inherited
 `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN`, while a Codex vault launch
 clears an inherited `OPENAI_API_KEY`. Other providers' keys remain available
 to workflow tools. Explicit API-key profile modes retain their documented
-enrollment or helper inputs; saved Codex and Gemini keys take precedence over
+enrollment or helper inputs; saved Codex, Gemini and Cursor keys take precedence over
 ambient keys. A saved Codex key also clears an inherited `OPENAI_BASE_URL`, so
 the selected account is not silently sent to another endpoint. New Codex API-key
 profiles without a saved login retain their ambient enrollment key and endpoint.
@@ -1031,6 +1031,14 @@ that token's deadline does not require a relogin. For unattended runs,
 saved-profile health uses only that profile's stored key, never an ambient
 environment key belonging to a different account.
 
+For an isolated `api-key` profile with a saved key, profile runs, shells and
+`caam env` select that exact key and clear inherited `CURSOR_AUTH_TOKEN`.
+They reject malformed or ambiguous saved credentials, and recheck the selected
+registration and credential source before starting the child or exporting the
+environment. A new profile with no saved login can still use `CURSOR_API_KEY`
+for enrollment. Shell and JSON exports contain the selected key; treat them as
+credentials. Environment cleanup records variable names without retaining keys.
+
 ### Grok Build (xAI)
 
 **Auth Files:**
@@ -1044,6 +1052,26 @@ The native Grok CLI renews its OAuth access token when needed. Use
 `caam keepalive grok` to run that renewal path for idle live logins; CAAM does
 not replay refresh tokens from saved vault copies. A rejected or missing
 refresh credential requires `grok login` in the live home.
+
+A stopped isolated Grok OAuth account can be saved into the vault without
+changing the current native login:
+
+```bash
+caam profile backup grok work --as work-snapshot
+# Equivalent explicit source selection:
+caam backup grok work-snapshot --from-profile work
+```
+
+The dashboard offers the same action under **Profiles → Isolated profiles**.
+The snapshot preserves the selected `home/.grok/auth.json` exactly, including
+an expired grant that its owning native session can renew later. It requires
+one flat or keyed native OAuth grant and an explicitly registered OAuth profile.
+API/deployment keys, ambiguous grant collections, duplicate credential fields,
+session locks, source replacement, and existing destination names are rejected.
+Configuration, community CLI stores, and ambient credentials do not participate.
+Keep the isolated session stopped while using its vault copy. Automatic Grok
+credential replication is unavailable; a sync warning does not undo a completed
+local snapshot, and explicit `host-local` policy can queue metadata only.
 
 **Caveats:**
 - **`GROK_DEPLOYMENT_KEY` precedence:** in enterprise/deployment setups this environment variable takes precedence over `auth.json`, so a swapped profile is silently ignored while it is set.
@@ -1158,7 +1186,7 @@ carol@gmail.com
 | `caam paths [tool]` | Show auth file locations for each tool |
 | `caam clear <tool>` | Remove auth files (logout state) |
 | `caam alias <tool> <profile> <alias>` | Create a short alias for a profile |
-| `caam rename <tool> <old> <new>` | Copy a vault profile to a new name (non-destructive). To save a stopped isolated Claude, Codex, Gemini, or Antigravity account to the vault, run `caam backup <tool> <name> --from-profile <isolated>` |
+| `caam rename <tool> <old> <new>` | Copy a vault profile to a new name (non-destructive). To save a stopped isolated Claude, Codex, Gemini, Antigravity, or Grok account to the vault, run `caam backup <tool> <name> --from-profile <isolated>` |
 | `caam keepalive [claude\|grok\|live-profile ...]` | Renew idle native logins in their owning homes; `--dry-run`, `--json`, `--print-systemd` |
 | `caam uninstall` | Restore originals from `_original` and remove caam data/config |
 
@@ -2507,9 +2535,9 @@ otherwise `agent`. The desktop editor's `cursor` command is not an agent
 installation. `caam login cursor <profile>` starts that CLI's browser login
 subcommand with the selected isolated environment. Inherited `CURSOR_AUTH_TOKEN`
 is removed from Cursor launches so it cannot override the chosen account;
-OAuth profiles also remove `CURSOR_API_KEY`, while explicit API-key profiles
-retain that supported input. An explicitly configured wrapper binary remains
-honored.
+OAuth profiles also remove `CURSOR_API_KEY`. Explicit API-key profiles use their
+saved key when present and retain the inherited enrollment key only while no
+login has been saved. An explicitly configured wrapper binary remains honored.
 
 Cursor browser/session logins have a fixed expiry in the `accessToken` JWT
 inside `auth.json`. A `refreshToken` field alone does **not** make this login
@@ -3030,7 +3058,7 @@ snapshot; replacing an existing snapshot requires a separate opt-in and a
 confirmation naming that account. Failed or uncertain actions remain visible,
 and successful actions refresh the displayed state.
 
-The **Isolated profiles** section shows Claude, Codex, Gemini, and Antigravity registrations
+The **Isolated profiles** section shows Claude, Codex, Gemini, Antigravity, and Grok registrations
 created by setup, `caam auth import`, or `caam profile add`. Choose a stopped
 registration and a new vault name to save that account's login for later
 activation. This action reads the selected isolated account and leaves the
@@ -3048,12 +3076,13 @@ Integrations can use `GET /api/v1/isolated-profiles` and
 `published: true` with `success: false` when the complete snapshot was saved
 but its durability could not be confirmed. Inspect the refreshed inventory
 before retrying. Published snapshots are queued for enabled automatic sync when
-the provider's transfer policy supports it. Antigravity credential replication
-is not yet supported; explicit `host-local` policy can queue metadata, while an
+the provider's transfer policy supports it. Antigravity and Grok credential
+replication are not yet supported; explicit `host-local` policy can queue metadata, while an
 unsupported automatic transfer produces a warning without losing the local snapshot.
 
-The **Usage → Subscription quota** panel measures Claude and Codex quota from
-selected vault accounts. Choose a provider and account, then **Refresh quota**.
+The **Usage → Subscription quota** panel measures Claude, Codex, Grok, Cursor,
+and Antigravity quota from selected vault accounts. Choose a provider and
+account, then **Refresh quota**.
 The result includes the provider's general and model-specific windows, reset
 times, and the lowest remaining percentage across the reported limits. Each
 row shows when it was observed. Unsupported API-key or external-store logins,
@@ -3062,13 +3091,24 @@ Valid windows from an incomplete response remain visible without implying
 that the account has usable capacity.
 
 Quota requests are explicit and can be canceled. They use the selected saved
-credentials and standard provider endpoints, without switching accounts,
-renewing tokens, or changing credential health. A saved-account change
+credentials and standard provider endpoints or private native quota probes,
+without switching accounts, renewing tokens, or changing credential health. A saved-account change
 invalidates the displayed result; live updates do not trigger provider probes.
 The request accepts up to 32 accounts, shares a four-probe concurrency limit
 across dashboard clients, and bounds provider work and queue waits to 15 seconds.
 Integrations can use `POST /api/v1/actions/quota` with
 `{"source":"vault","tool":"codex","profiles":["work"]}`.
+
+Grok requires its native CLI on the API host and one saved native OAuth grant
+with more than 15 minutes of remaining validity. Ambiguous grant collections
+and API or deployment keys cannot supply subscription quota. Antigravity requires Linux, AGY 1.1.11
+or newer, and a usable saved access token. Both native probes receive only
+captured access credentials in a private home; renewal tokens and user settings
+are excluded. Cursor uses its saved session directly against the standard
+quota endpoint. A selected Cursor API key cannot borrow an ignored cached
+session, and Keychain account labels cannot substitute for saved credentials.
+Antigravity's Gemini and third-party model pools remain separate reported
+windows, with conservative headroom across all measured pools.
 
 Recorded activity reports logged activations, errors, and completed-session
 duration for the last hour, day, week, or month. A session counts in full when

@@ -173,7 +173,7 @@ type IsolatedProfileInfo struct {
 	SnapshotReason    string   `json:"snapshot_reason,omitempty"`
 }
 
-var isolatedSnapshotTools = []string{"claude", "codex", "gemini", "agy"}
+var isolatedSnapshotTools = []string{"claude", "codex", "gemini", "agy", "grok"}
 
 func supportsIsolatedSnapshot(tool string) bool {
 	for _, supported := range isolatedSnapshotTools {
@@ -246,7 +246,7 @@ var errInvalidQuotaRequest = errors.New("invalid quota request")
 // event. The shared semaphore bounds provider traffic across all API clients;
 // queue waits and provider requests share the same request deadline.
 func (h *Handlers) QueryQuota(ctx context.Context, req QuotaRequest) (*QuotaResponse, error) {
-	if req.Source != "vault" || (req.Tool != "claude" && req.Tool != "codex") || len(req.Profiles) == 0 || len(req.Profiles) > quotaBatchLimit {
+	if req.Source != "vault" || !usage.SupportsSavedQuota(req.Tool) || len(req.Profiles) == 0 || len(req.Profiles) > quotaBatchLimit {
 		return nil, errInvalidQuotaRequest
 	}
 	seen := make(map[string]bool, len(req.Profiles))
@@ -327,7 +327,7 @@ func (h *Handlers) QueryQuota(ctx context.Context, req QuotaRequest) (*QuotaResp
 func quotaFailure(row *QuotaResult, err error) {
 	switch {
 	case errors.Is(err, usage.ErrSavedQuotaUnsupported):
-		row.Status, row.Code, row.Message = "unsupported", "authentication_unsupported", "This saved login does not select supported subscription OAuth with the standard provider endpoint."
+		row.Status, row.Code, row.Message = "unsupported", "authentication_unsupported", "This saved login does not select a supported subscription session with the standard provider endpoint."
 	case errors.Is(err, usage.ErrSavedQuotaChanged):
 		row.Status, row.Code, row.Message = "changed", "credential_changed", "The saved login changed during the request. Refresh quota for its current credentials."
 	case errors.Is(err, usage.ErrSavedQuotaUnavailable):
@@ -591,7 +591,7 @@ func (h *Handlers) GetProfiles(tool string) (*ProfilesResponse, error) {
 // means the action can be attempted; the backup engine validates the credential.
 func (h *Handlers) GetIsolatedProfiles(ctx context.Context, tool string) (*IsolatedProfilesResponse, error) {
 	if tool != "" && !supportsIsolatedSnapshot(tool) {
-		return nil, fmt.Errorf("isolated snapshots support claude, codex, gemini and agy")
+		return nil, fmt.Errorf("isolated snapshots support claude, codex, gemini, agy and grok")
 	}
 	resp := &IsolatedProfilesResponse{
 		Available: h.profiles != nil && strings.TrimSpace(h.profiles.BasePath()) != "", SupportedTools: append([]string(nil), isolatedSnapshotTools...),
@@ -642,6 +642,8 @@ func (h *Handlers) GetIsolatedProfiles(ctx context.Context, tool string) (*Isola
 				info.SnapshotReason = "This Gemini profile uses an external or unsupported authentication mode."
 			case selectedTool == "agy" && registered.AuthMode != "oauth":
 				info.SnapshotReason = "This Antigravity profile does not explicitly select OAuth."
+			case selectedTool == "grok" && registered.AuthMode != "oauth":
+				info.SnapshotReason = "This Grok profile does not explicitly select native OAuth."
 			case h.vault == nil:
 				info.SnapshotReason = "The vault is unavailable."
 			default:
@@ -1179,7 +1181,7 @@ func (h *Handlers) Backup(req BackupRequest) (*BackupResponse, error) {
 // in the same guarded bridge used by caam profile backup.
 func (h *Handlers) BackupIsolated(ctx context.Context, req IsolatedBackupRequest) (*IsolatedBackupResponse, error) {
 	if req.Source != "isolated" || !supportsIsolatedSnapshot(req.Tool) {
-		return nil, fmt.Errorf("source must be isolated and tool must be claude, codex, gemini or agy")
+		return nil, fmt.Errorf("source must be isolated and tool must be claude, codex, gemini, agy or grok")
 	}
 	if req.SourceProfile == "" || req.Profile == "" || strings.TrimSpace(req.SourceProfile) != req.SourceProfile || strings.TrimSpace(req.Profile) != req.Profile {
 		return nil, fmt.Errorf("source_profile and profile must be nonempty names without surrounding whitespace")

@@ -364,6 +364,48 @@ function quotaFixture(status = "ok") {
 }
 
 describe("explicit subscription quota", () => {
+  it.each(["grok", "cursor", "agy"])("selects and measures saved %s accounts on demand", async (tool) => {
+    const data = fixtures();
+    data.profiles.profiles.push({ tool, name: "work", active: false, system: false });
+    data.profiles.profiles.push({ tool, name: "_original", active: false, system: true });
+    data.profiles.profiles.push({ tool, name: ".hidden", active: false, system: false });
+    const fetcher = mockAPI(data, (url) => url.pathname === "/api/v1/actions/quota" ? json({ ...quotaFixture(), tool }) : undefined);
+    connect(conn);
+    render(<UsagePage />);
+    await screen.findByRole("option", { name: "work" });
+    fireEvent.change(screen.getByRole("combobox", { name: "Quota provider" }), { target: { value: tool } });
+    fireEvent.change(screen.getByRole("combobox", { name: "Vault account" }), { target: { value: "work" } });
+    expect(requestCount(fetcher, "/api/v1/actions/quota")).toBe(0);
+    expect(screen.queryByRole("option", { name: "_original" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: ".hidden" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh quota" }));
+    const table = await screen.findByRole("table", { name: "Measured vault subscription quota" });
+    expect(within(table).getByText(`${tool}/work`)).toBeInTheDocument();
+    expect(within(table).getByText("5% remaining")).toBeInTheDocument();
+    const call = fetcher.mock.calls.find(([url]) => String(url).endsWith("/actions/quota"));
+    expect(JSON.parse(String(call?.[1]?.body))).toEqual({ source: "vault", tool, profiles: ["work"] });
+  });
+
+  it("cancels a native quota probe when the selected provider changes", async () => {
+    const data = fixtures();
+    data.profiles.profiles.push({ tool: "agy", name: "work", active: false, system: false });
+    const pending = pendingResponse();
+    const fetcher = mockAPI(data, (url) => url.pathname === "/api/v1/actions/quota" ? pending.promise : undefined);
+    connect(conn);
+    render(<UsagePage />);
+    await screen.findByRole("option", { name: "work" });
+    fireEvent.change(screen.getByRole("combobox", { name: "Quota provider" }), { target: { value: "agy" } });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh quota" }));
+    await screen.findByRole("button", { name: "Cancel quota refresh" });
+    fireEvent.change(screen.getByRole("combobox", { name: "Quota provider" }), { target: { value: "claude" } });
+    const signal = fetcher.mock.calls.find(([url]) => String(url).endsWith("/actions/quota"))?.[1]?.signal;
+    expect(signal?.aborted).toBe(true);
+    await act(async () => { pending.resolve(json({ ...quotaFixture(), tool: "agy" })); });
+    expect(screen.queryByText("5% remaining")).not.toBeInTheDocument();
+    expect(await screen.findByText(/Quota has not been measured/)).toBeInTheDocument();
+    expect(requestCount(fetcher, "/api/v1/actions/quota")).toBe(1);
+  });
+
   it("measures only selected vault accounts after a click and shows the binding model window", async () => {
     const data = fixtures();
     data.profiles.profiles.push({ tool: "claude", name: ".hidden", system: false, active: false });

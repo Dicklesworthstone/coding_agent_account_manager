@@ -8,7 +8,62 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 )
+
+func TestVaultBackupGrokRequiresStoppedRegisteredSource(t *testing.T) {
+	store := NewStore(filepath.Join(t.TempDir(), "profiles"))
+	source, err := store.Create("grok", "source", "oauth")
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(source.MetaPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(source.HomePath(), ".grok")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const auth = `{"https://auth.x.ai::source":{"key":"synthetic-grok-access","auth_mode":"sso"}}`
+	if err := os.WriteFile(filepath.Join(dir, "auth.json"), []byte(auth), 0600); err != nil {
+		t.Fatal(err)
+	}
+	vault := authfile.NewVault(filepath.Join(t.TempDir(), "vault"))
+	if err := source.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BackupToVault(vault, "grok", "source", "saved"); err == nil {
+		t.Fatal("running Grok source was snapshotted")
+	}
+	if !source.IsLocked() {
+		t.Fatal("snapshot cleared the source session lock")
+	}
+	if _, err := os.Lstat(vault.ProfilePath("grok", "saved")); !os.IsNotExist(err) {
+		t.Fatalf("busy Grok source published a destination: %v", err)
+	}
+	if err := source.Unlock(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BackupToVault(vault, "grok", "source", "saved"); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{filepath.Join(dir, "auth.json"), vault.BackupPath("grok", "saved", "auth.json")} {
+		if got, err := os.ReadFile(path); err != nil || string(got) != auth {
+			t.Fatalf("registered Grok source was not preserved: %v", err)
+		}
+	}
+	if after, err := os.ReadFile(source.MetaPath()); err != nil || string(after) != string(before) {
+		t.Fatalf("Grok source registration changed during backup: %v", err)
+	}
+	if err := source.Lock(); err != nil {
+		t.Fatalf("snapshot retained the source mutation lock: %v", err)
+	}
+	if err := source.Unlock(); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestVaultBackupHoldsSourceAgainstManagedWriters(t *testing.T) {
 	store := NewStore(filepath.Join(t.TempDir(), "profiles"))
@@ -89,7 +144,7 @@ func TestVaultBackupHoldsSourceAgainstManagedWriters(t *testing.T) {
 
 func TestVaultBackupRejectsBusySourceBeforeCapture(t *testing.T) {
 	store := NewStore(filepath.Join(t.TempDir(), "profiles"))
-	for _, tool := range []string{"claude", "codex", "gemini", "agy"} {
+	for _, tool := range []string{"claude", "codex", "gemini", "agy", "grok"} {
 		t.Run(tool, func(t *testing.T) {
 			unlock, err := store.lockMutation(tool, "source")
 			if err != nil {

@@ -53,6 +53,15 @@ func (v *Vault) BackupIsolatedAgy(profileRoot, target string) error {
 	})
 }
 
+// BackupIsolatedGrok saves the single native OAuth grant of a stopped isolated
+// Grok profile. Machine configuration and ambient deployment keys are not
+// credential sources, and the original auth.json bytes are preserved.
+func (v *Vault) BackupIsolatedGrok(profileRoot, target string) error {
+	return v.backupIsolated("grok", profileRoot, target, func(prepared *Vault, files AuthFileSet, name string) error {
+		return prepared.BackupWithOptions(files, name, BackupOptions{})
+	})
+}
+
 // Preparation is injected for deterministic failure/concurrent-write tests.
 // Production always uses BackupWithOptions: credential validation, account
 // conflict checks, metadata generation and snapshot format have one owner.
@@ -81,6 +90,8 @@ func (v *Vault) backupIsolated(tool, profileRoot, target string, prepare func(*V
 		source, err = captureIsolatedGemini(profileRoot)
 	case "agy":
 		source, err = captureIsolatedAgy(profileRoot)
+	case "grok":
+		source, err = captureIsolatedGrok(profileRoot)
 	default:
 		return fmt.Errorf("isolated backup does not support %q", tool)
 	}
@@ -137,7 +148,7 @@ func (v *Vault) backupIsolated(tool, profileRoot, target string, prepare func(*V
 		name := file.name
 		path := filepath.Join(captureDir, name)
 		files.Files = append(files.Files, AuthFileSpec{
-			Tool: tool, Path: path, Required: tool == "codex" || name == claudeCredentialsFile || (tool == "gemini" && name == "settings.json") || (tool == "agy" && name == agyTokenFile),
+			Tool: tool, Path: path, Required: tool == "codex" || tool == "grok" || name == claudeCredentialsFile || (tool == "gemini" && name == "settings.json") || (tool == "agy" && name == agyTokenFile),
 		})
 		if file.data != nil {
 			if err := writeSwitchFile(path, file.data, true); err != nil {
@@ -336,6 +347,45 @@ func captureIsolatedAgy(profileRoot string) (*isolatedBackupSource, error) {
 	// machine policy. None can supply, relabel, or supplement this grant.
 	s.observed = []*isolatedSourceFile{token}
 	s.files = []isolatedSnapshotFile{{agyTokenFile, token.path, token.data}}
+	if err := s.unchanged(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func captureIsolatedGrok(profileRoot string) (*isolatedBackupSource, error) {
+	s, err := readIsolatedBackupRegistration(profileRoot)
+	if err != nil {
+		return nil, err
+	}
+	mode, err := isolatedRegistrationMode(s.metadata.data, s.root, "grok")
+	if err != nil {
+		return nil, err
+	}
+	if mode != "oauth" {
+		return nil, fmt.Errorf("isolated Grok source must explicitly select OAuth")
+	}
+	home := filepath.Join(s.root, "home")
+	s.configDir = filepath.Join(home, ".grok")
+	for _, path := range []string{home, s.configDir} {
+		dir, err := inspectIsolatedSourceDir(path)
+		if err != nil {
+			return nil, err
+		}
+		s.dirs = append(s.dirs, dir)
+	}
+	auth, err := readIsolatedSourceFile(filepath.Join(s.configDir, "auth.json"), true, MaxDiscoveryFileBytes)
+	if err != nil {
+		return nil, err
+	}
+	if err := ValidateGrokOAuthGrant(auth.data); err != nil {
+		return nil, fmt.Errorf("%w: isolated Grok credential: %w", ErrInvalidCredentials, err)
+	}
+	// Config, community CLI stores and inherited deployment keys cannot supply
+	// or select this grant. Preserve the native file alone, including expired
+	// access credentials that the owning Grok session can renew later.
+	s.observed = []*isolatedSourceFile{auth}
+	s.files = []isolatedSnapshotFile{{"auth.json", auth.path, auth.data}}
 	if err := s.unchanged(); err != nil {
 		return nil, err
 	}

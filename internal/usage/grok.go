@@ -68,13 +68,10 @@ func (f *GrokFetcher) Fetch(ctx context.Context, grokHome string) (*UsageInfo, e
 		}
 	}
 
-	raw, err := f.queryBilling(ctx, auth)
-	if err != nil {
-		info.Error = err.Error()
-		info.QuotaNote = info.Error
-		return info, nil
+	parsed, err := f.fetchCaptured(ctx, auth)
+	if err != nil || parsed.QuotaStatus == QuotaUnavailable {
+		return parsed, err
 	}
-	parsed := parseGrokBilling(raw, info.FetchedAt)
 	if id, err := nativeCredentialIdentity("grok", auth); err == nil && live {
 		parsed.AccountID = id.AccountID
 		if parsed.AccountID == "" {
@@ -84,6 +81,21 @@ func (f *GrokFetcher) Fetch(ctx context.Context, grokHome string) (*UsageInfo, e
 		parsed.AccountID = email
 	}
 	return parsed, nil
+}
+
+// fetchCaptured runs the access-only billing protocol using immutable selected
+// bytes. In particular, the dashboard never reopens a saved name as a locator.
+func (f *GrokFetcher) fetchCaptured(ctx context.Context, auth []byte) (*UsageInfo, error) {
+	info := &UsageInfo{Provider: "grok", FetchedAt: time.Now(), Source: SourceAPI, QuotaStatus: QuotaUnavailable}
+	if f == nil {
+		f = NewGrokFetcher()
+	}
+	raw, err := f.queryBilling(ctx, auth)
+	if err != nil {
+		info.Error, info.QuotaNote = err.Error(), err.Error()
+		return info, nil
+	}
+	return parseGrokBilling(raw, info.FetchedAt), nil
 }
 
 // queryBilling copies the profile's auth into a private GROK_HOME and asks
@@ -439,6 +451,7 @@ func grokChildEnv(home string) []string {
 	drop := map[string]struct{}{
 		"HOME": {}, "GROK_HOME": {}, "GROK_AUTH": {}, "GROK_AUTH_PATH": {},
 		"GROK_API_KEY": {}, "GROK_DEPLOYMENT_KEY": {}, "XAI_API_KEY": {}, "XAI_API_TOKEN": {},
+		"GROK_BASE_URL": {}, "GROK_API_BASE_URL": {}, "XAI_BASE_URL": {},
 		"XDG_CONFIG_HOME": {}, "XDG_DATA_HOME": {}, "XDG_CACHE_HOME": {},
 		"XDG_STATE_HOME": {}, "XDG_CONFIG_DIRS": {}, "XDG_DATA_DIRS": {},
 		"BROWSER": {}, "PATH": {},

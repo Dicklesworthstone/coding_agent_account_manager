@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -1336,6 +1337,89 @@ func discoveryFields(obj map[string]json.RawMessage, keys ...string) map[string]
 		}
 	}
 	return selected
+}
+
+// ValidateGrokOAuthGrant validates one unambiguous native Grok OAuth grant.
+// Callers that exclude machine configuration cannot safely select between
+// multiple account entries or supplement a grant with API/deployment keys.
+// Expiry is validated structurally; offline snapshots may preserve an expired
+// grant, while quota readers must separately require a usable access lifetime.
+func ValidateGrokOAuthGrant(data []byte) error {
+	if int64(len(data)) > MaxDiscoveryFileBytes {
+		return fmt.Errorf("Grok credential exceeds size limit")
+	}
+	entry, err := grokOAuthObject(data)
+	if err != nil {
+		return fmt.Errorf("auth.json must contain a credential object")
+	}
+	accessKeys := []string{"key", "access_token", "accessToken"}
+	refreshKeys := []string{"refresh_token", "refreshToken"}
+	credentialKeys := []string{"key", "access_token", "accessToken", "refresh_token", "refreshToken", "api_key", "apiKey"}
+	if !discoveryHasFields(entry, credentialKeys...) {
+		if len(entry) != 1 {
+			return fmt.Errorf("auth.json must select exactly one native OAuth grant")
+		}
+		for _, raw := range entry {
+			entry, err = grokOAuthObject(raw)
+			if err != nil {
+				return fmt.Errorf("auth.json must contain a native OAuth grant")
+			}
+		}
+	}
+	if discoveryHasFields(entry, "api_key", "apiKey", "deployment_key", "deploymentKey", "GROK_DEPLOYMENT_KEY") {
+		return fmt.Errorf("API and deployment keys are not native OAuth grants")
+	}
+	if raw, present := entry["auth_mode"]; present {
+		var mode string
+		if json.Unmarshal(raw, &mode) != nil || (mode != "sso" && mode != "oauth") {
+			return fmt.Errorf("auth.json selects an unsupported authentication method")
+		}
+	}
+	for key, raw := range entry {
+		other, err := discoveryObject(raw)
+		if strings.Contains(key, "::") || (err == nil && discoveryHasFields(other, credentialKeys...)) {
+			return fmt.Errorf("auth.json contains another credential grant")
+		}
+	}
+	ok, err := discoveryGrant(entry, accessKeys, refreshKeys, nil)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("auth.json is missing the native OAuth access credential")
+	}
+	return nil
+}
+
+// Decode the selected objects strictly: a native JSON reader must not be
+// able to select a different grant by resolving duplicate keys differently.
+func grokOAuthObject(data []byte) (map[string]json.RawMessage, error) {
+	invalid := fmt.Errorf("invalid Grok credential object")
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	first, err := decoder.Token()
+	if err != nil || first != json.Delim('{') {
+		return nil, invalid
+	}
+	fields := make(map[string]json.RawMessage)
+	for decoder.More() {
+		token, err := decoder.Token()
+		key, ok := token.(string)
+		if err != nil || !ok {
+			return nil, invalid
+		}
+		if _, exists := fields[key]; exists {
+			return nil, invalid
+		}
+		var value json.RawMessage
+		if decoder.Decode(&value) != nil {
+			return nil, invalid
+		}
+		fields[key] = value
+	}
+	if _, err := decoder.Token(); err != nil || decoder.Decode(&struct{}{}) != io.EOF {
+		return nil, invalid
+	}
+	return fields, nil
 }
 
 func discoveryHasFields(obj map[string]json.RawMessage, keys ...string) bool {

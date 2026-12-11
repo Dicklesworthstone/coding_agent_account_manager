@@ -62,6 +62,202 @@ func isolatedAgyFixture(t *testing.T, token string) (string, *Vault) {
 	return root, NewVault(filepath.Join(t.TempDir(), "vault"))
 }
 
+func isolatedGrokFixture(t *testing.T, auth string) (string, *Vault) {
+	t.Helper()
+	root := filepath.Join(t.TempDir(), "profiles", "grok", "isolated")
+	metadata, err := json.Marshal(map[string]string{"name": "isolated", "provider": "grok", "auth_mode": "oauth", "base_path": root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	putIsolatedTestFile(t, filepath.Join(root, "profile.json"), string(metadata))
+	putIsolatedTestFile(t, filepath.Join(root, "home", ".grok", "auth.json"), auth)
+	return root, NewVault(filepath.Join(t.TempDir(), "vault"))
+}
+
+func TestIsolatedGrokVaultHandoff(t *testing.T) {
+	for _, tc := range []struct{ name, auth string }{
+		{"native-sso", "{\n  \"https://auth.x.ai::isolated\": {\"key\":\"synthetic-isolated-key\",\"auth_mode\":\"sso\",\"email\":\"isolated@example.test\",\"user_id\":\"isolated-user\"}\n}\n"},
+		{"flat-access", `{"access_token":"synthetic-isolated-access","email":"isolated@example.test"}`},
+		{"expired-renewable", `{"auth_mode":"oauth","accessToken":"synthetic-expired-access","refreshToken":"synthetic-isolated-refresh","expires_at":"2020-01-01T00:00:00Z"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, vault := isolatedGrokFixture(t, tc.auth)
+			dir := filepath.Join(root, "home", ".grok")
+			unselected := map[string]string{
+				"config.toml":        "model = 'machine-specific'\n",
+				"grok.db":            "community CLI data is not a Grok Build credential",
+				"user-settings.json": `{"api_key":"synthetic-community-key"}`,
+			}
+			for name, data := range unselected {
+				putIsolatedTestFile(t, filepath.Join(dir, name), data)
+			}
+			decoy := filepath.Join(root, "xdg_config", "grok", "auth.json")
+			putIsolatedTestFile(t, decoy, `{"key":"synthetic-decoy-key"}`)
+			liveDir := t.TempDir()
+			t.Setenv("GROK_HOME", liveDir)
+			t.Setenv("GROK_DEPLOYMENT_KEY", "synthetic-ambient-deployment-key")
+			live := filepath.Join(liveDir, "auth.json")
+			putIsolatedTestFile(t, live, `{"key":"synthetic-native-key"}`)
+			putIsolatedTestFile(t, filepath.Join(liveDir, "config.toml"), "native config must not be read or changed")
+			if err := vault.BackupIsolatedGrok(root, "saved"); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "auth.json")
+			for _, source := range []string{path, vault.BackupPath("grok", "saved", "auth.json")} {
+				if got, err := os.ReadFile(source); err != nil || string(got) != tc.auth {
+					t.Fatalf("selected Grok credential was not preserved exactly: %v", err)
+				}
+			}
+			for name, data := range unselected {
+				if got, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(got) != data {
+					t.Fatalf("unselected source %s was changed: %v", name, err)
+				}
+				if _, err := os.Lstat(vault.BackupPath("grok", "saved", name)); !os.IsNotExist(err) {
+					t.Fatalf("unselected source %s was copied: %v", name, err)
+				}
+			}
+			if got, err := os.ReadFile(live); err != nil || string(got) != `{"key":"synthetic-native-key"}` {
+				t.Fatalf("snapshot changed native Grok login: %v", err)
+			}
+			if got, err := os.ReadFile(decoy); err != nil || string(got) != `{"key":"synthetic-decoy-key"}` {
+				t.Fatalf("snapshot changed the unselected Grok store: %v", err)
+			}
+			metadata, err := os.ReadFile(vault.BackupPath("grok", "saved", "meta.json"))
+			var provenance struct {
+				Type  string   `json:"source_type"`
+				Paths []string `json:"original_paths"`
+			}
+			if err != nil || json.Unmarshal(metadata, &provenance) != nil || provenance.Type != "isolated-profile" || !reflect.DeepEqual(provenance.Paths, []string{path}) {
+				t.Fatalf("snapshot lost isolated Grok source provenance: %v", err)
+			}
+			if bytes.Contains(metadata, []byte("synthetic-")) {
+				t.Fatal("snapshot metadata disclosed a Grok credential")
+			}
+			if err := vault.BackupIsolatedGrok(root, "saved"); !errors.Is(err, os.ErrExist) {
+				t.Fatalf("existing Grok snapshot was not protected: %v", err)
+			}
+			if err := vault.Restore(GrokAuthFiles(), "saved"); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := os.ReadFile(live); err != nil || string(got) != tc.auth {
+				t.Fatalf("Grok snapshot could not activate its selected grant: %v", err)
+			}
+		})
+	}
+}
+
+func TestIsolatedGrokVaultRejectsInvalidOrChangingSources(t *testing.T) {
+	const auth = `{"https://auth.x.ai::isolated":{"key":"synthetic-isolated-key","auth_mode":"sso"}}`
+	for _, fault := range []string{"missing-auth", "invalid-auth", "api-key", "mixed-api-key", "deployment-key", "wrong-native-mode", "multiple-grants", "mixed-grants", "conflicting-aliases", "duplicate-key", "duplicate-nested-key", "wrong-mode", "wrong-registration", "locked", "linked-auth", "linked-directory", "oversized-auth", "vault-in-source", "auth-changed", "registration-changed", "directory-replaced", "session-started", "destination-created"} {
+		t.Run(fault, func(t *testing.T) {
+			root, vault := isolatedGrokFixture(t, auth)
+			dir := filepath.Join(root, "home", ".grok")
+			path := filepath.Join(dir, "auth.json")
+			metadata := filepath.Join(root, "profile.json")
+			switch fault {
+			case "missing-auth":
+				if err := os.Rename(path, path+".previous"); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("GROK_HOME", t.TempDir())
+				t.Setenv("GROK_DEPLOYMENT_KEY", "synthetic-ambient-key")
+				putIsolatedTestFile(t, filepath.Join(os.Getenv("GROK_HOME"), "auth.json"), auth)
+				putIsolatedTestFile(t, filepath.Join(root, "xdg_config", "grok", "auth.json"), auth)
+				putIsolatedTestFile(t, filepath.Join(dir, "user-settings.json"), `{"api_key":"synthetic-community-key"}`)
+			case "invalid-auth":
+				putIsolatedTestFile(t, path, `{}`)
+			case "api-key":
+				putIsolatedTestFile(t, path, `{"api_key":"synthetic-api-key"}`)
+			case "mixed-api-key":
+				putIsolatedTestFile(t, path, `{"key":"synthetic-native-key","apiKey":"synthetic-api-key"}`)
+			case "deployment-key":
+				putIsolatedTestFile(t, path, `{"key":"synthetic-native-key","deployment_key":"synthetic-deployment-key"}`)
+			case "wrong-native-mode":
+				putIsolatedTestFile(t, path, `{"key":"synthetic-native-key","auth_mode":"api-key"}`)
+			case "multiple-grants":
+				putIsolatedTestFile(t, path, `{"https://auth.x.ai::one":{"key":"synthetic-one"},"https://auth.x.ai::two":{"key":"synthetic-two"}}`)
+			case "mixed-grants":
+				putIsolatedTestFile(t, path, `{"key":"synthetic-native-key","https://auth.x.ai::other":{"key":"synthetic-other"}}`)
+			case "conflicting-aliases":
+				putIsolatedTestFile(t, path, `{"key":"synthetic-one","access_token":"synthetic-two"}`)
+			case "duplicate-key":
+				putIsolatedTestFile(t, path, `{"key":"synthetic-one","key":"synthetic-two"}`)
+			case "duplicate-nested-key":
+				putIsolatedTestFile(t, path, `{"https://auth.x.ai::isolated":{"key":"synthetic-one","key":"synthetic-two"}}`)
+			case "wrong-mode":
+				putIsolatedTestFile(t, metadata, `{"name":"isolated","provider":"grok","auth_mode":"api-key"}`)
+			case "wrong-registration":
+				putIsolatedTestFile(t, metadata, `{"name":"other","provider":"grok","auth_mode":"oauth"}`)
+			case "locked":
+				putIsolatedTestFile(t, filepath.Join(root, ".lock"), `{}`)
+			case "linked-auth", "linked-directory":
+				linked := path
+				if fault == "linked-directory" {
+					linked = dir
+				}
+				if err := os.Rename(linked, linked+".previous"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(linked+".previous", linked); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+			case "oversized-auth":
+				if err := os.Truncate(path, MaxDiscoveryFileBytes+1); err != nil {
+					t.Fatal(err)
+				}
+			case "vault-in-source":
+				vault = NewVault(filepath.Join(dir, "vault"))
+			}
+			err := vault.backupIsolated("grok", root, "saved", func(staged *Vault, files AuthFileSet, name string) error {
+				if err := staged.BackupWithOptions(files, name, BackupOptions{}); err != nil {
+					return err
+				}
+				switch fault {
+				case "auth-changed":
+					putIsolatedTestFile(t, path, `{"key":"synthetic-independent-renewal"}`)
+				case "registration-changed":
+					putIsolatedTestFile(t, metadata, `{"name":"isolated","provider":"grok","auth_mode":"api-key"}`)
+				case "directory-replaced":
+					if err := os.Rename(dir, dir+".previous"); err != nil {
+						t.Fatal(err)
+					}
+					putIsolatedTestFile(t, path, auth)
+				case "session-started":
+					putIsolatedTestFile(t, filepath.Join(root, ".lock"), `{}`)
+				case "destination-created":
+					putIsolatedTestFile(t, vault.BackupPath("grok", name, "auth.json"), "independent-destination")
+				default:
+					t.Fatalf("invalid Grok source reached preparation: %s", fault)
+				}
+				return nil
+			})
+			if err == nil {
+				t.Fatal("invalid or changed Grok source was published")
+			}
+			if strings.Contains(err.Error(), "synthetic-") {
+				t.Fatal("invalid-source diagnostic disclosed a Grok credential")
+			}
+			if fault == "destination-created" {
+				if got, err := os.ReadFile(vault.BackupPath("grok", "saved", "auth.json")); err != nil || string(got) != "independent-destination" {
+					t.Fatalf("independent destination was overwritten: %v", err)
+				}
+			} else if _, err := os.Lstat(vault.ProfilePath("grok", "saved")); !os.IsNotExist(err) {
+				t.Fatalf("failed snapshot published a destination: %v", err)
+			}
+			if fault == "auth-changed" {
+				if got, err := os.ReadFile(path); err != nil || string(got) != `{"key":"synthetic-independent-renewal"}` {
+					t.Fatalf("snapshot rolled back an independent renewal: %v", err)
+				}
+			}
+			if fault == "vault-in-source" {
+				if _, err := os.Lstat(vault.BasePath()); !os.IsNotExist(err) {
+					t.Fatalf("snapshot wrote inside its source: %v", err)
+				}
+			}
+		})
+	}
+}
+
 func TestIsolatedAgyVaultHandoff(t *testing.T) {
 	for _, token := range []string{
 		`{"auth_method":"oauth","id_token_email":"isolated@example.test","token":{"access_token":"isolated-access","refresh_token":"isolated-refresh","expiry":"2020-01-01T00:00:00Z"}}`,

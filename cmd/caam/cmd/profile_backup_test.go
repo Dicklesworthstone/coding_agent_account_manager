@@ -141,6 +141,79 @@ func TestProfileBackupAgySelectedIsolatedSource(t *testing.T) {
 	}
 }
 
+func TestProfileBackupGrokSelectedIsolatedSource(t *testing.T) {
+	for _, command := range []string{"profile-backup", "backup-from-profile"} {
+		t.Run(command, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("CAAM_HOME", filepath.Join(home, "caam"))
+			t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+			t.Setenv("XDG_DATA_HOME", filepath.Join(home, ".local", "share"))
+			t.Setenv("GROK_HOME", filepath.Join(home, "native-grok"))
+			t.Setenv("GROK_DEPLOYMENT_KEY", "synthetic-ambient-deployment-key")
+			source, err := profile.NewStore(profile.DefaultStorePath()).Create("grok", "isolated", "oauth")
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := filepath.Join(source.HomePath(), ".grok")
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			const auth = `{"https://auth.x.ai::isolated":{"key":"synthetic-isolated-grok","auth_mode":"sso"}}`
+			for name, data := range map[string]string{"auth.json": auth, "config.toml": "model = 'isolated-machine'\n"} {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, err := captureBackupTree(source.BasePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			machine := caamsync.NewMachine("configured-peer", "localhost")
+			if err := caamsync.UpdateSyncState(context.Background(), caamsync.SyncDataDir(), func(state *caamsync.SyncState) error {
+				state.Pool.Enabled, state.Pool.AutoSync = true, true
+				state.Pool.Machines[machine.ID] = machine
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var out, stderr string
+			if command == "profile-backup" {
+				out, stderr, err = executeProfileBackupTest(t, "grok", "isolated", "--as", "saved", "--json")
+			} else {
+				out, stderr, err = executeBackupSourceTest(t, "grok", "saved", "--from-profile", "isolated", "--json")
+			}
+			var result profileBackupResult
+			if err != nil || json.Unmarshal([]byte(out), &result) != nil || !result.Success || !result.Published || result.Tool != "grok" || result.SourceProfile != "isolated" || stderr != "" {
+				t.Fatalf("isolated Grok CLI backup failed: %v; %s; %s", err, out, stderr)
+			}
+			if got, err := os.ReadFile(filepath.Join(result.Path, "auth.json")); err != nil || string(got) != auth {
+				t.Fatalf("CLI saved the wrong Grok source: %v", err)
+			}
+			if _, err := os.Lstat(filepath.Join(result.Path, "config.toml")); !os.IsNotExist(err) {
+				t.Fatalf("CLI copied machine configuration: %v", err)
+			}
+			if strings.Contains(out, "synthetic-") || strings.Contains(stderr, "synthetic-") {
+				t.Fatal("snapshot result disclosed a Grok credential")
+			}
+			// Grok has not joined the guarded credential transfer protocol.
+			// Successful local publication must survive its queue refusal and
+			// tell the caller honestly that replication was not accepted.
+			if !strings.Contains(strings.Join(result.Warnings, " "), "automatic sync could not be queued") {
+				t.Fatal("snapshot concealed unsupported automatic Grok credential sync")
+			}
+			state, err := caamsync.ReadSyncState(context.Background(), caamsync.SyncDataDir())
+			if err != nil || len(state.Queue.Entries) != 0 {
+				t.Fatalf("unsupported Grok credential sync was queued: %v", err)
+			}
+			assertBackupTreeUnchanged(t, source.BasePath, before)
+			if _, err := os.Lstat(os.Getenv("GROK_HOME")); !os.IsNotExist(err) {
+				t.Fatalf("isolated Grok backup initialized the native login: %v", err)
+			}
+		})
+	}
+}
+
 func TestProfileBackupCommandNonDisruptiveJSON(t *testing.T) {
 	config, live := setupProfileBackupCommand(t)
 	marker := filepath.Join(t.TempDir(), "keychain-called")

@@ -34,6 +34,19 @@ describe("explicit saved quota contract", () => {
     expect(url).not.toContain(conn.token);
   });
 
+  it.each(["grok", "cursor", "agy"] as const)("measures the selected %s vault account without changing namespaces", async (tool) => {
+    const fetcher = vi.fn(async () => new Response(JSON.stringify({ ...result, tool })));
+    vi.stubGlobal("fetch", fetcher);
+    expect(await api.quota(conn, tool, ["work"])).toMatchObject({ source: "vault", tool, results: [{ profile: "work", headroom_percent: 40 }] });
+    const [, init] = fetcher.mock.calls[0] as unknown as [string, RequestInit];
+    expect(JSON.parse(String(init.body))).toEqual({ source: "vault", tool, profiles: ["work"] });
+    expect(init).toMatchObject({ method: "POST", cache: "no-store", redirect: "error" });
+  });
+
+  it.each(["gemini", "opencode", "unknown"])("rejects quota for unsupported provider %s", (tool) => {
+    expect(() => parseQuota({ ...result, tool })).toThrow(/invalid quota/);
+  });
+
   it.each([
     { source: "isolated" }, { tool: "claude" }, { results: [] },
     { results: [{ ...result.results[0], profile: "other" }] },
@@ -72,12 +85,14 @@ describe("isolated source contract", () => {
 
   it("keeps empty, unavailable, and available registrations distinct", () => {
     for (const available of [true, false]) {
-      expect(parseIsolatedProfiles({ available, supported_tools: ["claude", "codex", "gemini", "agy"], profiles: [] }))
+      expect(parseIsolatedProfiles({ available, supported_tools: ["claude", "codex", "gemini", "agy", "grok"], profiles: [] }))
         .toMatchObject({ available, count: 0, profiles: [] });
     }
     expect(parseIsolatedProfiles({ available: true, supported_tools: ["codex"], profiles: [source] }).profiles[0].source).toBe("isolated");
     expect(parseIsolatedProfiles({ available: true, supported_tools: ["agy"], profiles: [{ ...source, tool: "agy" }] }))
       .toMatchObject({ count: 1, profiles: [{ source: "isolated", tool: "agy", name: "work" }] });
+    expect(parseIsolatedProfiles({ available: true, supported_tools: ["grok"], profiles: [{ ...source, tool: "grok" }] }))
+      .toMatchObject({ count: 1, profiles: [{ source: "isolated", tool: "grok", name: "work" }] });
   });
 
   it.each([

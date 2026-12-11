@@ -41,9 +41,17 @@ func apiQuotaFixture(t *testing.T, tool string, names ...string) *Handlers {
 	for _, name := range names {
 		path := vault.BackupPath(tool, name, "auth.json")
 		body := []byte(`{"auth_mode":"chatgpt","tokens":{"access_token":"synthetic-saved-access","refresh_token":"synthetic-saved-renewal","account_id":"saved-workspace"}}`)
-		if tool == "claude" {
+		switch tool {
+		case "claude":
 			path = vault.BackupPath(tool, name, ".credentials.json")
 			body = apiActivationCredentials("saved-quota", time.Now().Add(time.Hour).UnixMilli())
+		case "cursor":
+			body = []byte(`{"accessToken":"synthetic-saved-access","refreshToken":"synthetic-saved-renewal"}`)
+		case "grok":
+			body = []byte(`{"key":"synthetic-saved-access","refresh_token":"synthetic-saved-renewal","expires_at":"2099-01-01T00:00:00Z"}`)
+		case "agy":
+			path = vault.BackupPath(tool, name, "antigravity-oauth-token")
+			body = []byte(`{"token":{"access_token":"synthetic-saved-access","refresh_token":"synthetic-saved-renewal","expiry":"2099-01-01T00:00:00Z"}}`)
 		}
 		writeAPIActivationFile(t, path, body)
 	}
@@ -51,32 +59,58 @@ func apiQuotaFixture(t *testing.T, tool string, names ...string) *Handlers {
 }
 
 func TestQuotaMeasuresSelectedVaultWithoutMutation(t *testing.T) {
-	h := apiQuotaFixture(t, "claude", "work")
-	before, err := vaulttransfer.Capture(filepath.Dir(h.vault.BasePath()))
-	if err != nil {
-		t.Fatal(err)
+	for _, tool := range []string{"claude", "codex", "grok", "cursor", "agy"} {
+		t.Run(tool, func(t *testing.T) {
+			h := apiQuotaFixture(t, tool, "work")
+			before, err := vaulttransfer.Capture(filepath.Dir(h.vault.BasePath()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.quotaFetch = func(context.Context, *usage.SavedQuotaCredential) (*usage.UsageInfo, error) {
+				return &usage.UsageInfo{Provider: tool, QuotaStatus: usage.QuotaOK, FetchedAt: time.Now(),
+					PrimaryWindow:   &usage.UsageWindow{UsedPercent: 20, Utilization: .2},
+					SecondaryWindow: &usage.UsageWindow{UsedPercent: 45, Utilization: .45},
+					ScopedWindows:   []*usage.UsageWindow{{UsedPercent: 95, Utilization: .95, Label: "Opus", ModelID: "claude-opus", ResetsAt: time.Now().Add(time.Hour)}},
+				}, nil
+			}
+			result, err := h.QueryQuota(context.Background(), QuotaRequest{Source: "vault", Tool: tool, Profiles: []string{"work"}})
+			if err != nil || result.Source != "vault" || result.Tool != tool || len(result.Results) != 1 {
+				t.Fatalf("quota = %+v, %v", result, err)
+			}
+			row := result.Results[0]
+			if row.Status != "ok" || row.HeadroomPercent == nil || *row.HeadroomPercent != 5 || len(row.Windows) != 3 || row.Windows[2].UsedPercent == nil || *row.Windows[2].UsedPercent != 95 || row.Windows[2].ResetsAt == "" {
+				t.Fatalf("scoped limit missing: %+v", row)
+			}
+			encoded, err := json.Marshal(result)
+			if err != nil || bytes.Contains(encoded, []byte("synthetic-")) || bytes.Contains(encoded, []byte("saved-workspace")) {
+				t.Fatal("quota response leaked credential data")
+			}
+			if err := before.Check(); err != nil {
+				t.Fatalf("read-only quota mutated local state: %v", err)
+			}
+		})
 	}
-	h.quotaFetch = func(context.Context, *usage.SavedQuotaCredential) (*usage.UsageInfo, error) {
-		return &usage.UsageInfo{Provider: "claude", FetchedAt: time.Now(),
-			PrimaryWindow:   &usage.UsageWindow{UsedPercent: 20, Utilization: .2},
-			SecondaryWindow: &usage.UsageWindow{UsedPercent: 45, Utilization: .45},
-			ScopedWindows:   []*usage.UsageWindow{{UsedPercent: 95, Utilization: .95, Label: "Opus", ModelID: "claude-opus", ResetsAt: time.Now().Add(time.Hour)}},
-		}, nil
-	}
-	result, err := h.QueryQuota(context.Background(), QuotaRequest{Source: "vault", Tool: "claude", Profiles: []string{"work"}})
-	if err != nil || result.Source != "vault" || result.Tool != "claude" || len(result.Results) != 1 {
-		t.Fatalf("quota = %+v, %v", result, err)
-	}
-	row := result.Results[0]
-	if row.Status != "ok" || row.HeadroomPercent == nil || *row.HeadroomPercent != 5 || len(row.Windows) != 3 || row.Windows[2].UsedPercent == nil || *row.Windows[2].UsedPercent != 95 || row.Windows[2].ResetsAt == "" {
-		t.Fatalf("scoped limit missing: %+v", row)
-	}
-	encoded, err := json.Marshal(result)
-	if err != nil || bytes.Contains(encoded, []byte("synthetic-")) || bytes.Contains(encoded, []byte("saved-workspace")) {
-		t.Fatal("quota response leaked credential data")
-	}
-	if err := before.Check(); err != nil {
-		t.Fatalf("read-only quota mutated local state: %v", err)
+}
+
+func TestQuotaNativeProvidersDiscardReplacedSources(t *testing.T) {
+	for _, tool := range []string{"grok", "cursor", "agy"} {
+		t.Run(tool, func(t *testing.T) {
+			h := apiQuotaFixture(t, tool, "work")
+			h.quotaFetch = func(context.Context, *usage.SavedQuotaCredential) (*usage.UsageInfo, error) {
+				dir := filepath.Dir(h.vault.BackupPath(tool, "work", "auth.json"))
+				if err := os.Rename(dir, dir+"-previous"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				return &usage.UsageInfo{Provider: tool, PrimaryWindow: &usage.UsageWindow{UsedPercent: 0}}, nil
+			}
+			result, err := h.QueryQuota(context.Background(), QuotaRequest{Source: "vault", Tool: tool, Profiles: []string{"work"}})
+			if err != nil || len(result.Results) != 1 || result.Results[0].Status != "changed" || result.Results[0].HeadroomPercent != nil || len(result.Results[0].Windows) != 0 {
+				t.Fatalf("replaced source advertised capacity: %+v, %v", result, err)
+			}
+		})
 	}
 }
 
@@ -388,7 +422,7 @@ func apiIsolatedFixture(t *testing.T, tool string) (*Handlers, *profile.Profile,
 	t.Setenv("CAAM_KEYCHAIN", "0")
 	store := profile.NewStore(profile.DefaultStorePath())
 	mode := "api-key"
-	if tool == "claude" || tool == "agy" {
+	if tool == "claude" || tool == "agy" || tool == "grok" {
 		mode = "oauth"
 	}
 	registered, err := store.Create(tool, "work", mode)
@@ -419,6 +453,9 @@ func apiIsolatedFixture(t *testing.T, tool string) (*Handlers, *profile.Profile,
 	case "agy":
 		path = filepath.Join(registered.HomePath(), ".gemini", "antigravity-cli", "antigravity-oauth-token")
 		data = []byte(`{"auth_method":"oauth-personal","token":{"access_token":"synthetic-isolated-B","refresh_token":"synthetic-isolated-B-refresh"}}`)
+	case "grok":
+		path = filepath.Join(registered.HomePath(), ".grok", "auth.json")
+		data = []byte(`{"https://auth.x.ai::native":{"auth_mode":"sso","key":"synthetic-isolated-B","refresh_token":"synthetic-isolated-B-refresh","expires_at":"2099-01-01T00:00:00Z"}}`)
 	default:
 		t.Fatalf("unsupported fixture tool %q", tool)
 	}
@@ -442,7 +479,7 @@ func TestIsolatedInventoryIsReadOnlyAndSeparateFromVault(t *testing.T) {
 		t.Fatal(err)
 	}
 	isolated, err := h.GetIsolatedProfiles(context.Background(), "")
-	if err != nil || !isolated.Available || isolated.Count != 1 || strings.Join(isolated.SupportedTools, ",") != "claude,codex,gemini,agy" {
+	if err != nil || !isolated.Available || isolated.Count != 1 || strings.Join(isolated.SupportedTools, ",") != "claude,codex,gemini,agy,grok" {
 		t.Fatalf("isolated inventory = %+v, err = %v", isolated, err)
 	}
 	got := isolated.Profiles[0]
@@ -490,7 +527,7 @@ func TestIsolatedInventoryAvailability(t *testing.T) {
 			}
 		})
 	}
-	for _, scenario := range []string{"locked", "malformed registration", "redirected registration", "missing vault", "claude external", "gemini external", "agy external"} {
+	for _, scenario := range []string{"locked", "malformed registration", "redirected registration", "missing vault", "claude external", "gemini external", "agy external", "grok external"} {
 		t.Run(scenario, func(t *testing.T) {
 			tool := "codex"
 			if scenario == "claude external" {
@@ -499,6 +536,8 @@ func TestIsolatedInventoryAvailability(t *testing.T) {
 				tool = "gemini"
 			} else if scenario == "agy external" {
 				tool = "agy"
+			} else if scenario == "grok external" {
+				tool = "grok"
 			}
 			h, registered, _, _ := apiIsolatedFixture(t, tool)
 			switch scenario {
@@ -515,7 +554,7 @@ func TestIsolatedInventoryAvailability(t *testing.T) {
 				writeAPIActivationFile(t, h.profiles.ProfilePath(tool, "work")+string(filepath.Separator)+"profile.json", data)
 			case "missing vault":
 				h.vault = nil
-			case "claude external", "gemini external", "agy external":
+			case "claude external", "gemini external", "agy external", "grok external":
 				registered.AuthMode = "external"
 				if tool == "gemini" {
 					registered.AuthMode = "vertex-adc"
@@ -581,11 +620,11 @@ func TestIsolatedBackupUsesSelectedSourceAndQueuesDestination(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if tool == "agy" {
-				// AGY credential replication is outside the guarded automatic
+			if tool == "agy" || tool == "grok" {
+				// These providers' credential replication is outside the guarded automatic
 				// transfer protocol. Explicit host-local policy can queue metadata.
 				policy := config.DefaultConfig()
-				policy.SyncPolicy.Providers = map[string]string{"agy": "host-local"}
+				policy.SyncPolicy.Providers = map[string]string{tool: "host-local"}
 				if err := policy.Save(); err != nil {
 					t.Fatal(err)
 				}
@@ -623,27 +662,31 @@ func TestIsolatedBackupUsesSelectedSourceAndQueuesDestination(t *testing.T) {
 	}
 }
 
-func TestIsolatedAgySnapshotReportsUnavailableAutomaticCredentialSync(t *testing.T) {
-	h, registered, sourcePath, credential := apiIsolatedFixture(t, "agy")
-	machine := caamsync.NewMachine("configured-peer", "localhost")
-	if err := caamsync.UpdateSyncState(context.Background(), caamsync.SyncDataDir(), func(state *caamsync.SyncState) error {
-		state.Pool.Enabled, state.Pool.AutoSync = true, true
-		state.Pool.Machines[machine.ID] = machine
-		return nil
-	}); err != nil {
-		t.Fatal(err)
+func TestIsolatedNativeSnapshotReportsUnavailableAutomaticCredentialSync(t *testing.T) {
+	for _, tool := range []string{"agy", "grok"} {
+		t.Run(tool, func(t *testing.T) {
+			h, registered, sourcePath, credential := apiIsolatedFixture(t, tool)
+			machine := caamsync.NewMachine("configured-peer", "localhost")
+			if err := caamsync.UpdateSyncState(context.Background(), caamsync.SyncDataDir(), func(state *caamsync.SyncState) error {
+				state.Pool.Enabled, state.Pool.AutoSync = true, true
+				state.Pool.Machines[machine.ID] = machine
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			result, err := h.BackupIsolated(context.Background(), IsolatedBackupRequest{Source: "isolated", Tool: tool, SourceProfile: registered.Name, Profile: "saved"})
+			if err != nil || result == nil || !result.Success || !result.Published ||
+				!strings.Contains(strings.Join(result.Warnings, "\n"), "automatic credential transfer is unavailable for "+tool) {
+				t.Fatalf("saved snapshot lost its sync limitation or publication acknowledgement: %+v, %v", result, err)
+			}
+			state, err := caamsync.ReadSyncState(context.Background(), caamsync.SyncDataDir())
+			if err != nil || len(state.Queue.Entries) != 0 {
+				t.Fatalf("unsupported automatic %s credential transfer entered the queue: %v", tool, err)
+			}
+			assertAPIActivationFile(t, sourcePath, credential)
+			assertAPIActivationFile(t, h.vault.BackupPath(tool, "saved", filepath.Base(sourcePath)), credential)
+		})
 	}
-	result, err := h.BackupIsolated(context.Background(), IsolatedBackupRequest{Source: "isolated", Tool: "agy", SourceProfile: registered.Name, Profile: "saved"})
-	if err != nil || result == nil || !result.Success || !result.Published ||
-		!strings.Contains(strings.Join(result.Warnings, "\n"), "automatic credential transfer is unavailable for agy") {
-		t.Fatalf("saved snapshot lost its sync limitation or publication acknowledgement: %+v, %v", result, err)
-	}
-	state, err := caamsync.ReadSyncState(context.Background(), caamsync.SyncDataDir())
-	if err != nil || len(state.Queue.Entries) != 0 {
-		t.Fatalf("unsupported automatic AGY credential transfer entered the queue: %v", err)
-	}
-	assertAPIActivationFile(t, sourcePath, credential)
-	assertAPIActivationFile(t, h.vault.BackupPath("agy", "saved", "antigravity-oauth-token"), credential)
 }
 
 func TestIsolatedBackupRefusesUnsafeRequests(t *testing.T) {

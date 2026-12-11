@@ -86,7 +86,7 @@ export interface ProfilesResponse {
 
 export interface IsolatedProfileInfo {
   source: "isolated";
-  tool: "claude" | "codex" | "gemini" | "agy";
+  tool: "claude" | "codex" | "gemini" | "agy" | "grok";
   name: string;
   description?: string;
   tags?: string[];
@@ -139,9 +139,11 @@ export interface QuotaResult {
   windows: QuotaWindow[];
 }
 
+export type QuotaTool = "claude" | "codex" | "grok" | "cursor" | "agy";
+
 export interface QuotaResponse {
   source: "vault";
-  tool: "claude" | "codex";
+  tool: QuotaTool;
   checked_at: string;
   results: QuotaResult[];
 }
@@ -478,10 +480,10 @@ export function parseProfiles(value: unknown): ProfilesResponse {
 export function parseIsolatedProfiles(value: unknown): IsolatedProfilesResponse {
   if (!record(value) || typeof value.available !== "boolean" ||
     !Array.isArray(value.supported_tools) || !value.supported_tools.every((tool) =>
-      typeof tool === "string" && ["claude", "codex", "gemini", "agy"].includes(tool)) ||
+      typeof tool === "string" && ["claude", "codex", "gemini", "agy", "grok"].includes(tool)) ||
     !Array.isArray(value.profiles) || (!value.available && value.profiles.length > 0) ||
     !value.profiles.every((profile) => record(profile) && profile.source === "isolated" &&
-      typeof profile.tool === "string" && ["claude", "codex", "gemini", "agy"].includes(profile.tool) &&
+      typeof profile.tool === "string" && ["claude", "codex", "gemini", "agy", "grok"].includes(profile.tool) &&
       typeof profile.name === "string" && profile.name.length > 0 &&
       typeof profile.locked === "boolean" && typeof profile.snapshot_available === "boolean" &&
       !(profile.locked && profile.snapshot_available) &&
@@ -520,7 +522,7 @@ export function parseCoordinators(value: unknown): CoordinatorsResponse {
 export function parseQuota(value: unknown): QuotaResponse {
   const percent = (value: unknown) => typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 100;
   const timestamp = (value: unknown) => typeof value === "string" && Number.isFinite(Date.parse(value));
-  if (!record(value) || value.source !== "vault" || !["claude", "codex"].includes(String(value.tool)) ||
+  if (!record(value) || value.source !== "vault" || !["claude", "codex", "grok", "cursor", "agy"].includes(String(value.tool)) ||
     !timestamp(value.checked_at) || !Array.isArray(value.results) || value.results.length > 32 || !value.results.every((row) =>
       record(row) && typeof row.profile === "string" && row.profile.length > 0 &&
       ["ok", "degraded", "unavailable", "unsupported", "changed"].includes(String(row.status)) &&
@@ -562,7 +564,7 @@ export const api = {
       if (result.period !== period) throw new ApiError(0, "The API returned activity for a different period.");
       return result;
     }),
-  quota: (conn: Connection, tool: "claude" | "codex", profiles: string[], signal?: AbortSignal) =>
+  quota: (conn: Connection, tool: QuotaTool, profiles: string[], signal?: AbortSignal) =>
     request(conn, "/api/v1/actions/quota", signal, (value) => {
       const result = parseQuota(value);
       const names = result.results.map((row) => row.profile);

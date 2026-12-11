@@ -845,11 +845,22 @@ checks, and native macOS qualification remains open.
 
 #### 5.5 Measured subscription quota in the dashboard
 
-The Usage page can explicitly measure selected Claude and Codex vault accounts
-through `POST /api/v1/actions/quota`. Each observation is bound to the complete
-saved profile generation and its selected subscription credential, with fixed
-provider endpoints and unchanged-source checks before and after the request.
+The Usage page can explicitly measure selected Claude, Codex, Grok, Cursor and
+Antigravity vault accounts through `POST /api/v1/actions/quota`. Each observation
+is bound to the complete saved profile generation and its selected subscription
+credential, with fixed provider endpoints or private access-only native probes
+and unchanged-source checks before and after the request.
 Native and isolated same-named accounts cannot substitute for that source.
+
+Grok and Antigravity readers receive immutable captured credential bytes,
+never a saved-name locator that can resolve to a replacement login. Grok requires
+one unambiguous native OAuth grant and removes inherited endpoint overrides.
+The shared grant validator also serves isolated-to-vault snapshots. The native
+processes retain their existing expiry, version, browser, and renewal guards;
+AGY also rechecks the source after credential-free version discovery. Cursor's
+selected API key blocks an ignored cached session, and the API quota path needs
+no native Cursor process or ambient endpoint configuration. Grok requires its
+installed CLI and fresh access; Antigravity's private probe remains Linux-only.
 
 The dashboard shows reported general and model limits, reset times, observation
 timestamps, and conservative remaining headroom. Unsupported, unavailable,
@@ -883,6 +894,38 @@ native generation. The original native capture and saved-source guard survive
 alternative probes and advisory fallback; changing either source stops the run.
 Alternatives keep their own saved credentials, and a successful switch still
 uses the existing guarded activation transaction.
+
+#### 5.7 Grok isolated accounts in the vault
+
+`profile backup grok` and `backup grok --from-profile` now connect a stopped,
+explicitly registered OAuth profile to a new vault snapshot. The API and
+dashboard expose the same source-specific action. Capture retains only exact
+`home/.grok/auth.json` bytes, with one flat or keyed native OAuth grant; config,
+community stores, and inherited deployment credentials cannot select the login.
+The shared validator rejects ambiguous grants, duplicate keys, unsupported
+methods, and API/deployment-key declarations. Expired access remains preservable
+offline without exchanging any renewal token.
+
+The source reservation, session-lock check, immutable registration and directory
+guards, source-byte rechecks, and atomic no-replace publication are shared with
+the other isolated snapshot providers. Automatic credential sync remains
+unsupported and reports a warning after successful local publication; explicit
+host-local metadata policy can queue the logical account without its grant.
+
+#### 5.8 Cursor saved-key execution
+
+Isolated Cursor API-key profiles now bind ordinary runs, smart runs, profile
+shells and environment exports to the saved `apiKey`. Canonical credentials
+take precedence, with a legacy source used only when the canonical file is
+absent. Ambiguous, malformed, redirected or session-only saved authority stops
+execution; only an unenrolled profile may inherit its enrollment key.
+
+The shared environment capture keeps the selected registration, directory and
+credential generation unchanged until child startup or export. Caller-supplied
+runner overrides remain explicit, and inherited `CURSOR_AUTH_TOKEN` is cleared.
+Cleanup can restore paths after credentials are removed or damaged, and its
+recovery context stores key variable names without key values. Exported saved
+keys remain credentials, just as they do for the other API-key providers.
 
 ---
 

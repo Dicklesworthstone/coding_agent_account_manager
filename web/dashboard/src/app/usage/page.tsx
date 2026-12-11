@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { DashboardLayout } from "@/components";
 import { EmptyState, ErrorBanner, Loading, PageHeader, Panel, RefreshButton, timeAgo } from "@/components/ui";
-import { api, ApiError, type Connection, type Period, type QuotaResponse } from "@/lib/api";
+import { api, ApiError, type Connection, type Period, type QuotaResponse, type QuotaTool } from "@/lib/api";
 import { isCurrentConnection, rejectConnection, resourceVersion, useApi, useConnection, useResourceVersion } from "@/lib/connection";
 
 function activeTime(seconds: number): string {
@@ -12,7 +12,7 @@ function activeTime(seconds: number): string {
   return minutes >= 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${minutes}m`;
 }
 
-function QuotaMeasurements({ tool, names, available }: { tool: "claude" | "codex"; names: string[]; available: boolean }) {
+function QuotaMeasurements({ tool, names, available }: { tool: QuotaTool; names: string[]; available: boolean }) {
   const { conn } = useConnection();
   const revision = useResourceVersion("profiles");
   const [result, setResult] = useState<{ data: QuotaResponse; revision: number }>();
@@ -99,18 +99,21 @@ function QuotaMeasurements({ tool, names, available }: { tool: "claude" | "codex
 
 function SubscriptionQuota() {
   const profiles = useApi("profiles", api.profiles);
-  const [tool, setTool] = useState<"claude" | "codex">("claude");
+  const [tool, setTool] = useState<QuotaTool>("claude");
   const [profile, setProfile] = useState("");
   const names = (profiles.data?.profiles ?? []).filter((row) => row.tool === tool && !row.system && !row.name.startsWith("."))
     .map((row) => row.name).sort();
   const selected = profile ? names.filter((name) => name === profile) : names;
   return <Panel title="Subscription quota">
     <div className="space-y-4 px-6 pt-6">
-      <p className="text-sm text-muted">Measure Claude and Codex subscription limits from their saved vault credentials. Isolated accounts and the current native login are separate sources. API-key and external-store quota are unavailable here.</p>
+      <p className="text-sm text-muted">Measure Claude, Codex, Grok, Cursor, and Antigravity subscription limits from their saved vault credentials. Isolated accounts and the current native login are separate sources. API-key and external-store quota are unavailable here.</p>
       <p className="text-xs text-muted">Headroom is the lowest remaining percentage across reported general and model limits. Results describe the observation time; quota can change as you work. Provider requests never activate or refresh a saved login.</p>
+      {tool === "grok" && <p className="text-xs text-muted">Grok must be installed on the API host. The snapshot must contain one native OAuth grant with more than 15 minutes of access-token validity. The quota probe cannot renew a login.</p>}
+      {tool === "agy" && <p className="text-xs text-muted">Antigravity quota requires AGY 1.1.11 or newer on a Linux API host and a usable saved access token. Gemini and third-party model pools appear as separate windows.</p>}
       <div className="flex flex-wrap gap-4">
-        <label className="text-sm">Quota provider<select aria-label="Quota provider" value={tool} onChange={(event) => { setTool(event.target.value as "claude" | "codex"); setProfile(""); }}
-          className="mt-1 block h-10 rounded-lg border border-border bg-background px-3"><option value="claude">Claude</option><option value="codex">Codex</option></select></label>
+        <label className="text-sm">Quota provider<select aria-label="Quota provider" value={tool} onChange={(event) => { setTool(event.target.value as QuotaTool); setProfile(""); }}
+          className="mt-1 block h-10 rounded-lg border border-border bg-background px-3"><option value="claude">Claude</option><option value="codex">Codex</option>
+          <option value="grok">Grok</option><option value="cursor">Cursor</option><option value="agy">Antigravity</option></select></label>
         <label className="text-sm">Vault account<select aria-label="Vault account" value={profile} onChange={(event) => setProfile(event.target.value)}
           className="mt-1 block h-10 rounded-lg border border-border bg-background px-3"><option value="">All saved {tool} accounts</option>
           {names.map((name) => <option key={name} value={name}>{name}</option>)}

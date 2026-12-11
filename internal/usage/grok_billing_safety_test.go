@@ -31,6 +31,7 @@ func grokBillingProcessFixture(t *testing.T, initialize string) (*GrokFetcher, s
 	bin := filepath.Join(dir, "grok")
 	script := `#!/bin/sh
 printf 'start\n' >> "$CAAM_TEST_BILLING_LOG"
+[ -z "${GROK_BASE_URL-}${GROK_API_BASE_URL-}${XAI_BASE_URL-}" ] || exit 15
 cat "$GROK_HOME/auth.json" > "$CAAM_TEST_BILLING_CAPTURE"
 if [ -n "$CAAM_TEST_BILLING_BROWSER" ]; then
   "$BROWSER" 'https://example.invalid/consent' && exit 10

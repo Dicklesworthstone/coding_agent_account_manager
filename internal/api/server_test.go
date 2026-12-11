@@ -94,6 +94,36 @@ func TestQuotaRouteRequiresExplicitBoundedAuthorizedRequest(t *testing.T) {
 	}
 }
 
+func TestQuotaRouteSupportsNativeProviderSelections(t *testing.T) {
+	for _, tool := range []string{"grok", "cursor", "agy"} {
+		t.Run(tool, func(t *testing.T) {
+			h := apiQuotaFixture(t, tool, "work")
+			requests := 0
+			h.quotaFetch = func(context.Context, *usage.SavedQuotaCredential) (*usage.UsageInfo, error) {
+				requests++
+				return &usage.UsageInfo{Provider: tool, QuotaStatus: usage.QuotaOK, PrimaryWindow: &usage.UsageWindow{UsedPercent: 100, Utilization: 1}}, nil
+			}
+			server, err := NewServer(Config{TokenPath: filepath.Join(t.TempDir(), "api-token")}, h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := fmt.Sprintf(`{"source":"vault","tool":%q,"profiles":["work"]}`, tool)
+			r := httptest.NewRequest(http.MethodPost, "/api/v1/actions/quota", strings.NewReader(body))
+			r.Header.Set("Authorization", "Bearer "+server.Token())
+			w := httptest.NewRecorder()
+			server.handler().ServeHTTP(w, r)
+			var result QuotaResponse
+			if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" || json.Unmarshal(w.Body.Bytes(), &result) != nil ||
+				result.Tool != tool || len(result.Results) != 1 || result.Results[0].HeadroomPercent == nil || *result.Results[0].HeadroomPercent != 0 || requests != 1 {
+				t.Fatalf("native quota route failed: status=%d body=%s requests=%d", w.Code, w.Body.String(), requests)
+			}
+			if strings.Contains(w.Body.String(), "synthetic-") || len(server.eventCh) != 0 {
+				t.Fatal("read-only quota leaked a grant or emitted a state mutation")
+			}
+		})
+	}
+}
+
 func TestSplitPath(t *testing.T) {
 	tests := []struct {
 		input string

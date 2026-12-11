@@ -36,7 +36,7 @@ func writeSavedQuotaFixture(t *testing.T, path, data string) {
 }
 
 func TestSavedQuotaUsesCapturedVaultCredentialAndFixedProviderEndpoint(t *testing.T) {
-	for _, tool := range []string{"claude", "codex"} {
+	for _, tool := range []string{"claude", "codex", "cursor"} {
 		t.Run(tool, func(t *testing.T) {
 			root := t.TempDir()
 			vault := authfile.NewVault(filepath.Join(root, "vault"))
@@ -45,10 +45,14 @@ func TestSavedQuotaUsesCapturedVaultCredentialAndFixedProviderEndpoint(t *testin
 			if tool == "claude" {
 				file = ".credentials.json"
 				auth = `{"claudeAiOauth":{"accessToken":"synthetic-saved-access","refreshToken":"synthetic-saved-renewal"}}`
+			} else if tool == "cursor" {
+				auth = `{"accessToken":"synthetic-saved-access","refreshToken":"synthetic-saved-renewal"}`
 			}
 			writeSavedQuotaFixture(t, vault.BackupPath(tool, "work", file), auth)
 			liveHome := filepath.Join(root, "native-decoy")
 			t.Setenv("CODEX_HOME", liveHome)
+			t.Setenv("CURSOR_CONFIG_DIR", liveHome)
+			t.Setenv("CURSOR_API_KEY", "synthetic-native-decoy")
 			writeSavedQuotaFixture(t, filepath.Join(liveHome, "config.toml"), "chatgpt_base_url = \"https://must-not-receive.example.test/\"\n")
 			writeSavedQuotaFixture(t, filepath.Join(liveHome, "auth.json"), `{"OPENAI_API_KEY":"synthetic-native-decoy"}`)
 			snapshot, err := vaulttransfer.Capture(root)
@@ -69,6 +73,12 @@ func TestSavedQuotaUsesCapturedVaultCredentialAndFixedProviderEndpoint(t *testin
 				if tool == "codex" {
 					wantHost = "chatgpt.com"
 					body = `{"rate_limit":{"primary_window":{"used_percent":40,"reset_at":1798797600,"limit_window_seconds":18000}}}`
+				} else if tool == "cursor" {
+					wantHost = "api2.cursor.sh"
+					body = `{}`
+					if req.URL.Path == cursorPeriodUsagePath {
+						body = `{"planUsage":{"limit":100,"includedSpend":40,"apiPercentUsed":40}}`
+					}
 				}
 				if req.URL.Scheme != "https" || req.URL.Host != wantHost || req.Header.Get("Authorization") != "Bearer synthetic-saved-access" {
 					t.Errorf("request used wrong source or endpoint: host=%s", req.URL.Host)
@@ -79,7 +89,11 @@ func TestSavedQuotaUsesCapturedVaultCredentialAndFixedProviderEndpoint(t *testin
 				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 			})
 			info, err := observed.Fetch(context.Background())
-			if err != nil || !info.NumericQuotaKnown() || info.PrimaryWindow.UsedPercent != 40 || requests != 1 {
+			wantRequests := 1
+			if tool == "cursor" {
+				wantRequests = 3
+			}
+			if err != nil || !info.NumericQuotaKnown() || info.PrimaryWindow.UsedPercent != 40 || requests != wantRequests {
 				t.Fatalf("saved measurement failed: %+v, %v, requests=%d", info, err, requests)
 			}
 			if err := snapshot.Check(); err != nil {
@@ -149,6 +163,180 @@ func TestSavedQuotaDoesNotFollowProviderRedirect(t *testing.T) {
 	info, err := observed.Fetch(context.Background())
 	if err == nil || requests != 1 || info.NumericQuotaKnown() {
 		t.Fatalf("redirect followed or mistaken for quota: requests=%d info=%+v err=%v", requests, info, err)
+	}
+}
+
+func TestSavedQuotaNativeReadersUsePrivateCapturedAccess(t *testing.T) {
+	for _, tc := range []struct{ tool, layout string }{{"grok", "flat"}, {"grok", "keyed"}, {"agy", "native"}} {
+		t.Run(tc.tool+"/"+tc.layout, func(t *testing.T) {
+			tool := tc.tool
+			root := t.TempDir()
+			vault := authfile.NewVault(filepath.Join(root, "vault"))
+			file, auth := "auth.json", grokBillingFreshFixture
+			if tc.layout == "keyed" {
+				auth = `{"https://auth.x.ai::selected":` + auth + `}`
+			}
+			if tool == "agy" {
+				file = agyCredentialName
+				auth = `{"token":{"access_token":"SYNTHETIC-ACCESS","refresh_token":"SYNTHETIC-REFRESH","expiry":"2099-01-01T00:00:00Z"}}`
+			}
+			writeSavedQuotaFixture(t, vault.BackupPath(tool, "work", file), auth)
+			decoy := filepath.Join(root, "native")
+			writeSavedQuotaFixture(t, filepath.Join(decoy, file), `{"access_token":"SYNTHETIC-DECOY"}`)
+			t.Setenv("GROK_HOME", decoy)
+			t.Setenv("GEMINI_HOME", decoy)
+			t.Setenv("CURSOR_API_KEY", "SYNTHETIC-DECOY")
+			for _, key := range []string{"GROK_BASE_URL", "GROK_API_BASE_URL", "XAI_BASE_URL"} {
+				t.Setenv(key, "https://must-not-receive.example.test")
+			}
+			var bin, calls, staged string
+			if tool == "grok" {
+				fetcher, log := grokBillingProcessFixture(t, `{"protocolVersion":1,"authMethods":[{"id":"cached_token"}]}`)
+				bin, calls, staged = fetcher.Bin, log, os.Getenv("CAAM_TEST_BILLING_CAPTURE")
+			} else {
+				staged = filepath.Join(t.TempDir(), "staged-auth")
+				action := "cat \"$GEMINI_HOME/antigravity-cli/antigravity-oauth-token\" > " + agyShellQuote(staged) + "\n" +
+					"printf '%s' " + agyShellQuote(agyQuotaFixture(time.Now()))
+				bin, calls = fakeAgyQuotaCLI(t, "1.5.22", action)
+			}
+			t.Setenv("PATH", filepath.Dir(bin)+string(os.PathListSeparator)+os.Getenv("PATH"))
+			before, err := vaulttransfer.Capture(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			selected, err := CaptureSavedQuotaCredential(vault, tool, "work")
+			if err != nil {
+				t.Fatal(err)
+			}
+			info, err := selected.Fetch(context.Background())
+			if err != nil || info == nil || info.Provider != tool || !info.NumericQuotaKnown() {
+				t.Fatalf("saved native quota failed: %+v, %v", info, err)
+			}
+			access, err := os.ReadFile(staged)
+			if err != nil || !strings.Contains(string(access), "SYNTHETIC-ACCESS") || strings.Contains(string(access), "REFRESH") || strings.Contains(string(access), "DECOY") {
+				t.Fatal("native probe did not use only the captured access grant")
+			}
+			invocations, err := os.ReadFile(calls)
+			want := "start\ninitialize\nauthenticate\nsession/new\n_x.ai/billing\n"
+			if tool == "agy" {
+				want = "--version\nusage --output-format json\n"
+			}
+			if err != nil || string(invocations) != want {
+				t.Fatalf("unexpected native quota protocol: %q, %v", invocations, err)
+			}
+			if before.Check() != nil {
+				t.Fatal("quota probe changed the vault or native account")
+			}
+			encoded, err := json.Marshal(info)
+			if err != nil || strings.Contains(string(encoded), "SYNTHETIC-") || strings.Contains(fmt.Sprintf("%#v", selected), "SYNTHETIC-") {
+				t.Fatal("quota result or captured-source diagnostic exposed credentials")
+			}
+		})
+	}
+}
+
+func TestSavedQuotaNativeAuthenticationNeverFallsBack(t *testing.T) {
+	for _, tc := range []struct {
+		name, tool, file, data string
+		want                   error
+	}{
+		{"Cursor selected key ignores cached session", "cursor", "auth.json", `{"apiKey":"synthetic-selected-key","accessToken":"synthetic-other-session"}`, ErrSavedQuotaUnsupported},
+		{"Cursor keychain labels are not a grant", "cursor", "cli-config.json", `{"authInfo":{"email":"work@example.test"}}`, ErrSavedQuotaUnsupported},
+		{"Cursor malformed selected credential", "cursor", "auth.json", `{"accessToken":42}`, ErrSavedQuotaUnavailable},
+		{"Grok conflicting access aliases", "grok", "auth.json", `{"key":"synthetic-one","access_token":"synthetic-two","expires_at":"2099-01-01T00:00:00Z"}`, ErrSavedQuotaUnavailable},
+		{"Grok ambiguous native grants", "grok", "auth.json", `{"https://auth.x.ai::one":` + grokBillingFreshFixture + `,"https://auth.x.ai::two":` + grokBillingFreshFixture + `}`, ErrSavedQuotaUnsupported},
+		{"Grok selected API key with cached access", "grok", "auth.json", `{"api_key":"synthetic-api-key","key":"synthetic-access","expires_at":"2099-01-01T00:00:00Z"}`, ErrSavedQuotaUnsupported},
+		{"Grok selected deployment key", "grok", "auth.json", `{"deployment_key":"synthetic-deployment","key":"synthetic-access","expires_at":"2099-01-01T00:00:00Z"}`, ErrSavedQuotaUnsupported},
+		{"Grok unsupported native method", "grok", "auth.json", `{"auth_mode":"api_key","key":"synthetic-access","expires_at":"2099-01-01T00:00:00Z"}`, ErrSavedQuotaUnsupported},
+		{"AGY Google OAuth is not Antigravity", "agy", "oauth_creds.json", `{"access_token":"synthetic-google","refresh_token":"synthetic-google-renewal"}`, ErrSavedQuotaUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			vault := authfile.NewVault(filepath.Join(root, "vault"))
+			writeSavedQuotaFixture(t, vault.BackupPath(tc.tool, "work", tc.file), tc.data)
+			// Neither a same-named isolated account nor ambient native auth can
+			// rescue an unsupported authoritative saved credential.
+			decoy := filepath.Join(root, "isolated", tc.tool, "work")
+			writeSavedQuotaFixture(t, filepath.Join(decoy, "auth.json"), `{"accessToken":"synthetic-decoy","key":"synthetic-decoy"}`)
+			t.Setenv("CURSOR_CONFIG_DIR", decoy)
+			t.Setenv("GROK_HOME", decoy)
+			t.Setenv("GEMINI_HOME", decoy)
+			selected, err := CaptureSavedQuotaCredential(vault, tc.tool, "work")
+			if selected != nil || !errors.Is(err, tc.want) {
+				t.Fatalf("unsupported saved source admitted: %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestSavedCursorQuotaDiscardsChangesAndRetainsCapturedToken(t *testing.T) {
+	for _, change := range []string{"credential", "directory"} {
+		t.Run(change, func(t *testing.T) {
+			vault := authfile.NewVault(filepath.Join(t.TempDir(), "vault"))
+			path := vault.BackupPath("cursor", "work", "auth.json")
+			writeSavedQuotaFixture(t, path, `{"accessToken":"synthetic-selected"}`)
+			selected, err := CaptureSavedQuotaCredential(vault, "cursor", "work")
+			if err != nil {
+				t.Fatal(err)
+			}
+			previous := http.DefaultTransport
+			t.Cleanup(func() { http.DefaultTransport = previous })
+			requests := 0
+			http.DefaultTransport = savedQuotaTransport(func(req *http.Request) (*http.Response, error) {
+				requests++
+				if req.URL.Host != "api2.cursor.sh" || req.Header.Get("Authorization") != "Bearer synthetic-selected" {
+					t.Error("in-flight measurement changed account or endpoint")
+				}
+				if requests == 1 {
+					if change == "directory" {
+						if err := os.Rename(filepath.Dir(path), filepath.Dir(path)+"-previous"); err != nil {
+							t.Fatal(err)
+						}
+					}
+					writeSavedQuotaFixture(t, path, `{"accessToken":"synthetic-replacement"}`)
+				}
+				body := `{}`
+				if req.URL.Path == cursorPeriodUsagePath {
+					body = `{"planUsage":{"limit":100,"includedSpend":0,"apiPercentUsed":0}}`
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+			})
+			info, err := selected.Fetch(context.Background())
+			if info != nil || !errors.Is(err, ErrSavedQuotaChanged) || requests != 3 {
+				t.Fatalf("changed account produced a measurement: %+v, %v; requests=%d", info, err, requests)
+			}
+		})
+	}
+}
+
+func TestSavedAgyQuotaChecksGenerationBeforeGrantDisclosure(t *testing.T) {
+	vault := authfile.NewVault(filepath.Join(t.TempDir(), "vault"))
+	path := vault.BackupPath("agy", "work", agyCredentialName)
+	auth := `{"token":{"access_token":"synthetic-selected","expiry":"2099-01-01T00:00:00Z"}}`
+	writeSavedQuotaFixture(t, path, auth)
+	selected, err := CaptureSavedQuotaCredential(vault, "agy", "work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Version discovery is credential-free. Replacing the saved account in
+	// that process must prevent the subsequent credential-bearing command.
+	bin, calls := fakeAgyQuotaCLI(t, "1.5.22", "exit 93")
+	script := "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$*\" >> " + agyShellQuote(calls) + "\n" +
+		"[ \"$1\" = --version ] || exit 94\n" +
+		"[ ! -e \"$GEMINI_HOME/antigravity-cli/antigravity-oauth-token\" ] || exit 95\n" +
+		"printf '%s' '{\"token\":{\"access_token\":\"synthetic-replacement\"}}' > " + agyShellQuote(path) + "\n" +
+		"printf '1.5.22\\n'\n"
+	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", filepath.Dir(bin)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	info, err := selected.Fetch(context.Background())
+	if info != nil || !errors.Is(err, ErrSavedQuotaChanged) {
+		t.Fatalf("replaced saved account was measured: %+v, %v", info, err)
+	}
+	invocations, err := os.ReadFile(calls)
+	if err != nil || string(invocations) != "--version\n" {
+		t.Fatalf("changed source reached native quota: %q, %v", invocations, err)
 	}
 }
 

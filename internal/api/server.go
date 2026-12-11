@@ -878,7 +878,7 @@ func (s *Server) handleQuota(w http.ResponseWriter, r *http.Request) {
 	}
 	result, err := s.handlers.QueryQuota(r.Context(), req)
 	if err != nil {
-		s.jsonError(w, http.StatusBadRequest, "select vault Claude or Codex quota for 1 to 32 distinct user profiles")
+		s.jsonError(w, http.StatusBadRequest, "select vault Claude, Codex, Grok, Cursor, or Antigravity quota for 1 to 32 distinct user profiles")
 		return
 	}
 	s.jsonResponse(w, result)

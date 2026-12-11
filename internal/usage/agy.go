@@ -62,6 +62,20 @@ func (f *AgyFetcher) Fetch(ctx context.Context, locator string) (*UsageInfo, err
 			return fail("agy credential is missing or unreadable")
 		}
 	}
+	return f.fetchCaptured(ctx, auth, unchanged)
+}
+
+// fetchCaptured retains the source guard while probing only the captured grant
+// in a private native home. Saved vault measurements never reopen a locator.
+func (f *AgyFetcher) fetchCaptured(ctx context.Context, auth []byte, unchanged func() error) (*UsageInfo, error) {
+	info := &UsageInfo{Provider: "agy", Source: SourceAPI, FetchedAt: time.Now(), QuotaStatus: QuotaUnavailable}
+	fail := func(message string) (*UsageInfo, error) {
+		info.Error, info.QuotaNote = message, message
+		return info, nil
+	}
+	if runtime.GOOS != "linux" {
+		return fail("agy quota inspection cannot yet isolate the native system keyring on this platform; use /usage inside the selected agy account")
+	}
 	accessOnly, err := agyAccessOnlyAuth(auth, time.Now())
 	if err != nil {
 		return fail(err.Error())

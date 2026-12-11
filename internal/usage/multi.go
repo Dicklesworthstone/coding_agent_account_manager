@@ -32,19 +32,32 @@ var (
 // a same-named isolated registration or current native login never participates.
 // Credential bytes are private and must never be returned to dashboard clients.
 type SavedQuotaCredential struct {
-	provider string
-	request  ProfileCredential
-	snapshot *vaulttransfer.Snapshot
+	provider   string
+	request    ProfileCredential
+	nativeAuth []byte
+	snapshot   *vaulttransfer.Snapshot
 }
 
 func (s *SavedQuotaCredential) String() string   { return "<saved quota credential>" }
 func (s *SavedQuotaCredential) GoString() string { return s.String() }
 
+// SupportsSavedQuota reports providers with a read-only, vault-bound quota
+// reader. Individual authentication modes and native platforms may still be
+// unavailable; they never fall back to another credential source.
+func SupportsSavedQuota(tool string) bool {
+	switch tool {
+	case "claude", "codex", "grok", "cursor", "agy":
+		return true
+	default:
+		return false
+	}
+}
+
 // CaptureSavedQuotaCredential shares the selectors used by saved-account
 // activation and CLI quota reads. It does not activate, renew, run helpers,
 // consult a keychain, or persist a provider verdict.
 func CaptureSavedQuotaCredential(vault *authfile.Vault, tool, name string) (*SavedQuotaCredential, error) {
-	if tool != "claude" && tool != "codex" {
+	if !SupportsSavedQuota(tool) {
 		return nil, ErrSavedQuotaUnsupported
 	}
 	if vault == nil || strings.TrimSpace(vault.BasePath()) == "" || !authfile.IsAutoSelectableProfile(name) {
@@ -90,13 +103,14 @@ func CaptureSavedQuotaCredential(vault *authfile.Vault, tool, name string) (*Sav
 	if identity == nil {
 		return nil, ErrSavedQuotaUnsupported
 	}
-	if tool == "claude" {
+	switch tool {
+	case "claude":
 		selected, err := ReadClaudeProfileCredentials(dir)
 		if err != nil {
 			return nil, ErrSavedQuotaUnsupported
 		}
 		result.request = ProfileCredential{AccessToken: selected.AccessToken, AccountID: selected.AccountID}
-	} else {
+	case "codex":
 		data, present, err := snapshot.ReadFile("auth.json")
 		if err != nil || !present {
 			return nil, ErrSavedQuotaUnavailable
@@ -109,8 +123,41 @@ func CaptureSavedQuotaCredential(vault *authfile.Vault, tool, name string) (*Sav
 			return nil, ErrSavedQuotaUnsupported
 		}
 		result.request = ProfileCredential{AccessToken: selected.AccessToken, AccountID: selected.AccountID}
+	case "cursor", "grok", "agy":
+		file := "auth.json"
+		if tool == "agy" {
+			file = agyCredentialName
+		}
+		data, present, err := snapshot.ReadFile(file)
+		if err != nil || !present || authfile.ValidateCredentialData(tool, file, data) != nil {
+			return nil, ErrSavedQuotaUnavailable
+		}
+		if tool == "grok" && authfile.ValidateGrokOAuthGrant(data) != nil {
+			// A private probe omits machine-specific config. It must not
+			// choose among several grants or a selected deployment key.
+			return nil, ErrSavedQuotaUnsupported
+		}
+		if tool == "cursor" {
+			// Native Cursor selects apiKey before accessToken. An ignored
+			// cached session must not measure another account's subscription.
+			var selected struct {
+				APIKey      string `json:"apiKey"`
+				AccessToken string `json:"accessToken"`
+			}
+			if json.Unmarshal(data, &selected) != nil {
+				return nil, ErrSavedQuotaUnavailable
+			}
+			if strings.TrimSpace(selected.APIKey) != "" {
+				return nil, ErrSavedQuotaUnsupported
+			}
+			result.request.AccessToken = selected.AccessToken
+		} else {
+			// Native readers receive these exact captured bytes, never a path
+			// that could resolve to a different account after admission.
+			result.nativeAuth = data
+		}
 	}
-	if strings.TrimSpace(result.request.AccessToken) == "" {
+	if strings.TrimSpace(result.request.AccessToken) == "" && len(result.nativeAuth) == 0 {
 		return nil, ErrSavedQuotaUnavailable
 	}
 	if err := result.Check(); err != nil {
@@ -126,9 +173,9 @@ func (s *SavedQuotaCredential) Check() error {
 	return nil
 }
 
-// Fetch uses the provider's subscription endpoint, never the ambient native
-// Codex config or an endpoint supplied by the browser. A quota observation is
-// discarded if its captured source changes while the request is in flight.
+// Fetch uses fixed provider endpoints or an access-only private native probe,
+// never ambient account configuration or an endpoint supplied by the browser.
+// A quota observation is discarded if its captured source changes in flight.
 func (s *SavedQuotaCredential) Fetch(ctx context.Context) (*UsageInfo, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -149,6 +196,15 @@ func (s *SavedQuotaCredential) Fetch(ctx context.Context) (*UsageInfo, error) {
 		fetcher.baseURL = CodexDefaultBaseURL
 		fetcher.client.CheckRedirect = noRedirect
 		info, err = fetcher.FetchWithOptions(ctx, s.request.AccessToken, &CodexFetchOptions{AccountID: s.request.AccountID})
+	case "cursor":
+		fetcher := NewCursorFetcher()
+		// The API needs no native version discovery or ambient CLI process.
+		fetcher.ClientVersion = "cli-caam"
+		info, err = fetcher.fetchAccessToken(ctx, s.request.AccessToken)
+	case "grok":
+		info, err = NewGrokFetcher().fetchCaptured(ctx, s.nativeAuth)
+	case "agy":
+		info, err = NewAgyFetcher().fetchCaptured(ctx, s.nativeAuth, s.Check)
 	default:
 		return nil, ErrSavedQuotaUnsupported
 	}
