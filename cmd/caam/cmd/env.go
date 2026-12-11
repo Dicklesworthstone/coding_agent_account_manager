@@ -89,7 +89,7 @@ Use --export-prefix to change the export syntax (default: "export").`,
 		if err != nil {
 			return err
 		}
-		var changes provider.EnvironmentChanges
+		var changes, captured provider.EnvironmentChanges
 		if unset {
 			if scope == nil || scope.Tool != tool || scope.Profile != name {
 				return fmt.Errorf("--unset requires the matching active CAAM_ENV_CONTEXT; no environment changes were emitted")
@@ -116,6 +116,7 @@ Use --export-prefix to change the export syntax (default: "export").`,
 			if err != nil {
 				return fmt.Errorf("get environment: %w", err)
 			}
+			captured = changes
 			if scope == nil {
 				scope, err = captureEnvironmentContext()
 				if err != nil {
@@ -130,6 +131,9 @@ Use --export-prefix to change the export syntax (default: "export").`,
 
 		exportPrefix, _ := cmd.Flags().GetString("export-prefix")
 		fishMode, _ := cmd.Flags().GetBool("fish")
+		if err := captured.CheckUnchanged(cmd.Context()); err != nil {
+			return fmt.Errorf("profile environment changed before export: %w", err)
+		}
 
 		out := cmd.OutOrStdout()
 		if jsonOutput {
@@ -200,7 +204,7 @@ func environmentAssignmentKey(key string) bool {
 	// Only names are recorded for these assignments; their values can contain
 	// secrets. Clearing a selection must never serialize an old credential.
 	switch key {
-	case "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", "GEMINI_API_KEY", "GOOGLE_API_KEY",
+	case "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY", "CURSOR_API_KEY", "OPENAI_BASE_URL", "GEMINI_API_KEY", "GOOGLE_API_KEY",
 		"GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA", "GOOGLE_CLOUD_PROJECT",
 		"GOOGLE_CLOUD_PROJECT_ID", "GOOGLE_CLOUD_LOCATION":
 		return true
@@ -636,6 +640,9 @@ func runProfileShell(cmd *cobra.Command, args []string) (runErr error) {
 		sort.Strings(plan.Environment.Unset)
 	}
 	plan.Args = append(plan.Args, args[2:]...)
+	if err := plan.Environment.CheckUnchanged(cmd.Context()); err != nil {
+		return fmt.Errorf("profile environment changed before preparing shell: %w", err)
+	}
 	if asJSON, _ := cmd.Flags().GetBool("json"); asJSON {
 		return json.NewEncoder(cmd.OutOrStdout()).Encode(plan)
 	}
@@ -652,6 +659,9 @@ func runProfileShell(cmd *cobra.Command, args []string) (runErr error) {
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(signals)
+	if err := plan.Environment.CheckUnchanged(cmd.Context()); err != nil {
+		return fmt.Errorf("profile environment changed before starting shell: %w", err)
+	}
 	if err := child.Start(); err != nil {
 		return fmt.Errorf("start profile shell: %w", err)
 	}

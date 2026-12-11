@@ -10,10 +10,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	caamexec "github.com/Dicklesworthstone/coding_agent_account_manager/internal/exec"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
@@ -40,6 +42,294 @@ func writeFile(t *testing.T, path, content string) {
 func newProfile(t *testing.T) *profile.Profile {
 	t.Helper()
 	return &profile.Profile{Name: "work", Provider: "cursor", BasePath: t.TempDir()}
+}
+
+func TestCursorAPIKeyEnvironmentSelectsSavedCredential(t *testing.T) {
+	for _, platform := range []string{"linux", "darwin", "windows"} {
+		t.Run(platform, func(t *testing.T) {
+			withGOOS(t, platform)
+			for _, source := range []string{"canonical", "legacy", "enrollment"} {
+				t.Run(source, func(t *testing.T) {
+					prof := newProfile(t)
+					prof.AuthMode = "api-key"
+					paths := profilePaths(prof)
+					if source == "canonical" {
+						if paths.AuthFile != legacyAuthPath(prof) {
+							writeFile(t, legacyAuthPath(prof), `{"apiKey":"SYNTHETIC-LEGACY-DECOY"}`)
+						}
+						writeFile(t, paths.AuthFile, `{"apiKey":"SYNTHETIC-SAVED-KEY","accessToken":"SYNTHETIC-CACHED-ACCESS","refreshToken":"SYNTHETIC-CACHED-ACCESS"}`)
+					} else if source == "legacy" {
+						writeFile(t, legacyAuthPath(prof), `{"apiKey":"SYNTHETIC-SAVED-KEY","accessToken":null}`)
+					}
+					changes, err := provider.ProfileEnvironment(context.Background(), New(), prof)
+					if err != nil {
+						t.Fatal(err)
+					}
+					inherited := []string{"CURSOR_API_KEY=SYNTHETIC-AMBIENT-DECOY", "CURSOR_AUTH_TOKEN=SYNTHETIC-SESSION-DECOY", "OPENAI_API_KEY=unrelated"}
+					child := provider.MergeEnvironment(inherited, changes, nil)
+					want := "SYNTHETIC-SAVED-KEY"
+					if source == "enrollment" {
+						want = "SYNTHETIC-AMBIENT-DECOY"
+						if _, copied := changes.Set["CURSOR_API_KEY"]; copied || slices.Contains(changes.Unset, "CURSOR_API_KEY") {
+							t.Fatal("unenrolled profile copied or removed the ambient enrollment input")
+						}
+					} else if !slices.Contains(changes.Unset, "CURSOR_API_KEY") {
+						t.Fatal("saved key did not remove the inherited key before applying its own")
+					}
+					if !slices.Contains(child, "CURSOR_API_KEY="+want) || slices.Contains(child, "CURSOR_AUTH_TOKEN=SYNTHETIC-SESSION-DECOY") || !slices.Contains(child, "OPENAI_API_KEY=unrelated") {
+						t.Fatal("selected account or unrelated tool environment was not preserved")
+					}
+					explicit := provider.MergeEnvironment(inherited, changes, map[string]string{"CURSOR_API_KEY": "SYNTHETIC-EXPLICIT"})
+					if !slices.Contains(explicit, "CURSOR_API_KEY=SYNTHETIC-EXPLICIT") {
+						t.Fatal("explicit caller credential lost its final priority")
+					}
+					if err := changes.CheckUnchanged(context.Background()); err != nil {
+						t.Fatal(err)
+					}
+					encoded, err := json.Marshal(changes)
+					if err != nil || strings.Contains(string(encoded), "checkUnchanged") || strings.Contains(string(encoded), "SYNTHETIC-AMBIENT-DECOY") {
+						t.Fatal("environment JSON leaked guard state or an inherited credential")
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestCursorAPIKeyEnvironmentRefusesInvalidAuthoritativeSource(t *testing.T) {
+	withGOOS(t, "linux")
+	for _, data := range []string{
+		`{"apiKey":`, `null`, `{}`, `{"apiKey":42}`, `{"apiKey":""}`, `{"apiKey":null}`,
+		`{"accessToken":"SYNTHETIC-SESSION"}`,
+		`{"apiKey":"SYNTHETIC-KEY","accessToken":42}`,
+		`{"apiKey":"SYNTHETIC-KEY","accessToken":"SYNTHETIC-A","access_token":"SYNTHETIC-B"}`,
+		`{"apiKey":"SYNTHETIC-KEY","accessToken":"SYNTHETIC-A","api_key":"SYNTHETIC-DECOY"}`,
+		`{"apiKey":"SYNTHETIC-KEY","accessToken":"SYNTHETIC-A","OPENAI_API_KEY":42}`,
+		`{"apiKey":"SYNTHETIC-KEY","refreshToken":"SYNTHETIC-A","refresh_token":"SYNTHETIC-B"}`,
+		`{"apiKey":"SYNTHETIC-KEY","refreshToken":{}}`,
+		`{"apiKey":"SYNTHETIC-KEY\u0000"}`, `{"apiKey":" SYNTHETIC-KEY"}`,
+	} {
+		t.Run(fmt.Sprintf("case_%d", len(data))+"_"+fmt.Sprint(strings.Count(data, ":")), func(t *testing.T) {
+			prof := newProfile(t)
+			prof.AuthMode = "api-key"
+			writeFile(t, legacyAuthPath(prof), `{"apiKey":"SYNTHETIC-LEGACY-DECOY"}`)
+			writeFile(t, profilePaths(prof).AuthFile, data)
+			t.Setenv("CURSOR_API_KEY", "SYNTHETIC-AMBIENT-DECOY")
+			_, err := provider.ProfileEnvironment(context.Background(), New(), prof)
+			if err == nil {
+				t.Fatal("invalid authoritative source fell back to a legacy or ambient key")
+			}
+			if strings.Contains(err.Error(), "SYNTHETIC-") {
+				t.Fatal("credential diagnostic exposed a secret")
+			}
+		})
+	}
+	for _, kind := range []string{"directory", "symlink", "dangling", "metadata-only"} {
+		t.Run(kind, func(t *testing.T) {
+			prof := newProfile(t)
+			prof.AuthMode = "api-key"
+			paths := profilePaths(prof)
+			if err := os.MkdirAll(filepath.Dir(paths.AuthFile), 0700); err != nil {
+				t.Fatal(err)
+			}
+			switch kind {
+			case "directory":
+				if err := os.Mkdir(paths.AuthFile, 0700); err != nil {
+					t.Fatal(err)
+				}
+			case "symlink", "dangling":
+				other := filepath.Join(t.TempDir(), "other-account.json")
+				if kind == "symlink" {
+					writeFile(t, other, `{"apiKey":"SYNTHETIC-DECOY"}`)
+				}
+				if err := os.Symlink(other, paths.AuthFile); err != nil {
+					t.Skipf("symlink fixture unavailable: %v", err)
+				}
+			case "metadata-only":
+				writeFile(t, filepath.Join(paths.ConfigDir, "cli-config.json"), `{"authInfo":{"email":"other@example.invalid"}}`)
+			}
+			if _, err := New().Env(context.Background(), prof); err == nil {
+				t.Fatal("unavailable saved key was treated as ambient enrollment")
+			}
+		})
+	}
+}
+
+func TestCursorAPIKeyCaptureRetainsSelectedGeneration(t *testing.T) {
+	withGOOS(t, "linux")
+	for _, change := range []string{"rewrite", "remove", "canonical appears", "first login appears", "registration changes", "parent replacement", "unused legacy changes"} {
+		t.Run(change, func(t *testing.T) {
+			store := profile.NewStore(t.TempDir())
+			prof, err := store.Create("cursor", "seat", "api-key")
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := profilePaths(prof).AuthFile
+			if change == "canonical appears" {
+				path = legacyAuthPath(prof)
+			}
+			if change != "first login appears" {
+				writeFile(t, path, `{"apiKey":"SYNTHETIC-OLD-KEY"}`)
+			}
+			changes, err := provider.ProfileEnvironment(context.Background(), New(), prof)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch change {
+			case "remove":
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			case "registration changes":
+				prof.AuthMode = "oauth"
+				if err := prof.Save(); err != nil {
+					t.Fatal(err)
+				}
+			case "parent replacement":
+				parent := filepath.Dir(path)
+				if err := os.Rename(parent, parent+"-retained"); err != nil {
+					t.Fatal(err)
+				}
+				writeFile(t, path, `{"apiKey":"SYNTHETIC-OLD-KEY"}`)
+			case "unused legacy changes":
+				writeFile(t, legacyAuthPath(prof), `{"apiKey":"SYNTHETIC-NEW-KEY"}`)
+			case "canonical appears", "first login appears":
+				writeFile(t, profilePaths(prof).AuthFile, `{"apiKey":"SYNTHETIC-NEW-KEY"}`)
+			default:
+				info, err := os.Stat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeFile(t, path, `{"apiKey":"SYNTHETIC-NEW-KEY"}`)
+				if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err = changes.CheckUnchanged(context.Background())
+			if (err == nil) != (change == "unused legacy changes") {
+				t.Fatalf("captured source check for %s = %v", change, err)
+			}
+		})
+	}
+}
+
+func TestCursorEnvironmentCleanupDoesNotReadSavedCredentials(t *testing.T) {
+	for _, source := range []string{"missing", "malformed", "symlink"} {
+		t.Run(source, func(t *testing.T) {
+			prof := newProfile(t)
+			prof.AuthMode = "api-key"
+			path := profilePaths(prof).AuthFile
+			if source == "malformed" {
+				writeFile(t, path, `{"apiKey":"SYNTHETIC-DO-NOT-PRINT"`)
+			} else if source == "symlink" {
+				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(filepath.Join(t.TempDir(), "missing"), path); err != nil {
+					t.Skipf("symlink fixture unavailable: %v", err)
+				}
+			}
+			cleanup, err := provider.UnsetProfileEnvironment(context.Background(), New(), prof)
+			if err != nil || len(cleanup.Set) != 0 || !slices.Contains(cleanup.Unset, "CURSOR_API_KEY") || !slices.Contains(cleanup.Unset, "CURSOR_CONFIG_DIR") {
+				t.Fatalf("cleanup required a usable saved credential: %v", err)
+			}
+			data, err := json.Marshal(cleanup)
+			if err != nil || strings.Contains(string(data), "SYNTHETIC-") {
+				t.Fatal("cleanup copied credential material")
+			}
+		})
+	}
+}
+
+type cursorLaunchMutation struct {
+	*Provider
+	mutate func()
+}
+
+func (p *cursorLaunchMutation) DefaultBin() string {
+	if p.mutate != nil {
+		p.mutate()
+	}
+	return p.Provider.DefaultBin()
+}
+
+func TestCursorSavedAPIKeyOwnsNativeLaunch(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture executable uses POSIX shell")
+	}
+	for _, scenario := range []string{"saved", "explicit", "enrollment", "changed before start"} {
+		for _, smart := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/smart=%v", scenario, smart), func(t *testing.T) {
+				t.Setenv("HOME", t.TempDir())
+				t.Setenv("CAAM_HOME", t.TempDir())
+				t.Setenv("XDG_CONFIG_HOME", filepath.Join(os.Getenv("HOME"), ".config"))
+				t.Setenv("CURSOR_CONFIG_DIR", filepath.Join(os.Getenv("HOME"), ".cursor"))
+				t.Setenv("CURSOR_API_KEY", "SYNTHETIC-AMBIENT-DECOY")
+				t.Setenv("CURSOR_AUTH_TOKEN", "SYNTHETIC-SESSION-DECOY")
+				t.Setenv("OPENAI_API_KEY", "unrelated")
+				store := profile.NewStore(t.TempDir())
+				prof, err := store.Create("cursor", "seat", "api-key")
+				if err != nil {
+					t.Fatal(err)
+				}
+				path := profilePaths(prof).AuthFile
+				if scenario != "enrollment" {
+					writeFile(t, path, `{"apiKey":"SYNTHETIC-SAVED-KEY"}`)
+				}
+				// Decoys in the native home and a same-named vault must never
+				// select the isolated account's environment.
+				writeFile(t, userPaths().AuthFile, `{"apiKey":"SYNTHETIC-NATIVE-DECOY"}`)
+				writeFile(t, filepath.Join(authfile.DefaultVaultPath(), "cursor", "seat", "auth.json"), `{"apiKey":"SYNTHETIC-VAULT-DECOY"}`)
+				bin, report := t.TempDir(), filepath.Join(t.TempDir(), "child-report")
+				writeFile(t, filepath.Join(bin, "cursor-agent"), "#!/bin/sh\nprintf '%s\\n' \"$CURSOR_API_KEY\" \"${CURSOR_AUTH_TOKEN-unset}\" \"$OPENAI_API_KEY\" > \"$CAAM_CURSOR_REPORT\"\n")
+				if err := os.Chmod(filepath.Join(bin, "cursor-agent"), 0700); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+				prov := &cursorLaunchMutation{Provider: New()}
+				if scenario == "changed before start" {
+					prov.mutate = func() { writeFile(t, path, `{"apiKey":"SYNTHETIC-INDEPENDENT-LOGIN"}`) }
+				}
+				explicit := map[string]string{"CAAM_CURSOR_REPORT": report}
+				want := "SYNTHETIC-SAVED-KEY"
+				if scenario == "explicit" {
+					want = "SYNTHETIC-EXPLICIT-KEY"
+					explicit["CURSOR_API_KEY"] = want
+				} else if scenario == "enrollment" {
+					want = "SYNTHETIC-AMBIENT-DECOY"
+				}
+				runner := caamexec.NewRunner(provider.NewRegistry())
+				run := runner.Run
+				if smart {
+					run = caamexec.NewSmartRunner(runner, caamexec.SmartRunnerOptions{}).Run
+				}
+				err = run(context.Background(), caamexec.RunOptions{Profile: prof, Provider: prov, Env: explicit})
+				if scenario == "changed before start" {
+					if err == nil || !strings.Contains(err.Error(), "changed") {
+						t.Fatalf("changed account launch was not refused: %v", err)
+					}
+					if _, err := os.Stat(report); !os.IsNotExist(err) {
+						t.Fatal("native child started after credential replacement")
+					}
+					data, readErr := os.ReadFile(path)
+					if readErr != nil || string(data) != `{"apiKey":"SYNTHETIC-INDEPENDENT-LOGIN"}` {
+						t.Fatal("refusal overwrote the independent replacement login")
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				data, err := os.ReadFile(report)
+				if err != nil || string(data) != want+"\nunset\nunrelated\n" {
+					t.Fatal("native child received another account or lost unrelated credentials")
+				}
+				if os.Getenv("CURSOR_API_KEY") != "SYNTHETIC-AMBIENT-DECOY" {
+					t.Fatal("launch changed the parent credential")
+				}
+			})
+		}
+	}
 }
 
 func TestCursorLaunchesAgentAndPreservesSelectedAccount(t *testing.T) {

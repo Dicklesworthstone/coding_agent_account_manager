@@ -653,6 +653,198 @@ func TestProfileShellAPIKeyModeKeepsExplicitInput(t *testing.T) {
 	}
 }
 
+func cursorShellProfile(t *testing.T, key string) (*profile.Profile, string) {
+	t.Helper()
+	setupEnvCommandProfile(t, t.TempDir())
+	t.Setenv(environmentContextKey, "")
+	if err := os.Unsetenv(environmentContextKey); err != nil {
+		t.Fatal(err)
+	}
+	registry.Register(cursorprovider.New())
+	prof, err := profileStore.Create("cursor", "selected", "api-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	environment, err := cursorprovider.New().Env(context.Background(), prof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := authfile.ResolveCursorPaths(prof.HomePath(), runtime.GOOS, func(name string) string { return environment[name] }).AuthFile
+	data, err := json.Marshal(map[string]string{"apiKey": key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return prof, path
+}
+
+func TestCursorSavedAPIKeyFlowsThroughEnvironmentAndShell(t *testing.T) {
+	bash := profileShellTestBash(t)
+	const key = "SYNTHETIC-SAVED'$(false)"
+	for _, mode := range []string{"env", "env-json", "shell", "shell-print", "shell-json"} {
+		t.Run(mode, func(t *testing.T) {
+			prof, _ := cursorShellProfile(t, key)
+			t.Setenv("CURSOR_API_KEY", "SYNTHETIC-AMBIENT-DECOY")
+			t.Setenv("CURSOR_AUTH_TOKEN", "SYNTHETIC-TOKEN-DECOY")
+			t.Setenv("OPENAI_API_KEY", "unrelated")
+			before := profileShellSnapshot(t, prof.BasePath)
+			script := `printf '%s\000' "$CURSOR_API_KEY" "${CURSOR_AUTH_TOKEN-unset}" "$OPENAI_API_KEY" "$HOME"`
+			var got []byte
+			var err error
+			if strings.HasPrefix(mode, "env") {
+				cmd, out := envOutputCommand(t, false, mode == "env-json", false)
+				if err := envCmd.RunE(cmd, []string{"cursor", prof.Name}); err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(out.String(), "SYNTHETIC-AMBIENT-DECOY") || strings.Contains(out.String(), "SYNTHETIC-TOKEN-DECOY") {
+					t.Fatal("export copied an inherited credential")
+				}
+				child := exec.Command(bash, "--noprofile", "--norc", "-c", out.String()+"\n"+script)
+				if mode == "env-json" {
+					var changes provider.EnvironmentChanges
+					if err := json.Unmarshal(out.Bytes(), &changes); err != nil {
+						t.Fatal(err)
+					}
+					if strings.Contains(changes.Set[environmentContextKey], key) {
+						t.Fatal("recovery context stored a credential value")
+					}
+					child = exec.Command(bash, "--noprofile", "--norc", "-c", script)
+					child.Env = provider.MergeEnvironment(os.Environ(), changes, nil)
+				}
+				got, err = child.Output()
+			} else {
+				args := []string{"cursor", prof.Name, "--shell", bash, "--no-rc"}
+				if mode == "shell-print" {
+					args = append(args, "--print")
+				} else if mode == "shell-json" {
+					args = append(args, "--json")
+				}
+				args = append(args, "--", "-c", script)
+				cmd, out, diagnostics := profileShellTestCommand(context.Background(), args...)
+				if err := cmd.Execute(); err != nil {
+					t.Fatalf("profile shell failed: %v, %s", err, diagnostics)
+				}
+				if mode == "shell" {
+					got = out.Bytes()
+				} else if mode == "shell-print" {
+					got, err = exec.Command(bash, "--noprofile", "--norc", "-c", out.String()).Output()
+				} else {
+					var plan profileShellPlan
+					if err := json.Unmarshal(out.Bytes(), &plan); err != nil {
+						t.Fatal(err)
+					}
+					child := exec.Command(plan.Shell, plan.Args...)
+					child.Env = provider.MergeEnvironment(os.Environ(), plan.Environment, nil)
+					got, err = child.Output()
+				}
+			}
+			want := strings.Join([]string{key, "unset", "unrelated", prof.HomePath(), ""}, "\x00")
+			if err != nil || string(got) != want {
+				t.Fatalf("%s did not execute with the saved account: %v", mode, err)
+			}
+			if !reflect.DeepEqual(before, profileShellSnapshot(t, prof.BasePath)) || os.Getenv("CURSOR_API_KEY") != "SYNTHETIC-AMBIENT-DECOY" {
+				t.Fatal("read-only environment selection changed stored or parent credentials")
+			}
+		})
+	}
+}
+
+type changingCursorEnvironment struct {
+	*cursorprovider.Provider
+	afterCapture func()
+}
+
+func (p *changingCursorEnvironment) CaptureEnvironment(ctx context.Context, prof *profile.Profile) (map[string]string, func() error, error) {
+	env, check, err := p.Provider.CaptureEnvironment(ctx, prof)
+	if err == nil {
+		p.afterCapture()
+	}
+	return env, check, err
+}
+
+func TestCursorEnvironmentAndShellRefuseReplacedCapturedAccount(t *testing.T) {
+	bash := profileShellTestBash(t)
+	for _, mode := range []string{"env", "env-json", "shell", "shell-print", "shell-json"} {
+		t.Run(mode, func(t *testing.T) {
+			prof, path := cursorShellProfile(t, "SYNTHETIC-SELECTED-KEY")
+			registry.Register(&changingCursorEnvironment{Provider: cursorprovider.New(), afterCapture: func() {
+				if err := os.WriteFile(path, []byte(`{"apiKey":"SYNTHETIC-INDEPENDENT-LOGIN"}`), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}})
+			var out *bytes.Buffer
+			var err error
+			marker := filepath.Join(t.TempDir(), "shell-started")
+			if strings.HasPrefix(mode, "env") {
+				var cmd *cobra.Command
+				cmd, out = envOutputCommand(t, false, mode == "env-json", false)
+				err = envCmd.RunE(cmd, []string{"cursor", prof.Name})
+			} else {
+				args := []string{"cursor", prof.Name, "--shell", bash, "--no-rc"}
+				if mode == "shell-print" {
+					args = append(args, "--print")
+				} else if mode == "shell-json" {
+					args = append(args, "--json")
+				}
+				args = append(args, "--", "-c", `printf started > "$1"`, "cursor-test", marker)
+				var cmd *cobra.Command
+				cmd, out, _ = profileShellTestCommand(context.Background(), args...)
+				err = cmd.Execute()
+			}
+			if err == nil || !strings.Contains(err.Error(), "changed") {
+				t.Fatalf("replacement was not refused: %v", err)
+			}
+			if strings.Contains(out.String(), "SYNTHETIC-") || strings.Contains(out.String(), "export ") || strings.Contains(out.String(), `"set"`) {
+				t.Fatal("failed selection emitted credentials or a usable export")
+			}
+			if _, err := os.Stat(marker); !os.IsNotExist(err) {
+				t.Fatal("shell started after source replacement")
+			}
+			data, readErr := os.ReadFile(path)
+			if readErr != nil || string(data) != `{"apiKey":"SYNTHETIC-INDEPENDENT-LOGIN"}` {
+				t.Fatal("refusal overwrote the independent login")
+			}
+		})
+	}
+}
+
+func TestCursorEnvironmentUnsetSurvivesInvalidSavedSource(t *testing.T) {
+	for _, removed := range []bool{false, true} {
+		t.Run(map[bool]string{false: "malformed", true: "removed"}[removed], func(t *testing.T) {
+			prof, path := cursorShellProfile(t, "SYNTHETIC-DO-NOT-RESTORE")
+			cmd, out := envOutputCommand(t, false, true, false)
+			if err := envCmd.RunE(cmd, []string{"cursor", prof.Name}); err != nil {
+				t.Fatal(err)
+			}
+			var selection provider.EnvironmentChanges
+			if err := json.Unmarshal(out.Bytes(), &selection); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv(environmentContextKey, selection.Set[environmentContextKey])
+			if removed {
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.WriteFile(path, []byte(`{"apiKey":`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cmd, out = envOutputCommand(t, false, true, true)
+			if err := envCmd.RunE(cmd, []string{"cursor", prof.Name}); err != nil {
+				t.Fatal(err)
+			}
+			var cleanup provider.EnvironmentChanges
+			if err := json.Unmarshal(out.Bytes(), &cleanup); err != nil || !slices.Contains(cleanup.Unset, "CURSOR_API_KEY") || strings.Contains(out.String(), "SYNTHETIC-") {
+				t.Fatal("cleanup required or restored a saved key")
+			}
+		})
+	}
+}
+
 func TestProfileShellNoRCPreventsStartupOverrides(t *testing.T) {
 	bash := profileShellTestBash(t)
 	prof := setupEnvCommandProfile(t, t.TempDir())

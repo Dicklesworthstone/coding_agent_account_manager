@@ -23,6 +23,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
@@ -156,7 +158,206 @@ func (p *Provider) PrepareProfile(ctx context.Context, prof *profile.Profile) er
 
 // Env returns the environment variables for running Cursor in this profile's context.
 func (p *Provider) Env(ctx context.Context, prof *profile.Profile) (map[string]string, error) {
-	return profileEnv(prof), nil
+	env, _, err := p.CaptureEnvironment(ctx, prof)
+	return env, err
+}
+
+// UnsetEnvironment clears names only. Cleanup must remain available after a
+// saved credential is removed, corrupted, or no longer matches its registration.
+func (p *Provider) UnsetEnvironment(ctx context.Context, prof *profile.Profile) (provider.EnvironmentChanges, error) {
+	if err := ctx.Err(); err != nil {
+		return provider.EnvironmentChanges{}, err
+	}
+	if prof == nil {
+		return provider.EnvironmentChanges{}, fmt.Errorf("Cursor profile is required")
+	}
+	changes := provider.EnvironmentChanges{Set: map[string]string{}, Unset: []string{"CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"}}
+	for key := range profileEnv(prof) {
+		changes.Unset = append(changes.Unset, key)
+	}
+	if runtime.GOOS == "windows" {
+		changes.Unset = append(changes.Unset, "USERPROFILE", "HOMEDRIVE", "HOMEPATH")
+	}
+	sort.Strings(changes.Unset)
+	return changes, nil
+}
+
+// CaptureEnvironment selects a saved API key before considering ambient
+// enrollment input. A present canonical credential always owns the selection;
+// older profiles use the legacy file only when the canonical file is absent.
+// The returned check retains that choice through launch or environment export.
+func (p *Provider) CaptureEnvironment(ctx context.Context, prof *profile.Profile) (map[string]string, func() error, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if prof == nil || strings.TrimSpace(prof.BasePath) == "" {
+		return nil, nil, fmt.Errorf("Cursor profile directory is required")
+	}
+	if provider.AuthMode(prof.AuthMode) != provider.AuthModeAPIKey {
+		return profileEnv(prof), nil, nil
+	}
+	root, err := filepath.Abs(prof.BasePath)
+	if err != nil {
+		return nil, nil, err
+	}
+	selected := *prof
+	selected.BasePath = root
+	env := profileEnv(&selected)
+	var directories, files []func() error
+	seen := make(map[string]bool)
+	capture := func(path string) ([]byte, error) {
+		rel, err := filepath.Rel(root, filepath.Dir(path))
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return nil, fmt.Errorf("Cursor credential source is outside the selected profile")
+		}
+		var parents []string
+		for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+			parents = append(parents, dir)
+			if dir == root {
+				break
+			}
+		}
+		for i := len(parents) - 1; i >= 0; i-- {
+			dir := parents[i]
+			if seen[dir] {
+				continue
+			}
+			check, err := captureCursorDirectory(dir, dir == root)
+			if err != nil {
+				return nil, err
+			}
+			seen[dir] = true
+			directories = append(directories, check)
+		}
+		data, check, err := authfile.CaptureIsolatedFile(path, authfile.MaxDiscoveryFileBytes)
+		if err != nil {
+			return nil, fmt.Errorf("inspect selected Cursor credential: %w", err)
+		}
+		files = append(files, check)
+		return data, nil
+	}
+	metadata, err := capture(selected.MetaPath())
+	if err != nil {
+		return nil, nil, err
+	}
+	if metadata == nil && filepath.Base(root) == selected.Name && filepath.Base(filepath.Dir(root)) == p.ID() {
+		return nil, nil, fmt.Errorf("isolated Cursor registration disappeared before selection")
+	}
+	if metadata != nil {
+		data, check, err := authfile.CaptureIsolatedRegistration(root)
+		if err != nil {
+			return nil, nil, err
+		}
+		var registered profile.Profile
+		if json.Unmarshal(data, &registered) != nil || registered.Provider != p.ID() || registered.Name != selected.Name ||
+			registered.AuthMode != selected.AuthMode || !authfile.MatchesIsolatedRegistrationPath(root, registered.BasePath) {
+			return nil, nil, fmt.Errorf("isolated Cursor registration no longer matches the selected account")
+		}
+		files = append(files, check)
+	}
+	check := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		for _, checks := range [][]func() error{directories, files, directories} {
+			for _, unchanged := range checks {
+				if err := unchanged(); err != nil {
+					return err
+				}
+			}
+		}
+		return ctx.Err()
+	}
+	paths := profilePaths(&selected)
+	for _, path := range uniquePaths(paths.AuthFile, legacyAuthPath(&selected)) {
+		data, err := capture(path)
+		if err != nil {
+			return nil, nil, err
+		}
+		if data == nil {
+			continue
+		}
+		key, err := cursorStoredAPIKey(data)
+		if err != nil {
+			return nil, nil, err
+		}
+		env["CURSOR_API_KEY"] = key
+		if err := check(); err != nil {
+			return nil, nil, err
+		}
+		return env, check, nil
+	}
+	// Metadata can describe a native-keychain login, but cannot supply the key
+	// owned by this API-key profile. Do not relabel that account using an
+	// unrelated parent-shell key or export an ambiguous enrollment context.
+	config, err := capture(filepath.Join(paths.ConfigDir, "cli-config.json"))
+	if err != nil {
+		return nil, nil, err
+	}
+	if config != nil {
+		hasAuth, err := authfile.CursorConfigAuthInfo(config)
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid selected Cursor configuration: %w", err)
+		}
+		if hasAuth {
+			return nil, nil, fmt.Errorf("Cursor API-key profile has native login metadata but no saved API key; import or enroll its own key first")
+		}
+	}
+	if err := check(); err != nil {
+		return nil, nil, err
+	}
+	return env, check, nil
+}
+
+// Empty directories may be created by normal runner preparation, but existing
+// parents cannot be replaced or redirected. File checks separately retain
+// absence so a newly enrolled canonical login cannot replace a legacy choice.
+func captureCursorDirectory(path string, required bool) (func() error, error) {
+	before, err := os.Lstat(path)
+	if err != nil && (!os.IsNotExist(err) || required) {
+		return nil, fmt.Errorf("inspect Cursor profile directory: %w", err)
+	}
+	if before != nil && !before.IsDir() {
+		return nil, fmt.Errorf("Cursor API-key profile requires private, non-symlink directories")
+	}
+	return func() error {
+		current, err := os.Lstat(path)
+		if before == nil && os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil || !current.IsDir() || before != nil && !os.SameFile(before, current) {
+			return fmt.Errorf("Cursor profile directory changed before launch")
+		}
+		return nil
+	}, nil
+}
+
+func cursorStoredAPIKey(data []byte) (string, error) {
+	if err := authfile.ValidateCredentialData("cursor", "auth.json", data); err != nil {
+		return "", fmt.Errorf("invalid selected Cursor credential: %w", err)
+	}
+	var fields map[string]json.RawMessage
+	_ = json.Unmarshal(data, &fields) // The shared validator required an object.
+	var key string
+	if json.Unmarshal(fields["apiKey"], &key) != nil || strings.TrimSpace(key) == "" {
+		return "", fmt.Errorf("selected Cursor credential has no saved API key; re-import the selected login with its correct authentication mode")
+	}
+	if strings.ContainsAny(key, " \t\r\n\x00") {
+		return "", fmt.Errorf("selected Cursor API key contains invalid whitespace or control bytes")
+	}
+	// The native apiKey slot is authoritative. Recognized alternate spellings
+	// cannot silently supply another account beside a cached access token.
+	for _, name := range []string{"api_key", "OPENAI_API_KEY"} {
+		raw, present := fields[name]
+		if !present || strings.TrimSpace(string(raw)) == "null" {
+			continue
+		}
+		var alias string
+		if json.Unmarshal(raw, &alias) != nil || alias != "" && alias != key {
+			return "", fmt.Errorf("selected Cursor API key conflicts with another saved key field")
+		}
+	}
+	return key, nil
 }
 
 // Login initiates the authentication flow.
@@ -174,6 +375,9 @@ func (p *Provider) Login(ctx context.Context, prof *profile.Profile) error {
 	fmt.Println("Starting Cursor login flow...")
 	fmt.Println("Complete the login in your browser.")
 
+	if err := env.CheckUnchanged(ctx); err != nil {
+		return fmt.Errorf("Cursor profile changed before login: %w", err)
+	}
 	return cmd.Run()
 }
 
@@ -437,3 +641,4 @@ func copyFile(src, dst string) error {
 
 // Ensure Provider implements the interface.
 var _ provider.Provider = (*Provider)(nil)
+var _ provider.ProfileEnvironmentCapturer = (*Provider)(nil)

@@ -379,6 +379,9 @@ func (r *SmartRunner) Run(ctx context.Context, opts RunOptions) (err error) {
 	if err := checkIsolatedRenewal(); err != nil {
 		return fmt.Errorf("isolated credential changed before launch: %w", err)
 	}
+	if err := environment.CheckUnchanged(ctx); err != nil {
+		return fmt.Errorf("profile environment changed before launch: %w", err)
+	}
 	if err := ctrl.Start(); err != nil {
 		return fmt.Errorf("start pty: %w", err)
 	}

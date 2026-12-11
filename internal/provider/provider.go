@@ -32,8 +32,31 @@ const (
 // caller's environment or credentials. Unset applies only to inherited values;
 // explicit caller overrides may still supply a different credential.
 type EnvironmentChanges struct {
-	Set   map[string]string `json:"set"`
-	Unset []string          `json:"unset"`
+	Set            map[string]string `json:"set"`
+	Unset          []string          `json:"unset"`
+	checkUnchanged func() error
+}
+
+// CheckUnchanged binds a captured profile environment to its source until the
+// caller starts a process or emits an export. The guard stays private: JSON
+// exports contain only the explicit set/unset contract, never captured files.
+func (e EnvironmentChanges) CheckUnchanged(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if e.checkUnchanged != nil {
+		if err := e.checkUnchanged(); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+// ProfileEnvironmentCapturer supplies a coherent environment and a read-only
+// source check for providers that select a stored credential into that
+// environment. Callers retain the check through command construction.
+type ProfileEnvironmentCapturer interface {
+	CaptureEnvironment(context.Context, *profile.Profile) (map[string]string, func() error, error)
 }
 
 // NativeLaunchPlan binds a managed native launch to its captured credential
@@ -201,6 +224,11 @@ func ProfileEnvironment(ctx context.Context, prov Provider, prof *profile.Profil
 // UnsetProfileEnvironment clears exported assignments even when a later
 // config change has made the credential backend unsuitable for a new launch.
 func UnsetProfileEnvironment(ctx context.Context, prov Provider, prof *profile.Profile) (EnvironmentChanges, error) {
+	if cleaner, ok := prov.(interface {
+		UnsetEnvironment(context.Context, *profile.Profile) (EnvironmentChanges, error)
+	}); ok {
+		return cleaner.UnsetEnvironment(ctx, prof)
+	}
 	changes, err := profileEnvironmentChanges(ctx, prov, prof)
 	if err != nil {
 		return EnvironmentChanges{}, err
@@ -214,11 +242,20 @@ func UnsetProfileEnvironment(ctx context.Context, prov Provider, prof *profile.P
 }
 
 func profileEnvironmentChanges(ctx context.Context, prov Provider, prof *profile.Profile) (EnvironmentChanges, error) {
-	env, err := prov.Env(ctx, prof)
+	var env map[string]string
+	var check func() error
+	var err error
+	if captured, ok := prov.(ProfileEnvironmentCapturer); ok {
+		env, check, err = captured.CaptureEnvironment(ctx, prof)
+	} else {
+		env, err = prov.Env(ctx, prof)
+	}
 	if err != nil {
 		return EnvironmentChanges{}, err
 	}
-	return CredentialEnvironment(prov.ID(), AuthMode(prof.AuthMode), env), nil
+	changes := CredentialEnvironment(prov.ID(), AuthMode(prof.AuthMode), env)
+	changes.checkUnchanged = check
+	return changes, nil
 }
 
 // AgyFileStorageEnv selects Antigravity's file-backed OAuth token store.
@@ -292,7 +329,8 @@ func credentialEnvironmentForOS(providerID string, mode AuthMode, set map[string
 		// The direct session-token override bypasses both the saved login
 		// and API-key mode. Only an explicit caller override may supply it.
 		unset = append(unset, "CURSOR_AUTH_TOKEN")
-		if !apiKey {
+		_, savedKey := changes.Set["CURSOR_API_KEY"]
+		if !apiKey || savedKey {
 			unset = append(unset, "CURSOR_API_KEY")
 		}
 	}

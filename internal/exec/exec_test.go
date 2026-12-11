@@ -89,6 +89,66 @@ func (m *mockProvider) ValidateToken(_ context.Context, _ *profile.Profile, _ bo
 	return &provider.ValidationResult{Provider: m.id, Valid: true, Method: "passive"}, nil
 }
 
+type capturedEnvironmentProvider struct {
+	*mockProvider
+	source string
+	mutate func()
+}
+
+func (p *capturedEnvironmentProvider) CaptureEnvironment(_ context.Context, _ *profile.Profile) (map[string]string, func() error, error) {
+	_, check, err := authfile.CaptureIsolatedFile(p.source, authfile.MaxDiscoveryFileBytes)
+	return p.envVars, check, err
+}
+
+func (p *capturedEnvironmentProvider) DefaultBin() string {
+	if p.mutate != nil {
+		p.mutate()
+	}
+	return p.mockProvider.DefaultBin()
+}
+
+func TestRunnersBindCapturedEnvironmentThroughCommandConstruction(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture command uses a POSIX shell")
+	}
+	for _, smart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("smart=%v", smart), func(t *testing.T) {
+			root := t.TempDir()
+			prof := &profile.Profile{Name: "work", Provider: "codex", BasePath: root, AuthMode: "api-key"}
+			credential, marker := filepath.Join(root, "selected.json"), filepath.Join(root, "child-started")
+			if err := os.WriteFile(credential, []byte(`{"key":"SYNTHETIC-SELECTED"}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			prov := &capturedEnvironmentProvider{
+				mockProvider: &mockProvider{id: "codex", defaultBin: "sh", envVars: map[string]string{"OPENAI_API_KEY": "SYNTHETIC-SELECTED"}},
+				source:       credential,
+				mutate: func() {
+					if err := os.WriteFile(credential, []byte(`{"key":"SYNTHETIC-REPLACEMENT"}`), 0600); err != nil {
+						t.Fatal(err)
+					}
+				},
+			}
+			runner := NewRunner(provider.NewRegistry())
+			run := runner.Run
+			if smart {
+				run = NewSmartRunner(runner, SmartRunnerOptions{}).Run
+			}
+			err := run(context.Background(), RunOptions{Profile: prof, Provider: prov, NoLock: true,
+				Args: []string{"-c", `printf started > "$CAAM_CAPTURE_MARKER"`}, Env: map[string]string{"CAAM_CAPTURE_MARKER": marker}})
+			if err == nil || !strings.Contains(err.Error(), "profile environment changed before launch") {
+				t.Fatalf("replaced captured credential did not refuse startup: %v", err)
+			}
+			if _, err := os.Stat(marker); !os.IsNotExist(err) {
+				t.Fatal("child started after captured source replacement")
+			}
+			data, err := os.ReadFile(credential)
+			if err != nil || string(data) != `{"key":"SYNTHETIC-REPLACEMENT"}` {
+				t.Fatal("startup refusal overwrote the replacement credential")
+			}
+		})
+	}
+}
+
 // =============================================================================
 // NewRunner Tests
 // =============================================================================

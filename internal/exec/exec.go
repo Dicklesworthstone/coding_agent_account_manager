@@ -528,6 +528,9 @@ func (r *Runner) Run(ctx context.Context, opts RunOptions) error {
 	if err := checkIsolatedRenewal(); err != nil {
 		return fmt.Errorf("isolated credential changed before launch: %w", err)
 	}
+	if err := environment.CheckUnchanged(ctx); err != nil {
+		return fmt.Errorf("profile environment changed before launch: %w", err)
+	}
 	runErr := cmd.Start()
 	if runErr == nil {
 		process := cmd.Process
