@@ -322,6 +322,16 @@ func credentialEnvironmentForOS(providerID string, mode AuthMode, set map[string
 		if !apiKey {
 			unset = append(unset, "GEMINI_API_KEY", "GOOGLE_API_KEY")
 		}
+		if providerID == "gemini" && apiKey && changes.Set["GEMINI_API_KEY"] != "" {
+			// A stored Gemini key selects its account and route. Keep ambient
+			// enrollment inputs only until the profile has a saved key; apply
+			// captured routing defaults before explicit caller overrides.
+			unset = append(unset, "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_CLOUD_ACCESS_TOKEN", "CLOUDSDK_CONFIG",
+				"GOOGLE_GEMINI_BASE_URL", "GOOGLE_VERTEX_BASE_URL", "CODE_ASSIST_ENDPOINT", "GEMINI_CLI_CUSTOM_HEADERS",
+				"GEMINI_API_KEY_AUTH_MECHANISM", "GEMINI_FORCE_ENCRYPTED_FILE_STORAGE", "CLOUD_SHELL", "GEMINI_CLI_USE_COMPUTE_ADC",
+				"GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID", "GCLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT",
+				"GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_CLOUD_LOCATION")
+		}
 	case "grok":
 		unset = append(unset, "GROK_AUTH", "GROK_AUTH_PATH", "GROK_API_KEY", "GROK_DEPLOYMENT_KEY",
 			"XAI_API_KEY", "XAI_API_TOKEN", "GROK_BASE_URL", "GROK_API_BASE_URL", "XAI_BASE_URL")

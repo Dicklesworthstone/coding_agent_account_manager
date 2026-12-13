@@ -2381,3 +2381,250 @@ func writeJSON(t *testing.T, path string, data interface{}) {
 		t.Fatal(err)
 	}
 }
+
+
+func geminiKeyEnvironmentProfile(t *testing.T, enrolled bool) (*profile.Profile, string) {
+	t.Helper()
+	prof := &profile.Profile{Name: "selected", Provider: "gemini", AuthMode: "api-key",
+		BasePath: filepath.Join(t.TempDir(), "gemini", "selected")}
+	dir := filepath.Join(prof.HomePath(), ".gemini")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := prof.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if enrolled {
+		if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("GEMINI_API_KEY=SYNTHETIC-SAVED-KEY\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return prof, dir
+}
+
+func TestGeminiSavedKeyEnvironmentOwnsCredentialAndRoute(t *testing.T) {
+	prof, dir := geminiKeyEnvironmentProfile(t, true)
+	dotenv := "GEMINI_API_KEY='SYNTHETIC-SAVED-KEY'\nGOOGLE_CLOUD_PROJECT=saved-project\nGOOGLE_CLOUD_QUOTA_PROJECT=saved-quota\n"
+	path := filepath.Join(dir, ".env")
+	if err := os.WriteFile(path, []byte(dotenv), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// A selected API key must not read or require an unused OAuth cache.
+	if err := os.WriteFile(filepath.Join(dir, "oauth_creds.json"), []byte("unused malformed OAuth"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changes, err := provider.ProfileEnvironment(context.Background(), New(), prof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inherited := []string{"GEMINI_API_KEY=SYNTHETIC-AMBIENT", "GOOGLE_API_KEY=SYNTHETIC-OTHER",
+		"GOOGLE_CLOUD_ACCESS_TOKEN=SYNTHETIC-TOKEN", "GOOGLE_GEMINI_BASE_URL=https://ambient.invalid",
+		"GOOGLE_VERTEX_BASE_URL=https://vertex.invalid", "CODE_ASSIST_ENDPOINT=https://assist.invalid",
+		"GEMINI_CLI_CUSTOM_HEADERS=SYNTHETIC-HEADERS", "GEMINI_API_KEY_AUTH_MECHANISM=authorization",
+		"GOOGLE_CLOUD_PROJECT=ambient-project", "GOOGLE_CLOUD_QUOTA_PROJECT=ambient-quota",
+		"CLOUD_SHELL=true", "GEMINI_CLI_USE_COMPUTE_ADC=true", "OPENAI_API_KEY=unrelated"}
+	values := make(map[string]string)
+	for _, entry := range provider.MergeEnvironment(inherited, changes, nil) {
+		name, value, _ := strings.Cut(entry, "=")
+		values[name] = value
+	}
+	if values["GEMINI_API_KEY"] != "SYNTHETIC-SAVED-KEY" || values["GOOGLE_CLOUD_PROJECT"] != "saved-project" ||
+		values["GOOGLE_CLOUD_QUOTA_PROJECT"] != "saved-quota" || values["OPENAI_API_KEY"] != "unrelated" {
+		t.Fatal("saved account, billing context, or unrelated credentials were not preserved")
+	}
+	for _, name := range []string{"GOOGLE_API_KEY", "GOOGLE_CLOUD_ACCESS_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CONFIG",
+		"GOOGLE_GEMINI_BASE_URL", "GOOGLE_VERTEX_BASE_URL", "CODE_ASSIST_ENDPOINT", "GEMINI_CLI_CUSTOM_HEADERS",
+		"GOOGLE_CLOUD_PROJECT_ID", "GCLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT", "GOOGLE_CLOUD_LOCATION"} {
+		if value, defined := values[name]; !defined || value != "" {
+			t.Errorf("%s must be defined and empty before native dotenv loading", name)
+		}
+	}
+	for _, name := range []string{"GOOGLE_GENAI_USE_GCA", "GOOGLE_GENAI_USE_VERTEXAI",
+		"GEMINI_FORCE_ENCRYPTED_FILE_STORAGE", "CLOUD_SHELL", "GEMINI_CLI_USE_COMPUTE_ADC"} {
+		if values[name] != "false" {
+			t.Errorf("%s did not preserve API-key selection", name)
+		}
+	}
+	if values["GEMINI_API_KEY_AUTH_MECHANISM"] != "x-goog-api-key" {
+		t.Error("saved key inherited a different authentication mechanism")
+	}
+	overridden := provider.MergeEnvironment(inherited, changes, map[string]string{
+		"GEMINI_API_KEY": "SYNTHETIC-EXPLICIT", "GOOGLE_GEMINI_BASE_URL": "https://explicit.invalid"})
+	if !slices.Contains(overridden, "GEMINI_API_KEY=SYNTHETIC-EXPLICIT") ||
+		!slices.Contains(overridden, "GOOGLE_GEMINI_BASE_URL=https://explicit.invalid") {
+		t.Error("explicit caller overrides lost their final priority")
+	}
+	if err := changes.CheckUnchanged(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(path)
+	if err != nil || !os.SameFile(before, after) || before.Mode() != after.Mode() || !before.ModTime().Equal(after.ModTime()) {
+		t.Fatal("read-only environment selection changed the saved credential")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || string(data) != dotenv {
+		t.Fatal("read-only environment selection changed credential bytes")
+	}
+}
+
+func TestGeminiSavedKeyEnvironmentRejectsAmbiguousSources(t *testing.T) {
+	for _, tc := range []struct {
+		name, dotenv, settings string
+	}{
+		{"empty file", "", ""},
+		{"missing key", "EDITOR=vim", ""},
+		{"conflicting repeated key", "GEMINI_API_KEY=SYNTHETIC-ONE\nGEMINI_API_KEY=SYNTHETIC-TWO", ""},
+		{"malformed assignment", "GEMINI_API_KEY='SYNTHETIC-UNFINISHED", ""},
+		{"conflicting Google key", "GEMINI_API_KEY=SYNTHETIC-ONE\nGOOGLE_API_KEY=SYNTHETIC-TWO", ""},
+		{"OAuth mode", "GEMINI_API_KEY=SYNTHETIC-ONE\nGOOGLE_GENAI_USE_GCA=true", ""},
+		{"Vertex mode", "GEMINI_API_KEY=SYNTHETIC-ONE\nGOOGLE_GENAI_USE_VERTEXAI=true", ""},
+		{"noncanonical key", "gemini_api_key=SYNTHETIC-ONE", ""},
+		{"external endpoint", "GEMINI_API_KEY=SYNTHETIC-ONE\nGOOGLE_GEMINI_BASE_URL=https://saved.invalid", ""},
+		{"external bearer", "GEMINI_API_KEY=SYNTHETIC-ONE\nGOOGLE_CLOUD_ACCESS_TOKEN=SYNTHETIC-TWO", ""},
+		{"external mechanism", "GEMINI_API_KEY=SYNTHETIC-ONE\nGEMINI_API_KEY_AUTH_MECHANISM=authorization", ""},
+		{"conflicting settings", "GEMINI_API_KEY=SYNTHETIC-ONE", "{\"security\":{\"auth\":{\"selectedType\":\"oauth-personal\"}}}"},
+		{"conflicting enforcement", "GEMINI_API_KEY=SYNTHETIC-ONE", "{\"security\":{\"auth\":{\"enforcedType\":\"vertex-ai\"}}}"},
+		{"external settings", "GEMINI_API_KEY=SYNTHETIC-ONE", "{\"security\":{\"auth\":{\"useExternal\":true}}}"},
+		{"malformed settings", "GEMINI_API_KEY=SYNTHETIC-ONE", "{\"security\":"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prof, dir := geminiKeyEnvironmentProfile(t, true)
+			if err := os.WriteFile(filepath.Join(dir, ".env"), []byte(tc.dotenv), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.settings != "" {
+				if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(tc.settings), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("GEMINI_API_KEY", "SYNTHETIC-AMBIENT-FALLBACK")
+			changes, err := provider.ProfileEnvironment(context.Background(), New(), prof)
+			if err == nil || len(changes.Set) != 0 {
+				t.Fatal("ambiguous stored account produced a usable environment")
+			}
+			if strings.Contains(err.Error(), "SYNTHETIC-") {
+				t.Fatal("selection error exposed a credential")
+			}
+		})
+	}
+}
+
+func TestGeminiSavedKeyEnvironmentGuardsCapturedGeneration(t *testing.T) {
+	for _, scenario := range []string{"key bytes", "key inode", "key removal", "new settings",
+		"registration", "redirected directory", "ignored OAuth", "canceled"} {
+		t.Run(scenario, func(t *testing.T) {
+			prof, dir := geminiKeyEnvironmentProfile(t, true)
+			path := filepath.Join(dir, ".env")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			changes, err := provider.ProfileEnvironment(ctx, New(), prof)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch scenario {
+			case "key bytes":
+				before, err := os.Stat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte("GEMINI_API_KEY=SYNTHETIC-OTHER-KEY\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(path, before.ModTime(), before.ModTime()); err != nil {
+					t.Fatal(err)
+				}
+			case "key inode", "key removal":
+				if err := os.Rename(path, path+".retained"); err != nil {
+					t.Fatal(err)
+				}
+				if scenario == "key inode" {
+					if err := os.WriteFile(path, []byte("GEMINI_API_KEY=SYNTHETIC-SAVED-KEY\n"), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			case "new settings":
+				if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte("{}"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "registration":
+				prof.Description = "independently changed registration"
+				if err := prof.Save(); err != nil {
+					t.Fatal(err)
+				}
+			case "redirected directory":
+				if err := os.Rename(dir, dir+".retained"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(dir+".retained", dir); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+			case "ignored OAuth":
+				if err := os.WriteFile(filepath.Join(dir, "oauth_creds.json"), []byte("different ignored OAuth"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "canceled":
+				cancel()
+			}
+			err = changes.CheckUnchanged(context.Background())
+			if scenario == "ignored OAuth" {
+				if err != nil {
+					t.Fatalf("an unused OAuth cache changed the API-key account: %v", err)
+				}
+			} else if err == nil {
+				t.Fatal("changed or canceled selection remained launchable")
+			}
+		})
+	}
+}
+
+func TestGeminiAPIKeyEnvironmentPreservesEnrollmentAndCleanup(t *testing.T) {
+	prof, dir := geminiKeyEnvironmentProfile(t, false)
+	// The explicit registration can select API-key mode before native settings
+	// have recorded selectedType, including when administrators enforce it.
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"),
+		[]byte("{\"security\":{\"auth\":{\"enforcedType\":\"gemini-api-key\"}}}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	changes, err := provider.ProfileEnvironment(context.Background(), New(), prof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inherited := []string{"GEMINI_API_KEY=SYNTHETIC-ENROLLMENT", "GOOGLE_GEMINI_BASE_URL=https://enrollment.invalid"}
+	merged := provider.MergeEnvironment(inherited, changes, nil)
+	for _, entry := range inherited {
+		if !slices.Contains(merged, entry) {
+			t.Error("unenrolled API-key profile discarded its enrollment input")
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("GEMINI_API_KEY=SYNTHETIC-NEW-LOGIN"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := changes.CheckUnchanged(context.Background()); err == nil {
+		t.Fatal("enrollment during selection was not detected")
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("malformed credential"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cleanup, err := provider.UnsetProfileEnvironment(context.Background(), New(), prof)
+	if err != nil || len(cleanup.Set) != 0 || !slices.Contains(cleanup.Unset, "GEMINI_API_KEY") ||
+		!slices.Contains(cleanup.Unset, "GOOGLE_GEMINI_BASE_URL") {
+		t.Fatal("damaged credentials prevented environment cleanup")
+	}
+}
+
+func TestGeminiEnvironmentCleanupStaysWithinSelectedMode(t *testing.T) {
+	prof := &profile.Profile{Name: "selected", Provider: "gemini", AuthMode: "oauth", BasePath: t.TempDir()}
+	cleanup, err := New().UnsetEnvironment(context.Background(), prof)
+	if err != nil || !slices.Contains(cleanup.Unset, "GOOGLE_GENAI_USE_GCA") {
+		t.Fatal("OAuth cleanup lost its mode selector")
+	}
+	for _, name := range []string{"GOOGLE_GEMINI_BASE_URL", "GOOGLE_CLOUD_ACCESS_TOKEN", "GOOGLE_CLOUD_PROJECT", "CLOUDSDK_CONFIG"} {
+		if slices.Contains(cleanup.Unset, name) {
+			t.Errorf("OAuth cleanup changed an unrelated assignment: %s", name)
+		}
+	}
+}

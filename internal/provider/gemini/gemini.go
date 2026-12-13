@@ -36,7 +36,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -152,6 +154,209 @@ func (p *Provider) PrepareProfile(ctx context.Context, prof *profile.Profile) er
 
 // Env returns the environment variables for running Gemini in this profile's context.
 func (p *Provider) Env(ctx context.Context, prof *profile.Profile) (map[string]string, error) {
+	env, _, err := p.CaptureEnvironment(ctx, prof)
+	return env, err
+}
+
+// CaptureEnvironment binds a saved API key and its selection to the registered
+// account until process startup or environment export. An unenrolled profile
+// can still receive its key from the caller's environment; a present, invalid
+// saved source cannot silently fall back to that unrelated key.
+func (p *Provider) CaptureEnvironment(ctx context.Context, prof *profile.Profile) (map[string]string, func() error, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if prof == nil || strings.TrimSpace(prof.BasePath) == "" {
+		return nil, nil, fmt.Errorf("Gemini profile directory is required")
+	}
+	if provider.AuthMode(prof.AuthMode) != provider.AuthModeAPIKey {
+		env, err := geminiProfileEnvironment(prof)
+		return env, nil, err
+	}
+	if prof.Provider != p.ID() {
+		return nil, nil, fmt.Errorf("selected profile is not a Gemini account")
+	}
+	root, err := filepath.Abs(prof.BasePath)
+	if err != nil {
+		return nil, nil, err
+	}
+	selected := *prof
+	selected.BasePath = root
+	env, err := geminiProfileEnvironment(&selected)
+	if err != nil {
+		return nil, nil, err
+	}
+	var directories, files []func() error
+	for _, path := range []string{root, selected.HomePath(), env["GEMINI_HOME"]} {
+		check, err := captureGeminiDirectory(path, path == root)
+		if err != nil {
+			return nil, nil, err
+		}
+		directories = append(directories, check)
+	}
+	capture := func(path string) ([]byte, error) {
+		data, check, err := authfile.CaptureIsolatedFile(path, authfile.MaxDiscoveryFileBytes)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, check)
+		return data, nil
+	}
+	metadata, err := capture(selected.MetaPath())
+	if err != nil {
+		return nil, nil, err
+	}
+	if metadata == nil && filepath.Base(root) == selected.Name && filepath.Base(filepath.Dir(root)) == p.ID() {
+		return nil, nil, fmt.Errorf("isolated Gemini registration disappeared before selection")
+	}
+	if metadata != nil {
+		data, check, err := authfile.CaptureIsolatedRegistration(root)
+		if err != nil {
+			return nil, nil, err
+		}
+		var registered profile.Profile
+		if json.Unmarshal(data, &registered) != nil || registered.Name != selected.Name || registered.Provider != p.ID() ||
+			registered.AuthMode != selected.AuthMode || !authfile.MatchesIsolatedRegistrationPath(root, registered.BasePath) {
+			return nil, nil, fmt.Errorf("isolated Gemini registration no longer matches the selected account")
+		}
+		files = append(files, check)
+	}
+	settings, err := capture(filepath.Join(env["GEMINI_HOME"], "settings.json"))
+	if err != nil {
+		return nil, nil, err
+	}
+	dotenv, err := capture(filepath.Join(env["GEMINI_HOME"], ".env"))
+	if err != nil {
+		return nil, nil, err
+	}
+	method, err := authfile.GeminiSelectedAuthType(settings)
+	if err != nil || method != "" && method != "gemini-api-key" {
+		return nil, nil, fmt.Errorf("Gemini settings conflict with the registered API-key account")
+	}
+	// The registration chooses API-key mode even before native settings have
+	// recorded it. Supply that choice only to the read-only policy validator;
+	// keep the captured source bytes intact for the generation check.
+	validationSettings := settings
+	if settings != nil && method == "" {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(settings, &fields); err != nil {
+			return nil, nil, fmt.Errorf("invalid Gemini account settings")
+		}
+		fields["selectedAuthType"] = json.RawMessage("\"gemini-api-key\"")
+		validationSettings, err = json.Marshal(fields)
+		if err != nil {
+			return nil, nil, fmt.Errorf("cannot inspect Gemini account settings")
+		}
+	}
+	method, err = authfile.ValidateGeminiCapturedAuth(validationSettings, dotenv)
+	if err != nil || method != "" && method != "gemini-api-key" {
+		return nil, nil, fmt.Errorf("Gemini account settings or dotenv select unsupported authentication")
+	}
+	check := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		for _, checks := range [][]func() error{directories, files, directories} {
+			for _, unchanged := range checks {
+				if err := unchanged(); err != nil {
+					return err
+				}
+			}
+		}
+		return ctx.Err()
+	}
+	if dotenv != nil {
+		key, err := authfile.GeminiSelectedAPIKey(dotenv)
+		if err != nil {
+			return nil, nil, fmt.Errorf("selected Gemini dotenv has no unambiguous saved API key")
+		}
+		values, err := authfile.ParseGeminiEnv(dotenv)
+		if err != nil {
+			return nil, nil, fmt.Errorf("selected Gemini dotenv is malformed")
+		}
+		env["GEMINI_API_KEY"] = key
+		// Define these variables, including absent values. Gemini's project
+		// dotenv loads before the home dotenv and can reintroduce an account,
+		// gateway, or billing project when a variable was merely unset.
+		for _, name := range []string{
+			"GOOGLE_CLOUD_ACCESS_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CONFIG",
+			"GOOGLE_GEMINI_BASE_URL", "GOOGLE_VERTEX_BASE_URL", "CODE_ASSIST_ENDPOINT", "GEMINI_CLI_CUSTOM_HEADERS",
+		} {
+			env[name] = ""
+		}
+		for _, name := range []string{"GEMINI_FORCE_ENCRYPTED_FILE_STORAGE", "CLOUD_SHELL", "GEMINI_CLI_USE_COMPUTE_ADC"} {
+			env[name] = "false"
+		}
+		env["GEMINI_API_KEY_AUTH_MECHANISM"] = "x-goog-api-key"
+		for _, name := range []string{
+			"GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID", "GCLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT",
+			"GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_CLOUD_LOCATION",
+		} {
+			env[name] = values[name]
+		}
+	}
+	if err := check(); err != nil {
+		return nil, nil, err
+	}
+	return env, check, nil
+}
+
+// Normal launch preparation may create absent directories. Existing source
+// directories must stay private and retain their identities; file checks keep
+// absence authoritative even when an empty parent is created.
+func captureGeminiDirectory(path string, required bool) (func() error, error) {
+	before, err := os.Lstat(path)
+	if err != nil && (!os.IsNotExist(err) || required) {
+		return nil, fmt.Errorf("inspect Gemini account directory: %w", err)
+	}
+	if before != nil && !before.IsDir() {
+		return nil, fmt.Errorf("Gemini API-key account requires private, non-symlink directories")
+	}
+	return func() error {
+		current, err := os.Lstat(path)
+		if before == nil && os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil || !current.IsDir() || before != nil && !os.SameFile(before, current) {
+			return fmt.Errorf("Gemini account directory changed before launch")
+		}
+		return nil
+	}, nil
+}
+
+// UnsetEnvironment needs no credential reads: damaged or removed saved keys
+// must not prevent leaving an exported profile. Recovery records names only.
+func (p *Provider) UnsetEnvironment(ctx context.Context, prof *profile.Profile) (provider.EnvironmentChanges, error) {
+	if err := ctx.Err(); err != nil {
+		return provider.EnvironmentChanges{}, err
+	}
+	if prof == nil {
+		return provider.EnvironmentChanges{}, fmt.Errorf("Gemini profile is required")
+	}
+	keys := []string{"HOME", "GEMINI_HOME", "GEMINI_CLI_HOME"}
+	switch provider.AuthMode(prof.AuthMode) {
+	case provider.AuthModeAPIKey:
+		keys = append(keys, "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA",
+			"GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CONFIG", "GOOGLE_CLOUD_ACCESS_TOKEN",
+			"GOOGLE_GEMINI_BASE_URL", "GOOGLE_VERTEX_BASE_URL", "CODE_ASSIST_ENDPOINT", "GEMINI_CLI_CUSTOM_HEADERS",
+			"GEMINI_API_KEY_AUTH_MECHANISM", "GEMINI_FORCE_ENCRYPTED_FILE_STORAGE", "CLOUD_SHELL", "GEMINI_CLI_USE_COMPUTE_ADC",
+			"GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID", "GCLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT",
+			"GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_CLOUD_LOCATION")
+	case provider.AuthModeOAuth:
+		keys = append(keys, "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA")
+	case provider.AuthModeVertexADC:
+		keys = append(keys, "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA",
+			"GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CONFIG", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID", "GOOGLE_CLOUD_LOCATION")
+	}
+	if runtime.GOOS == "windows" {
+		keys = append(keys, "USERPROFILE", "HOMEDRIVE", "HOMEPATH")
+	}
+	sort.Strings(keys)
+	return provider.EnvironmentChanges{Set: map[string]string{}, Unset: keys}, nil
+}
+
+// geminiProfileEnvironment selects the isolated paths and authentication mode.
+func geminiProfileEnvironment(prof *profile.Profile) (map[string]string, error) {
 	env := map[string]string{
 		"HOME":            prof.HomePath(),
 		"GEMINI_HOME":     filepath.Join(prof.HomePath(), ".gemini"),
@@ -185,17 +390,6 @@ func (p *Provider) Env(ctx context.Context, prof *profile.Profile) (map[string]s
 			}
 		}
 	} else if provider.AuthMode(prof.AuthMode) == provider.AuthModeAPIKey {
-		data, err := readGeminiImportFile(filepath.Join(prof.HomePath(), ".gemini", ".env"))
-		if err != nil && !os.IsNotExist(err) {
-			return nil, err
-		}
-		if err == nil {
-			values, err := parseGeminiEnv(data)
-			if err != nil || values["GEMINI_API_KEY"] == "" {
-				return nil, fmt.Errorf("profile .env has no usable GEMINI_API_KEY")
-			}
-			env["GEMINI_API_KEY"] = values["GEMINI_API_KEY"]
-		}
 		env["GOOGLE_GENAI_USE_VERTEXAI"] = "false"
 		env["GOOGLE_GENAI_USE_GCA"] = "false"
 		env["GOOGLE_API_KEY"] = ""
@@ -1544,4 +1738,5 @@ func classifyGeminiVerification(result *provider.CredentialVerification, body []
 
 // Ensure Provider implements the interface.
 var _ provider.Provider = (*Provider)(nil)
+var _ provider.ProfileEnvironmentCapturer = (*Provider)(nil)
 var _ provider.CredentialVerifier = (*Provider)(nil)

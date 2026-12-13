@@ -1038,3 +1038,45 @@ func TestProviderMetaStruct(t *testing.T) {
 		t.Errorf("Description = %q, want %q", meta.Description, "Test account page")
 	}
 }
+
+
+func TestGeminiSavedKeyEnvironmentFiltersInheritedRouting(t *testing.T) {
+	for _, goos := range []string{"linux", "windows"} {
+		for _, enrolled := range []bool{false, true} {
+			t.Run(goos+"/"+map[bool]string{false: "enrollment", true: "saved"}[enrolled], func(t *testing.T) {
+				inherited := []string{"GEMINI_API_KEY=SYNTHETIC-AMBIENT", "GOOGLE_CLOUD_ACCESS_TOKEN=SYNTHETIC-TOKEN",
+					"GOOGLE_GEMINI_BASE_URL=https://ambient.invalid", "GOOGLE_CLOUD_PROJECT=ambient-project",
+					"GEMINI_CLI_CUSTOM_HEADERS=SYNTHETIC-HEADERS", "OPENAI_API_KEY=unrelated"}
+				if goos == "windows" {
+					inherited = append(inherited, "gemini_api_key=SYNTHETIC-LOWERCASE", "google_gemini_base_url=https://lowercase.invalid")
+				}
+				set := map[string]string{"HOME": "/selected"}
+				if enrolled {
+					set["GEMINI_API_KEY"] = "SYNTHETIC-SAVED"
+				}
+				changes := credentialEnvironmentForOS("gemini", AuthModeAPIKey, set, goos)
+				values := environmentTestMap(mergeEnvironmentForOS(inherited, changes, nil, goos))
+				if values["OPENAI_API_KEY"] != "unrelated" {
+					t.Fatal("unrelated provider credential was removed")
+				}
+				if enrolled {
+					if values["GEMINI_API_KEY"] != "SYNTHETIC-SAVED" {
+						t.Error("saved key lost its precedence")
+					}
+					for _, name := range []string{"GOOGLE_CLOUD_ACCESS_TOKEN", "GOOGLE_GEMINI_BASE_URL", "GOOGLE_CLOUD_PROJECT", "GEMINI_CLI_CUSTOM_HEADERS"} {
+						if _, present := values[name]; present {
+							t.Errorf("saved key retained inherited routing %s", name)
+						}
+					}
+				} else if values["GEMINI_API_KEY"] == "" || values["GOOGLE_GEMINI_BASE_URL"] == "" {
+					t.Error("unenrolled account lost its enrollment inputs")
+				}
+				override := environmentTestMap(mergeEnvironmentForOS(inherited, changes,
+					map[string]string{"GEMINI_API_KEY": "SYNTHETIC-EXPLICIT", "GOOGLE_GEMINI_BASE_URL": "https://explicit.invalid"}, goos))
+				if override["GEMINI_API_KEY"] != "SYNTHETIC-EXPLICIT" || override["GOOGLE_GEMINI_BASE_URL"] != "https://explicit.invalid" {
+					t.Error("explicit override lost final priority")
+				}
+			})
+		}
+	}
+}
