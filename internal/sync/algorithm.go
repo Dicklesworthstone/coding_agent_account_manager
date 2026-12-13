@@ -1067,9 +1067,7 @@ func (s *Syncer) getRemoteFreshness(client *SSHClient, machine *Machine, p Profi
 func (s *Syncer) listLocalProfiles() ([]ProfileRef, error) {
 	var profiles []ProfileRef
 
-	providers := []string{"claude", "codex", "gemini", "opencode", "cursor"}
-
-	for _, provider := range providers {
+	for _, provider := range syncedProviders {
 		providerPath := filepath.Join(s.vaultPath, provider)
 
 		entries, err := os.ReadDir(providerPath)
@@ -1097,9 +1095,7 @@ func (s *Syncer) listLocalProfiles() ([]ProfileRef, error) {
 func (s *Syncer) listRemoteProfiles(client *SSHClient, machine *Machine) ([]ProfileRef, error) {
 	var profiles []ProfileRef
 
-	providers := []string{"claude", "codex", "gemini", "opencode", "cursor"}
-
-	for _, provider := range providers {
+	for _, provider := range syncedProviders {
 		// Use posixJoin for remote paths since SFTP always uses forward slashes
 		providerPath := posixJoin(s.remoteVaultForMachine(machine), provider)
 

@@ -35,7 +35,29 @@ var errPeerUnavailable = errors.New("safe sync requires a peer with sync protoco
 var errPeerFreshness = errors.New("incoming selected credential is not provably newer; existing profile preserved")
 
 func guardedCredentialProvider(provider string) bool {
-	return provider == "claude" || provider == "gemini" || provider == "codex" || provider == "cursor"
+	return provider == "claude" || provider == "gemini" || provider == "codex" || seedOnlyProvider(provider)
+}
+
+// These providers have no cross-machine proof that a different selected
+// credential may replace an existing one. Only missing or logical profiles
+// can receive a login, even when the user requests a forced transfer.
+func seedOnlyProvider(provider string) bool {
+	return provider == "cursor" || nativeGrantFile(provider) != ""
+}
+
+// These native profiles can also contain machine-specific configuration
+// (Grok) or a different account's Gemini credentials (Antigravity). Exchange
+// only the selected login and its metadata, while retaining generation checks
+// on the entire original profile.
+func nativeGrantFile(provider string) string {
+	switch provider {
+	case "grok":
+		return "auth.json"
+	case "agy":
+		return "antigravity-oauth-token"
+	default:
+		return ""
+	}
 }
 
 // Credentials travel only within bounded SSH frames, never arguments or errors.
@@ -304,7 +326,7 @@ func ServePeer(ctx context.Context, connection io.ReadWriteCloser) error {
 				return reject("destination_exists")
 			}
 			if decision.Snapshot == nil || !decision.Snapshot.Exists || len(decision.Snapshot.Entries) == 0 ||
-				validatePeerSnapshot(decision.Snapshot, request.MetadataOnly) != nil {
+				validatePeerSnapshot(decision.Snapshot, ref.Provider, request.MetadataOnly) != nil {
 				return reject("invalid_snapshot")
 			}
 			if err := stream.send(peerMessage{Kind: "ready", OK: true}); err != nil {
@@ -374,13 +396,14 @@ func snapshotForPeer(snapshot *vaulttransfer.Snapshot, ref ProfileRef, metadataO
 	wire := &peerSnapshot{Exists: snapshot.Exists(), Digest: snapshot.Digest(), source: snapshot}
 	var total int64
 	entries := snapshot.Entries()
+	grantFile := nativeGrantFile(ref.Provider)
 	if !metadataOnly && len(entries) > peerMaxFiles+1 {
 		return nil, errors.New("sync profile has too many entries")
 	}
 	// Bound transferred files before parsers allocate their contents. Excluded
 	// host-local payloads remain part of generation checks, never wire limits.
 	for _, entry := range entries {
-		if entry.Dir || metadataOnly && entry.Name != "meta.json" {
+		if entry.Dir || entry.Name != "meta.json" && (metadataOnly || grantFile != "" && entry.Name != grantFile) {
 			continue
 		}
 		if entry.Size < 0 || entry.Size > peerFileLimit(filepath.ToSlash(entry.Name)) || total > peerMaxTotalBytes-entry.Size {
@@ -419,6 +442,9 @@ func snapshotForPeer(snapshot *vaulttransfer.Snapshot, ref ProfileRef, metadataO
 			if entry.Name == "." {
 				continue
 			}
+			if grantFile != "" && entry.Name != grantFile && entry.Name != "meta.json" {
+				continue
+			}
 			next := peerEntry{Name: filepath.ToSlash(entry.Name), Dir: entry.Dir}
 			if !entry.Dir {
 				next.Size = entry.Size
@@ -427,7 +453,7 @@ func snapshotForPeer(snapshot *vaulttransfer.Snapshot, ref ProfileRef, metadataO
 			wire.Entries = append(wire.Entries, next)
 		}
 	}
-	if err := validatePeerSnapshot(wire, metadataOnly); err != nil {
+	if err := validatePeerSnapshot(wire, ref.Provider, metadataOnly); err != nil {
 		return nil, err
 	}
 	return wire, nil
@@ -539,7 +565,7 @@ func isLogicalProfileSeed(snapshot *vaulttransfer.Snapshot, ref ProfileRef) (boo
 	return seen["tool"] && seen["profile"] && seen["type"], nil
 }
 
-func validatePeerSnapshot(wire *peerSnapshot, metadataOnly bool) error {
+func validatePeerSnapshot(wire *peerSnapshot, provider string, metadataOnly bool) error {
 	if wire == nil || len(wire.Entries) > peerMaxFiles {
 		return errors.New("invalid sync snapshot")
 	}
@@ -552,8 +578,12 @@ func validatePeerSnapshot(wire *peerSnapshot, metadataOnly bool) error {
 	}
 	seen := map[string]bool{}
 	prefixes := map[string]string{}
+	grantFile := nativeGrantFile(provider)
 	var total int64
 	for _, entry := range wire.Entries {
+		if grantFile != "" && (entry.Dir || entry.Name != grantFile && entry.Name != "meta.json") {
+			return errors.New("unexpected file in native login transfer")
+		}
 		if !utf8.ValidString(entry.Name) || vaulttransfer.ValidateRelativePath(entry.Name) != nil {
 			return errors.New("invalid sync profile path")
 		}
@@ -684,7 +714,7 @@ func newPeerIncomingStage(vault string) (string, func(), error) {
 
 func receivePeerSnapshot(stream *peerStream, vault string, wire *peerSnapshot, ref ProfileRef, metadataOnly bool) (*vaulttransfer.Snapshot, func(), error) {
 	noop := func() {}
-	if err := validatePeerSnapshot(wire, metadataOnly); err != nil {
+	if err := validatePeerSnapshot(wire, ref.Provider, metadataOnly); err != nil {
 		return nil, noop, err
 	}
 	if !wire.Exists || len(wire.Entries) == 0 {
@@ -778,6 +808,44 @@ func receivePeerFile(stream *peerStream, target string, entry peerEntry) error {
 		received += int64(len(message.Data))
 	}
 }
+
+// Compare the complete validated native credential file byte-for-byte.
+// Neither identity hints, file timestamps nor an apparent token expiry
+// establish a safe ordering for independently renewed grants.
+func inspectNativeGrant(provider string, snapshot *vaulttransfer.Snapshot) ([sha256.Size]byte, error) {
+	var zero [sha256.Size]byte
+	name := nativeGrantFile(provider)
+	if name == "" || snapshot == nil {
+		return zero, errors.New("native login snapshot is unavailable")
+	}
+	for _, entry := range snapshot.Entries() {
+		if entry.Name == name || entry.Name == "meta.json" {
+			if entry.Dir || entry.Size > authfile.MaxDiscoveryFileBytes {
+				return zero, errors.New("invalid native login file")
+			}
+		} else if strings.EqualFold(entry.Name, name) || strings.EqualFold(entry.Name, "meta.json") {
+			return zero, errors.New("native login file has noncanonical casing")
+		}
+	}
+	data, present, err := snapshot.ReadFile(name)
+	if err != nil || !present {
+		return zero, errors.New("selected native login file is unavailable")
+	}
+	switch provider {
+	case "grok":
+		if authfile.ValidateGrokOAuthGrant(data) != nil {
+			return zero, errors.New("sync requires one native Grok OAuth grant")
+		}
+	case "agy":
+		if authfile.ValidateAgyGrant(data) != nil {
+			return zero, errors.New("sync requires a valid native Antigravity grant")
+		}
+	default:
+		return zero, errors.New("unsupported native login transfer")
+	}
+	return sha256.Sum256(data), nil
+}
+
 func inspectPeerCredentials(provider string, snapshot *vaulttransfer.Snapshot) error {
 	switch provider {
 	case "claude":
@@ -797,6 +865,9 @@ func inspectPeerCredentials(provider string, snapshot *vaulttransfer.Snapshot) e
 		if _, err := vaulttransfer.InspectCursor(snapshot); err != nil {
 			return errors.New("invalid or uncaptured sync Cursor credentials")
 		}
+	case "grok", "agy":
+		_, err := inspectNativeGrant(provider, snapshot)
+		return err
 	default:
 		return errors.New("unsupported guarded credential provider")
 	}
@@ -817,22 +888,13 @@ func checkGuardedTransfer(ref ProfileRef, source, destination *vaulttransfer.Sna
 		return nil
 	}
 	provider := ref.Provider
-	if provider == "cursor" {
-		incoming, err := vaulttransfer.InspectCursor(source)
-		if err != nil {
-			return errors.New("invalid incoming Cursor credentials")
-		}
+	if seedOnlyProvider(provider) {
 		if !destination.Exists() {
 			return nil
 		}
-		previous, err := vaulttransfer.InspectCursor(destination)
-		if err != nil {
-			return errors.New("invalid destination Cursor credentials")
-		}
-		if err := vaulttransfer.CheckCursorReplacement(previous, incoming); err != nil {
+		if err := checkSameSelectedLogin(provider, destination, source); err != nil {
 			return err
 		}
-		// A matching key or session has no proven newer selected generation.
 		// Even a sender bypassing its planner must preserve this destination.
 		return errPeerFreshness
 	}
@@ -1174,8 +1236,8 @@ func planGuardedSync(op *SyncOperation, local, remote *vaulttransfer.Snapshot, w
 	if op.Provider == "codex" {
 		return planGuardedCodexSync(op, local, remote, wire.Exists)
 	}
-	if op.Provider == "cursor" {
-		return planGuardedCursorSync(op, local, remote, wire.Exists)
+	if seedOnlyProvider(op.Provider) {
+		return planGuardedSeedSync(op, local, remote, wire.Exists)
 	}
 	if !local.Exists() {
 		if _, err := vaulttransfer.InspectClaude(remote); err != nil {
@@ -1230,19 +1292,41 @@ func planGuardedSync(op *SyncOperation, local, remote *vaulttransfer.Snapshot, w
 	return nil
 }
 
-func planGuardedCursorSync(op *SyncOperation, local, remote *vaulttransfer.Snapshot, remoteExists bool) error {
+func planGuardedSeedSync(op *SyncOperation, local, remote *vaulttransfer.Snapshot, remoteExists bool) error {
 	if !local.Exists() {
-		if err := inspectPeerCredentials("cursor", remote); err != nil {
+		if err := inspectPeerCredentials(op.Provider, remote); err != nil {
 			return err
 		}
 		op.Direction = SyncPull
 		return nil
 	}
 	if !remoteExists {
-		if err := inspectPeerCredentials("cursor", local); err != nil {
+		if err := inspectPeerCredentials(op.Provider, local); err != nil {
 			return err
 		}
 		op.Direction = SyncPush
+		return nil
+	}
+	if err := checkSameSelectedLogin(op.Provider, local, remote); err != nil {
+		return err
+	}
+	op.Note = "selected credentials match; existing profiles preserved"
+	return nil
+}
+
+func checkSameSelectedLogin(provider string, local, remote *vaulttransfer.Snapshot) error {
+	if provider != "cursor" {
+		left, err := inspectNativeGrant(provider, local)
+		if err != nil {
+			return err
+		}
+		right, err := inspectNativeGrant(provider, remote)
+		if err != nil {
+			return err
+		}
+		if left != right {
+			return errors.New("selected native credentials differ; use a separate profile name")
+		}
 		return nil
 	}
 	localIdentity, err := vaulttransfer.InspectCursor(local)
@@ -1253,14 +1337,9 @@ func planGuardedCursorSync(op *SyncOperation, local, remote *vaulttransfer.Snaps
 	if err != nil {
 		return errors.New("invalid selected peer Cursor credentials")
 	}
-	if err := vaulttransfer.CheckCursorReplacement(localIdentity, remoteIdentity); err != nil {
-		return err
-	}
 	// Browser sessions do not renew. A saved API key can mint another cached
 	// token, but that cache cannot order or replace the selected key itself.
-	// Matching selected credentials are already synchronized for account use.
-	op.Note = "selected Cursor credentials match; existing profiles preserved"
-	return nil
+	return vaulttransfer.CheckCursorReplacement(localIdentity, remoteIdentity)
 }
 
 func planGuardedGeminiSync(op *SyncOperation, local, remote *vaulttransfer.Snapshot, remoteExists bool) error {

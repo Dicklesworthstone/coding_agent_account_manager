@@ -627,8 +627,7 @@ func TestIsolatedBackupUsesSelectedSourceAndQueuesDestination(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tool == "agy" || tool == "grok" {
-				// These providers' credential replication is outside the guarded automatic
-				// transfer protocol. Explicit host-local policy can queue metadata.
+				// Explicit host-local policy must still queue only logical metadata.
 				policy := config.DefaultConfig()
 				policy.SyncPolicy.Providers = map[string]string{tool: "host-local"}
 				if err := policy.Save(); err != nil {
@@ -668,7 +667,7 @@ func TestIsolatedBackupUsesSelectedSourceAndQueuesDestination(t *testing.T) {
 	}
 }
 
-func TestIsolatedNativeSnapshotReportsUnavailableAutomaticCredentialSync(t *testing.T) {
+func TestIsolatedNativeSnapshotQueuesGuardedCredentialSync(t *testing.T) {
 	for _, tool := range []string{"agy", "grok"} {
 		t.Run(tool, func(t *testing.T) {
 			h, registered, sourcePath, credential := apiIsolatedFixture(t, tool)
@@ -682,12 +681,14 @@ func TestIsolatedNativeSnapshotReportsUnavailableAutomaticCredentialSync(t *test
 			}
 			result, err := h.BackupIsolated(context.Background(), IsolatedBackupRequest{Source: "isolated", Tool: tool, SourceProfile: registered.Name, Profile: "saved"})
 			if err != nil || result == nil || !result.Success || !result.Published ||
-				!strings.Contains(strings.Join(result.Warnings, "\n"), "automatic credential transfer is unavailable for "+tool) {
-				t.Fatalf("saved snapshot lost its sync limitation or publication acknowledgement: %+v, %v", result, err)
+				strings.Contains(strings.Join(result.Warnings, "\n"), "could not be queued") {
+				t.Fatalf("isolated snapshot publication or guarded enqueue failed: %+v, %v", result, err)
 			}
 			state, err := caamsync.ReadSyncState(context.Background(), caamsync.SyncDataDir())
-			if err != nil || len(state.Queue.Entries) != 0 {
-				t.Fatalf("unsupported automatic %s credential transfer entered the queue: %v", tool, err)
+			root, pathErr := filepath.EvalSymlinks(h.vault.BasePath())
+			if err != nil || pathErr != nil || len(state.Queue.Entries) != 1 || state.Queue.Entries[0].Provider != tool ||
+				state.Queue.Entries[0].Profile != "saved" || state.Queue.Entries[0].VaultPath != root || state.Queue.Entries[0].Generation == "" {
+				t.Fatalf("guarded automatic %s credential transfer was not queued: %v, %v", tool, err, pathErr)
 			}
 			assertAPIActivationFile(t, sourcePath, credential)
 			assertAPIActivationFile(t, h.vault.BackupPath(tool, "saved", filepath.Base(sourcePath)), credential)

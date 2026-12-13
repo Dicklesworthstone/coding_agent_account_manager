@@ -599,7 +599,7 @@ func TestAutomaticSyncRejectsCrossAccountPeerAndRetainsOldPendingWork(t *testing
 }
 
 func TestAutomaticSyncNeverUsesLegacyCredentialTransfer(t *testing.T) {
-	for _, provider := range []string{"cursor", "opencode"} {
+	for _, provider := range []string{"cursor", "opencode", "agy", "grok"} {
 		t.Run(provider, func(t *testing.T) {
 			cfg, _ := newAutomaticSyncFixture(t)
 			path := filepath.Join(cfg.VaultPath, provider, "work")
@@ -809,7 +809,7 @@ func TestAutomaticCodexReplicationRejectsWorkspaceDrift(t *testing.T) {
 }
 
 func TestAutomaticSyncPolicyTransitionPromotesLogicalSeedDurably(t *testing.T) {
-	for _, provider := range []string{"codex", "cursor"} {
+	for _, provider := range []string{"codex", "cursor", "grok", "agy"} {
 		for _, direction := range []SyncDirection{SyncPush, SyncPull} {
 			t.Run(provider+"/"+string(direction), func(t *testing.T) {
 				cfg, _ := newAutomaticSyncFixture(t)
@@ -883,8 +883,12 @@ func TestAutomaticSyncPolicyTransitionPromotesLogicalSeedDurably(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				want, readErr := os.ReadFile(filepath.Join(sourceVault, provider, "work", "auth.json"))
-				got, gotErr := os.ReadFile(filepath.Join(destinationVault, provider, "work", "auth.json"))
+				file := "auth.json"
+				if provider == "agy" {
+					file = "antigravity-oauth-token"
+				}
+				want, readErr := os.ReadFile(filepath.Join(sourceVault, provider, "work", file))
+				got, gotErr := os.ReadFile(filepath.Join(destinationVault, provider, "work", file))
 				if readErr != nil || gotErr != nil || !bytes.Equal(want, got) {
 					t.Fatal("policy transition did not publish the selected credential generation")
 				}

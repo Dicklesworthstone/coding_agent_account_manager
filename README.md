@@ -1069,9 +1069,9 @@ one flat or keyed native OAuth grant and an explicitly registered OAuth profile.
 API/deployment keys, ambiguous grant collections, duplicate credential fields,
 session locks, source replacement, and existing destination names are rejected.
 Configuration, community CLI stores, and ambient credentials do not participate.
-Keep the isolated session stopped while using its vault copy. Automatic Grok
-credential replication is unavailable; a sync warning does not undo a completed
-local snapshot, and explicit `host-local` policy can queue metadata only.
+Keep the isolated session stopped while using its vault copy. With automatic
+sync enabled, a new Grok snapshot can seed a login on a configured peer.
+Use `host-local` policy to queue only the logical profile metadata.
 
 **Caveats:**
 - **`GROK_DEPLOYMENT_KEY` precedence:** in enterprise/deployment setups this environment variable takes precedence over `auth.json`, so a swapped profile is silently ignored while it is set.
@@ -1968,10 +1968,9 @@ caam sync log --errors
 `--remote-path` specifies the remote CAAM **data directory**. Both discovery and
 transfer append `vault`, so `/srv/caam` selects `/srv/caam/vault`.
 
-Claude, Codex, Gemini and Cursor credential transfers, and all metadata-only transfers,
-require CAAM with **sync protocol 1 on both hosts**, with `caam` available to
-the remote SSH session. Codex, Gemini and Cursor also require a peer build that supports
-the corresponding provider's credential exchange.
+Credential transfers for Claude, Codex, Gemini, Cursor, Grok, and Antigravity
+and all metadata-only transfers require **sync protocol 1 on both hosts**.
+The remote SSH session needs a `caam` build that supports the selected provider.
 An older or unavailable peer produces an update error; these transfers never
 fall back to unguarded file copying.
 
@@ -2034,8 +2033,18 @@ Modification times, account labels and later JWT expiry cannot prove continuity
 between different Cursor logins. This does not renew browser sessions or copy
 native keychains.
 
-The guarded exchange transfers complete profiles and holds the managed vault
-locks while checking both source and destination generations through publication.
+Grok and Antigravity default to guarded replication. CAAM sends only the
+selected credential file and `meta.json` when present. Grok requires one
+native OAuth grant in `auth.json`. Antigravity uses `antigravity-oauth-token`.
+Machine settings and the shared Gemini cache stay on the source host.
+Replication can populate a missing profile or a host-local metadata seed.
+An identical credential file leaves both profiles intact. Any byte difference
+in the credential file, even after a native renewal, is a conflict. Use a
+separate name for an independent login or choose `host-local` to keep
+credentials on their original machines.
+
+The guarded exchange holds the managed vault locks while checking complete
+source and destination generations through publication.
 Replacements retain the complete previous profile in a private recovery directory;
 recovery avoids overwriting an independently changed login. Results identify the
 recovery path and its location: **remote** for a push, **local** for a pull.
@@ -2071,8 +2080,8 @@ A full or damaged queue produces a warning while preserving the accepted backup
 or renewal; existing pending jobs are never evicted to make room.
 
 Automatic transfers retain the provider policies above. Claude and Codex default
-to host-local metadata; credential replication uses the guarded
-Claude/Codex/Gemini/Cursor exchange. OpenCode requires explicit host-local policy
+to host-local metadata. Credential replication uses the guarded exchange for
+Claude, Codex, Gemini, Cursor, Grok, and Antigravity. OpenCode requires explicit host-local policy
 for automatic sync; its existing credential transfers remain available through
 explicit `caam sync`. Both hosts need the corresponding guarded peer support.
 
@@ -3106,11 +3115,9 @@ Integrations can use `GET /api/v1/isolated-profiles` and
 `published: true` with `success: false` when the complete snapshot was saved
 but its durability could not be confirmed. Inspect the refreshed inventory
 before retrying. Published snapshots are queued for enabled automatic sync when
-the provider's transfer policy supports it. Antigravity and Grok automatic credential
-replication are not yet supported; explicit `host-local` policy can queue metadata, while an
-unsupported automatic transfer produces a warning without losing the local snapshot.
-Cursor snapshots can queue guarded credential replication under the default
-replicate policy; peers preserve a different existing account as a conflict.
+the provider's transfer policy supports it. Antigravity, Grok, and Cursor
+snapshots can queue guarded credential replication under the default
+`replicate` policy. Peers preserve a different existing login as a conflict.
 
 The **Usage → Subscription quota** panel measures Claude, Codex, Grok, Cursor,
 and Antigravity quota from selected vault accounts. Choose a provider and
@@ -3338,7 +3345,7 @@ With care — and `caam sync` is now provider-aware about what is safe to move. 
 
 Forcing `replicate` for a rotating provider prints a loud warning whenever both machines already hold diverged copies, because converging them is exactly the revocation hazard. `caam sync status` shows the resolved policy per provider.
 
-Claude, Codex, Gemini and Cursor replication and metadata-only transfers require the guarded protocol on
+Claude, Codex, Gemini, Cursor, Grok, and Antigravity replication and metadata-only transfers require the guarded protocol on
 both hosts. See [Synchronizing Profiles over SSH](#synchronizing-profiles-over-ssh)
 for compatibility, account ownership checks and recovery reporting.
 

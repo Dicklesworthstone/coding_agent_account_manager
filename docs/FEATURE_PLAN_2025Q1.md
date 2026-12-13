@@ -742,7 +742,7 @@ profile: a later failure can leave earlier profiles imported, with the completed
 count and recovery paths reported. There is no archive-wide transaction or
 crash-recovery promise.
 
-SSH Claude, Codex, Gemini and Cursor transfers and all metadata-only seeds require guarded sync protocol 1
+SSH Claude, Codex, Gemini, Cursor, Grok, and Antigravity transfers and all metadata-only seeds require guarded sync protocol 1
 on both hosts and stop with an update error if the peer is unavailable or too old;
 there is no unguarded file-copy fallback. Claude replication compares exact token
 pairs or verified account and organization UUIDs before comparing selected-token
@@ -806,8 +806,9 @@ source, and acknowledges only its queued generation. Newer publications survive
 older completions. Pending work survives restarts and failures with persisted
 backoff and no age eviction; full or malformed state is reported. Legacy retries
 without a vault namespace require explicit manual resolution. Automatic
-credential transfer uses only the guarded Claude/Codex/Gemini/Cursor exchange; other providers
-require host-local metadata policy or an explicit direct manual sync.
+credential transfer uses the guarded exchange for Claude, Codex, Gemini,
+Cursor, Grok, and Antigravity. Other providers require host-local metadata
+policy or an explicit direct manual sync.
 
 Configuration, queue and history saves merge against current state under a
 separate directory lease, preventing stale workers from undoing edits or
@@ -908,9 +909,9 @@ offline without exchanging any renewal token.
 
 The source reservation, session-lock check, immutable registration and directory
 guards, source-byte rechecks, and atomic no-replace publication are shared with
-the other isolated snapshot providers. Automatic credential sync remains
-unsupported and reports a warning after successful local publication; explicit
-host-local metadata policy can queue the logical account without its grant.
+the other isolated snapshot providers. Published Grok snapshots participate
+in guarded peer synchronization. Host-local metadata policy can queue the
+logical account without its grant.
 
 #### 5.8 Cursor saved-key execution
 
@@ -965,6 +966,16 @@ predecessor recovery. No browser-session renewal or native-keychain transfer is
 claimed. Durable queue tests cover publication, delivery, restart deduplication
 and conflict retention; CLI and HTTP tests verify the actual snapshot destination
 is queued with its configured vault namespace.
+
+#### 5.11 Guarded Grok and Antigravity synchronization
+
+Explicit sync and automatic daemon delivery can seed missing profiles and
+promote strict metadata-only profiles. Both hosts check the native Grok OAuth
+grant or Antigravity token before publication. Only the selected credential
+file and vault metadata travel. Grok configuration, Gemini credentials and
+other machine state remain local and covered by source generation checks.
+Existing credentials must match byte-for-byte for a successful no-op.
+Different files, including independently renewed grants, remain conflicts.
 
 ---
 

@@ -196,15 +196,14 @@ func TestProfileBackupGrokSelectedIsolatedSource(t *testing.T) {
 			if strings.Contains(out, "synthetic-") || strings.Contains(stderr, "synthetic-") {
 				t.Fatal("snapshot result disclosed a Grok credential")
 			}
-			// Grok has not joined the guarded credential transfer protocol.
-			// Successful local publication must survive its queue refusal and
-			// tell the caller honestly that replication was not accepted.
-			if !strings.Contains(strings.Join(result.Warnings, " "), "automatic sync could not be queued") {
-				t.Fatal("snapshot concealed unsupported automatic Grok credential sync")
+			if strings.Contains(strings.Join(result.Warnings, " "), "automatic sync could not be queued") {
+				t.Fatal("guarded Grok sync was refused")
 			}
 			state, err := caamsync.ReadSyncState(context.Background(), caamsync.SyncDataDir())
-			if err != nil || len(state.Queue.Entries) != 0 {
-				t.Fatalf("unsupported Grok credential sync was queued: %v", err)
+			root, pathErr := filepath.EvalSymlinks(filepath.Dir(filepath.Dir(result.Path)))
+			if err != nil || pathErr != nil || len(state.Queue.Entries) != 1 || state.Queue.Entries[0].Provider != "grok" ||
+				state.Queue.Entries[0].Profile != "saved" || state.Queue.Entries[0].VaultPath != root {
+				t.Fatalf("published Grok credential was not queued in its vault: %v, %v", err, pathErr)
 			}
 			assertBackupTreeUnchanged(t, source.BasePath, before)
 			if _, err := os.Lstat(os.Getenv("GROK_HOME")); !os.IsNotExist(err) {
