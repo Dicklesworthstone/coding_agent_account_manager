@@ -10,8 +10,62 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/testutil"
 )
+
+func TestMain(m *testing.M) {
+	os.Exit(testutil.IsolatedMain(m))
+}
+
+func TestOpenCodeLegacyFileCannotMasqueradeAsCurrentLogin(t *testing.T) {
+	t.Setenv("CAAM_OPENCODE_LEGACY", "")
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	t.Setenv("OPENCODE_DB", "custom.db")
+	set := authfile.OpenCodeAuthFiles()
+	vault := authfile.NewVault(t.TempDir())
+	auth := set.Files[0].Path
+	if err := os.MkdirAll(filepath.Dir(auth), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const legacy = `{"ai":{"type":"api","key":"synthetic-key"}}`
+	if err := os.WriteFile(auth, []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := vault.Backup(set, "stale"); err == nil || !strings.Contains(err.Error(), "opencode list") {
+		t.Fatalf("accepted stale file during native backup: %v", err)
+	}
+	if err := os.Unsetenv("OPENCODE_DB"); err != nil {
+		t.Fatal(err)
+	}
+	if err := vault.Backup(set, "legacy"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(auth), "opencode-preview.db"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(auth, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := vault.Restore(set, "legacy"); err == nil {
+		t.Fatal("legacy restore reported V2 activation")
+	}
+	if b, err := os.ReadFile(auth); err != nil || string(b) != "{}" {
+		t.Fatal("legacy file changed despite ambiguous backend")
+	}
+	detection, err := New().DetectExistingAuth()
+	if err != nil || detection.Found || detection.Warning == "" {
+		t.Fatal("ambiguous native store presented for import")
+	}
+	t.Setenv("CAAM_OPENCODE_LEGACY", "1")
+	if err := vault.Restore(set, "legacy"); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(auth); err != nil || string(b) != legacy {
+		t.Fatal("explicit legacy restore failed")
+	}
+}
 
 func fakeAccounts(t *testing.T, script string) *Accounts {
 	t.Helper()

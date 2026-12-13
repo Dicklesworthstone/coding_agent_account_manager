@@ -122,6 +122,9 @@ func (p *Provider) Login(ctx context.Context, prof *profile.Profile) error {
 
 // Logout clears authentication credentials.
 func (p *Provider) Logout(ctx context.Context, prof *profile.Profile) error {
+	if err := authfile.CheckOpenCodeLegacyStore(profileDataHome(prof), false); err != nil {
+		return err
+	}
 	authPath := filepath.Join(profileDataHome(prof), "auth.json")
 	if err := os.Remove(authPath); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove auth.json: %w", err)
@@ -133,6 +136,10 @@ func (p *Provider) Logout(ctx context.Context, prof *profile.Profile) error {
 func (p *Provider) Status(ctx context.Context, prof *profile.Profile) (*provider.ProfileStatus, error) {
 	status := &provider.ProfileStatus{
 		HasLockFile: prof.IsLocked(),
+	}
+	if err := authfile.CheckOpenCodeLegacyStore(profileDataHome(prof), false); err != nil {
+		status.Error = "Inspect this profile with 'caam opencode list --profile " + prof.Name + "'. " + err.Error()
+		return status, nil
 	}
 
 	authPath := filepath.Join(profileDataHome(prof), "auth.json")
@@ -160,7 +167,22 @@ func profileDataHome(prof *profile.Profile) string {
 
 // DetectExistingAuth detects existing OpenCode authentication files.
 func (p *Provider) DetectExistingAuth() (*provider.AuthDetection, error) {
-	return provider.DetectAuthJSON(p, profileDataHome), nil
+	if err := authfile.CheckOpenCodeLegacyStore(opencodeDataHome(), true); err != nil {
+		return &provider.AuthDetection{Provider: p.ID(), Warning: err.Error()}, nil
+	}
+	detection := provider.DetectAuthJSON(p, profileDataHome)
+	if guard := detection.GuardImport; guard != nil {
+		detection.GuardImport = func(prof *profile.Profile) error {
+			if err := guard(prof); err != nil {
+				return err
+			}
+			prof.GuardImportSource(func() error {
+				return authfile.CheckOpenCodeLegacyStore(opencodeDataHome(), true)
+			})
+			return nil
+		}
+	}
+	return detection, nil
 }
 
 // ImportAuth imports detected auth files into a profile directory.
@@ -168,11 +190,20 @@ func (p *Provider) ImportAuth(ctx context.Context, sourcePath string, prof *prof
 	if prof == nil || prof.Provider != p.ID() || strings.TrimSpace(prof.BasePath) == "" {
 		return nil, fmt.Errorf("invalid OpenCode import profile")
 	}
+	if err := authfile.CheckOpenCodeLegacyStore(filepath.Dir(sourcePath), true); err != nil {
+		return nil, err
+	}
+	if err := authfile.CheckOpenCodeLegacyStore(profileDataHome(prof), false); err != nil {
+		return nil, err
+	}
 	return authfile.ImportAuthJSON(ctx, p.ID(), sourcePath, profileDataHome(prof))
 }
 
 // ValidateToken checks the saved credential locally.
 func (p *Provider) ValidateToken(ctx context.Context, prof *profile.Profile, passive bool) (*provider.ValidationResult, error) {
+	if err := authfile.CheckOpenCodeLegacyStore(profileDataHome(prof), false); err != nil {
+		return nil, err
+	}
 	authPath := filepath.Join(profileDataHome(prof), "auth.json")
 	return provider.ValidateAuthJSON(ctx, p.ID(), prof.Name, authPath, passive)
 }

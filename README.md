@@ -2099,6 +2099,41 @@ a machine cancels its pending jobs and records the cancellation in history.
 - `--keep-backups` keeps the vault after restoring originals
 - `--force` skips the confirmation prompt
 
+### OpenCode V2 accounts
+
+Use `caam opencode` with an installed OpenCode CLI that supports standalone
+`auth list --format json`, `auth export`, `auth import`, and `auth switch`.
+The account commands use the native database by default. Isolated profiles
+get private data, configuration, cache and service state directories.
+
+```bash
+caam opencode list --json
+caam opencode switch openai <credential-id>
+caam profile add opencode work
+caam opencode capture openai work
+caam opencode list --profile work
+caam opencode switch openai <credential-id> --profile work
+caam opencode activate openai work
+```
+
+Use the exact integration and credential IDs from the list. Stop the sessions
+before transferring a login. Capture copies the selected key or OAuth account
+into an existing isolated profile. Activate copies its selection back to the
+native database. Both verify the effective account and leave other integrations
+alone. Shared identities, environment-only logins and external credentials
+cannot be transferred independently.
+
+Both copies share one grant. Renewal on one side can invalidate the other.
+If the same ID already has different credentials, CAAM stops. A failed
+switch after import can leave the new account stored but inactive. Inspect
+both lists before retrying. CAAM never attempts logout to undo an import.
+
+File-backed OpenCode vault commands apply only to legacy `auth.json`.
+When a database is present or `OPENCODE_DB` is set, CAAM refuses to treat
+that file as the live selection. For a verified legacy client that still
+uses the file alongside a session database, set `CAAM_OPENCODE_LEGACY=1`
+for that command only.
+
 ### Profile Isolation (Advanced)
 
 To start with a login already on this machine, run `caam init`. Use

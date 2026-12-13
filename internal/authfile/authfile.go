@@ -60,6 +60,13 @@ type AuthFileSet struct {
 // checkNativeStore checks the live directory identified by the caller's file
 // set. A vault snapshot is always file-backed, independent of this setting.
 func (s AuthFileSet) checkNativeStore() error {
+	if s.Tool == "opencode" {
+		for _, spec := range s.Files {
+			if filepath.Base(spec.Path) == "auth.json" {
+				return CheckOpenCodeLegacyStore(filepath.Dir(spec.Path), true)
+			}
+		}
+	}
 	if s.Tool == "codex" {
 		for _, spec := range s.Files {
 			if filepath.Base(spec.Path) == "auth.json" {
@@ -68,6 +75,31 @@ func (s AuthFileSet) checkNativeStore() error {
 					return fmt.Errorf("%w in %s; inspect file storage with 'caam setup codex-store'", err, home)
 				}
 			}
+		}
+	}
+	return nil
+}
+
+// CheckOpenCodeLegacyStore keeps legacy snapshots separate from native V2
+// selections. A database can also belong to a V1 client, so its presence
+// means ambiguity, not proof of a V2 login. Never run a binary or migrate
+// the database during passive discovery. Isolated launches clear OPENCODE_DB.
+func CheckOpenCodeLegacyStore(dir string, native bool) error {
+	if os.Getenv("CAAM_OPENCODE_LEGACY") == "1" {
+		return nil
+	}
+	ambiguous := errors.New("OpenCode database detected, auth.json is legacy only. Use 'caam opencode list' for V2 or set CAAM_OPENCODE_LEGACY=1 for a verified file-backed client")
+	if _, set := os.LookupEnv("OPENCODE_DB"); native && set {
+		return ambiguous
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("inspect OpenCode storage: %w", err)
+	}
+	for _, entry := range entries {
+		name := strings.ToLower(entry.Name())
+		if name == "opencode.db" || strings.HasPrefix(name, "opencode-") && strings.HasSuffix(name, ".db") {
+			return ambiguous
 		}
 	}
 	return nil
@@ -306,8 +338,7 @@ func GrokAuthFiles() AuthFileSet {
 	}
 }
 
-// OpenCodeAuthFiles returns the auth files for OpenCode.
-// OpenCode stores auth in $XDG_DATA_HOME/opencode/auth.json (default ~/.local/share/opencode/auth.json).
+// OpenCodeAuthFiles describes legacy file-backed clients only.
 func OpenCodeAuthFiles() AuthFileSet {
 	homeDir, _ := os.UserHomeDir()
 
@@ -322,7 +353,7 @@ func OpenCodeAuthFiles() AuthFileSet {
 			{
 				Tool:        "opencode",
 				Path:        filepath.Join(dataHome, "opencode", "auth.json"),
-				Description: "OpenCode auth credentials",
+				Description: "Legacy OpenCode auth credentials",
 				Required:    true,
 			},
 		},
