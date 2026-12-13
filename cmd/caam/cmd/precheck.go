@@ -2,7 +2,6 @@ package cmd
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -318,121 +318,77 @@ func runPrecheckCmd(cmd *cobra.Command, args []string) error {
 	}
 }
 
-// Keep only digests and the bounded request credential between reads. Claude's
-// legacy state can be large; a quota batch must not retain each whole document.
-type savedQuotaCredential struct {
-	identity *authfile.AccountIdentity
-	path     string
-	digest   [sha256.Size]byte
-	request  usage.ProfileCredential
-}
-
-func captureSavedQuotaCredential(v *authfile.Vault, provider, name string) (*savedQuotaCredential, error) {
-	if v == nil {
-		return nil, fmt.Errorf("saved credential vault is unavailable")
-	}
-	files, ok := authfile.GetAuthFileSet(provider)
-	if !ok {
-		return nil, fmt.Errorf("quota provider is unsupported")
-	}
-	account, err := v.CaptureProfileIdentity(files, name)
-	if err != nil || account == nil {
-		return nil, fmt.Errorf("saved credential is missing, invalid, or unreadable")
-	}
-	path := filepath.Join(v.ProfilePath(provider, name), "auth.json")
-	request := usage.ProfileCredential{}
-	switch provider {
-	case "claude":
-		selected, err := usage.ReadClaudeProfileCredentials(v.ProfilePath(provider, name))
-		if err != nil {
-			return nil, fmt.Errorf("saved subscription credential is unavailable")
-		}
-		path = selected.Path
-		request = usage.ProfileCredential{AccessToken: selected.AccessToken, AccountID: selected.AccountID}
-	case "agy":
-		path = filepath.Join(v.ProfilePath(provider, name), "antigravity-oauth-token")
-	}
-	data, _, err := authfile.CaptureIsolatedFile(path, authfile.CredentialFileSizeLimit(provider, filepath.Base(path)))
-	if err != nil || len(data) == 0 {
-		return nil, fmt.Errorf("selected quota credential could not be captured")
-	}
-	switch provider {
-	case "claude":
-	case "codex":
-		request.AccessToken, request.AccountID, err = usage.ParseCodexCredentials(data)
-	case "cursor":
-		// Cursor's API key takes precedence over a cached browser session.
-		// Session quota cannot establish the capacity of that selected key.
-		var selected struct {
-			APIKey string `json:"apiKey"`
-		}
-		if json.Unmarshal(data, &selected) != nil {
-			return nil, fmt.Errorf("saved Cursor credential is invalid")
-		}
-		if strings.TrimSpace(selected.APIKey) != "" {
-			return nil, fmt.Errorf("API-key quota is unavailable for the selected Cursor credential")
-		}
-		request.AccessToken, err = usage.NativeCredentialLocator(provider, path)
-	case "grok", "agy":
-		request.AccessToken, err = usage.NativeCredentialLocator(provider, path)
-	default:
-		return nil, fmt.Errorf("quota provider is unsupported")
-	}
-	if err != nil || request.AccessToken == "" {
-		return nil, fmt.Errorf("saved quota credential is unavailable")
-	}
-	return &savedQuotaCredential{identity: account, path: path, digest: sha256.Sum256(data), request: request}, nil
-}
-
-func (s *savedQuotaCredential) matches(current *savedQuotaCredential) bool {
-	return s != nil && current != nil && s.identity.SameCredential(current.identity) &&
-		s.path == current.path && s.digest == current.digest && s.request == current.request
-}
-
 // fetchSavedProfileUsage measures each selected saved account independently.
-// A bad sibling must not hide healthy accounts. A login, refresh, or workspace
-// replacement during a read invalidates its measurement before publication.
+// Capture the whole selection before starting any requests. Even a queued
+// account must not silently resolve to a replacement login or storage policy.
 func fetchSavedProfileUsage(ctx context.Context, v *authfile.Vault, provider string, profiles []string) []usage.ProfileUsage {
 	if ctx.Err() != nil {
 		return nil
 	}
-	results := make([]usage.ProfileUsage, 0, len(profiles))
+	results := make([]usage.ProfileUsage, len(profiles))
 	unavailable := func(name, reason string) usage.ProfileUsage {
 		return usage.ProfileUsage{ProfileName: name, Provider: provider, Usage: &usage.UsageInfo{
 			Provider: provider, QuotaStatus: usage.QuotaUnavailable, Error: reason,
 		}}
 	}
-	captured := make(map[string]*savedQuotaCredential, len(profiles))
-	credentials := make(map[string]usage.ProfileCredential, len(profiles))
-	for _, name := range profiles {
-		snapshot, err := captureSavedQuotaCredential(v, provider, name)
-		if err != nil {
-			results = append(results, unavailable(name, err.Error()))
+	captured := make([]*usage.SavedQuotaCredential, len(profiles))
+	for i, name := range profiles {
+		if err := ctx.Err(); err != nil {
+			results[i] = unavailable(name, err.Error())
 			continue
 		}
-		captured[name] = snapshot
-		credentials[name] = snapshot.request
-	}
-	for name, snapshot := range captured {
-		current, err := captureSavedQuotaCredential(v, provider, name)
-		if err != nil || !snapshot.matches(current) {
-			delete(credentials, name)
-			results = append(results, unavailable(name, "saved credential changed before quota fetch"))
+		snapshot, err := usage.CaptureSavedQuotaCredential(v, provider, name)
+		if err != nil {
+			results[i] = unavailable(name, err.Error())
+			continue
 		}
+		captured[i] = snapshot
 	}
-	if ctx.Err() != nil {
-		return results
+
+	// Bound both transport work and private native processes. The caller's
+	// deadline covers the queue as well as the actual requests.
+	parallel := 4
+	if provider == "agy" {
+		parallel = 2
 	}
-	fetcher := usage.NewMultiProfileFetcher()
-	for _, result := range fetcher.FetchAllProfiles(ctx, provider, credentials) {
-		current, err := captureSavedQuotaCredential(v, provider, result.ProfileName)
-		if err != nil || !captured[result.ProfileName].matches(current) {
-			result = unavailable(result.ProfileName, "saved credential changed during quota fetch")
-		} else if result.Usage != nil {
-			result.Usage.CredentialIdentity = captured[result.ProfileName].identity
+	slots := make(chan struct{}, parallel)
+	var wg sync.WaitGroup
+	for i, snapshot := range captured {
+		if snapshot == nil {
+			continue
 		}
-		result.AccessToken = ""
-		results = append(results, result)
+		name := profiles[i]
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			results[i] = unavailable(name, ctx.Err().Error())
+			continue
+		}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			info, err := snapshot.Fetch(ctx)
+			switch {
+			case errors.Is(err, usage.ErrSavedQuotaChanged):
+				results[i] = unavailable(name, "saved credential changed during quota fetch")
+			case info == nil:
+				results[i] = unavailable(name, "saved quota request failed")
+			default:
+				info.ProfileName = name
+				// Preserve partial evidence such as a credit balance or scoped
+				// windows, without exposing a transport error to robot clients.
+				if err != nil && (info.Error == "" || info.Source == "") {
+					info.Error = "saved quota request failed"
+				}
+				results[i] = usage.ProfileUsage{Provider: provider, ProfileName: name, Usage: info}
+			}
+		})
+	}
+	wg.Wait()
+	// An early result can become stale while a slower sibling is in flight.
+	for i, result := range results {
+		if result.Usage.CredentialIdentity != nil && captured[i].Check() != nil {
+			results[i] = unavailable(result.ProfileName, "saved credential changed during quota fetch")
+		}
 	}
 	return results
 }

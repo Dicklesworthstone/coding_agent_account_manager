@@ -34,7 +34,8 @@ var (
 type SavedQuotaCredential struct {
 	provider   string
 	request    ProfileCredential
-	nativeAuth []byte
+	identity   *authfile.AccountIdentity
+	nativeFile string
 	snapshot   *vaulttransfer.Snapshot
 }
 
@@ -103,6 +104,7 @@ func CaptureSavedQuotaCredential(vault *authfile.Vault, tool, name string) (*Sav
 	if identity == nil {
 		return nil, ErrSavedQuotaUnsupported
 	}
+	result.identity = identity
 	switch tool {
 	case "claude":
 		selected, err := ReadClaudeProfileCredentials(dir)
@@ -148,16 +150,16 @@ func CaptureSavedQuotaCredential(vault *authfile.Vault, tool, name string) (*Sav
 				return nil, ErrSavedQuotaUnavailable
 			}
 			if strings.TrimSpace(selected.APIKey) != "" {
-				return nil, ErrSavedQuotaUnsupported
+				return nil, fmt.Errorf("%w: Cursor API-key quota is unavailable", ErrSavedQuotaUnsupported)
 			}
 			result.request.AccessToken = selected.AccessToken
 		} else {
-			// Native readers receive these exact captured bytes, never a path
-			// that could resolve to a different account after admission.
-			result.nativeAuth = data
+			// Keep the snapshot's generation and checksum, not an entire
+			// credential document for every account waiting for a probe.
+			result.nativeFile = file
 		}
 	}
-	if strings.TrimSpace(result.request.AccessToken) == "" && len(result.nativeAuth) == 0 {
+	if strings.TrimSpace(result.request.AccessToken) == "" && result.nativeFile == "" {
 		return nil, ErrSavedQuotaUnavailable
 	}
 	if err := result.Check(); err != nil {
@@ -201,10 +203,18 @@ func (s *SavedQuotaCredential) Fetch(ctx context.Context) (*UsageInfo, error) {
 		// The API needs no native version discovery or ambient CLI process.
 		fetcher.ClientVersion = "cli-caam"
 		info, err = fetcher.fetchAccessToken(ctx, s.request.AccessToken)
-	case "grok":
-		info, err = NewGrokFetcher().fetchCaptured(ctx, s.nativeAuth)
-	case "agy":
-		info, err = NewAgyFetcher().fetchCaptured(ctx, s.nativeAuth, s.Check)
+	case "grok", "agy":
+		// ReadFile checks the original file identity AND content digest.
+		// No mutable path or saved-profile name reaches the native reader.
+		auth, present, readErr := s.snapshot.ReadFile(s.nativeFile)
+		if readErr != nil || !present {
+			return nil, ErrSavedQuotaChanged
+		}
+		if s.provider == "grok" {
+			info, err = NewGrokFetcher().fetchCaptured(ctx, auth)
+		} else {
+			info, err = NewAgyFetcher().fetchCaptured(ctx, auth, s.Check)
+		}
 	default:
 		return nil, ErrSavedQuotaUnsupported
 	}
@@ -214,7 +224,27 @@ func (s *SavedQuotaCredential) Fetch(ctx context.Context) (*UsageInfo, error) {
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
+	if info != nil {
+		// Selection and activation must compare the exact credential used
+		// for this read, never a fresh lookup by the saved profile name.
+		info.CredentialIdentity = s.identity
+		markIncompleteNativeQuota(info)
+	}
 	return info, err
+}
+
+// Older consumers use Error as their eligibility check. Keep the precise
+// native status and display metadata, but never imply unmeasured capacity.
+func markIncompleteNativeQuota(info *UsageInfo) {
+	switch info.Provider {
+	case "grok", "cursor", "agy":
+		if !info.NumericQuotaKnown() && info.Error == "" {
+			info.Error = info.QuotaNote
+			if info.Error == "" {
+				info.Error = "numeric quota unavailable"
+			}
+		}
+	}
 }
 
 // ProfileCredential keeps the selected workspace paired with its access token
@@ -427,16 +457,7 @@ func (m *MultiProfileFetcher) FetchAllProfiles(ctx context.Context, provider str
 			} else if err != nil && info.Error == "" {
 				info.Error = err.Error()
 			}
-			// Older consumers (including recommendations and forecasts) use
-			// Error as their eligibility check. Keep the precise native status
-			// and display metadata, but do not let an incomplete row appear
-			// healthy to those consumers.
-			if (provider == "grok" || provider == "cursor" || provider == "agy") && !info.NumericQuotaKnown() && info.Error == "" {
-				info.Error = info.QuotaNote
-				if info.Error == "" {
-					info.Error = "numeric quota unavailable"
-				}
-			}
+			markIncompleteNativeQuota(info)
 
 			if info != nil {
 				info.ProfileName = name

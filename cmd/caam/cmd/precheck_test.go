@@ -261,6 +261,115 @@ func TestSavedQuotaRejectsUnrelatedCursorSessionWithAPIKey(t *testing.T) {
 	require.Zero(t, requests.Load())
 }
 
+func TestSavedQuotaRefusesAmbiguousGrokBeforeProbe(t *testing.T) {
+	setupGrokResetProfiles(t)
+	bin := t.TempDir()
+	log := filepath.Join(bin, "invocations")
+	t.Setenv("CAAM_TEST_GROK_LOG", log)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	script := "#!/bin/sh\necho called >> \"$CAAM_TEST_GROK_LOG\"\nexit 1\n"
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "grok"), []byte(script), 0700))
+	const grant = `{"key":"SYNTHETIC-FRESH","expires_at":"2099-01-01T00:00:00Z"}`
+	writeNativeTestCredential(t, vault.BackupPath("grok", "ambiguous", "auth.json"),
+		`{"https://auth.x.ai::one":`+grant+`,"https://auth.x.ai::two":`+grant+`}`)
+	writeNativeTestCredential(t, vault.BackupPath("grok", "deployment", "auth.json"),
+		`{"deployment_key":"SYNTHETIC-KEY","key":"SYNTHETIC-FRESH","expires_at":"2099-01-01T00:00:00Z"}`)
+	rows := fetchSavedProfileUsage(context.Background(), vault, "grok", []string{"ambiguous", "deployment"})
+	require.Len(t, rows, 2)
+	for _, row := range rows {
+		require.Equal(t, usage.QuotaUnavailable, row.Usage.QuotaStatus)
+		require.Nil(t, row.Usage.CredentialIdentity)
+		require.NotContains(t, row.Usage.Error, "SYNTHETIC")
+	}
+	_, err := os.Stat(log)
+	require.ErrorIs(t, err, os.ErrNotExist, "Grok received a credential of uncertain ownership")
+}
+
+func TestSavedQuotaAgyChangeDuringVersionStopsBeforeDisclosure(t *testing.T) {
+	setupAgyQuotaProfiles(t)
+	path := vault.BackupPath("agy", "ready", "antigravity-oauth-token")
+	log := filepath.Join(t.TempDir(), "invocations")
+	const replacement = `{"token":{"access_token":"synthetic-spent","expiry":"2099-01-01T00:00:00Z"}}`
+	t.Setenv("CAAM_TEST_AGY_CHANGE_PHASE", "version")
+	t.Setenv("CAAM_TEST_AGY_CHANGE_PATH", path)
+	t.Setenv("CAAM_TEST_AGY_REPLACEMENT", replacement)
+	t.Setenv("CAAM_TEST_AGY_PROBE_LOG", log)
+	rows := fetchSavedProfileUsage(context.Background(), vault, "agy", []string{"ready"})
+	require.Len(t, rows, 1)
+	require.Equal(t, usage.QuotaUnavailable, rows[0].Usage.QuotaStatus)
+	require.Nil(t, rows[0].Usage.CredentialIdentity)
+	requireSwitchCredential(t, path, replacement)
+	invocations, err := os.ReadFile(log)
+	require.NoError(t, err)
+	require.Equal(t, "--version\n", string(invocations))
+}
+
+func TestSavedQuotaPinsQueuedProfilesAndIgnoresAmbientCodexEndpoint(t *testing.T) {
+	names := []string{"one", "two", "three", "four", "queued"}
+	responses := make(map[string]string)
+	for _, name := range names {
+		responses[name] = subscriptionQuotaResponse("codex", 10)
+	}
+	setupSubscriptionQuotaProfiles(t, "codex", responses)
+	writeNativeTestCredential(t, filepath.Join(os.Getenv("CODEX_HOME"), "config.toml"),
+		"chatgpt_base_url = \"https://unselected.example.invalid/\"\n")
+	transport := http.DefaultTransport
+	var requests atomic.Int32
+	var once sync.Once
+	var changeErr error
+	path := vault.BackupPath("codex", "queued", "auth.json")
+	const replacement = `{"access_token":"SYNTHETIC-REPLACEMENT"}`
+	http.DefaultTransport = quotaTestTransport(func(req *http.Request) (*http.Response, error) {
+		requests.Add(1)
+		once.Do(func() { changeErr = os.WriteFile(path, []byte(replacement), 0600) })
+		return transport.RoundTrip(req)
+	})
+	rows := fetchSavedProfileUsage(context.Background(), vault, "codex", names)
+	require.NoError(t, changeErr)
+	require.Len(t, rows, len(names))
+	require.EqualValues(t, 4, requests.Load(), "a queued replacement must not receive a request")
+	for _, row := range rows {
+		require.Empty(t, row.AccessToken)
+		if row.ProfileName == "queued" {
+			require.Equal(t, usage.QuotaUnavailable, row.Usage.QuotaStatus)
+			require.Nil(t, row.Usage.CredentialIdentity)
+			require.Contains(t, row.Usage.Error, "changed during quota fetch")
+		} else {
+			require.True(t, row.Usage.NumericQuotaKnown(), row.ProfileName)
+			identity, err := vault.CaptureProfileIdentity(tools["codex"](), row.ProfileName)
+			require.NoError(t, err)
+			require.True(t, identity.SameCredential(row.Usage.CredentialIdentity))
+		}
+	}
+	requireSwitchCredential(t, path, replacement)
+}
+
+func TestSavedQuotaDiscardsIdenticalCredentialInReplacedDirectory(t *testing.T) {
+	setupCursorPlannerProfiles(t)
+	dir := vault.ProfilePath("cursor", "ready")
+	transport := http.DefaultTransport
+	var once sync.Once
+	var replaceErr error
+	http.DefaultTransport = quotaTestTransport(func(req *http.Request) (*http.Response, error) {
+		once.Do(func() {
+			if replaceErr = os.Rename(dir, dir+"-original"); replaceErr != nil {
+				return
+			}
+			if replaceErr = os.Mkdir(dir, 0700); replaceErr != nil {
+				return
+			}
+			replaceErr = os.WriteFile(filepath.Join(dir, "auth.json"), []byte(`{"accessToken":"SYNTHETIC-ready"}`), 0600)
+		})
+		return transport.RoundTrip(req)
+	})
+	rows := fetchSavedProfileUsage(context.Background(), vault, "cursor", []string{"ready"})
+	require.NoError(t, replaceErr)
+	require.Len(t, rows, 1)
+	require.Equal(t, usage.QuotaUnavailable, rows[0].Usage.QuotaStatus)
+	require.Nil(t, rows[0].Usage.CredentialIdentity)
+	require.Contains(t, rows[0].Usage.Error, "changed during quota fetch")
+}
+
 func TestSavedQuotaDiscardsCredentialReplacedDuringFetch(t *testing.T) {
 	setupCursorPlannerProfiles(t)
 	path := vault.BackupPath("cursor", "ready", "auth.json")
