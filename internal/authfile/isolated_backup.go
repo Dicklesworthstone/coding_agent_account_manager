@@ -347,12 +347,8 @@ func captureIsolatedAgy(profileRoot string) (*isolatedBackupSource, error) {
 	if err != nil {
 		return nil, err
 	}
-	account, err := agyStatusAccount(token.data)
-	if err != nil {
+	if err := ValidateAgyGrant(token.data); err != nil {
 		return nil, fmt.Errorf("%w: isolated Antigravity credential: %w", ErrInvalidCredentials, err)
-	}
-	if account.Method != "oauth" && account.Method != "oauth-personal" && account.Method != "opaque" {
-		return nil, fmt.Errorf("%w: isolated Antigravity credential selects an unsupported authentication method", ErrInvalidCredentials)
 	}
 	// This token alone authenticates agy. The shared google_accounts.json and
 	// oauth_creds.json may belong to a separate Gemini login; settings.json is

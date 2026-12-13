@@ -1339,6 +1339,46 @@ func discoveryFields(obj map[string]json.RawMessage, keys ...string) map[string]
 	return selected
 }
 
+// ValidateAgyGrant admits one file-backed Antigravity login for offline
+// capture. Shared Gemini caches and machine settings cannot supply missing
+// fields. Reject ambiguous native objects before another host parses them.
+func ValidateAgyGrant(data []byte) error {
+	account, err := agyStatusAccount(data)
+	if err != nil {
+		return err
+	}
+	trimmed := bytes.TrimSpace(data)
+	if account.Method == "opaque" && trimmed[0] != '{' {
+		if bytes.ContainsAny(trimmed, " \t\r\n\x00") {
+			return fmt.Errorf("invalid opaque Antigravity token")
+		}
+		return nil
+	}
+	if account.Method != "oauth" && account.Method != "oauth-personal" {
+		return fmt.Errorf("unsupported Antigravity authentication method")
+	}
+	root, err := strictCredentialObject(data)
+	if err != nil || discoveryHasFields(root, "apiKey", "api_key", "GEMINI_API_KEY") {
+		return fmt.Errorf("invalid Antigravity credential object")
+	}
+	if token := bytes.TrimSpace(root["token"]); len(token) > 0 && token[0] == '{' {
+		grant, err := strictCredentialObject(token)
+		if err != nil || discoveryHasFields(grant, "apiKey", "api_key", "GEMINI_API_KEY") {
+			return fmt.Errorf("invalid Antigravity token object")
+		}
+		// agyStatusAccount already checks nested and top-level access.
+		// A second renewal or identity token must not travel alongside it.
+		for _, keys := range [][]string{{"refresh_token", "refreshToken"}, {"id_token", "idToken"}} {
+			top, topErr := codexCredentialAliases(root, true, keys...)
+			selected, selectedErr := codexCredentialAliases(grant, true, keys...)
+			if topErr != nil || selectedErr != nil || top != "" && top != selected {
+				return fmt.Errorf("conflicting Antigravity credential fields")
+			}
+		}
+	}
+	return nil
+}
+
 // ValidateGrokOAuthGrant validates one unambiguous native Grok OAuth grant.
 // Callers that exclude machine configuration cannot safely select between
 // multiple account entries or supplement a grant with API/deployment keys.

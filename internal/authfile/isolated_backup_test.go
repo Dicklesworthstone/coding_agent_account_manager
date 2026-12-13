@@ -628,6 +628,27 @@ func TestIsolatedAgyVaultHandoff(t *testing.T) {
 	}
 }
 
+func TestIsolatedAgyRejectsAmbiguousPortableGrants(t *testing.T) {
+	for _, token := range []string{
+		`{"token":"first","token":"second"}`,
+		`{"token":{"access_token":"first","access_token":"second"}}`,
+		`{"refreshToken":"first","token":{"access_token":"access","refresh_token":"second"}}`,
+		`{"idToken":"first","token":{"access_token":"access"}}`,
+		`{"auth_method":"api-key","token":"ignored"}`,
+		`{"api_key":"selected","token":"ignored"}`,
+		`{"token":{"apiKey":"selected","access_token":"ignored"}}`,
+		"multiple opaque tokens",
+	} {
+		root, vault := isolatedAgyFixture(t, token)
+		if err := vault.BackupIsolatedAgy(root, "saved"); !errors.Is(err, ErrInvalidCredentials) {
+			t.Fatalf("ambiguous login was not rejected before publication: %v", err)
+		}
+		if _, err := os.Lstat(vault.ProfilePath("agy", "saved")); !os.IsNotExist(err) {
+			t.Fatalf("ambiguous login published a vault entry: %v", err)
+		}
+	}
+}
+
 func TestIsolatedAgyVaultRejectsInvalidOrChangingSources(t *testing.T) {
 	const token = `{"auth_method":"oauth","token":{"access_token":"isolated-access","refresh_token":"isolated-refresh"}}`
 	for _, fault := range []string{"missing-token", "invalid-token", "conflicting-aliases", "wrong-mode", "wrong-registration", "locked", "linked-token", "linked-directory", "oversized-token", "vault-in-source", "token-changed", "registration-changed", "directory-replaced", "session-started", "destination-created"} {
