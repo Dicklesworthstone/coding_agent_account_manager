@@ -119,3 +119,96 @@ echo '[]'`)
 		t.Fatal("redirected database was accepted")
 	}
 }
+
+func TestTransferSelected(t *testing.T) {
+	// The source also has an inactive login. The destination starts with
+	// another account selected. Import should preserve that selection until
+	// CAAM verifies the imported value and explicitly switches it.
+	const source = `
+case "$*" in
+'list --format json')
+  echo '[{"id":"ai","connections":[{"type":"credential","id":"new","method":"oauth"},{"type":"credential","id":"unused","method":"key"}]}]';;
+'export ai')
+  echo '[{"integrationID":"ai","id":"new","label":"work","active":true,"value":{"type":"oauth","methodID":"browser","access":"ACCESS","refresh":"REFRESH","expires":0,"metadata":{"tenant":"TEAM"}}},{"integrationID":"ai","id":"unused","label":"personal","active":false,"value":{"type":"key","key":"UNRELATED"}}]';;
+*) exit 1;;
+esac`
+	const destination = `
+case "$*" in
+'list --format json')
+  if test -e switched; then
+    echo '[{"id":"ai","connections":[{"type":"credential","id":"new","method":"oauth"},{"type":"credential","id":"old","method":"key"}]}]'
+  elif test -e imported; then
+    echo '[{"id":"ai","connections":[{"type":"credential","id":"old","method":"key"},{"type":"credential","id":"new","method":"oauth"}]}]'
+  else
+    echo '[{"id":"ai","connections":[{"type":"credential","id":"old","method":"key"}]}]'
+  fi;;
+'export ai')
+  old=true; new=false
+  if test -e switched; then old=false; new=true; fi
+  printf '[{"integrationID":"ai","id":"old","label":"old","active":%s,"value":{"type":"key","key":"OLD"}}' "$old"
+  if test -e imported; then
+    printf ',{"integrationID":"ai","id":"new","label":"work","active":%s,"value":{"type":"oauth","methodID":"browser","access":"ACCESS","refresh":"REFRESH","expires":0,"metadata":{"tenant":"TEAM"}}}' "$new"
+  fi
+  echo ']';;
+import)
+  test ! -e imported
+  cat > input
+  : > imported;;
+'switch ai new')
+  test -e imported
+  test ! -e switched
+  : > switched;;
+*) exit 1;;
+esac`
+	from, to := fakeAccounts(t, source), fakeAccounts(t, destination)
+	for range 2 {
+		id, err := TransferSelected(t.Context(), from, to, "ai")
+		if err != nil || id != "new" {
+			t.Fatalf("transfer: id=%q, err=%v", id, err)
+		}
+	}
+	input, err := os.ReadFile(filepath.Join(to.home, "input"))
+	var imported []credential
+	if err != nil || json.Unmarshal(input, &imported) != nil || len(imported) != 1 ||
+		imported[0].ID != "new" || !strings.Contains(string(input), "TEAM") ||
+		!strings.Contains(string(input), "REFRESH") || strings.Contains(string(input), "UNRELATED") {
+		t.Fatal("expected only the complete selected OAuth login on stdin")
+	}
+	for _, tc := range []struct {
+		name, script string
+	}{
+		{"ID collision", ": > imported\n" + strings.ReplaceAll(destination, "ACCESS", "MISMATCH")},
+		{"import silently skipped", strings.Replace(destination, ": > imported", ":", 1)},
+		{"changed on import", strings.ReplaceAll(destination, "TEAM", "MISMATCH")},
+		{"partial failure", strings.Replace(destination, ": > imported", ": > imported; echo ACCESS >&2; exit 2", 1)},
+		{"unconfirmed switch", strings.Replace(destination, ": > switched", ":", 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			to := fakeAccounts(t, tc.script)
+			id, err := TransferSelected(t.Context(), from, to, "ai")
+			if err == nil || id != "" || strings.Contains(err.Error(), "ACCESS") {
+				t.Fatalf("reported success or exposed credentials: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(to.home, "switched")); !os.IsNotExist(err) {
+				t.Fatal("selected an unverified credential")
+			}
+			if tc.name == "ID collision" {
+				if _, err := os.Stat(filepath.Join(to.home, "input")); !os.IsNotExist(err) {
+					t.Fatal("attempted to import a conflicting ID")
+				}
+			} else if !strings.Contains(err.Error(), "may have changed") {
+				t.Fatal("missing partial failure warning")
+			}
+		})
+	}
+	t.Run("source changed before import", func(t *testing.T) {
+		changing := strings.Replace(source, "'export ai')", "'export ai')\n  if test -e read; then echo '[]'; exit 0; fi\n  : > read", 1)
+		to := fakeAccounts(t, destination)
+		if _, err := TransferSelected(t.Context(), fakeAccounts(t, changing), to, "ai"); err == nil {
+			t.Fatal("accepted replaced source")
+		}
+		if _, err := os.Stat(filepath.Join(to.home, "input")); !os.IsNotExist(err) {
+			t.Fatal("published stale login")
+		}
+	})
+}

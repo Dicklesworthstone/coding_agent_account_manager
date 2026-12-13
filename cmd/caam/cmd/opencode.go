@@ -66,7 +66,51 @@ profile. These commands never read or replace legacy auth.json snapshots.`,
 		sub.Flags().StringP("profile", "p", "", "Use a stopped isolated OpenCode profile")
 		parent.AddCommand(sub)
 	}
+	for _, action := range []string{"capture", "activate"} {
+		help := "Copy the native selection into an existing isolated OpenCode profile"
+		if action == "activate" {
+			help = "Make the isolated OpenCode selection active in the native database"
+		}
+		parent.AddCommand(&cobra.Command{
+			Use:   action + " <integration-id> <profile>",
+			Short: help,
+			Args:  cobra.ExactArgs(2),
+			Long: help + `. Only the selected stored login is transferred.
+An existing credential with the same ID and a different value is preserved
+as a conflict. Stop both sessions first. The two copies share one grant,
+and an OAuth renewal can invalidate the other copy.`,
+			RunE: func(cmd *cobra.Command, args []string) error {
+				return transferOpenCode(cmd, args[0], args[1])
+			},
+		})
+	}
 	return parent
+}
+
+func transferOpenCode(cmd *cobra.Command, integration, name string) error {
+	ctx := cmd.Context()
+	native, err := opencode.NativeAccounts()
+	if err != nil {
+		return err
+	}
+	return profileStore.WithStoppedProfile(ctx, "opencode", name, func(p *profile.Profile, check func() error) error {
+		isolated, err := opencode.ProfileAccounts(ctx, p, check)
+		if err != nil {
+			return err
+		}
+		from, to := native, isolated
+		if cmd.Name() == "activate" {
+			from, to = isolated, native
+		}
+		return vault.WithMutationLockContext(ctx, func() error {
+			id, err := opencode.TransferSelected(ctx, from, to, integration)
+			if err != nil {
+				return err
+			}
+			cmd.Printf("Verified %s for %s in the destination. Both copies share this login.\n", id, integration)
+			return nil
+		})
+	})
 }
 
 func withOpenCodeAccounts(cmd *cobra.Command, use func(*opencode.Accounts) error) error {
