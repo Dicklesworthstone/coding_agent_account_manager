@@ -21,14 +21,14 @@ func TestNativeMonitorUsesCanonicalCredential(t *testing.T) {
 		}
 	}
 	m := NewMonitor(WithVault(v))
-	got, err := m.readAccessToken("cursor", "seat")
-	if err != nil || got != "cursor-root:"+filepath.Join(dir, "auth.json") {
-		t.Fatalf("monitor credential = %q, %v", got, err)
+	got, err := m.readProfileCredential("cursor", "seat")
+	if err != nil || got.AccessToken != "cursor-root:"+filepath.Join(dir, "auth.json") {
+		t.Fatalf("monitor credential = %+v, %v", got, err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "auth.json"), []byte(`{}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.readAccessToken("cursor", "seat"); err == nil {
+	if _, err := m.readProfileCredential("cursor", "seat"); err == nil {
 		t.Fatal("monitor silently used a stale alternate credential")
 	}
 }

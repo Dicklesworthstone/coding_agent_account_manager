@@ -3,15 +3,116 @@ package authfile
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestRenewalReceiptRetainsExistingFormatWithoutCreatingFiles(t *testing.T) {
+	vault := NewVault(filepath.Join(t.TempDir(), "absent-vault"))
+	for _, tc := range []struct {
+		provider, client, token, encoding string
+	}{
+		{"codex", CodexOAuthClientID, "synthetic-renewal", `{"client_id":"app_EMoamEEZ73f0CkXaXp7hrann","provider":"codex","refresh_token":"synthetic-renewal"}`},
+		{"gemini", "synthetic-client", "synthetic-renewal", `{"client_id":"synthetic-client","provider":"gemini","refresh_token":"synthetic-renewal"}`},
+	} {
+		digest, err := RenewalTokenDigest(tc.provider, tc.client, tc.token)
+		expected := sha256.Sum256([]byte(tc.encoding))
+		if err != nil || digest != fmt.Sprintf("%x", expected) {
+			t.Fatalf("existing %s receipt encoding changed: %v", tc.provider, err)
+		}
+		if err := vault.CheckRenewalReceipt(tc.provider, tc.client, tc.token); err != nil {
+			t.Fatalf("first-use receipt read: %v", err)
+		}
+	}
+	if _, err := os.Lstat(vault.BasePath()); !os.IsNotExist(err) {
+		t.Fatalf("receipt read created a vault: %v", err)
+	}
+	if ConsumedRenewalReceipt != "{\"version\":1,\"consumed\":true}\n" {
+		t.Fatal("existing receipt contents changed")
+	}
+}
+
+func TestRenewalReceiptRefusesMalformedAndUnsafeEvidenceReadOnly(t *testing.T) {
+	for _, kind := range []string{"absent", "empty", "consumed", "unknown-version", "partial", "oversized", "directory", "symlink", "hardlink"} {
+		t.Run(kind, func(t *testing.T) {
+			vault := NewVault(t.TempDir())
+			providerDir := filepath.Join(vault.BasePath(), "codex")
+			if err := os.MkdirAll(providerDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			path, err := vault.RenewalReceiptPath("codex", CodexOAuthClientID, "synthetic-renewal")
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := ""
+			switch kind {
+			case "consumed":
+				body = ConsumedRenewalReceipt
+			case "unknown-version":
+				body = "{\"version\":2,\"consumed\":true}\n"
+			case "partial":
+				body = "{\"version\":1"
+			case "oversized":
+				body = strings.Repeat("x", 4096)
+			}
+			switch kind {
+			case "absent":
+			case "directory":
+				if err := os.Mkdir(path, 0700); err != nil {
+					t.Fatal(err)
+				}
+			case "symlink", "hardlink":
+				target := filepath.Join(t.TempDir(), "receipt")
+				if err := os.WriteFile(target, []byte(ConsumedRenewalReceipt), 0600); err != nil {
+					t.Fatal(err)
+				}
+				link := os.Link
+				if kind == "symlink" {
+					link = os.Symlink
+				}
+				if err := link(target, path); err != nil {
+					t.Skipf("file links unavailable: %v", err)
+				}
+			default:
+				if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, beforeErr := os.Lstat(path)
+			err = vault.CheckRenewalReceipt("codex", CodexOAuthClientID, "synthetic-renewal")
+			allowed := kind == "absent" || kind == "empty"
+			if (err == nil) != allowed || errors.Is(err, ErrConsumedRenewalToken) != (kind == "consumed") {
+				t.Fatalf("receipt %s: %v", kind, err)
+			}
+			if err != nil && strings.Contains(err.Error(), "synthetic-renewal") {
+				t.Fatal("receipt diagnostic exposed renewal credentials")
+			}
+			after, afterErr := os.Lstat(path)
+			if os.IsNotExist(beforeErr) {
+				if !os.IsNotExist(afterErr) {
+					t.Fatal("absent receipt was created")
+				}
+			} else if afterErr != nil || !os.SameFile(before, after) || before.Mode() != after.Mode() || before.Size() != after.Size() {
+				t.Fatal("receipt admission modified its evidence")
+			}
+			if kind != "directory" && kind != "absent" && kind != "symlink" && kind != "hardlink" {
+				data, readErr := os.ReadFile(path)
+				if readErr != nil || string(data) != body {
+					t.Fatal("receipt contents changed")
+				}
+			}
+		})
+	}
+}
 
 func TestVaultWithMutationLockReleasesAfterOperationFailure(t *testing.T) {
 	vault := NewVault(filepath.Join(t.TempDir(), "vault"))
@@ -36,6 +137,59 @@ func TestVaultWithMutationLockReleasesAfterOperationFailure(t *testing.T) {
 	}
 	if err := vault.WithMutationLock(func() error { return nil }); err != nil {
 		t.Fatalf("failed operation retained the lock: %v", err)
+	}
+}
+
+func TestIndependentDirectoryLeaseDoesNotRecursivelyLockVaultPublication(t *testing.T) {
+	root := t.TempDir()
+	vault := NewVault(filepath.Join(root, "vault"))
+	stateDir := filepath.Join(root, "sync")
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := vault.WithMutationLock(func() error {
+		release, err := AcquireDirectoryMutationLock(ctx, stateDir)
+		if err != nil {
+			return err
+		}
+		defer release()
+		waiting, stop := context.WithTimeout(ctx, 30*time.Millisecond)
+		defer stop()
+		other, err := AcquireDirectoryMutationLock(waiting, stateDir)
+		other()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("independent state lease did not serialize another writer: %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("state lease recursively locked credential publication: %v", err)
+	}
+	release, err := AcquireDirectoryMutationLock(ctx, stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	release()
+}
+
+func TestVaultMutationContextCancelsBeforeEnteringBusyOperation(t *testing.T) {
+	vault := NewVault(t.TempDir())
+	if err := vault.WithMutationLock(func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+		called := false
+		err := vault.WithMutationLockContext(ctx, func() error {
+			called = true
+			return nil
+		})
+		if called || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("busy operation ignored cancellation: called=%v, err=%v", called, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := vault.WithMutationLockContext(context.Background(), func() error { return nil }); err != nil {
+		t.Fatalf("canceled waiter retained a lock: %v", err)
 	}
 }
 

@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 )
 
 // UsageWindow represents a rate limit window with utilization data.
@@ -81,6 +83,10 @@ type UsageInfo struct {
 	// ProfileName is the CAAM profile name (if known).
 	ProfileName string `json:"profile_name,omitempty"`
 
+	// CredentialIdentity binds an in-memory saved-profile measurement to the
+	// exact grant that was checked. Serialized quota cannot authorize a switch.
+	CredentialIdentity *authfile.AccountIdentity `json:"-"`
+
 	// HTTPStatus is the provider's HTTP status for a failed usage request,
 	// when there was one. Not serialized; it lets callers tell a credential
 	// rejection (401) from a 403 an edge proxy may send.
@@ -117,6 +123,12 @@ type UsageInfo struct {
 
 	// Credits contains credit balance info (Codex only).
 	Credits *CreditInfo `json:"credits,omitempty"`
+
+	// ResetCredits is Claude's display-only inventory of unused limit resets.
+	// These are not measured capacity: no reset is redeemed, and their
+	// presence never changes quota eligibility, headroom or rotation scores.
+	// Nil means that this response did not supply a readable inventory.
+	ResetCredits *ResetCreditInfo `json:"reset_credits,omitempty"`
 
 	// AccountID is the provider's own identifier for the account these
 	// figures belong to, when the source reports one.
@@ -228,7 +240,8 @@ func (u *UsageInfo) NumericQuotaKnown() bool {
 	default:
 		return false
 	}
-	if u.PrimaryWindow == nil && (!legacy || u.SecondaryWindow == nil) {
+	grouped := u.Provider == "agy" && len(u.ScopedWindows) > 0
+	if !grouped && u.PrimaryWindow == nil && (!legacy || u.SecondaryWindow == nil) {
 		return false
 	}
 	valid := func(w *UsageWindow) bool {
@@ -257,6 +270,38 @@ type CreditInfo struct {
 	Unlimited  bool     `json:"unlimited"`
 	Balance    *float64 `json:"balance,omitempty"`
 }
+
+// ResetCreditInfo contains only display-safe fields from a Claude reset
+// inventory. Redemption handles and event properties are never retained.
+// AvailableCount sums remaining resets in active, unpaused, unexpired grants;
+// a grant may still require a provider-specific condition before it is usable.
+type ResetCreditInfo struct {
+	Eligible         bool               `json:"eligible"`
+	IneligibleReason string             `json:"ineligible_reason,omitempty"`
+	AvailableCount   int                `json:"available_count"`
+	ByKind           map[string]int     `json:"by_kind"`
+	Grants           []ResetCreditGrant `json:"grants"`
+}
+
+// ResetCreditGrant describes one active grant without its redemption handle.
+// Optional booleans preserve the difference between false and not reported;
+// an omitted expiry is an open bound, represented by a zero EndsAt.
+type ResetCreditGrant struct {
+	Kind            string    `json:"kind"`
+	ResetsLeft      int       `json:"resets_left"`
+	EndsAt          time.Time `json:"ends_at,omitzero"`
+	UsableNow       *bool     `json:"usable_now,omitempty"`
+	GivesBackWeekly *bool     `json:"gives_back_weekly,omitempty"`
+}
+
+// Reset-credit kinds are derived from the quota windows a grant clears, not
+// its promotional label or its provider type (which may call scoped resets full).
+const (
+	ResetCreditFull    = "full"
+	ResetCreditFable   = "fable"
+	ResetCreditSession = "session"
+	ResetCreditOther   = "other"
+)
 
 // Fetcher defines the interface for fetching usage data.
 type Fetcher interface {
@@ -292,6 +337,17 @@ func (u *UsageInfo) AvailabilityScore() int {
 func (u *UsageInfo) AvailabilityScoreForModel(model string) int {
 	if u == nil || u.Error != "" || !u.NumericQuotaKnown() {
 		return 0
+	}
+	if u.Provider == "agy" {
+		windows := u.agyWindowsForModel(model)
+		if len(windows) == 0 {
+			return 0
+		}
+		worst := 0.0
+		for _, window := range windows {
+			worst = math.Max(worst, windowUtilization(window))
+		}
+		return int(math.Floor(100*(1-worst) + 1e-9))
 	}
 
 	// Base score starts at 100
@@ -348,6 +404,9 @@ func (u *UsageInfo) premiumWindows(model string) []*UsageWindow {
 func (u *UsageInfo) modelWindowsForModel(model string) []*UsageWindow {
 	if u == nil {
 		return nil
+	}
+	if u.Provider == "agy" {
+		return u.agyWindowsForModel(model)
 	}
 	out := make([]*UsageWindow, 0, len(u.ModelWindows)+len(u.ScopedWindows))
 	seen := make(map[*UsageWindow]bool)
@@ -528,6 +587,9 @@ func (u *UsageInfo) IsNearLimit(threshold float64) bool {
 func (u *UsageInfo) IsNearLimitForModel(threshold float64, model string) bool {
 	if u == nil {
 		return false
+	}
+	if u.Provider == "agy" && len(u.agyWindowsForModel(model)) == 0 {
+		return true
 	}
 
 	atLimit := func(w *UsageWindow) bool {

@@ -92,6 +92,7 @@ func newShallowTestRoot() *cobra.Command {
 	create.Flags().String("from-claude-json", "", "")
 	create.Flags().Bool("force", false, "")
 	create.Flags().Bool("json", false, "")
+	create.Flags().Bool("host-keychain", false, "")
 
 	list := &cobra.Command{
 		Use:  "list",
@@ -109,12 +110,13 @@ func newShallowTestRoot() *cobra.Command {
 
 	parent := &cobra.Command{Use: "shallow-profile"}
 	parent.PersistentFlags().String("base", "", "")
-	parent.AddCommand(create, list, del)
+	parent.AddCommand(create, list, del, newShallowKeychainCommand())
 
 	spawn := &cobra.Command{
-		Use:  "shallow-spawn <name> -- <cmd>",
-		Args: shallowSpawnCmd.Args,
-		RunE: shallowSpawnCmd.RunE,
+		Use:               "shallow-spawn <name> -- <cmd>",
+		Args:              shallowSpawnCmd.Args,
+		RunE:              shallowSpawnCmd.RunE,
+		PersistentPreRunE: shallowSpawnCmd.PersistentPreRunE,
 	}
 	spawn.SetFlagErrorFunc(shallowSpawnCmd.FlagErrorFunc())
 	spawn.Flags().String("base", "", "")

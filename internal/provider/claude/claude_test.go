@@ -917,6 +917,169 @@ func TestPrepareProfileWithAPIKey(t *testing.T) {
 // Env Tests
 // =============================================================================
 
+func TestClaudeAPIKeyEnvironmentUsesSelectedSavedAccount(t *testing.T) {
+	for _, scenario := range []string{
+		"unenrolled", "helper", "helper with saved input", "helper ignores legacy key", "saved auth", "saved legacy state",
+		"saved auth ignores legacy helper", "modern OAuth", "stale API-key registration", "legacy OAuth primary",
+		"empty primary", "malformed primary", "conflicting keys", "key and helper", "stored bearer conflict",
+	} {
+		t.Run(scenario, func(t *testing.T) {
+			_, prof := claudeLifecycleFixture(t)
+			prof.AuthMode = string(provider.AuthModeAPIKey)
+			xdg, legacy := claudeConfigDirForProfile(prof), claudeLegacyDirForProfile(prof)
+			files := make(map[string]string)
+			wantKey, wantAmbient, wantError := "", false, false
+			switch scenario {
+			case "unenrolled":
+				wantAmbient = true
+			case "helper", "helper with saved input", "helper ignores legacy key":
+				files[filepath.Join(xdg, "settings.json")] = `{"apiKeyHelper":"synthetic-helper-command"}`
+				wantAmbient = true
+				if scenario == "helper with saved input" {
+					files[filepath.Join(xdg, "settings.json")] = `{"apiKeyHelper":"synthetic-helper-command","env":{"ANTHROPIC_API_KEY":"synthetic-helper-input"}}`
+				} else if scenario == "helper ignores legacy key" {
+					files[filepath.Join(legacy, ".claude.json")] = `{"apiKey":"synthetic-ignored-key"}`
+				}
+			case "saved auth", "saved auth ignores legacy helper":
+				files[filepath.Join(xdg, "auth.json")] = `{"api_key":"synthetic-selected-key"}`
+				wantKey = "synthetic-selected-key"
+				if scenario == "saved auth ignores legacy helper" {
+					files[filepath.Join(legacy, "settings.json")] = `{"apiKeyHelper":"synthetic-ignored-helper"}`
+				}
+			case "saved legacy state":
+				files[filepath.Join(prof.HomePath(), ".claude.json")] = `{"primaryApiKey":"synthetic-selected-key"}`
+				wantKey = "synthetic-selected-key"
+			case "modern OAuth", "stale API-key registration":
+				files[filepath.Join(xdg, ".credentials.json")] = string(claudeVerificationTestGrant(t, time.Now().Add(time.Hour)))
+				files[filepath.Join(legacy, ".claude.json")] = `{"primaryApiKey":"synthetic-ignored-key"}`
+				if scenario == "modern OAuth" {
+					prof.AuthMode = string(provider.AuthModeOAuth)
+				} else {
+					wantError = true
+				}
+			case "legacy OAuth primary", "empty primary", "malformed primary":
+				primary := `{"accessToken":"synthetic-selected-oauth"}`
+				if scenario == "empty primary" {
+					primary = `{}`
+				} else if scenario == "malformed primary" {
+					primary = `{`
+				}
+				files[filepath.Join(xdg, "auth.json")] = primary
+				files[filepath.Join(xdg, ".claude.json")] = `{"apiKey":"synthetic-secondary-key"}`
+				wantError = true
+			case "conflicting keys":
+				files[filepath.Join(xdg, "auth.json")] = `{"apiKey":"synthetic-selected-key","api_key":"synthetic-other-key"}`
+				wantError = true
+			case "key and helper":
+				files[filepath.Join(xdg, "settings.json")] = `{"apiKey":"synthetic-selected-key","apiKeyHelper":"synthetic-helper"}`
+				wantError = true
+			case "stored bearer conflict":
+				files[filepath.Join(xdg, "settings.json")] = `{"env":{"ANTHROPIC_API_KEY":"synthetic-selected-key","ANTHROPIC_AUTH_TOKEN":"synthetic-other-token"}}`
+				wantError = true
+			}
+			for path, data := range files {
+				writeClaudeLifecycleJSON(t, path, data)
+			}
+			changes, err := provider.ProfileEnvironment(context.Background(), New(), prof)
+			if (err != nil) != wantError {
+				t.Fatalf("selected account environment error = %v, want error %v", err, wantError)
+			}
+			if err != nil {
+				if strings.Contains(err.Error(), "synthetic-") {
+					t.Fatal("environment failure disclosed saved credentials")
+				}
+				return
+			}
+			inherited := []string{"ANTHROPIC_API_KEY=synthetic-ambient-key", "OPENAI_API_KEY=synthetic-unrelated"}
+			for _, key := range []string{"ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS"} {
+				inherited = append(inherited, key+"=synthetic-ambient")
+			}
+			merged := make(map[string]string)
+			for _, assignment := range provider.MergeEnvironment(inherited, changes, nil) {
+				key, value, _ := strings.Cut(assignment, "=")
+				merged[key] = value
+			}
+			if wantAmbient {
+				wantKey = "synthetic-ambient-key"
+			}
+			if merged["ANTHROPIC_API_KEY"] != wantKey || merged["OPENAI_API_KEY"] != "synthetic-unrelated" {
+				t.Fatal("launch environment selected the wrong account or removed an unrelated provider input")
+			}
+			for _, key := range []string{"ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS"} {
+				_, present := merged[key]
+				if present != wantAmbient {
+					t.Errorf("ambient %s presence = %v, want %v", key, present, wantAmbient)
+				}
+			}
+			for path, before := range files {
+				if after, err := os.ReadFile(path); err != nil || string(after) != before {
+					t.Fatal("environment inspection changed saved authentication")
+				}
+			}
+		})
+	}
+}
+
+func TestClaudeImportedHelperRetainsStoredInputWithoutProbing(t *testing.T) {
+	_, prof := claudeLifecycleFixture(t)
+	p := New()
+	if err := p.PrepareProfile(context.Background(), prof); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	helper, marker := filepath.Join(dir, "selected-helper.sh"), filepath.Join(dir, "helper-ran")
+	if err := os.WriteFile(helper, []byte("#!/bin/sh\nprintf invoked > '"+marker+"'\nprintf synthetic-helper-output\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	source := filepath.Join(dir, "settings.json")
+	writeClaudeLifecycleJSON(t, source, fmt.Sprintf(`{"apiKeyHelper":%q,"env":{"ANTHROPIC_API_KEY":"synthetic-stored-helper-input"}}`, helper))
+	if _, err := p.ImportAuth(context.Background(), source, prof); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.PrepareRun(context.Background(), prof); err != nil {
+		t.Fatal(err)
+	}
+	changes, err := provider.ProfileEnvironment(context.Background(), p, prof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, pinned := changes.Set["ANTHROPIC_API_KEY"]; pinned {
+		t.Fatal("helper input was exported as a direct credential")
+	}
+	wantInput := "ANTHROPIC_API_KEY=synthetic-ambient-helper-input"
+	foundInput := false
+	for _, entry := range provider.MergeEnvironment([]string{wantInput}, changes, nil) {
+		foundInput = foundInput || entry == wantInput
+	}
+	if !foundInput {
+		t.Fatal("selected helper lost its documented ambient input")
+	}
+	settingsPath := filepath.Join(changes.Set["CLAUDE_CONFIG_DIR"], "settings.json")
+	before, err := os.ReadFile(settingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings := readClaudeLifecycleJSON(t, settingsPath)
+	if settings["apiKeyHelper"] != helper || settings["env"].(map[string]any)["ANTHROPIC_API_KEY"] != "synthetic-stored-helper-input" {
+		t.Fatal("native helper or its stored environment changed during import/preparation")
+	}
+	requests := 0
+	setClaudeVerificationTestTransport(t, func(*http.Request) (*http.Response, error) {
+		requests++
+		return nil, errors.New("unexpected provider request")
+	})
+	result, err := p.VerifyCredential(context.Background(), prof)
+	if err != nil || result.Outcome != provider.VerificationUnsupported || result.Code != "credential_helper_unsupported" || requests != 0 {
+		t.Fatal("verification treated helper input as a direct stored credential")
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("read-only environment or verification executed the selected helper")
+	}
+	if after, err := os.ReadFile(settingsPath); err != nil || !bytes.Equal(before, after) {
+		t.Fatal("verification changed the selected helper configuration")
+	}
+}
+
 func TestEnv(t *testing.T) {
 	t.Run("sets HOME", func(t *testing.T) {
 		tmpDir := t.TempDir()
@@ -1937,6 +2100,49 @@ func TestImportAuthRecapturesNativeAuthority(t *testing.T) {
 // ImportAuth Tests
 // =============================================================================
 
+func TestClaudeSecondaryKeyImportPreservesPrimaryMode(t *testing.T) {
+	for _, primary := range []string{".credentials.json", "auth.json"} {
+		for _, sourceName := range []string{"auth.json", ".claude.json", "settings.json"} {
+			if primary == sourceName {
+				continue
+			}
+			t.Run(primary+"/"+sourceName, func(t *testing.T) {
+				_, prof := claudeLifecycleFixture(t)
+				p := New()
+				if err := p.PrepareProfile(context.Background(), prof); err != nil {
+					t.Fatal(err)
+				}
+				data := `{"accessToken":"synthetic-primary-oauth"}`
+				if primary == ".credentials.json" {
+					data = string(claudeVerificationTestGrant(t, time.Now().Add(time.Hour)))
+				}
+				primaryPath := filepath.Join(claudeConfigDirForProfile(prof), primary)
+				writeClaudeLifecycleJSON(t, primaryPath, data)
+				source := filepath.Join(t.TempDir(), sourceName)
+				writeClaudeLifecycleJSON(t, source, `{"apiKey":"synthetic-secondary-key"}`)
+				if _, err := p.ImportAuth(context.Background(), source, prof); err != nil {
+					t.Fatal(err)
+				}
+				if prof.AuthMode != string(provider.AuthModeOAuth) {
+					t.Fatal("a secondary key relabeled the selected OAuth primary")
+				}
+				requests := 0
+				setClaudeVerificationTestTransport(t, func(*http.Request) (*http.Response, error) {
+					requests++
+					return nil, errors.New("unexpected provider request")
+				})
+				result, err := p.VerifyCredential(context.Background(), prof)
+				if err != nil || result.Outcome != provider.VerificationUnsupported || requests != 0 {
+					t.Fatalf("mixed-source verification probed an ignored key: %+v, %v", result, err)
+				}
+				if after, err := os.ReadFile(primaryPath); err != nil || string(after) != data {
+					t.Fatal("secondary import changed the selected OAuth credential")
+				}
+			})
+		}
+	}
+}
+
 func TestImportAuth(t *testing.T) {
 	t.Run("imports .credentials.json", func(t *testing.T) {
 		tmpDir := t.TempDir()
@@ -2049,6 +2255,149 @@ func writeClaudeImportTestBinding(t *testing.T, path string, credentials []byte,
 	}
 	writeClaudeLifecycleJSON(t, path, string(metadata))
 	return metadata
+}
+
+func TestImportedClaudeAccountCanSnapshotActivateAndExecute(t *testing.T) {
+	for _, document := range []string{".credentials.json", "auth.json", "settings.json", ".claude.json"} {
+		t.Run(document, func(t *testing.T) {
+			home, _ := claudeLifecycleFixture(t)
+			ctx := context.Background()
+			p := New()
+			store := profile.NewStore(filepath.Join(t.TempDir(), "profiles"))
+			prof, err := store.Create("claude", "imported", "oauth")
+			if err != nil {
+				t.Fatal(err)
+			}
+			credentials := claudeImportTestCredential(t, "selected-team", time.Now().Add(time.Hour))
+			sourceData := string(credentials)
+			switch document {
+			case "auth.json":
+				sourceData = `{"apiKey":"synthetic-imported-key"}`
+			case "settings.json":
+				sourceData = `{"env":{"ANTHROPIC_API_KEY":"synthetic-imported-key"},"permissions":{"allow":["Read"]}}`
+			case ".claude.json":
+				sourceData = `{"primaryApiKey":"synthetic-imported-key","hasCompletedOnboarding":true}`
+			}
+			source := filepath.Join(t.TempDir(), document)
+			writeClaudeLifecycleJSON(t, source, sourceData)
+			if _, err := p.ImportAuth(ctx, source, prof); err != nil {
+				t.Fatal(err)
+			}
+			if err := prof.Save(); err != nil {
+				t.Fatal(err)
+			}
+			configDir, err := prof.ClaudeConfigDir()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if document == ".credentials.json" {
+				legacy, err := os.ReadFile(filepath.Join(configDir, ".claude.json"))
+				if err != nil && !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
+				if bytes.Contains(legacy, []byte("oauthAccount")) {
+					t.Fatal("fixture unexpectedly imported a legacy account label")
+				}
+			} else if prof.AuthMode != "api-key" {
+				t.Fatal("stored key import did not select API-key execution")
+			}
+			observed := map[string][]byte{}
+			for _, name := range []string{".credentials.json", "auth.json", "settings.json", ".claude.json", identity.ClaudeIdentityCacheFile} {
+				data, err := os.ReadFile(filepath.Join(configDir, name))
+				if err != nil && !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
+				observed[name] = data
+			}
+			liveCredential := filepath.Join(home, ".claude", ".credentials.json")
+			liveData := string(claudeImportTestCredential(t, "unrelated-native", time.Now().Add(-time.Hour)))
+			writeClaudeLifecycleJSON(t, liveCredential, liveData)
+			vault := authfile.NewVault(filepath.Join(t.TempDir(), "vault"))
+			snapshotPublished := false
+			nativeVerifications, selectedVerifications := 0, 0
+			vault.ClaudeIdentityVerifier = func(_ context.Context, data []byte) (*identity.ClaudeIdentityBinding, error) {
+				if string(data) == liveData && snapshotPublished {
+					// Ordinary activation preserves outgoing native credentials
+					// through the same identity strategy. This is allowed only
+					// after the isolated snapshot has finished without reading it.
+					nativeVerifications++
+					return nil, identity.ErrClaudeTokenExpired
+				}
+				if document != ".credentials.json" || !bytes.Equal(data, credentials) {
+					t.Fatal("snapshot verified another account or an API key as OAuth")
+				}
+				selectedVerifications++
+				fingerprint, err := identity.ClaudeCredentialFingerprint(data)
+				if err != nil {
+					return nil, err
+				}
+				return &identity.ClaudeIdentityBinding{
+					Identity:              identity.Identity{Provider: "claude", AccountID: "selected-account", OrganizationID: "selected-team", Email: "selected@example.invalid", Verified: true},
+					CredentialFingerprint: fingerprint, VerifiedAt: time.Now().UTC(),
+				}, nil
+			}
+			if err := store.BackupToVault(vault, "claude", "imported", "portable"); err != nil {
+				t.Fatalf("imported account could not reach the vault: %v", err)
+			}
+			if got, err := os.ReadFile(liveCredential); err != nil || string(got) != liveData {
+				t.Fatalf("snapshot changed unrelated native account: %v", err)
+			}
+			if nativeVerifications != 0 || (selectedVerifications == 1) != (document == ".credentials.json") {
+				t.Fatalf("snapshot used wrong verification sources: native=%d, selected=%d", nativeVerifications, selectedVerifications)
+			}
+			snapshotPublished = true
+			if _, err := vault.Switch(authfile.ClaudeAuthFiles(), "portable", authfile.SwitchOptions{BackupMode: "always"}); err != nil {
+				t.Fatalf("snapshot could not activate: %v", err)
+			}
+			if nativeVerifications == 0 {
+				t.Fatal("activation did not inspect its outgoing native recovery source")
+			}
+			if document == ".credentials.json" {
+				if got, err := os.ReadFile(liveCredential); err != nil || !bytes.Equal(got, credentials) {
+					t.Fatalf("activation did not select the imported OAuth grant: %v", err)
+				}
+			} else {
+				if _, err := os.Lstat(liveCredential); !os.IsNotExist(err) {
+					t.Fatalf("API-key activation retained a native OAuth primary: %v", err)
+				}
+				name, data, err := authfile.ReadLiveCredential(authfile.ClaudeAuthFiles())
+				if err != nil {
+					t.Fatal(err)
+				}
+				key, helper, err := authfile.ClaudeStoredAPIKey(map[string][]byte{name: data})
+				if err != nil || helper || key != "synthetic-imported-key" {
+					t.Fatalf("activation selected another key: helper=%t, error=%v", helper, err)
+				}
+			}
+			for name, before := range observed {
+				got, err := os.ReadFile(filepath.Join(configDir, name))
+				if err != nil && !os.IsNotExist(err) || !bytes.Equal(got, before) || before == nil && !os.IsNotExist(err) {
+					t.Fatalf("snapshot/activation changed isolated artifact %s: %v", name, err)
+				}
+			}
+			// The original isolated account still selects its own credential
+			// after snapshot and native activation, even with a competing shell key.
+			t.Setenv("ANTHROPIC_API_KEY", "unrelated-ambient-key")
+			env, err := provider.ProfileEnvironment(ctx, p, prof)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if runtime.GOOS != "windows" {
+				script := `printf '%s' "$ANTHROPIC_API_KEY"`
+				want := []byte("synthetic-imported-key")
+				if document == ".credentials.json" {
+					script = `test -z "$ANTHROPIC_API_KEY" && cat "$CLAUDE_CONFIG_DIR/.credentials.json"`
+					want = credentials
+				}
+				child := exec.CommandContext(ctx, "sh", "-c", script)
+				child.Env = provider.MergeEnvironment(os.Environ(), env, nil)
+				got, err := child.Output()
+				if err != nil || !bytes.Equal(got, want) {
+					t.Fatalf("isolated child did not retain the imported account: %v", err)
+				}
+			}
+		})
+	}
 }
 
 func TestImportAuthCarriesVerifiedOrganizationOffline(t *testing.T) {
@@ -2384,12 +2733,12 @@ func TestClaudeImportRejectsSharedDestinationAliases(t *testing.T) {
 
 func TestImportSettingsSelectsCredentialMode(t *testing.T) {
 	for _, tc := range []struct {
-		name, settings, mode string
+		name, settings, mode, launchKey string
 	}{
-		{"helper", `{"apiKeyHelper":"selected-helper"}`, "api-key"},
-		{"key", `{"apiKey":"synthetic-selected-key"}`, "api-key"},
-		{"environment key", `{"env":{"ANTHROPIC_API_KEY":"synthetic-selected-key"}}`, "api-key"},
-		{"OAuth token", `{"env":{"CLAUDE_CODE_OAUTH_TOKEN":"synthetic-selected-token"}}`, "oauth"},
+		{"helper", `{"apiKeyHelper":"selected-helper"}`, "api-key", "synthetic-helper-input"},
+		{"key", `{"apiKey":"synthetic-selected-key"}`, "api-key", "synthetic-selected-key"},
+		{"environment key", `{"env":{"ANTHROPIC_API_KEY":"synthetic-selected-key"}}`, "api-key", "synthetic-selected-key"},
+		{"OAuth token", `{"env":{"CLAUDE_CODE_OAUTH_TOKEN":"synthetic-selected-token"}}`, "oauth", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, prof := claudeLifecycleFixture(t)
@@ -2410,12 +2759,16 @@ func TestImportSettingsSelectsCredentialMode(t *testing.T) {
 				t.Fatal(err)
 			}
 			merged := provider.MergeEnvironment([]string{"ANTHROPIC_API_KEY=synthetic-helper-input"}, changes, nil)
-			found := false
-			for _, value := range merged {
-				found = found || value == "ANTHROPIC_API_KEY=synthetic-helper-input"
+			var launchKey string
+			for _, entry := range merged {
+				if key, value, _ := strings.Cut(entry, "="); key == "ANTHROPIC_API_KEY" {
+					launchKey = value
+				}
 			}
-			if found != (tc.mode == "api-key") {
-				t.Fatalf("imported mode does not control the helper's ambient key input: %v", merged)
+			// A direct saved key selects its account. Only helper enrollment
+			// keeps the caller's key as input to the selected helper.
+			if launchKey != tc.launchKey {
+				t.Fatal("imported settings did not retain the selected credential or helper input")
 			}
 		})
 	}
@@ -2665,6 +3018,144 @@ func TestValidateTokenPassive_ClaudeRenewalUsesSelectedGrant(t *testing.T) {
 				t.Fatalf("passive validation modified the native credential: %v", err)
 			}
 		})
+	}
+}
+
+func TestValidateTokenPassive_ExpiryBelongsToSelectedArtifact(t *testing.T) {
+	past := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
+	future := time.Now().Add(4 * time.Hour).Truncate(time.Second)
+	modern := func(expiry time.Time, refresh bool) string {
+		oauth := map[string]any{"accessToken": "synthetic-primary-access"}
+		if !expiry.IsZero() {
+			oauth["expiresAt"] = expiry.UnixMilli()
+		}
+		if refresh {
+			oauth["refreshToken"] = "synthetic-primary-refresh"
+		}
+		data, err := json.Marshal(map[string]any{"claudeAiOauth": oauth})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	legacyAuth := func(expiry time.Time) string {
+		return fmt.Sprintf(`{"access_token":"synthetic-legacy-access","expires_at":%q}`, expiry.Format(time.RFC3339))
+	}
+	legacyState := func(expiry time.Time) string {
+		return fmt.Sprintf(`{"sessionKey":"synthetic-legacy-session","expiresAt":%d}`, expiry.UnixMilli())
+	}
+	for _, layout := range []string{"XDG", "legacy"} {
+		for _, tc := range []struct {
+			name    string
+			files   map[string]string
+			valid   bool
+			expires time.Time
+		}{
+			{"modern token ignores expired legacy state", map[string]string{".credentials.json": modern(future, false), ".claude.json": legacyState(past)}, true, future},
+			{"modern token ignores expired auth file", map[string]string{".credentials.json": modern(future, false), "auth.json": legacyAuth(past)}, true, future},
+			{"empty secondary auth does not invalidate modern primary", map[string]string{".credentials.json": modern(future, false), "auth.json": `{}`}, true, future},
+			{"renewable modern token ignores expired secondary grants", map[string]string{".credentials.json": modern(past, true), "auth.json": legacyAuth(past), ".claude.json": legacyState(past)}, true, past},
+			{"unknown modern expiry does not borrow old deadline", map[string]string{".credentials.json": modern(time.Time{}, true), ".claude.json": legacyState(past)}, true, time.Time{}},
+			{"expired selected modern token remains invalid", map[string]string{".credentials.json": modern(past, false), "auth.json": legacyAuth(future), ".claude.json": legacyState(future)}, false, past},
+			{"empty modern primary cannot borrow legacy grant", map[string]string{".credentials.json": `{}`, ".claude.json": legacyState(future)}, false, time.Time{}},
+			{"malformed modern primary cannot borrow legacy grant", map[string]string{".credentials.json": `{broken`, ".claude.json": legacyState(future)}, false, time.Time{}},
+			{"malformed secondary auth stays invalid", map[string]string{".credentials.json": modern(future, true), "auth.json": `{broken`}, false, time.Time{}},
+			{"malformed mixed state stays invalid", map[string]string{".credentials.json": modern(future, true), ".claude.json": `{broken`}, false, time.Time{}},
+			{"legacy auth ignores older state", map[string]string{"auth.json": legacyAuth(future), ".claude.json": legacyState(past)}, true, future},
+			{"expired selected legacy auth remains invalid", map[string]string{"auth.json": legacyAuth(past), ".claude.json": legacyState(future)}, false, past},
+			{"empty legacy primary cannot borrow state", map[string]string{"auth.json": `{}`, ".claude.json": legacyState(future)}, false, time.Time{}},
+			{"legacy API key does not borrow state expiry", map[string]string{"auth.json": `{"apiKey":"synthetic-stored-key"}`, ".claude.json": legacyState(past)}, true, time.Time{}},
+			{"selected legacy state retains its expiry", map[string]string{".claude.json": legacyState(future)}, true, future},
+			{"expired selected legacy state remains invalid", map[string]string{".claude.json": legacyState(past)}, false, past},
+			{"configured helper remains usable", map[string]string{"settings.json": `{"apiKeyHelper":"synthetic-helper-must-not-execute"}`, ".claude.json": `{"projects":{},"expiresAt":1}`}, true, time.Time{}},
+		} {
+			t.Run(layout+"/"+tc.name, func(t *testing.T) {
+				_, prof := claudeLifecycleFixture(t)
+				dir := claudeConfigDirForProfile(prof)
+				if layout == "legacy" {
+					dir = claudeLegacyDirForProfile(prof)
+				}
+				before := make(map[string]os.FileInfo)
+				for name, content := range tc.files {
+					path := filepath.Join(dir, name)
+					if layout == "legacy" && name == ".claude.json" {
+						path = filepath.Join(prof.HomePath(), name)
+					}
+					writeClaudeLifecycleJSON(t, path, content)
+					info, err := os.Stat(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					before[path] = info
+				}
+				result, err := New().ValidateToken(context.Background(), prof, true)
+				if err != nil || result == nil || result.Valid != tc.valid {
+					t.Fatalf("validation = %+v, %v; want valid=%v", result, err, tc.valid)
+				}
+				if !result.ExpiresAt.Equal(tc.expires) {
+					t.Fatalf("expiry = %v, want selected artifact expiry %v", result.ExpiresAt, tc.expires)
+				}
+				if result.Method != "passive" || (result.Error == "") != tc.valid {
+					t.Fatalf("inconsistent passive outcome: %+v", result)
+				}
+				for path, info := range before {
+					data, err := os.ReadFile(path)
+					if err != nil || string(data) != tc.files[filepath.Base(path)] {
+						t.Fatalf("validation changed stored authentication at %s: %v", path, err)
+					}
+					after, err := os.Stat(path)
+					if err != nil || !os.SameFile(info, after) || info.Mode() != after.Mode() || !info.ModTime().Equal(after.ModTime()) {
+						t.Fatalf("validation changed file identity at %s: %v", path, err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestValidateTokenPassive_EmptyLegacyAuthPreservesSettingsMode(t *testing.T) {
+	for _, layout := range []string{"XDG", "legacy"} {
+		for _, mode := range []provider.AuthMode{provider.AuthModeOAuth, provider.AuthModeAPIKey} {
+			for _, tc := range []struct {
+				name, settings string
+				valid          bool
+			}{
+				{"helper", `{"apiKeyHelper":"synthetic-helper-must-not-execute"}`, true},
+				{"stored key", `{"apiKey":"synthetic-stored-key"}`, true},
+				{"policy only", `{"model":"sonnet"}`, false},
+				{"invalid helper", `{"apiKeyHelper":42}`, false},
+				{"missing settings", "", false},
+			} {
+				t.Run(layout+"/"+string(mode)+"/"+tc.name, func(t *testing.T) {
+					_, prof := claudeLifecycleFixture(t)
+					prof.AuthMode = string(mode)
+					dir := claudeConfigDirForProfile(prof)
+					if layout == "legacy" {
+						dir = claudeLegacyDirForProfile(prof)
+					}
+					writeClaudeLifecycleJSON(t, filepath.Join(dir, "auth.json"), `{}`)
+					if tc.settings != "" {
+						writeClaudeLifecycleJSON(t, filepath.Join(dir, "settings.json"), tc.settings)
+					}
+					result, err := New().ValidateToken(context.Background(), prof, true)
+					if err != nil || result == nil || result.Valid != tc.valid {
+						t.Fatalf("settings mode validation = %+v, %v; want valid=%v", result, err, tc.valid)
+					}
+					if result.Method != "passive" || !result.ExpiresAt.IsZero() || (result.Error == "") != tc.valid {
+						t.Fatalf("inconsistent settings mode outcome: %+v", result)
+					}
+					for name, want := range map[string]string{"auth.json": `{}`, "settings.json": tc.settings} {
+						if want == "" {
+							continue
+						}
+						data, err := os.ReadFile(filepath.Join(dir, name))
+						if err != nil || string(data) != want {
+							t.Fatalf("passive validation changed %s: %v", name, err)
+						}
+					}
+				})
+			}
+		}
 	}
 }
 

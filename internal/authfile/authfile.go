@@ -27,6 +27,8 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/claudesettings"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/codexconfig"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/fsutil"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 )
 
@@ -53,6 +55,54 @@ type AuthFileSet struct {
 	// AllowOptionalOnly permits auth states that rely solely on optional files
 	// (e.g., API key or helper-based auth that doesn't create OAuth artifacts).
 	AllowOptionalOnly bool
+}
+
+// checkNativeStore checks the live directory identified by the caller's file
+// set. A vault snapshot is always file-backed, independent of this setting.
+func (s AuthFileSet) checkNativeStore() error {
+	if s.Tool == "opencode" {
+		for _, spec := range s.Files {
+			if filepath.Base(spec.Path) == "auth.json" {
+				return CheckOpenCodeLegacyStore(filepath.Dir(spec.Path), true)
+			}
+		}
+	}
+	if s.Tool == "codex" {
+		for _, spec := range s.Files {
+			if filepath.Base(spec.Path) == "auth.json" {
+				home := filepath.Dir(spec.Path)
+				if err := codexconfig.CheckFileStore(home); err != nil {
+					return fmt.Errorf("%w in %s; inspect file storage with 'caam setup codex-store'", err, home)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// CheckOpenCodeLegacyStore keeps legacy snapshots separate from native V2
+// selections. A database can also belong to a V1 client, so its presence
+// means ambiguity, not proof of a V2 login. Never run a binary or migrate
+// the database during passive discovery. Isolated launches clear OPENCODE_DB.
+func CheckOpenCodeLegacyStore(dir string, native bool) error {
+	if os.Getenv("CAAM_OPENCODE_LEGACY") == "1" {
+		return nil
+	}
+	ambiguous := errors.New("OpenCode database detected, auth.json is legacy only. Use 'caam opencode list' for V2 or set CAAM_OPENCODE_LEGACY=1 for a verified file-backed client")
+	if _, set := os.LookupEnv("OPENCODE_DB"); native && set {
+		return ambiguous
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("inspect OpenCode storage: %w", err)
+	}
+	for _, entry := range entries {
+		name := strings.ToLower(entry.Name())
+		if name == "opencode.db" || strings.HasPrefix(name, "opencode-") && strings.HasSuffix(name, ".db") {
+			return ambiguous
+		}
+	}
+	return nil
 }
 
 // CodexAuthFiles returns the auth files for Codex CLI.
@@ -151,17 +201,22 @@ func claudeDesktopConfigPath(homeDir string) string {
 	return filepath.Join(homeDir, "Library", "Application Support", "Claude", "config.json")
 }
 
-// GeminiAuthFiles returns the auth files for Gemini CLI.
-// Gemini CLI stores Google OAuth tokens in ~/.gemini/ directory.
-func GeminiAuthFiles() AuthFileSet {
-	homeDir, _ := os.UserHomeDir()
-
-	// Check for GEMINI_HOME override
-	geminiHome := os.Getenv("GEMINI_HOME")
-	if geminiHome == "" {
-		geminiHome = filepath.Join(homeDir, ".gemini")
+// GeminiHome resolves the native Gemini CLI settings and credential directory.
+// GEMINI_HOME names the directory itself, while GEMINI_CLI_HOME names its parent.
+func GeminiHome() string {
+	if dir := os.Getenv("GEMINI_HOME"); dir != "" {
+		return dir
 	}
+	if home := os.Getenv("GEMINI_CLI_HOME"); home != "" {
+		return filepath.Join(home, ".gemini")
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".gemini")
+}
 
+// GeminiAuthFiles returns the auth files for the current Gemini CLI home.
+func GeminiAuthFiles() AuthFileSet {
+	geminiHome := GeminiHome()
 	return AuthFileSet{
 		Tool: "gemini",
 		Files: []AuthFileSpec{
@@ -283,8 +338,7 @@ func GrokAuthFiles() AuthFileSet {
 	}
 }
 
-// OpenCodeAuthFiles returns the auth files for OpenCode.
-// OpenCode stores auth in $XDG_DATA_HOME/opencode/auth.json (default ~/.local/share/opencode/auth.json).
+// OpenCodeAuthFiles describes legacy file-backed clients only.
 func OpenCodeAuthFiles() AuthFileSet {
 	homeDir, _ := os.UserHomeDir()
 
@@ -299,7 +353,7 @@ func OpenCodeAuthFiles() AuthFileSet {
 			{
 				Tool:        "opencode",
 				Path:        filepath.Join(dataHome, "opencode", "auth.json"),
-				Description: "OpenCode auth credentials",
+				Description: "Legacy OpenCode auth credentials",
 				Required:    true,
 			},
 		},
@@ -758,7 +812,7 @@ func (v *Vault) backup(fileSet AuthFileSet, profile string, overwrite bool, expe
 	if !overwrite {
 		// Keep the whole prepared snapshot atomic without replacing even an
 		// empty directory created after our final destination check.
-		rename = renameBackupNoReplace
+		rename = fsutil.RenameNoReplace
 	}
 	if err := publishBackupSnapshot(stage, profileDir, previousPath, previous, rename); err != nil {
 		// A failed rollback must retain the only complete previous snapshot.
@@ -1024,7 +1078,18 @@ func (v *Vault) BackupOriginal(fileSet AuthFileSet) (bool, error) {
 		return false, nil
 	}
 
-	active, err := v.ActiveProfile(fileSet)
+	var active string
+	if fileSet.Tool == "agy" {
+		// A display identity after native renewal does not prove that the
+		// current grant is preserved in a saved snapshot.
+		var observed *AgyAuthStatus
+		observed, err = v.ObserveAgyAuth(fileSet)
+		if err == nil && observed.MatchBasis == "credential" {
+			active = observed.ActiveProfile
+		}
+	} else {
+		active, err = v.ActiveProfile(fileSet)
+	}
 	if err != nil {
 		return false, fmt.Errorf("detect active profile: %w", err)
 	}
@@ -1091,11 +1156,45 @@ func (v *Vault) ValidateProfileCredentials(fileSet AuthFileSet, profile string) 
 	return nil
 }
 
+// ReadProfileCredential reads the selected, bounded source from a saved
+// vault profile. It never consults native files, keychains, isolated profiles or
+// ambient credentials, and does not migrate legacy filenames. The returned
+// filename is canonical; data contains the captured saved bytes. Method is the
+// effective authentication method established from those files, when known.
+// Vertex returns its selected method even without settings bytes, because its
+// ADC grant is external. Reading for display does not establish activation
+// eligibility and never reads that external grant.
+func (v *Vault) ReadProfileCredential(fileSet AuthFileSet, profile string) (name, method string, data []byte, err error) {
+	profileDir, err := v.safeProfileDir(fileSet.Tool, profile)
+	if err != nil {
+		return "", "", nil, err
+	}
+	state, err := readSwitchStateLimited(fileSet, profileDir, MaxDiscoveryFileBytes)
+	if err != nil {
+		return "", "", nil, err
+	}
+	if fileSet.Tool == "gemini" && state.authMethod == "vertex-ai" {
+		return state.credentialName, state.authMethod, state.credential, nil
+	}
+	if err := validateSelectionState(fileSet, state); err != nil {
+		return "", "", nil, err
+	}
+	if state.credentialName == "" || len(state.credential) == 0 {
+		return "", "", nil, ErrNoCredentials
+	}
+	return state.credentialName, state.authMethod, state.credential, nil
+}
+
 // validateCredentialFiles applies file-set completeness before restore can
 // mutate anything. An empty profileDir checks live files (after a caller has
 // explicitly handled any keychain mirror). Other providers keep their existing
 // file formats; Claude's mixed settings/identity files require content checks.
 func validateCredentialFiles(fileSet AuthFileSet, profileDir string) error {
+	if profileDir == "" {
+		if err := fileSet.checkNativeStore(); err != nil {
+			return err
+		}
+	}
 	if fileSet.Tool == "cursor" {
 		return validateCursorCredentialFiles(fileSet, profileDir)
 	}
@@ -1366,6 +1465,9 @@ func (v *Vault) Restore(fileSet AuthFileSet, profile string) error {
 }
 
 func (v *Vault) restoreWithClaudeIdentity(fileSet AuthFileSet, profile string, selected *switchState) error {
+	if err := fileSet.checkNativeStore(); err != nil {
+		return err
+	}
 	var expectedLive *LiveAuthSnapshot
 	if selected != nil {
 		expectedLive = selected.expectedLive
@@ -1451,11 +1553,48 @@ func (v *Vault) restoreWithClaudeIdentity(fileSet AuthFileSet, profile string, s
 		liveClaude = &live
 	}
 
-	// Migrate legacy Gemini OAuth filename in vault.
-	if fileSet.Tool == "gemini" {
-		if err := MigrateGeminiVaultDir(profileDir); err != nil {
-			return fmt.Errorf("vault migration (oauth_credentials.json -> oauth_creds.json): %w", err)
+	// Publish the captured grant while rechecking its local renewal receipt.
+	// Gemini also replaces the complete selected file set, including absences,
+	// so a leftover selector cannot keep the outgoing account active.
+	if fileSet.Tool == "gemini" || fileSet.Tool == "codex" {
+		incoming, err := readSwitchStateLimited(fileSet, profileDir, MaxDiscoveryFileBytes)
+		if err != nil {
+			return err
 		}
+		if selected != nil && !sameSwitchFiles(selected.files, incoming.files) {
+			return fmt.Errorf("incoming %s profile changed before activation", fileSet.Tool)
+		}
+		if expectedLive == nil {
+			expectedLive, err = CaptureLiveAuth(fileSet)
+			if err != nil {
+				return err
+			}
+		}
+		if fileSet.Tool == "codex" {
+			live := expectedLive.state
+			if live.sameAccount(incoming) && !live.freshness.IsZero() &&
+				!incoming.freshness.IsZero() && live.freshness.After(incoming.freshness) {
+				if err := v.checkSelectedRenewalState(live); err != nil {
+					return err
+				}
+				return expectedLive.CheckUnchanged(fileSet)
+			}
+		}
+		if err := v.checkSelectedRenewalState(incoming); err != nil {
+			return err
+		}
+		if fileSet.Tool == "gemini" {
+			if err := MigrateGeminiVaultDir(profileDir); err != nil {
+				return fmt.Errorf("vault migration (oauth_credentials.json -> oauth_creds.json): %w", err)
+			}
+		}
+		target, err := switchTargetSnapshot(fileSet, expectedLive.state, incoming)
+		if err != nil {
+			return err
+		}
+		return v.publishSelectedSwitch(fileSet, expectedLive, target, func() error {
+			return v.checkRecoveryProfile(fileSet, profile, incoming)
+		})
 	}
 
 	settingsPlans, err := prepareClaudeSettingsRestoreIdentity(fileSet, profileDir, selected, liveClaude)
@@ -1553,7 +1692,7 @@ func (v *Vault) restoreWithClaudeIdentity(fileSet AuthFileSet, profile string, s
 			return fmt.Errorf("create parent dir for %s: %w", spec.Path, err)
 		}
 
-		// Claude twin of the Codex freshness guard below (issue #73). Claude
+		// Claude twin of the captured Codex freshness guard above (issue #73). Claude
 		// Code rotates both tokens in place while a profile is active; if the
 		// LIVE credentials belong to the SAME account as this snapshot and are
 		// strictly fresher, restoring the snapshot would replace working tokens
@@ -1570,27 +1709,8 @@ func (v *Vault) restoreWithClaudeIdentity(fileSet AuthFileSet, profile string, s
 			continue
 		}
 
-		// Freshness guard (Codex/ChatGPT refresh-token rotation safety):
-		// If the LIVE auth file is the SAME OpenAI identity as this snapshot but
-		// was refreshed more recently, the snapshot's refresh_token has already
-		// been rotated out (consumed). Restoring it verbatim would trip the
-		// IdP's reuse detection and revoke the whole token family, bricking the
-		// account. In that case, leave the live file untouched. Different
-		// identity / missing live file / older-or-equal live / unparseable
-		// timestamps all fall through to the normal verbatim copy, so genuine
-		// cross-account switches and non-codex restores are never blocked.
-		if fileSet.Tool == "codex" && CodexLiveIsNewer(spec.Path, srcPath) {
-			restored++
-			if spec.Required {
-				requiredFound = true
-			} else {
-				optionalFound = true
-			}
-			continue
-		}
-
 		// Copy from vault to original location
-		if err := copyFile(srcPath, spec.Path); err != nil {
+		if err := copyFileWithGuard(srcPath, spec.Path, fileSet.checkNativeStore); err != nil {
 			return fmt.Errorf("restore %s: %w", spec.Path, err)
 		}
 		restored++
@@ -1795,6 +1915,20 @@ func (v *Vault) CopyProfile(tool, srcProfile, dstProfile string) error {
 // hashed so that volatile metadata (e.g., changelogLastFetched, numStartups)
 // does not break profile detection.
 func (v *Vault) ActiveProfile(fileSet AuthFileSet) (string, error) {
+	if fileSet.Tool == "agy" {
+		// Native renewal changes token bytes. Read-only display can use the
+		// selected credential's unambiguous embedded account identity.
+		status, err := v.ObserveAgyAuth(fileSet)
+		return status.ActiveProfile, err
+	}
+	if fileSet.Tool == "gemini" {
+		// settings.json is a required historical artifact but can contain
+		// identical preferences for two completely different accounts.
+		return v.CurrentProfile(fileSet)
+	}
+	if err := fileSet.checkNativeStore(); err != nil {
+		return "", err
+	}
 	if fileSet.Tool == "claude" {
 		live, err := readSwitchState(fileSet, "")
 		if err != nil {
@@ -1947,6 +2081,9 @@ func (v *Vault) ActiveProfile(fileSet AuthFileSet) (string, error) {
 
 // HasAuthFiles checks if the tool currently has auth files present.
 func HasAuthFiles(fileSet AuthFileSet) bool {
+	if fileSet.checkNativeStore() != nil {
+		return false
+	}
 	// Best-effort mirror: a macOS Claude/agy login lives in the keychain, and
 	// reporting "not logged in" for it would send callers down the login path
 	// (issues #98, #140).
@@ -1989,6 +2126,9 @@ func HasAuthFiles(fileSet AuthFileSet) bool {
 
 // ClearAuthFiles removes all auth files for a tool (logout).
 func ClearAuthFiles(fileSet AuthFileSet) error {
+	if err := fileSet.checkNativeStore(); err != nil {
+		return err
+	}
 	if err := clearClaudeUserSettings(fileSet); err != nil {
 		return err
 	}
@@ -2213,6 +2353,10 @@ func writeJSONFileAtomic(path string, v interface{}, perm os.FileMode) error {
 // Helper functions
 
 func copyFile(src, dst string) error {
+	return copyFileWithGuard(src, dst, nil)
+}
+
+func copyFileWithGuard(src, dst string, guard func() error) error {
 	// Ensure parent directory exists
 	dir := filepath.Dir(dst)
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -2257,7 +2401,11 @@ func copyFile(src, dst string) error {
 		return err
 	}
 
-	// Atomic rename
+	if guard != nil {
+		if err := guard(); err != nil {
+			return err
+		}
+	}
 	return os.Rename(tmpPath, dst)
 }
 

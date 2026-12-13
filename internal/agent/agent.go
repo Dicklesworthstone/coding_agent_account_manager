@@ -19,6 +19,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // Config configures the auth agent.
@@ -324,6 +326,7 @@ type completion struct {
 	RequestID string `json:"request_id"`
 	Code      string `json:"code,omitempty"`
 	Account   string `json:"account,omitempty"`
+	ClaimID   string `json:"claim_id,omitempty"`
 	Error     string `json:"error,omitempty"`
 	// RetryAfter, with Error, is when an account frees up again.
 	RetryAfter time.Time `json:"retry_after,omitzero"`
@@ -454,9 +457,12 @@ func organizationSelectionError(p pendingRequest) error {
 	return nil
 }
 
-// fetchPending lists a coordinator's pending auth requests.
+var errAuthClaimUnsupported = errors.New("coordinator does not support queued auth claims; update the remote coordinator before automatic browser recovery")
+
+// fetchPending lists work without claiming it. The new path cannot accidentally
+// start legacy bulk timeouts when the remote coordinator has not been upgraded.
 func fetchPending(ctx context.Context, client *http.Client, baseURL, token string) ([]pendingRequest, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/auth/pending", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/auth/queue", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -471,8 +477,14 @@ func fetchPending(ctx context.Context, client *http.Client, baseURL, token strin
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+			return nil, errAuthClaimUnsupported
+		}
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		return nil, fmt.Errorf("status %d: %s", resp.StatusCode, coordinatorErrorMessage(data))
+	}
+	if resp.Header.Get("X-Caam-Auth-Claim") != "1" {
+		return nil, errAuthClaimUnsupported
 	}
 
 	var pending []pendingRequest
@@ -482,6 +494,118 @@ func fetchPending(ctx context.Context, client *http.Client, baseURL, token strin
 	return pending, nil
 }
 
+// oauthSlot serializes a shared Chrome profile without making canceled queued
+// requests wait for another browser flow to finish. Its zero value is usable.
+type oauthSlot struct {
+	once sync.Once
+	busy chan struct{}
+}
+
+func (s *oauthSlot) acquire(ctx context.Context) error {
+	s.once.Do(func() { s.busy = make(chan struct{}, 1) })
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case s.busy <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			s.release()
+			return err
+		}
+		return nil
+	}
+}
+
+func (s *oauthSlot) release() { <-s.busy }
+
+// beginClaimedOAuth acquires the browser before starting the remote timeout.
+// The caller releases the slot after browser work and cancels the returned
+// context after acknowledged delivery, so a code cannot outlive its claim.
+func beginClaimedOAuth(ctx context.Context, slot *oauthSlot, client *http.Client, baseURL, token, requestID, authURL string, policy deliveryPolicy) (context.Context, context.CancelFunc, string, error) {
+	if err := slot.acquire(ctx); err != nil {
+		return nil, nil, "", err
+	}
+	claimID := uuid.NewString()
+	deadline, err := claimAuthRequest(ctx, client, baseURL, token, requestID, authURL, claimID, policy)
+	if err != nil {
+		slot.release()
+		return nil, nil, "", err
+	}
+	flowCtx, cancel := context.WithDeadline(ctx, deadline)
+	if err := flowCtx.Err(); err != nil {
+		cancel()
+		slot.release()
+		return nil, nil, "", err
+	}
+	return flowCtx, cancel, claimID, nil
+}
+
+// claimAuthRequest retries the same opaque claim ID after a lost response.
+// The coordinator never extends its deadline, and a competing agent cannot
+// acquire the same request. Durations avoid cross-machine wall-clock skew;
+// subtracting the whole round trip is conservative about transport latency.
+func claimAuthRequest(ctx context.Context, client *http.Client, baseURL, token, requestID, authURL, claimID string, policy deliveryPolicy) (time.Time, error) {
+	payload, err := json.Marshal(struct {
+		RequestID string `json:"request_id"`
+		URL       string `json:"url"`
+		ClaimID   string `json:"claim_id"`
+	}{requestID, authURL, claimID})
+	if err != nil {
+		return time.Time{}, fmt.Errorf("encode auth claim: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, policy.Timeout)
+	defer cancel()
+	delay := policy.InitialDelay
+	for {
+		started := time.Now()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/auth/claim", bytes.NewReader(payload))
+		if err != nil {
+			return time.Time{}, errors.New("invalid coordinator claim endpoint")
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, requestErr := client.Do(req)
+		if requestErr == nil {
+			data, readErr := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+			resp.Body.Close()
+			if (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed) &&
+				resp.Header.Get("X-Caam-Auth-Claim") != "1" {
+				return time.Time{}, errAuthClaimUnsupported
+			}
+			if resp.StatusCode == http.StatusOK && readErr == nil {
+				var claim struct {
+					RequestID  string `json:"request_id"`
+					ClaimID    string `json:"claim_id"`
+					ValidForMS int64  `json:"valid_for_ms"`
+				}
+				if json.Unmarshal(data, &claim) == nil {
+					if claim.RequestID != requestID || claim.ClaimID != claimID ||
+						claim.ValidForMS <= 0 || claim.ValidForMS > int64(time.Duration(1<<63-1)/time.Millisecond) {
+						return time.Time{}, errors.New("invalid coordinator claim acknowledgement")
+					}
+					deadline := started.Add(time.Duration(claim.ValidForMS) * time.Millisecond)
+					if !time.Now().Before(deadline) {
+						return time.Time{}, context.DeadlineExceeded
+					}
+					return deadline, nil
+				}
+			}
+			if resp.StatusCode != http.StatusOK && !retryableDeliveryStatus(resp.StatusCode) {
+				return time.Time{}, &DeliveryRejectedError{StatusCode: resp.StatusCode, Message: "auth claim rejected"}
+			}
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return time.Time{}, fmt.Errorf("auth claim not acknowledged: %w", ctx.Err())
+		case <-timer.C:
+		}
+		delay = min(delay*2, policy.MaxDelay)
+	}
+}
+
 // Agent handles OAuth completion for the coordinator.
 type Agent struct {
 	config       Config
@@ -489,7 +613,7 @@ type Agent struct {
 	server       *http.Server
 	browser      *Browser
 	oauth        oauthCompleter
-	oauthMu      sync.Mutex // serializes browser flows (see runOAuth)
+	oauthMu      oauthSlot // serializes browser flows (see runOAuth)
 	client       *http.Client
 	delivery     deliveryPolicy
 	accountUsage map[string]*AccountUsage
@@ -676,7 +800,7 @@ func (a *Agent) pollLoop(ctx context.Context) {
 func (a *Agent) checkPendingRequests(ctx context.Context) {
 	pending, err := fetchPending(ctx, a.client, a.config.CoordinatorURL, a.config.CoordinatorToken)
 	if err != nil {
-		a.logger.Debug("failed to fetch pending requests", "error", err)
+		a.logger.Warn("failed to fetch queued auth requests", "error", err)
 		return
 	}
 
@@ -684,15 +808,7 @@ func (a *Agent) checkPendingRequests(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := organizationSelectionError(p); err != nil {
-			if deliveryErr := deliverCompletion(ctx, a.client, a.config.CoordinatorURL, a.config.CoordinatorToken,
-				failureCompletion(p.ID, err), a.delivery, a.logger); deliveryErr != nil {
-				a.logger.Warn("could not deliver organization selection refusal", "request_id", p.ID, "error", deliveryErr)
-			}
-			continue
-		}
-		a.noteLimit(p)
-		a.processAuthRequest(ctx, p.ID, p.URL)
+		a.processAuthRequest(ctx, p)
 	}
 }
 
@@ -715,14 +831,33 @@ func (a *Agent) noteLimit(p pendingRequest) {
 // processAuthRequest completes one auth request and delivers the result.
 // Success callbacks and usage records happen only after the coordinator
 // acknowledges the code.
-func (a *Agent) processAuthRequest(ctx context.Context, requestID, authURL string) {
+func (a *Agent) processAuthRequest(ctx context.Context, pending pendingRequest) {
+	requestID, authURL := pending.ID, pending.URL
 	a.logger.Info("processing auth request", "request_id", requestID)
 
-	account, code, usedAccount, err := a.runOAuth(ctx, authURL, "", func(account string) {
-		if a.OnAuthStart != nil {
-			a.OnAuthStart(authURL, account)
+	flowCtx, cancel, claimID, err := beginClaimedOAuth(ctx, &a.oauthMu, a.client, a.config.CoordinatorURL, a.config.CoordinatorToken, requestID, authURL, a.delivery)
+	if err != nil {
+		a.logger.Warn("auth request not claimed; browser not started", "request_id", requestID, "error", err)
+		if a.OnAuthFailed != nil {
+			a.OnAuthFailed("", err)
 		}
-	})
+		return
+	}
+	defer cancel()
+	var account, code, usedAccount string
+	err = organizationSelectionError(pending)
+	if err == nil {
+		a.noteLimit(pending)
+		account, code, usedAccount, err = a.completeOAuth(flowCtx, authURL, "", func(account string) {
+			if a.OnAuthStart != nil {
+				a.OnAuthStart(authURL, account)
+			}
+		})
+	}
+	a.oauthMu.release()
+	if flowCtx.Err() != nil {
+		err = flowCtx.Err()
+	}
 	if err != nil {
 		a.logger.Error("OAuth failed",
 			"request_id", requestID,
@@ -730,9 +865,13 @@ func (a *Agent) processAuthRequest(ctx context.Context, requestID, authURL strin
 		a.recordUsage(account, "failed")
 
 		// Report the failure so the pane stops waiting for a code.
-		if derr := deliverCompletion(ctx, a.client, a.config.CoordinatorURL, a.config.CoordinatorToken,
-			failureCompletion(requestID, err), a.delivery, a.logger); derr != nil {
-			a.logger.Warn("failed to report OAuth failure", "request_id", requestID, "error", derr)
+		if flowCtx.Err() == nil {
+			response := failureCompletion(requestID, err)
+			response.ClaimID = claimID
+			if derr := deliverCompletion(flowCtx, a.client, a.config.CoordinatorURL, a.config.CoordinatorToken,
+				response, a.delivery, a.logger); derr != nil {
+				a.logger.Warn("failed to report OAuth failure", "request_id", requestID, "error", derr)
+			}
 		}
 
 		if a.OnAuthFailed != nil {
@@ -745,8 +884,8 @@ func (a *Agent) processAuthRequest(ctx context.Context, requestID, authURL strin
 		"request_id", requestID,
 		"account", usedAccount)
 
-	if err := deliverCompletion(ctx, a.client, a.config.CoordinatorURL, a.config.CoordinatorToken,
-		completion{RequestID: requestID, Code: code, Account: usedAccount}, a.delivery, a.logger); err != nil {
+	if err := deliverCompletion(flowCtx, a.client, a.config.CoordinatorURL, a.config.CoordinatorToken,
+		completion{RequestID: requestID, Code: code, Account: usedAccount, ClaimID: claimID}, a.delivery, a.logger); err != nil {
 		a.logger.Error("auth code not delivered",
 			"request_id", requestID,
 			"account", usedAccount,
@@ -768,9 +907,15 @@ func (a *Agent) processAuthRequest(ctx context.Context, requestID, authURL strin
 // OAuth flow. Flows are serialized because they share one Chrome profile
 // directory, and each selection must see the account the previous flow used.
 func (a *Agent) runOAuth(ctx context.Context, authURL, requested string, onStart func(account string)) (account, code, usedAccount string, err error) {
-	a.oauthMu.Lock()
-	defer a.oauthMu.Unlock()
+	if err := a.oauthMu.acquire(ctx); err != nil {
+		return "", "", "", err
+	}
+	defer a.oauthMu.release()
+	return a.completeOAuth(ctx, authURL, requested, onStart)
+}
 
+// completeOAuth requires the shared browser slot to be held.
+func (a *Agent) completeOAuth(ctx context.Context, authURL, requested string, onStart func(account string)) (account, code, usedAccount string, err error) {
 	account = requested
 	accounts := []string{requested}
 	if account == "" {

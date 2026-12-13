@@ -7,6 +7,8 @@ import {
   connectionFromFragment,
   DEFAULT_API_BASE,
   normalizeBaseUrl,
+  parseIsolatedProfiles,
+  parseQuota,
   streamEvents,
 } from "./api";
 
@@ -14,11 +16,112 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe("explicit saved quota contract", () => {
+  const conn = { baseUrl: "http://127.0.0.1:7892", token: "quota-fixture-token" };
+  const result = { source: "vault", tool: "codex", checked_at: "2026-12-08T18:00:00Z", results: [
+    { profile: "work", status: "ok", code: "quota_measured", message: "Measured quota", checked_at: "2026-12-08T18:00:00Z", headroom_percent: 40,
+      windows: [{ label: "Primary window", used_percent: 60 }] },
+  ] };
+
+  it("posts an explicit vault-only selection and checks the exact returned accounts", async () => {
+    const fetcher = vi.fn(async () => new Response(JSON.stringify(result)));
+    vi.stubGlobal("fetch", fetcher);
+    expect((await api.quota(conn, "codex", ["work"])).results[0].headroom_percent).toBe(40);
+    const [url, init] = fetcher.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("http://127.0.0.1:7892/api/v1/actions/quota");
+    expect(JSON.parse(String(init.body))).toEqual({ source: "vault", tool: "codex", profiles: ["work"] });
+    expect(init).toMatchObject({ method: "POST", cache: "no-store", redirect: "error" });
+    expect(url).not.toContain(conn.token);
+  });
+
+  it.each(["grok", "cursor", "agy"] as const)("measures the selected %s vault account without changing namespaces", async (tool) => {
+    const fetcher = vi.fn(async () => new Response(JSON.stringify({ ...result, tool })));
+    vi.stubGlobal("fetch", fetcher);
+    expect(await api.quota(conn, tool, ["work"])).toMatchObject({ source: "vault", tool, results: [{ profile: "work", headroom_percent: 40 }] });
+    const [, init] = fetcher.mock.calls[0] as unknown as [string, RequestInit];
+    expect(JSON.parse(String(init.body))).toEqual({ source: "vault", tool, profiles: ["work"] });
+    expect(init).toMatchObject({ method: "POST", cache: "no-store", redirect: "error" });
+  });
+
+  it.each(["gemini", "opencode", "unknown"])("rejects quota for unsupported provider %s", (tool) => {
+    expect(() => parseQuota({ ...result, tool })).toThrow(/invalid quota/);
+  });
+
+  it.each([
+    { source: "isolated" }, { tool: "claude" }, { results: [] },
+    { results: [{ ...result.results[0], profile: "other" }] },
+    { results: [result.results[0], result.results[0]] },
+  ])("rejects another source or incomplete account set %j", async (change) => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ ...result, ...change }))));
+    await expect(api.quota(conn, "codex", ["work"])).rejects.toBeInstanceOf(ApiError);
+  });
+
+  it.each([
+    { status: "unavailable" }, { headroom_percent: 101 }, { headroom_percent: -1 }, { headroom_percent: undefined },
+    { windows: [{ label: "Primary", used_percent: -5 }] }, { checked_at: "not a date" },
+  ])("rejects fabricated capacity or malformed measurement %j", (change) => {
+    expect(() => parseQuota({ ...result, results: [{ ...result.results[0], ...change }] })).toThrow(/invalid quota/);
+  });
+
+  it("keeps missing utilization distinct from an explicit measured zero", () => {
+    const parsed = parseQuota({ ...result, results: [{ ...result.results[0], status: "degraded", headroom_percent: undefined,
+      windows: [{ label: "General", used_percent: 0 }, { label: "Opus" }] }] });
+    expect(parsed.results[0].headroom_percent).toBeUndefined();
+    expect(parsed.results[0].windows.map((window) => window.used_percent)).toEqual([0, undefined]);
+  });
+});
+
 describe("Claude account ownership", () => {
   it("requires the verification flag and both stable IDs before claiming ownership", () => {
     expect(claudeOwnership()).toBe("Account ownership unavailable");
     expect(claudeOwnership({ email: "operator@example.test", identity_verified: true })).toBe("Unverified ownership");
     expect(claudeOwnership({ account_id: "a", organization_id: "b" })).toContain("Unverified ownership");
+  });
+});
+
+describe("isolated source contract", () => {
+  const conn = { baseUrl: "http://127.0.0.1:7892", token: "isolated-fixture-token" };
+  const source = { source: "isolated" as const, tool: "codex" as const, name: "work", locked: false, snapshot_available: true };
+
+  it("keeps empty, unavailable, and available registrations distinct", () => {
+    for (const available of [true, false]) {
+      expect(parseIsolatedProfiles({ available, supported_tools: ["claude", "codex", "gemini", "agy", "grok", "cursor"], profiles: [] }))
+        .toMatchObject({ available, count: 0, profiles: [] });
+    }
+    expect(parseIsolatedProfiles({ available: true, supported_tools: ["codex"], profiles: [source] }).profiles[0].source).toBe("isolated");
+    expect(parseIsolatedProfiles({ available: true, supported_tools: ["agy"], profiles: [{ ...source, tool: "agy" }] }))
+      .toMatchObject({ count: 1, profiles: [{ source: "isolated", tool: "agy", name: "work" }] });
+    expect(parseIsolatedProfiles({ available: true, supported_tools: ["grok"], profiles: [{ ...source, tool: "grok" }] }))
+      .toMatchObject({ count: 1, profiles: [{ source: "isolated", tool: "grok", name: "work" }] });
+    expect(parseIsolatedProfiles({ available: true, supported_tools: ["cursor"], profiles: [{ ...source, tool: "cursor" }] }))
+      .toMatchObject({ count: 1, profiles: [{ source: "isolated", tool: "cursor", name: "work" }] });
+  });
+
+  it.each([
+    { ...source, source: "vault" }, { ...source, tool: "unsupported" }, { ...source, locked: true },
+    { ...source, snapshot_available: "true" }, { ...source, name: "" },
+  ])("rejects ambiguous or inconsistent isolated profile data %j", (profile) => {
+    expect(() => parseIsolatedProfiles({ available: true, supported_tools: ["codex"], profiles: [profile] })).toThrow(/invalid isolated profile/);
+  });
+
+  it("sends the source namespace and exact source/destination to a distinct endpoint", async () => {
+    const fetcher = vi.fn(async () => new Response(JSON.stringify({ success: true, published: true,
+      source: "isolated", tool: "codex", source_profile: "work", profile: "saved" })));
+    vi.stubGlobal("fetch", fetcher);
+    await expect(api.backupIsolated(conn, source, "saved")).resolves.toMatchObject({ source: "isolated", published: true });
+    const [url, init] = fetcher.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("http://127.0.0.1:7892/api/v1/actions/backup-isolated");
+    expect(JSON.parse(String(init.body))).toEqual({ source: "isolated", tool: "codex", source_profile: "work", profile: "saved" });
+    expect(init).toMatchObject({ method: "POST", credentials: "omit", redirect: "error", cache: "no-store" });
+    expect(url).not.toContain(conn.token);
+  });
+
+  it.each([
+    { source: "vault" }, { tool: "claude" }, { source_profile: "other" }, { profile: "other" }, { published: false },
+  ])("rejects mismatched snapshot acknowledgements %j", async (change) => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ success: true, published: true,
+      source: "isolated", tool: "codex", source_profile: "work", profile: "saved", ...change }))));
+    await expect(api.backupIsolated(conn, source, "saved")).rejects.toBeInstanceOf(ApiError);
   });
 });
 

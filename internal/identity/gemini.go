@@ -12,7 +12,12 @@ func ExtractFromGeminiConfig(path string) (*Identity, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read gemini config: %w", err)
 	}
+	return ParseGeminiConfig(data)
+}
 
+// ParseGeminiConfig extracts display identity from captured Gemini/Google auth
+// bytes without consulting another file or credential generation.
+func ParseGeminiConfig(data []byte) (*Identity, error) {
 	var root map[string]interface{}
 	if err := json.Unmarshal(data, &root); err != nil {
 		return nil, fmt.Errorf("parse gemini config: %w", err)

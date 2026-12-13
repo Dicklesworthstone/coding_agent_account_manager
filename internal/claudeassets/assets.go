@@ -81,7 +81,7 @@ type change struct {
 	stageDir, staged, backup  string
 	installed                 os.FileInfo
 	stageInfo                 os.FileInfo
-	applied, keepStage         bool
+	applied, keepStage        bool
 }
 
 type fileOps struct {

@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/agent"
@@ -20,6 +22,10 @@ import (
 	caamdb "github.com/Dicklesworthstone/coding_agent_account_manager/internal/db"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/rotation"
+	caamsync "github.com/Dicklesworthstone/coding_agent_account_manager/internal/sync"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/usage"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/version"
 )
 
@@ -28,13 +34,20 @@ type Handlers struct {
 	vault       *authfile.Vault
 	healthStore *health.Storage
 	db          *caamdb.DB
+	profiles    *profile.Store
 
 	// agentConfigPath overrides the auth agent config location (tests).
 	agentConfigPath string
+
+	quotaOnce  sync.Once
+	quotaSlots chan struct{}
+	// Tests replace only the provider exchange; source capture and all guards
+	// remain production code. The function must respect its context.
+	quotaFetch func(context.Context, *usage.SavedQuotaCredential) (*usage.UsageInfo, error)
 }
 
 // NewHandlers creates a new Handlers instance.
-func NewHandlers(vault *authfile.Vault, healthStore *health.Storage, db *caamdb.DB) *Handlers {
+func NewHandlers(vault *authfile.Vault, healthStore *health.Storage, db *caamdb.DB, profiles *profile.Store) *Handlers {
 	if vault != nil && healthStore != nil {
 		healthStore.SetVaultPath(vault.BasePath())
 	}
@@ -42,6 +55,7 @@ func NewHandlers(vault *authfile.Vault, healthStore *health.Storage, db *caamdb.
 		vault:       vault,
 		healthStore: healthStore,
 		db:          db,
+		profiles:    profiles,
 	}
 }
 
@@ -52,6 +66,11 @@ func (h *Handlers) stateChangeSources() []stateChangeSource {
 	var sources []stateChangeSource
 	if h.vault != nil {
 		sources = append(sources, stateChangeSource{path: h.vault.BasePath(), tree: true})
+	}
+	if h.profiles != nil && strings.TrimSpace(h.profiles.BasePath()) != "" {
+		for _, tool := range isolatedSnapshotTools {
+			sources = append(sources, stateChangeSource{path: h.profiles.ProfilePath(tool, ""), registrations: true})
+		}
 	}
 	if h.healthStore != nil {
 		sources = append(sources, stateChangeSource{path: h.healthStore.Path()})
@@ -134,6 +153,37 @@ type ProfileInfo struct {
 	Identity    *identity.Identity `json:"identity,omitempty"`
 }
 
+// IsolatedProfilesResponse keeps executable registrations separate from vault
+// snapshots, even when a provider and name occur in both stores.
+type IsolatedProfilesResponse struct {
+	Available      bool                  `json:"available"`
+	SupportedTools []string              `json:"supported_tools"`
+	Profiles       []IsolatedProfileInfo `json:"profiles"`
+	Count          int                   `json:"count"`
+}
+
+type IsolatedProfileInfo struct {
+	Source            string   `json:"source"`
+	Tool              string   `json:"tool"`
+	Name              string   `json:"name"`
+	Description       string   `json:"description,omitempty"`
+	Tags              []string `json:"tags,omitempty"`
+	Locked            bool     `json:"locked"`
+	SnapshotAvailable bool     `json:"snapshot_available"`
+	SnapshotReason    string   `json:"snapshot_reason,omitempty"`
+}
+
+var isolatedSnapshotTools = []string{"claude", "codex", "gemini", "agy", "grok", "cursor"}
+
+func supportsIsolatedSnapshot(tool string) bool {
+	for _, supported := range isolatedSnapshotTools {
+		if tool == supported {
+			return true
+		}
+	}
+	return false
+}
+
 // UsageResponse is the response for GET /usage.
 type UsageResponse struct {
 	Tool      string       `json:"tool,omitempty"`
@@ -152,6 +202,190 @@ type UsageEntry struct {
 	ErrorCount    int    `json:"error_count"`
 	ActiveSeconds int64  `json:"active_seconds"`
 	LastActivity  string `json:"last_activity,omitempty"`
+}
+
+// Quota reads are explicit, bounded provider requests, separate from the local
+// recorded-activity endpoint. The source namespace is mandatory.
+type QuotaRequest struct {
+	Source   string   `json:"source"`
+	Tool     string   `json:"tool"`
+	Profiles []string `json:"profiles"`
+}
+
+type QuotaResponse struct {
+	Source    string        `json:"source"`
+	Tool      string        `json:"tool"`
+	CheckedAt string        `json:"checked_at"`
+	Results   []QuotaResult `json:"results"`
+}
+
+type QuotaResult struct {
+	Profile         string        `json:"profile"`
+	Status          string        `json:"status"`
+	Code            string        `json:"code"`
+	Message         string        `json:"message"`
+	CheckedAt       string        `json:"checked_at"`
+	HeadroomPercent *int          `json:"headroom_percent,omitempty"`
+	Windows         []QuotaWindow `json:"windows"`
+}
+
+type QuotaWindow struct {
+	Label       string `json:"label"`
+	Model       string `json:"model,omitempty"`
+	UsedPercent *int   `json:"used_percent,omitempty"`
+	ResetsAt    string `json:"resets_at,omitempty"`
+}
+
+const quotaBatchLimit = 32
+const quotaConcurrency = 4
+const quotaRequestTimeout = 15 * time.Second
+
+var errInvalidQuotaRequest = errors.New("invalid quota request")
+
+// QueryQuota never writes a credential, health verdict, cache, or activity
+// event. The shared semaphore bounds provider traffic across all API clients;
+// queue waits and provider requests share the same request deadline.
+func (h *Handlers) QueryQuota(ctx context.Context, req QuotaRequest) (*QuotaResponse, error) {
+	if req.Source != "vault" || !usage.SupportsSavedQuota(req.Tool) || len(req.Profiles) == 0 || len(req.Profiles) > quotaBatchLimit {
+		return nil, errInvalidQuotaRequest
+	}
+	seen := make(map[string]bool, len(req.Profiles))
+	for _, name := range req.Profiles {
+		if len(name) > 128 || !authfile.IsAutoSelectableProfile(name) || seen[name] {
+			return nil, errInvalidQuotaRequest
+		}
+		seen[name] = true
+	}
+	ctx, cancel := context.WithTimeout(ctx, quotaRequestTimeout)
+	defer cancel()
+	h.quotaOnce.Do(func() { h.quotaSlots = make(chan struct{}, quotaConcurrency) })
+	response := &QuotaResponse{Source: "vault", Tool: req.Tool, CheckedAt: time.Now().UTC().Format(time.RFC3339Nano), Results: make([]QuotaResult, len(req.Profiles))}
+	var pending sync.WaitGroup
+	for index, name := range req.Profiles {
+		pending.Add(1)
+		go func(index int, name string) {
+			defer pending.Done()
+			row := QuotaResult{Profile: name, Status: "unavailable", Code: "quota_unavailable", Message: "Provider quota could not be measured.", CheckedAt: time.Now().UTC().Format(time.RFC3339Nano), Windows: []QuotaWindow{}}
+			defer func() { response.Results[index] = row }()
+			select {
+			case h.quotaSlots <- struct{}{}:
+				defer func() { <-h.quotaSlots }()
+			case <-ctx.Done():
+				quotaFailure(&row, ctx.Err())
+				return
+			}
+			if ctx.Err() != nil {
+				quotaFailure(&row, ctx.Err())
+				return
+			}
+			source, err := usage.CaptureSavedQuotaCredential(h.vault, req.Tool, name)
+			if err != nil {
+				quotaFailure(&row, err)
+				return
+			}
+			if err := source.Check(); err != nil {
+				quotaFailure(&row, err)
+				return
+			}
+			var info *usage.UsageInfo
+			if h.quotaFetch != nil {
+				info, err = h.quotaFetch(ctx, source)
+			} else {
+				info, err = source.Fetch(ctx)
+			}
+			if checkErr := source.Check(); checkErr != nil {
+				quotaFailure(&row, checkErr)
+				return
+			}
+			if ctx.Err() != nil {
+				quotaFailure(&row, ctx.Err())
+				return
+			}
+			if info == nil || info.Provider != req.Tool || info.QuotaStatus == usage.QuotaUnavailable ||
+				((err != nil || info.Error != "") && info.QuotaStatus != usage.QuotaDegraded) {
+				quotaFailure(&row, err)
+				return
+			}
+			row.Status, row.Code, row.Message = "degraded", "quota_unmeasured", "The provider did not report complete numeric quota. Available windows are shown without assuming unused capacity."
+			if !info.FetchedAt.IsZero() {
+				row.CheckedAt = info.FetchedAt.UTC().Format(time.RFC3339Nano)
+			}
+			row.Windows = quotaWindows(info)
+			if info.NumericQuotaKnown() {
+				if binding := info.MostConstrainedWindow(); binding != nil {
+					remaining := 100 - binding.UsedPercent
+					row.HeadroomPercent = &remaining
+					row.Status, row.Code, row.Message = "ok", "quota_measured", "Measured subscription quota; headroom uses the most constrained reported window, including model limits."
+				}
+			}
+		}(index, name)
+	}
+	pending.Wait()
+	return response, nil
+}
+
+func quotaFailure(row *QuotaResult, err error) {
+	switch {
+	case errors.Is(err, usage.ErrSavedQuotaUnsupported):
+		row.Status, row.Code, row.Message = "unsupported", "authentication_unsupported", "This saved login does not select a supported subscription session with the standard provider endpoint."
+	case errors.Is(err, usage.ErrSavedQuotaChanged):
+		row.Status, row.Code, row.Message = "changed", "credential_changed", "The saved login changed during the request. Refresh quota for its current credentials."
+	case errors.Is(err, usage.ErrSavedQuotaUnavailable):
+		row.Code, row.Message = "credential_unavailable", "The selected vault credential is missing, invalid, consumed, or unreadable."
+	case errors.Is(err, context.DeadlineExceeded):
+		row.Code, row.Message = "quota_timeout", "The quota request reached its time limit."
+	case errors.Is(err, context.Canceled):
+		row.Code, row.Message = "quota_canceled", "The quota request was canceled."
+	}
+}
+
+func quotaWindows(info *usage.UsageInfo) []QuotaWindow {
+	result := []QuotaWindow{}
+	seen := make(map[string]bool)
+	appendWindow := func(window *usage.UsageWindow, fallback string) {
+		if window == nil || len(result) >= 64 {
+			return
+		}
+		label, model := quotaDisplayText(window.Label), quotaDisplayText(window.ModelID)
+		if label == "" {
+			label = fallback
+		}
+		row := QuotaWindow{Label: label, Model: model}
+		if !window.ResetsAt.IsZero() {
+			row.ResetsAt = window.ResetsAt.UTC().Format(time.RFC3339)
+		}
+		if !window.Unmeasured && !window.Rolled && !math.IsNaN(window.Utilization) && !math.IsInf(window.Utilization, 0) && window.Utilization >= 0 && window.Utilization <= 1 && window.UsedPercent >= 0 && window.UsedPercent <= 100 {
+			percent := window.UsedPercent
+			row.UsedPercent = &percent
+		}
+		key := fmt.Sprintf("%s\x00%s\x00%s\x00%v", label, model, row.ResetsAt, window.UsedPercent)
+		if !seen[key] {
+			seen[key] = true
+			result = append(result, row)
+		}
+	}
+	appendWindow(info.PrimaryWindow, "Primary window")
+	appendWindow(info.SecondaryWindow, "Weekly window")
+	appendWindow(info.TertiaryWindow, "Premium model window")
+	for _, window := range info.ScopedWindows {
+		appendWindow(window, "Model window")
+	}
+	models := make([]string, 0, len(info.ModelWindows))
+	for model := range info.ModelWindows {
+		models = append(models, model)
+	}
+	sort.Strings(models)
+	for _, model := range models {
+		appendWindow(info.ModelWindows[model], "Model window")
+	}
+	return result
+}
+
+func quotaDisplayText(value string) string {
+	if len(value) > 120 || strings.ContainsAny(value, "\r\n\t\x00") {
+		return ""
+	}
+	return strings.TrimSpace(value)
 }
 
 var errInvalidUsageQuery = errors.New("invalid usage query")
@@ -227,6 +461,26 @@ type BackupResponse struct {
 	Profile string `json:"profile"`
 	Path    string `json:"path,omitempty"`
 	Message string `json:"message,omitempty"`
+}
+
+// IsolatedBackupRequest never falls back to the native login. Source is
+// required even though the route is distinct, making ambiguous clients fail.
+type IsolatedBackupRequest struct {
+	Source        string `json:"source"`
+	Tool          string `json:"tool"`
+	SourceProfile string `json:"source_profile"`
+	Profile       string `json:"profile"`
+}
+
+type IsolatedBackupResponse struct {
+	Success       bool     `json:"success"`
+	Published     bool     `json:"published"`
+	Source        string   `json:"source"`
+	Tool          string   `json:"tool"`
+	SourceProfile string   `json:"source_profile"`
+	Profile       string   `json:"profile"`
+	Message       string   `json:"message"`
+	Warnings      []string `json:"warnings,omitempty"`
 }
 
 // Tools supported for auth file swapping.
@@ -327,6 +581,84 @@ func (h *Handlers) GetProfiles(tool string) (*ProfilesResponse, error) {
 		}
 		return resp.Profiles[i].Name < resp.Profiles[j].Name
 	})
+	resp.Count = len(resp.Profiles)
+	return resp, nil
+}
+
+// GetIsolatedProfiles reads registrations and session locks only. In particular,
+// listing does not read credentials, repair layouts, clear stale locks, or use
+// health evidence belonging to a same-named vault snapshot. SnapshotAvailable
+// means the action can be attempted; the backup engine validates the credential.
+func (h *Handlers) GetIsolatedProfiles(ctx context.Context, tool string) (*IsolatedProfilesResponse, error) {
+	if tool != "" && !supportsIsolatedSnapshot(tool) {
+		return nil, fmt.Errorf("isolated snapshots support claude, codex, gemini, agy, grok and cursor")
+	}
+	resp := &IsolatedProfilesResponse{
+		Available: h.profiles != nil && strings.TrimSpace(h.profiles.BasePath()) != "", SupportedTools: append([]string(nil), isolatedSnapshotTools...),
+		Profiles: []IsolatedProfileInfo{},
+	}
+	if !resp.Available {
+		return resp, nil
+	}
+	for _, selectedTool := range isolatedSnapshotTools {
+		if tool != "" && selectedTool != tool {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		entries, err := os.ReadDir(h.profiles.ProfilePath(selectedTool, ""))
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read isolated %s registrations: %w", selectedTool, err)
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() || authfile.IsPrivateVaultEntry(entry.Name()) {
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			info := IsolatedProfileInfo{Source: "isolated", Tool: selectedTool, Name: entry.Name()}
+			registered, check, err := h.profiles.LoadRegistration(selectedTool, entry.Name())
+			if err != nil || registered.Name != entry.Name() {
+				info.SnapshotReason = "Registration is unavailable or invalid. Inspect this isolated profile with the CLI."
+				resp.Profiles = append(resp.Profiles, info)
+				continue
+			}
+			info.Description, info.Tags = registered.Description, registered.Tags
+			_, lockErr := os.Lstat(registered.LockPath())
+			switch {
+			case lockErr == nil:
+				info.Locked = true
+				info.SnapshotReason = "Stop the isolated session before saving its login. An existing session lock must be resolved in the CLI."
+			case !os.IsNotExist(lockErr):
+				info.SnapshotReason = "The isolated session lock could not be inspected."
+			case selectedTool == "claude" && registered.AuthMode != "oauth" && registered.AuthMode != "api-key":
+				info.SnapshotReason = "This Claude profile uses an external or unsupported authentication mode."
+			case selectedTool == "gemini" && registered.AuthMode != "" && registered.AuthMode != "oauth" && registered.AuthMode != "api-key":
+				info.SnapshotReason = "This Gemini profile uses an external or unsupported authentication mode."
+			case selectedTool == "agy" && registered.AuthMode != "oauth":
+				info.SnapshotReason = "This Antigravity profile does not explicitly select OAuth."
+			case selectedTool == "grok" && registered.AuthMode != "oauth":
+				info.SnapshotReason = "This Grok profile does not explicitly select native OAuth."
+			case selectedTool == "cursor" && registered.AuthMode != "oauth" && registered.AuthMode != "api-key":
+				info.SnapshotReason = "This Cursor profile does not explicitly select a session or saved API key."
+			case h.vault == nil:
+				info.SnapshotReason = "The vault is unavailable."
+			default:
+				info.SnapshotAvailable = true
+			}
+			if err := check(); err != nil {
+				info.Description, info.Tags = "", nil
+				info.SnapshotAvailable = false
+				info.SnapshotReason = "The registration changed while it was read. Refresh to inspect its current state."
+			}
+			resp.Profiles = append(resp.Profiles, info)
+		}
+	}
 	resp.Count = len(resp.Profiles)
 	return resp, nil
 }
@@ -751,8 +1083,11 @@ func (h *Handlers) Activate(req ActivateRequest) (*ActivateResponse, error) {
 	// Check cooldown if not forcing
 	if !req.Force && h.db != nil {
 		now := time.Now()
-		cooldown, err := h.db.ActiveCooldown(req.Tool, req.Profile, now)
-		if err == nil && cooldown != nil {
+		cooldown, err := rotation.ActiveProfileCooldown(h.db, h.vault, req.Tool, req.Profile, now)
+		if err != nil {
+			return nil, fmt.Errorf("check activation cooldown: %w", err)
+		}
+		if cooldown != nil {
 			remaining := cooldown.CooldownUntil.Sub(now)
 			if remaining > 0 {
 				return &ActivateResponse{
@@ -843,6 +1178,58 @@ func (h *Handlers) Backup(req BackupRequest) (*BackupResponse, error) {
 	}, nil
 }
 
+// BackupIsolated copies the named stopped registration into a new vault entry.
+// All credential selection, source-change checks and no-replace publication stay
+// in the same guarded bridge used by caam profile backup.
+func (h *Handlers) BackupIsolated(ctx context.Context, req IsolatedBackupRequest) (*IsolatedBackupResponse, error) {
+	if req.Source != "isolated" || !supportsIsolatedSnapshot(req.Tool) {
+		return nil, fmt.Errorf("source must be isolated and tool must be claude, codex, gemini, agy, grok or cursor")
+	}
+	if req.SourceProfile == "" || req.Profile == "" || strings.TrimSpace(req.SourceProfile) != req.SourceProfile || strings.TrimSpace(req.Profile) != req.Profile {
+		return nil, fmt.Errorf("source_profile and profile must be nonempty names without surrounding whitespace")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	result := &IsolatedBackupResponse{
+		Source: "isolated", Tool: req.Tool, SourceProfile: req.SourceProfile, Profile: req.Profile,
+	}
+	if h.profiles == nil || strings.TrimSpace(h.profiles.BasePath()) == "" || h.vault == nil {
+		result.Message = "The isolated profile store or vault is unavailable."
+		return result, nil
+	}
+	err := h.profiles.BackupToVault(h.vault, req.Tool, req.SourceProfile, req.Profile)
+	completeIsolatedBackup(result, err)
+	if result.Published {
+		if req.Tool == "claude" {
+			if owner := h.getProfileIdentity(req.Tool, req.Profile); owner == nil || !owner.Verified {
+				result.Warnings = append(result.Warnings, "Claude account and organization could not be verified; unverified account labels were omitted.")
+			}
+		}
+		// Publication has already happened even if the final durability check
+		// failed. Retain and enqueue that complete snapshot; never imply that
+		// cancellation or a lost HTTP acknowledgement rolled it back.
+		if err := caamsync.QueuePublishedProfile(ctx, h.vault.BasePath(), req.Tool, req.Profile, "backup"); err != nil {
+			result.Warnings = append(result.Warnings, "The snapshot was published, but automatic sync could not be queued: "+err.Error())
+		}
+	}
+	return result, nil
+}
+
+func completeIsolatedBackup(result *IsolatedBackupResponse, err error) {
+	result.Success, result.Published = err == nil, err == nil
+	if err == nil {
+		result.Message = fmt.Sprintf("Saved isolated %s/%s to vault %s/%s. The live login was not changed.", result.Tool, result.SourceProfile, result.Tool, result.Profile)
+	} else {
+		var published *authfile.SnapshotPublishedError
+		result.Published = errors.As(err, &published)
+		result.Message = err.Error()
+	}
+	if result.Published {
+		result.Warnings = append(result.Warnings, "The snapshot shares the isolated profile's credential. For OAuth accounts, keep the isolated session stopped while using the vault copy because a refresh can invalidate the other copy. No tokens were refreshed.")
+	}
+}
+
 // getProfileHealth returns health status for a profile.
 func (h *Handlers) getProfileHealth(tool, name string) *HealthStatus {
 	if h.healthStore == nil {
@@ -866,7 +1253,7 @@ func (h *Handlers) getProfileHealth(tool, name string) *HealthStatus {
 	// Check cooldown
 	if h.db != nil {
 		now := time.Now()
-		cooldown, err := h.db.ActiveCooldown(tool, name, now)
+		cooldown, err := rotation.ActiveProfileCooldown(h.db, h.vault, tool, name, now)
 		if err == nil && cooldown != nil {
 			remaining := cooldown.CooldownUntil.Sub(now)
 			if remaining > 0 {

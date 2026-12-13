@@ -1,14 +1,15 @@
 package handoff
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/pty"
 )
 
-// CodexLoginHandler handles login for OpenAI Codex CLI.
-// Codex may already be running and authenticated, or may need
-// the "codex login" command for re-authentication.
+// CodexLoginHandler recognizes native login diagnostics, but cannot initiate
+// login inside a running Codex TUI. The standalone `codex login` subcommand is
+// shell syntax; injecting it into the TUI submits a prompt rather than a login.
 type CodexLoginHandler struct{}
 
 // Provider returns the provider ID.
@@ -16,15 +17,21 @@ func (h *CodexLoginHandler) Provider() string {
 	return "codex"
 }
 
-// LoginCommand returns the command to trigger login.
-// Note: Codex CLI may use different commands depending on version.
-func (h *CodexLoginHandler) LoginCommand() string {
-	return "codex login"
+// PreflightLogin refuses account mutation while Codex still owns its session.
+// A supported restart would need to join that process and resume its exact
+// session, not infer success from text printed by a still-running agent.
+func (h *CodexLoginHandler) PreflightLogin() error {
+	return fmt.Errorf("%w: Codex has no in-session login command; exit Codex, run 'caam activate codex <profile>' in your shell, then use 'codex resume' to choose this session", ErrInteractiveLoginUnsupported)
 }
 
-// TriggerLogin injects the login command into the PTY.
+// LoginCommand is empty because Codex has no in-session login command.
+func (h *CodexLoginHandler) LoginCommand() string {
+	return ""
+}
+
+// TriggerLogin refuses without sending shell commands or keystrokes to Codex.
 func (h *CodexLoginHandler) TriggerLogin(ctrl pty.Controller) error {
-	return ctrl.InjectCommand("codex login")
+	return h.PreflightLogin()
 }
 
 // IsLoginInProgress checks if a login flow has started.

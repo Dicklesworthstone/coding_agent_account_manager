@@ -140,7 +140,7 @@ func TestSavedSelectedAPIKeyHealthPropagation(t *testing.T) {
 	}
 }
 
-func TestLiveSelectedAPIKeyReplacesVaultDeadline(t *testing.T) {
+func TestOnlyActiveCredentialCanReplaceVaultDeadline(t *testing.T) {
 	for _, tool := range []string{"codex", "gemini"} {
 		for _, isolated := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/isolated=%t", tool, isolated), func(t *testing.T) {
@@ -148,7 +148,8 @@ func TestLiveSelectedAPIKeyReplacesVaultDeadline(t *testing.T) {
 				dir := t.TempDir()
 				t.Setenv("CODEX_HOME", dir)
 				t.Setenv("GEMINI_HOME", dir)
-				oauth := fmt.Sprintf(`{"access_token":"synthetic-old-oauth","expires_at":%d}`, time.Now().Add(-time.Hour).Unix())
+				savedExpiry := time.Now().Add(-time.Hour).Truncate(time.Second)
+				oauth := fmt.Sprintf(`{"access_token":"synthetic-old-oauth","expires_at":%d}`, savedExpiry.Unix())
 				filename := "auth.json"
 				if tool == "gemini" {
 					filename = "oauth_creds.json"
@@ -184,15 +185,66 @@ func TestLiveSelectedAPIKeyReplacesVaultDeadline(t *testing.T) {
 					return ph
 				}
 				ph := currentHealth()
-				if !ph.TokenExpiresAt.IsZero() || !ph.TokenRenewable || !ph.SelfRefreshing || health.CalculateStatus(ph) != health.StatusHealthy {
+				if isolated {
+					if !ph.TokenExpiresAt.Equal(savedExpiry) || ph.CredentialRenewable() {
+						t.Fatalf("saved OAuth account borrowed the isolated account's API key health: %+v", ph)
+					}
+				} else if !ph.TokenExpiresAt.IsZero() || !ph.TokenRenewable || !ph.SelfRefreshing || health.CalculateStatus(ph) != health.StatusHealthy {
 					t.Fatalf("current API key retained the vault deadline: %+v", ph)
 				}
 				writeNativeTestCredential(t, selectedPath, "{")
-				if ph := currentHealth(); !ph.TokenExpiresAt.IsZero() || ph.TokenRenewable || ph.SelfRefreshing {
+				ph = currentHealth()
+				if isolated {
+					if !ph.TokenExpiresAt.Equal(savedExpiry) || ph.CredentialRenewable() {
+						t.Fatalf("damaged isolated account changed saved OAuth health: %+v", ph)
+					}
+				} else if !ph.TokenExpiresAt.IsZero() || ph.TokenRenewable || ph.SelfRefreshing {
 					t.Fatalf("invalid current credential borrowed vault expiry or renewal: %+v", ph)
 				}
 			})
 		}
+	}
+}
+
+func TestSavedHealthDoesNotBorrowSameNamedIsolatedAccount(t *testing.T) {
+	for _, savedExpired := range []bool{false, true} {
+		t.Run(fmt.Sprintf("saved-expired=%t", savedExpired), func(t *testing.T) {
+			setupRobotCredentialEnv(t)
+			profileStore = profile.NewStore(t.TempDir())
+			prof, err := profileStore.Create("codex", "work", "oauth")
+			if err != nil {
+				t.Fatal(err)
+			}
+			savedExpiry := time.Now().Add(24 * time.Hour).UTC().Truncate(time.Second)
+			isolatedExpiry := savedExpiry.Add(-48 * time.Hour)
+			if savedExpired {
+				savedExpiry, isolatedExpiry = isolatedExpiry, savedExpiry
+			}
+			saved := fmt.Sprintf(`{"access_token":"SYNTHETIC-SAVED-ACCOUNT","account_id":"SYNTHETIC-SAVED-WORKSPACE","expires_at":%d}`, savedExpiry.Unix())
+			isolated := fmt.Sprintf(`{"access_token":"SYNTHETIC-ISOLATED-ACCOUNT","account_id":"SYNTHETIC-ISOLATED-WORKSPACE","expires_at":%d}`, isolatedExpiry.Unix())
+			savedPath := filepath.Join(vault.ProfilePath("codex", "work"), "auth.json")
+			isolatedPath := filepath.Join(prof.CodexHomePath(), "auth.json")
+			writeNativeTestCredential(t, savedPath, saved)
+			writeNativeTestCredential(t, isolatedPath, isolated)
+
+			row, ok := runLsJSONForTest(t, "codex")["work"]
+			listedExpiry, err := time.Parse(time.RFC3339, row.Health.ExpiresAt)
+			if !ok || err != nil || !listedExpiry.Equal(savedExpiry) {
+				t.Fatalf("saved listing used a different account's deadline: %+v", row)
+			}
+			if row.Health.LoginRequired == nil || *row.Health.LoginRequired != savedExpired || row.Health.LaunchUsable == nil || *row.Health.LaunchUsable == savedExpired {
+				t.Fatalf("saved listing used a different account's availability: %+v", row)
+			}
+			verified := verifyProfile("codex", "work")
+			if verified.TokenExpiry == nil || !verified.TokenExpiry.Equal(savedExpiry) {
+				t.Fatalf("saved verification used a different account's deadline: %+v", verified)
+			}
+			if verified.Signals.LoginRequired == nil || *verified.Signals.LoginRequired != savedExpired {
+				t.Fatalf("saved verification used a different account's login requirement: %+v", verified)
+			}
+			requireSwitchCredential(t, savedPath, saved)
+			requireSwitchCredential(t, isolatedPath, isolated)
+		})
 	}
 }
 
@@ -528,7 +580,7 @@ func TestRecordCodexUsageVerdicts(t *testing.T) {
 	}
 	for i := range results {
 		results[i].Provider = "codex"
-		results[i].AccessToken = credentials[results[i].ProfileName]
+		results[i].AccessToken = credentials[results[i].ProfileName].AccessToken
 	}
 	recordCodexUsageVerdicts(vaultDir, results, captured)
 	// Other providers are left alone.
@@ -577,7 +629,7 @@ func TestRecordCodexUsageVerdicts(t *testing.T) {
 // work nor change provider evidence that belongs to its replacement credential.
 func TestLimitsCodexVerdictsStayWithRequestedCredential(t *testing.T) {
 	for _, mode := range []string{"default batch", "explicit vault batch", "named vault"} {
-		for _, change := range []string{"unchanged", "refresh token", "account"} {
+		for _, change := range []string{"unchanged", "refresh token", "account", "workspace only"} {
 			for _, status := range []int{http.StatusOK, http.StatusUnauthorized} {
 				t.Run(fmt.Sprintf("%s/%s/%d", mode, change, status), func(t *testing.T) {
 					_, store := setupCodexVerificationVault(t)
@@ -592,6 +644,13 @@ func TestLimitsCodexVerdictsStayWithRequestedCredential(t *testing.T) {
 					}
 					replacement := []byte(fmt.Sprintf(`{"access_token":%q,"refresh_token":"synthetic-replacement-refresh","expires_at":%d}`,
 						replacementToken, time.Now().Add(2*time.Hour).Unix()))
+					if change == "workspace only" {
+						original = bytes.Replace(original, []byte(`"access_token":`), []byte(`"account_id":"workspace-a","access_token":`), 1)
+						replacement = bytes.Replace(original, []byte(`"workspace-a"`), []byte(`"workspace-b"`), 1)
+						if err := os.WriteFile(filepath.Join(vaultDir, "codex", "work", "auth.json"), original, 0600); err != nil {
+							t.Fatal(err)
+						}
+					}
 					marker := time.Now()
 					var requests atomic.Int32
 					handlerErrors := make(chan error, 2)
@@ -599,6 +658,9 @@ func TestLimitsCodexVerdictsStayWithRequestedCredential(t *testing.T) {
 						requests.Add(1)
 						if r.Header.Get("Authorization") != "Bearer at-work" {
 							handlerErrors <- fmt.Errorf("request used another credential")
+						}
+						if change == "workspace only" && r.Header.Get("ChatGPT-Account-Id") != "workspace-a" {
+							handlerErrors <- fmt.Errorf("request dropped the selected workspace")
 						}
 						if change != "unchanged" {
 							if err := os.WriteFile(filepath.Join(vaultDir, "codex", "work", "auth.json"), replacement, 0600); err != nil {
@@ -725,9 +787,14 @@ func TestLimitsDoesNotSendCredentialsChangedBeforeRequest(t *testing.T) {
 		return nil, fmt.Errorf("unexpected request with an unselected credential")
 	})
 	t.Cleanup(func() { http.DefaultTransport = oldTransport })
-	rows := fetchLimitsUsage(context.Background(), usage.NewMultiProfileFetcher(), vaultDir, "codex", credNamespaceVault, map[string]string{"work": "synthetic-previous-access"})
-	if requests.Load() != 0 || len(rows) != 1 || rows[0].Usage.NumericQuotaKnown() || !strings.Contains(rows[0].Usage.Error, "credential changed before") {
-		t.Fatalf("unbound request was not refused: requests=%d, rows=%+v", requests.Load(), rows)
+	for _, requested := range []usage.ProfileCredential{
+		{AccessToken: "synthetic-previous-access"},
+		{AccessToken: "at-work", AccountID: "previous-workspace"},
+	} {
+		rows := fetchLimitsUsage(context.Background(), usage.NewMultiProfileFetcher(), vaultDir, "codex", credNamespaceVault, map[string]usage.ProfileCredential{"work": requested})
+		if requests.Load() != 0 || len(rows) != 1 || rows[0].Usage.NumericQuotaKnown() || !strings.Contains(rows[0].Usage.Error, "credential changed before") {
+			t.Fatalf("unbound token/workspace request was not refused: requests=%d, rows=%+v", requests.Load(), rows)
+		}
 	}
 	stored, err := store.Load()
 	if err != nil || len(stored.Profiles) != 0 {
@@ -934,7 +1001,7 @@ func TestAccessTokenAcceptanceKeepsRefreshTokenRejection(t *testing.T) {
 	if res := probeVaultToken("codex", "work"); res != nil {
 		t.Fatalf("200 probe: %+v, want no finding", res)
 	}
-	credentials := map[string]string{"work": "at-work"}
+	credentials := map[string]usage.ProfileCredential{"work": {AccessToken: "at-work"}}
 	recordCodexUsageVerdicts(vaultDir, []usage.ProfileUsage{
 		{Provider: "codex", ProfileName: "work", AccessToken: "at-work", Usage: &usage.UsageInfo{FetchedAt: time.Now()}},
 	}, captureCodexUsageCredentials(vaultDir, credentials))

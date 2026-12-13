@@ -61,6 +61,7 @@ Examples:
 			Provider: prov,
 			Args:     toolArgs,
 			NoLock:   noLock,
+			Vault:    vault,
 		})
 	},
 }

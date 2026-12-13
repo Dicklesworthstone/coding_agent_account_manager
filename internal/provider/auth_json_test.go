@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -16,6 +17,69 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/grok"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/opencode"
 )
+
+func TestOpenCodeIsolatesServerAndDatabase(t *testing.T) {
+	p := opencode.New()
+	prof := &profile.Profile{Name: "work", Provider: p.ID(), BasePath: t.TempDir()}
+	ctx := context.Background()
+	if err := p.PrepareProfile(ctx, prof); err != nil {
+		t.Fatal(err)
+	}
+	overrides := []string{"OPENCODE_DB", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG", "OPENCODE_TEST_HOME",
+		"OPENCODE_CONFIG_CONTENT", "OPENCODE_AUTH_CONTENT", "OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD"}
+	for _, key := range overrides {
+		t.Setenv(key, "host-override")
+	}
+	for _, key := range []string{"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"} {
+		t.Setenv(key, t.TempDir())
+	}
+	native := provider.CredentialEnvironment(p.ID(), provider.AuthModeOAuth, nil)
+	nativeEnv := provider.MergeEnvironment(os.Environ(), native, nil)
+	for _, key := range overrides {
+		if !slices.Contains(nativeEnv, key+"=host-override") {
+			t.Fatalf("native OpenCode unexpectedly lost %s", key)
+		}
+	}
+	for _, mode := range []provider.AuthMode{provider.AuthModeOAuth, provider.AuthModeAPIKey} {
+		prof.AuthMode = string(mode)
+		plan, err := provider.ProfileEnvironment(ctx, p, prof)
+		if err != nil {
+			t.Fatal(err)
+		}
+		child := provider.MergeEnvironment(os.Environ(), plan, nil)
+		for _, key := range overrides {
+			if !slices.Contains(plan.Unset, key) || slices.Contains(child, key+"=host-override") {
+				t.Fatalf("%s profile retained %s", mode, key)
+			}
+		}
+		for key, subdir := range map[string]string{
+			"XDG_STATE_HOME": ".local/state", "XDG_CACHE_HOME": ".cache",
+			"XDG_DATA_HOME": ".local/share", "XDG_CONFIG_HOME": ".config",
+		} {
+			if !slices.Contains(child, key+"="+filepath.Join(prof.HomePath(), subdir)) {
+				t.Fatalf("%s profile did not isolate %s", mode, key)
+			}
+		}
+	}
+	if runtime.GOOS != "windows" {
+		bin := t.TempDir()
+		script := `#!/bin/sh
+set -eu
+test "$HOME" = "$EXPECTED_HOME"
+test "$XDG_STATE_HOME" = "$HOME/.local/state"
+test "$XDG_DATA_HOME" = "$HOME/.local/share"
+test -z "${OPENCODE_DB+present}${OPENCODE_PASSWORD+present}${OPENCODE_CONFIG_DIR+present}"
+`
+		if err := os.WriteFile(filepath.Join(bin, "opencode"), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", bin)
+		t.Setenv("EXPECTED_HOME", prof.HomePath())
+		if err := p.Login(ctx, prof); err != nil {
+			t.Fatalf("login used the wrong OpenCode environment: %v", err)
+		}
+	}
+}
 
 func TestSingleFileLoginAcrossProviderEntrypoints(t *testing.T) {
 	for _, tc := range []struct {
@@ -92,6 +156,42 @@ func TestSingleFileLoginAcrossProviderEntrypoints(t *testing.T) {
 			detected, err := p.DetectExistingAuth()
 			if err != nil || !detected.Found || detected.Primary == nil || !detected.Primary.IsValid {
 				t.Fatalf("real credential shape not detected: %+v err=%v", detected, err)
+			}
+			for _, change := range []string{"unchanged", "staged substitute", "changed at publication", "redirected native home"} {
+				t.Run(change, func(t *testing.T) {
+					store := profile.NewStore(t.TempDir())
+					write(original, tc.good)
+					alternate := strings.Replace(tc.good, "synthetic-key", "other-key", 1)
+					_, err := store.Import(ctx, p.ID(), "candidate", "oauth", false, func(staged *profile.Profile) error {
+						if change == "staged substitute" {
+							write(original, alternate)
+						}
+						if _, err := p.ImportAuth(ctx, original, staged); err != nil {
+							return err
+						}
+						if change == "staged substitute" {
+							write(original, tc.good)
+						}
+						if err := detected.GuardImport(staged); err != nil {
+							return err
+						}
+						switch change {
+						case "changed at publication":
+							write(original, alternate)
+						case "redirected native home":
+							t.Setenv(tc.env, t.TempDir())
+							write(p.AuthFiles()[0].Path, alternate)
+						}
+						return nil
+					})
+					if change == "unchanged" {
+						if err != nil || !store.Exists(p.ID(), "candidate") {
+							t.Fatalf("unchanged login import failed: %v", err)
+						}
+					} else if err == nil || !strings.Contains(err.Error(), "changed since detection") || store.Exists(p.ID(), "candidate") {
+						t.Fatalf("published or failed to report a switched login: %v", err)
+					}
+				})
 			}
 			status, err := p.Status(ctx, target)
 			if err != nil || !status.LoggedIn {

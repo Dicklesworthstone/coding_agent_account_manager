@@ -8,9 +8,67 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/config"
 	caamdb "github.com/Dicklesworthstone/coding_agent_account_manager/internal/db"
 	"github.com/spf13/cobra"
 )
+
+func TestActivateAccountCooldownSurvivesRenameAndAllowsReplacement(t *testing.T) {
+	setupRobotCredentialEnv(t)
+	cfg := config.DefaultSPMConfig()
+	cfg.Stealth.Cooldown.Enabled = true
+	if err := cfg.Save(); err != nil {
+		t.Fatal(err)
+	}
+	const limited = `{"auth_mode":"apikey","OPENAI_API_KEY":"SYNTHETIC-LIMITED"}`
+	const replacement = `{"auth_mode":"apikey","OPENAI_API_KEY":"SYNTHETIC-REPLACEMENT"}`
+	const live = `{"auth_mode":"apikey","OPENAI_API_KEY":"SYNTHETIC-LIVE"}`
+	livePath := filepath.Join(os.Getenv("CODEX_HOME"), "auth.json")
+	writeNativeTestCredential(t, livePath, live)
+	for _, name := range []string{"original", "renamed"} {
+		writeRobotCredentialProfile(t, "codex", name, map[string]string{"auth.json": limited})
+	}
+	account, err := vault.CaptureProfileIdentity(authfile.CodexAuthFiles(), "original")
+	if err != nil || account == nil {
+		t.Fatalf("capture denied account: %v", err)
+	}
+	db, err := getDB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.SetAccountCooldown("codex", "original", time.Now(), time.Hour, "automatic", account); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	globalDB = nil
+	writeNativeTestCredential(t, vault.BackupPath("codex", "original", "auth.json"), replacement)
+	output, err := runActivateJSONCommand(t, "codex", "renamed")
+	if err == nil || output.Success || !strings.Contains(err.Error(), "cooldown") {
+		t.Fatalf("renamed denied account was activated: %+v, %v", output, err)
+	}
+	requireSwitchCredential(t, livePath, live)
+	output, err = runActivateJSONCommand(t, "codex", "original")
+	if err != nil || !output.Success {
+		t.Fatalf("replacement inherited former account deadline: %+v, %v", output, err)
+	}
+	requireSwitchCredential(t, livePath, replacement)
+	if _, err := globalDB.SetCooldown("codex", "original", time.Now(), time.Hour, "manual restriction"); err != nil {
+		t.Fatal(err)
+	}
+	writeNativeTestCredential(t, livePath, live)
+	output, err = runActivateJSONCommand(t, "codex", "original")
+	if err == nil || output.Success || !strings.Contains(err.Error(), "cooldown") {
+		t.Fatalf("replacement bypassed manual name restriction: %+v, %v", output, err)
+	}
+	requireSwitchCredential(t, livePath, live)
+	output, err = runActivateJSONCommand(t, "codex", "original", "--force")
+	if err != nil || !output.Success {
+		t.Fatalf("manual force override failed: %+v, %v", output, err)
+	}
+	requireSwitchCredential(t, livePath, replacement)
+}
 
 func TestActivate_CooldownPreventsSwitchUnlessForced(t *testing.T) {
 	tmpDir := t.TempDir()

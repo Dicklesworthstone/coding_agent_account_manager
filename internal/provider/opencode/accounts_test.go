@@ -1,0 +1,268 @@
+package opencode
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/testutil"
+)
+
+func TestMain(m *testing.M) {
+	os.Exit(testutil.IsolatedMain(m))
+}
+
+func TestOpenCodeLegacyFileCannotMasqueradeAsCurrentLogin(t *testing.T) {
+	t.Setenv("CAAM_OPENCODE_LEGACY", "")
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	t.Setenv("OPENCODE_DB", "custom.db")
+	set := authfile.OpenCodeAuthFiles()
+	vault := authfile.NewVault(t.TempDir())
+	auth := set.Files[0].Path
+	if err := os.MkdirAll(filepath.Dir(auth), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const legacy = `{"ai":{"type":"api","key":"synthetic-key"}}`
+	if err := os.WriteFile(auth, []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := vault.Backup(set, "stale"); err == nil || !strings.Contains(err.Error(), "opencode list") {
+		t.Fatalf("accepted stale file during native backup: %v", err)
+	}
+	if err := os.Unsetenv("OPENCODE_DB"); err != nil {
+		t.Fatal(err)
+	}
+	if err := vault.Backup(set, "legacy"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(auth), "opencode-preview.db"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(auth, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := vault.Restore(set, "legacy"); err == nil {
+		t.Fatal("legacy restore reported V2 activation")
+	}
+	if b, err := os.ReadFile(auth); err != nil || string(b) != "{}" {
+		t.Fatal("legacy file changed despite ambiguous backend")
+	}
+	detection, err := New().DetectExistingAuth()
+	if err != nil || detection.Found || detection.Warning == "" {
+		t.Fatal("ambiguous native store presented for import")
+	}
+	t.Setenv("CAAM_OPENCODE_LEGACY", "1")
+	if err := vault.Restore(set, "legacy"); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(auth); err != nil || string(b) != legacy {
+		t.Fatal("explicit legacy restore failed")
+	}
+}
+
+func fakeAccounts(t *testing.T, script string) *Accounts {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX test executable")
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "opencode")
+	body := `#!/bin/sh
+set -eu
+test "$1" = --standalone
+test "$2" = auth
+shift 2
+` + script
+	if err := os.WriteFile(bin, []byte(body), 0700); err != nil {
+		t.Fatal(err)
+	}
+	return &Accounts{binary: bin, env: []string{"HOME=" + dir, "PATH=/bin:/usr/bin"}, home: dir, check: func() error { return nil }}
+}
+
+func TestAccountSelection(t *testing.T) {
+	a := fakeAccounts(t, `
+case "$*" in
+  'list --format json')
+    first=cred_old; second=cred_new
+    if test -e switched; then first=cred_new; second=cred_old; fi
+    printf '[{"id":"openai","connections":[{"type":"credential","id":"%s","method":"key","label":"PRIVATE"},{"type":"credential","id":"%s","method":"key"},{"type":"env","name":"PRIVATE"}]}]' "$first" "$second";;
+  'switch openai cred_new')
+    test ! -e switched
+    echo PRIVATE >&2
+    : > switched;;
+  *) exit 1;;
+esac`)
+	ctx := t.Context()
+	rows, err := a.List(ctx)
+	if err != nil || len(rows) != 3 || rows[0].ID != "cred_old" || !rows[0].Active || rows[1].Active || rows[2].Method != "env" {
+		t.Fatalf("unexpected inventory: %+v, %v", rows, err)
+	}
+	data, err := json.Marshal(rows)
+	if err != nil || strings.Contains(string(data), "PRIVATE") {
+		t.Fatal("account listing exposed private metadata")
+	}
+	for _, id := range []string{"PRIVATE", "--help", "missing", ""} {
+		if err := a.Switch(ctx, "openai", id); err == nil {
+			t.Fatal("accepted a label, option, or nonexistent credential")
+		}
+	}
+	for range 2 {
+		if err := a.Switch(ctx, "openai", "cred_new"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestAccountSelectionRequiresConfirmation(t *testing.T) {
+	for _, data := range []string{
+		`null`, `{"key":"PRIVATE"}`, `[{"id":"openai","id":"other"}]`,
+		`[{"id":"openai","connections":[{"type":"credential","id":"cred_new","id":"cred_old","method":"key"}]}]`,
+		`[{"id":"openai","connections":[{"type":"credential","id":"cred_new","method":"oauth","status":{"status":"needs_auth"}}]}]`,
+		`[{"id":"openai","connections":[{"type":"credential","id":"cred_new","method":"oauth","experimental":{"identity":"shared"}}]}]`,
+		`[{"id":"openai","connections":[{"type":"credential","id":"cred_old","method":"key"},{"type":"credential","id":"cred_new","method":"key"}]}]`,
+	} {
+		a := fakeAccounts(t, "echo PRIVATE >&2\necho '"+data+"'\n")
+		if err := a.Switch(t.Context(), "openai", "cred_new"); err == nil || strings.Contains(err.Error(), "PRIVATE") {
+			t.Fatalf("invalid, shared or unconfirmed selection: %v", err)
+		}
+	}
+}
+
+func TestProfileAccountsCheckOwnershipAndPaths(t *testing.T) {
+	fixture := fakeAccounts(t, `
+test "$PWD" = "$HOME"
+test "$XDG_STATE_HOME" = "$HOME/.local/state"
+test "$XDG_DATA_HOME" = "$HOME/.local/share"
+test -z "${OPENCODE_DB+set}"
+echo '[]'`)
+	t.Setenv("PATH", fixture.home)
+	t.Setenv("OPENCODE_DB", "/outside")
+	p := &profile.Profile{Name: "saved", Provider: "opencode", BasePath: t.TempDir()}
+	if err := New().PrepareProfile(t.Context(), p); err != nil {
+		t.Fatal(err)
+	}
+	var leaseErr error
+	a, err := ProfileAccounts(t.Context(), p, func() error { return leaseErr })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.List(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := a.List(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancellation lost: %v", err)
+	}
+	leaseErr = errors.New("profile replaced")
+	if _, err := a.List(t.Context()); !errors.Is(err, leaseErr) {
+		t.Fatal("lost registration ignored")
+	}
+	leaseErr = nil
+	if err := os.Symlink(t.TempDir(), filepath.Join(p.HomePath(), ".local")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.List(t.Context()); err == nil {
+		t.Fatal("redirected database was accepted")
+	}
+}
+
+func TestTransferSelected(t *testing.T) {
+	// The source also has an inactive login. The destination starts with
+	// another account selected. Import should preserve that selection until
+	// CAAM verifies the imported value and explicitly switches it.
+	const source = `
+case "$*" in
+'list --format json')
+  echo '[{"id":"ai","connections":[{"type":"credential","id":"new","method":"oauth"},{"type":"credential","id":"unused","method":"key"}]}]';;
+'export ai')
+  echo '[{"integrationID":"ai","id":"new","label":"work","active":true,"value":{"type":"oauth","methodID":"browser","access":"ACCESS","refresh":"REFRESH","expires":0,"metadata":{"tenant":"TEAM"}}},{"integrationID":"ai","id":"unused","label":"personal","active":false,"value":{"type":"key","key":"UNRELATED"}}]';;
+*) exit 1;;
+esac`
+	const destination = `
+case "$*" in
+'list --format json')
+  if test -e switched; then
+    echo '[{"id":"ai","connections":[{"type":"credential","id":"new","method":"oauth"},{"type":"credential","id":"old","method":"key"}]}]'
+  elif test -e imported; then
+    echo '[{"id":"ai","connections":[{"type":"credential","id":"old","method":"key"},{"type":"credential","id":"new","method":"oauth"}]}]'
+  else
+    echo '[{"id":"ai","connections":[{"type":"credential","id":"old","method":"key"}]}]'
+  fi;;
+'export ai')
+  old=true; new=false
+  if test -e switched; then old=false; new=true; fi
+  printf '[{"integrationID":"ai","id":"old","label":"old","active":%s,"value":{"type":"key","key":"OLD"}}' "$old"
+  if test -e imported; then
+    printf ',{"integrationID":"ai","id":"new","label":"work","active":%s,"value":{"type":"oauth","methodID":"browser","access":"ACCESS","refresh":"REFRESH","expires":0,"metadata":{"tenant":"TEAM"}}}' "$new"
+  fi
+  echo ']';;
+import)
+  test ! -e imported
+  cat > input
+  : > imported;;
+'switch ai new')
+  test -e imported
+  test ! -e switched
+  : > switched;;
+*) exit 1;;
+esac`
+	from, to := fakeAccounts(t, source), fakeAccounts(t, destination)
+	for range 2 {
+		id, err := TransferSelected(t.Context(), from, to, "ai")
+		if err != nil || id != "new" {
+			t.Fatalf("transfer: id=%q, err=%v", id, err)
+		}
+	}
+	input, err := os.ReadFile(filepath.Join(to.home, "input"))
+	var imported []credential
+	if err != nil || json.Unmarshal(input, &imported) != nil || len(imported) != 1 ||
+		imported[0].ID != "new" || !strings.Contains(string(input), "TEAM") ||
+		!strings.Contains(string(input), "REFRESH") || strings.Contains(string(input), "UNRELATED") {
+		t.Fatal("expected only the complete selected OAuth login on stdin")
+	}
+	for _, tc := range []struct {
+		name, script string
+	}{
+		{"ID collision", ": > imported\n" + strings.ReplaceAll(destination, "ACCESS", "MISMATCH")},
+		{"import silently skipped", strings.Replace(destination, ": > imported", ":", 1)},
+		{"changed on import", strings.ReplaceAll(destination, "TEAM", "MISMATCH")},
+		{"partial failure", strings.Replace(destination, ": > imported", ": > imported; echo ACCESS >&2; exit 2", 1)},
+		{"unconfirmed switch", strings.Replace(destination, ": > switched", ":", 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			to := fakeAccounts(t, tc.script)
+			id, err := TransferSelected(t.Context(), from, to, "ai")
+			if err == nil || id != "" || strings.Contains(err.Error(), "ACCESS") {
+				t.Fatalf("reported success or exposed credentials: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(to.home, "switched")); !os.IsNotExist(err) {
+				t.Fatal("selected an unverified credential")
+			}
+			if tc.name == "ID collision" {
+				if _, err := os.Stat(filepath.Join(to.home, "input")); !os.IsNotExist(err) {
+					t.Fatal("attempted to import a conflicting ID")
+				}
+			} else if !strings.Contains(err.Error(), "may have changed") {
+				t.Fatal("missing partial failure warning")
+			}
+		})
+	}
+	t.Run("source changed before import", func(t *testing.T) {
+		changing := strings.Replace(source, "'export ai')", "'export ai')\n  if test -e read; then echo '[]'; exit 0; fi\n  : > read", 1)
+		to := fakeAccounts(t, destination)
+		if _, err := TransferSelected(t.Context(), fakeAccounts(t, changing), to, "ai"); err == nil {
+			t.Fatal("accepted replaced source")
+		}
+		if _, err := os.Stat(filepath.Join(to.home, "input")); !os.IsNotExist(err) {
+			t.Fatal("published stale login")
+		}
+	})
+}

@@ -59,8 +59,9 @@ type Config struct {
 	// PollInterval is how often to check pane output.
 	PollInterval time.Duration
 
-	// AuthTimeout is how long an agent has to answer a request once it has
-	// fetched it. Requests no agent has fetched yet wait without a limit.
+	// AuthTimeout bounds a claimed browser attempt. Queued requests wait
+	// without a limit until a browser is available. Legacy agents start the
+	// timeout by fetching /auth/pending.
 	AuthTimeout time.Duration
 
 	// StateTimeout is how long to wait in intermediate states before timing out.
@@ -275,6 +276,10 @@ var (
 	// ErrAuthResponseConflict means the request already accepted a different
 	// response; accepted codes are never overwritten.
 	ErrAuthResponseConflict = errors.New("auth request already accepted a different response")
+	// ErrInvalidAuthClaim means a claim omitted its request, challenge, or owner.
+	ErrInvalidAuthClaim = errors.New("auth claim requires a request, challenge, and claim ID")
+	// ErrAuthClaimConflict means another agent already owns the browser attempt.
+	ErrAuthClaimConflict = errors.New("auth request is already claimed")
 )
 
 // AuthRequest represents an authentication request issued for a pane.
@@ -284,8 +289,8 @@ type AuthRequest struct {
 	URL       string    `json:"url"`
 	CreatedAt time.Time `json:"created_at"`
 	Status    string    `json:"status"` // pending, accepted, completed, failed, expired
-	// ClaimedAt is when an agent first fetched the request. AuthTimeout runs
-	// from here: until an agent is around, the request simply waits.
+	// ClaimedAt starts AuthTimeout when a browser claims this request (or a
+	// legacy agent fetches it). Unclaimed work can wait without expiring.
 	ClaimedAt time.Time `json:"claimed_at,omitzero"`
 	// LimitedAccount identifies the account verified for this pane when it
 	// hit its limit. Account fields are omitted when pane ownership is unknown.
@@ -299,6 +304,7 @@ type AuthRequest struct {
 	// response is the first valid response accepted for this request.
 	response *AuthResponse
 	closedAt time.Time
+	claimID  string // opaque owner of a just-in-time claim; never published in listings
 }
 
 // AuthResponse contains the result from the local agent.
@@ -306,6 +312,7 @@ type AuthResponse struct {
 	RequestID string `json:"request_id"`
 	Code      string `json:"code"`
 	Account   string `json:"account"`
+	ClaimID   string `json:"claim_id,omitempty"` // required for a just-in-time claim
 	Error     string `json:"error,omitempty"`
 	// RetryAfter, with an Error, is when the agent will have an account
 	// again: it declined because every account it may use is at its usage
@@ -560,6 +567,9 @@ func (c *Coordinator) processPaneState(ctx context.Context, pane Pane) {
 	case StateRateLimited:
 		c.handleRateLimitedState(ctx, tracker, output)
 
+	case StatePreparingLogin:
+		c.handlePreparingLogin(ctx, tracker)
+
 	case StateAwaitingMethodSelect:
 		c.handleAwaitingMethodSelectState(ctx, tracker, output)
 
@@ -597,10 +607,30 @@ func (c *Coordinator) processPaneState(ctx context.Context, pane Pane) {
 	}
 }
 
-// standDown closes Claude Code's login screen in a pane the agent cannot sign
-// in before until, and returns the pane to IDLE. Esc cancels the login;
-// Claude Code shows "Esc to cancel" on each of its screens.
+// standDown cancels only the current challenge owned by this attempt. A late
+// all-accounts-limited response cannot send Escape into a replacement session.
 func (c *Coordinator) standDown(ctx context.Context, tracker *PaneTracker, until time.Time) {
+	if ctx.Err() != nil {
+		return
+	}
+	current, err := c.paneClient.GetText(ctx, tracker.PaneID, -c.config.OutputLines)
+	if err != nil || strings.TrimSpace(StripANSI(current)) == "" {
+		if tracker.TimeSinceStateChange() > c.config.StateTimeout {
+			c.retireInterruptedRecovery(tracker, "native login unavailable while cancelling exhausted recovery")
+		}
+		return
+	}
+	if EmptyClaudePromptWithFooter(current) {
+		tracker.Reset() // The login is already closed; no key is necessary.
+		return
+	}
+	if !currentOwnedLoginPrompt(current, tracker.GetOAuthURL(), "") {
+		c.retireInterruptedRecovery(tracker, "native login changed before cancelling exhausted recovery")
+		return
+	}
+	if ctx.Err() != nil {
+		return
+	}
 	if err := c.paneClient.SendText(ctx, tracker.PaneID, KeyEscape, true); err != nil {
 		c.logger.Error("injection failed",
 			"pane_id", tracker.PaneID,
@@ -608,6 +638,7 @@ func (c *Coordinator) standDown(ctx context.Context, tracker *PaneTracker, until
 			"inject_type", "cancel_login",
 			"error", err,
 			"action", "inject_failed")
+		return
 	}
 	tracker.Reset()
 	c.logger.Warn("no account available; leaving the pane until the first limit lifts",
@@ -618,7 +649,7 @@ func (c *Coordinator) standDown(ctx context.Context, tracker *PaneTracker, until
 
 // retryOrGiveUp re-injects /login into a failed pane while its retry budget
 // lasts, otherwise returns it to IDLE.
-func (c *Coordinator) retryOrGiveUp(ctx context.Context, tracker *PaneTracker, output string) {
+func (c *Coordinator) retryOrGiveUp(ctx context.Context, tracker *PaneTracker, _ string) {
 	retries := tracker.GetRetryCount()
 	if retries >= c.config.MaxLoginRetries {
 		c.logger.Warn("login retries exhausted; leaving pane for manual recovery",
@@ -630,26 +661,93 @@ func (c *Coordinator) retryOrGiveUp(ctx context.Context, tracker *PaneTracker, o
 		return
 	}
 
-	if err := sendKeys(ctx, c.paneClient, tracker.PaneID, LoginKeys(output)); err != nil {
-		c.logger.Error("injection failed",
-			"pane_id", tracker.PaneID,
-			"state", StateFailed.String(),
-			"inject_type", "login_retry",
-			"error", err,
-			"action", "inject_failed")
-		tracker.Reset()
+	tracker.prepareLogin(true)
+	c.handlePreparingLogin(ctx, tracker)
+}
+
+// handlePreparingLogin advances one observed native transition per poll. No
+// line-clearing keys are sent: even a native "continue" prefill can be a draft.
+func (c *Coordinator) handlePreparingLogin(ctx context.Context, tracker *PaneTracker) {
+	if ctx.Err() != nil {
 		return
 	}
-
+	if tracker.TimeSinceStateChange() > c.config.StateTimeout {
+		c.retireInterruptedRecovery(tracker, "empty native input unavailable before login")
+		return
+	}
+	current, err := c.paneClient.GetText(ctx, tracker.PaneID, -c.config.OutputLines)
+	if err != nil || ctx.Err() != nil {
+		return
+	}
+	if strings.TrimSpace(StripANSI(current)) == "" {
+		return
+	}
+	retry, escaped := tracker.loginPreparation()
+	detected, _ := DetectState(current)
+	if !retry && !escaped {
+		// A person may already have started the native login while /login
+		// was on cooldown. Adopt its positively identified current screen.
+		if url := activeCodePromptURL(current); url != "" {
+			tracker.SetOAuthURL(url)
+			tracker.SetState(StateAwaitingURL)
+			return
+		}
+		if digit, _ := currentSubscriptionChoice(current); digit != "" {
+			tracker.SetState(StateAwaitingMethodSelect)
+			c.sendMethodSelect(ctx, tracker, current)
+			return
+		}
+	}
+	if tracker.IsOnCooldown("login") || tracker.IsOnCooldown("login_transition") {
+		return
+	}
+	ownedLogin := retry && currentOwnedLoginPrompt(current, tracker.GetOAuthURL(), tracker.submittedCode())
+	limitMenu := detected == StateRateLimited && currentUsageLimitMenu(current)
+	if ownedLogin || limitMenu {
+		if !escaped {
+			if err := c.paneClient.SendText(ctx, tracker.PaneID, KeyEscape, true); err != nil {
+				c.logger.Warn("cannot dismiss native login screen", "pane_id", tracker.PaneID, "error", err)
+				return
+			}
+			tracker.markLoginEscaped()
+			tracker.SetCooldown("login_transition", KeyGap)
+		}
+		return
+	}
+	if detected == StateResuming || (!retry && !escaped && detected != StateRateLimited) {
+		c.retireInterruptedRecovery(tracker, "native recovery state changed before login")
+		return
+	}
+	emptyPrompt := EmptyClaudePromptWithFooter(current)
+	if detected == StateRateLimited {
+		emptyPrompt = emptyClaudePromptAfterEvent(current, Patterns.RateLimit)
+	}
+	if !emptyPrompt {
+		lines := resumeScreenLines(current)
+		if detected == StateRateLimited && len(lines) > 0 && Patterns.RateLimit.MatchString(lines[len(lines)-1]) {
+			return // A banner without its input frame can be a partial redraw.
+		}
+		if InspectResumeScreen(current) != ResumeScreenUnknown {
+			c.retireInterruptedRecovery(tracker, "native input changed or contains a draft before login")
+		}
+		return
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if err := c.paneClient.SendText(ctx, tracker.PaneID, "/login\n", true); err != nil {
+		c.logger.Warn("cannot start native login", "pane_id", tracker.PaneID, "error", err)
+		return
+	}
+	retries := tracker.GetRetryCount()
 	tracker.Reset()
-	tracker.SetRetryCount(retries + 1)
+	if retry {
+		tracker.SetRetryCount(retries + 1)
+	}
 	tracker.SetState(StateRateLimited)
 	tracker.SetCooldown("login", c.config.LoginCooldown)
-	c.logger.Info("retrying login after failure",
-		"pane_id", tracker.PaneID,
-		"retry", retries+1,
-		"max_retries", c.config.MaxLoginRetries,
-		"action", "login_retry")
+	c.logger.Info("started native login from empty input", "pane_id", tracker.PaneID,
+		"retry", tracker.GetRetryCount(), "action", "login_inject")
 }
 
 // bottomLines is how much of the end of a pane counts as "on screen" for
@@ -699,6 +797,40 @@ func activeCodePromptURL(output string) string {
 		return ExtractOAuthURL(strings.Join(lines[:i], "\n"))
 	}
 	return ""
+}
+
+// currentOwnedLoginPrompt recognizes a cancellable code screen for this exact
+// challenge. After a failed submission, only the code we actually sent may
+// remain in the field; unrelated human input is never discarded by Escape.
+func currentOwnedLoginPrompt(output, expectedURL, submittedCode string) bool {
+	if expectedURL == "" {
+		return false
+	}
+	lines := strings.Split(StripANSI(output), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(strings.Trim(strings.TrimSpace(lines[i]), boxBorders+"─━╭╮╰╯┌┐└┘┏┓┗┛"))
+		if line == "" || strings.EqualFold(line, "Esc to cancel") {
+			continue
+		}
+		switch strings.ToLower(line) {
+		case "invalid code", "invalid code.", "login failed", "login failed.", "authentication error", "code expired", "code expired.":
+			continue
+		}
+		prompt := Patterns.PastePrompt.FindStringIndex(line)
+		if prompt == nil || prompt[0] != 0 {
+			return false
+		}
+		input := strings.TrimSpace(line[prompt[1]:])
+		for _, prefix := range []string{">", "❯", ":"} {
+			if strings.HasPrefix(input, prefix) {
+				input = strings.TrimSpace(strings.TrimPrefix(input, prefix))
+				break
+			}
+		}
+		return (input == "" || (submittedCode != "" && input == submittedCode)) &&
+			ExtractOAuthURL(strings.Join(lines[:i], "\n")) == expectedURL
+	}
+	return false
 }
 
 // codePromptReady protects both waiting and delivery. A blank or partially
@@ -754,20 +886,25 @@ func (c *Coordinator) codePromptReady(tracker *PaneTracker, output string) bool 
 // lock, so a concurrently delivered response cannot revive the old attempt.
 // A later rate-limit episode starts a fresh retry budget and clears GaveUp.
 func (c *Coordinator) retireInterruptedAuth(tracker *PaneTracker) {
+	c.retireInterruptedRecovery(tracker, "native login prompt changed before code delivery")
+}
+
+func (c *Coordinator) retireInterruptedRecovery(tracker *PaneTracker, reason string) {
 	c.mu.Lock()
 	requestID := tracker.GetRequestID()
 	c.closeRequestLocked(requestID, RequestExpired)
 	tracker.Reset()
 	tracker.SetGaveUp(true)
-	tracker.SetErrorMessage("native login prompt changed; automatic recovery stopped")
+	tracker.SetErrorMessage(reason + "; automatic recovery stopped")
 	c.mu.Unlock()
 
-	c.logger.Warn("native login changed; leaving pane for manual recovery",
+	c.logger.Warn("native input unavailable; leaving pane for manual recovery",
 		"pane_id", tracker.PaneID,
 		"request_id", requestID,
+		"reason", reason,
 		"action", "auth_request_interrupted")
 	if c.OnAuthFailed != nil {
-		c.OnAuthFailed(tracker.PaneID, fmt.Errorf("native login prompt changed before code delivery"))
+		c.OnAuthFailed(tracker.PaneID, errors.New(reason))
 	}
 }
 
@@ -791,7 +928,7 @@ func (c *Coordinator) handleIdleState(ctx context.Context, pane Pane, tracker *P
 			"reason", "rate_limit_detected",
 			"reset_time", metadata["reset_time"],
 			"action", "transition")
-		tracker.SetState(StateRateLimited)
+		tracker.prepareLogin(false)
 		// A new rate-limit episode gets a fresh retry budget.
 		tracker.SetRetryCount(0)
 		tracker.SetGaveUp(false)
@@ -820,28 +957,7 @@ func (c *Coordinator) handleIdleState(ctx context.Context, pane Pane, tracker *P
 			return
 		}
 
-		// Auto-inject /login, closing the usage-limit menu first if it is open.
-		if RateLimitMenuOpen(output) {
-			c.logger.Info("closing usage-limit menu before /login",
-				"pane_id", tracker.PaneID,
-				"action", "dismiss_menu")
-		}
-		if err := sendKeys(ctx, c.paneClient, tracker.PaneID, LoginKeys(output)); err != nil {
-			c.logger.Error("injection failed",
-				"pane_id", tracker.PaneID,
-				"state", StateRateLimited.String(),
-				"inject_type", "login_command",
-				"error", err,
-				"action", "inject_failed")
-		} else {
-			c.logger.Debug("injection succeeded",
-				"pane_id", tracker.PaneID,
-				"state", StateRateLimited.String(),
-				"inject_type", "login_command",
-				"cooldown_set", c.config.LoginCooldown,
-				"action", "inject_success")
-			tracker.SetCooldown("login", c.config.LoginCooldown)
-		}
+		c.handlePreparingLogin(ctx, tracker)
 		return // Don't check for compaction if rate limited
 	}
 
@@ -915,6 +1031,26 @@ func (c *Coordinator) handleCompactionReminder(ctx context.Context, tracker *Pan
 			"blocked_action", "compaction_reminder_inject",
 			"cooldown_remaining", tracker.CooldownRemaining("compaction"),
 			"action", "cooldown_skip")
+		return
+	}
+	// A compaction banner can remain in scrollback after control returns to a
+	// shell or the user begins typing. Require a current empty native composer,
+	// then re-read it immediately before submitting the opt-in reminder.
+	pattern := c.config.CompactionReminderRegex
+	if pattern == nil {
+		pattern = Patterns.CompactingBanner
+	}
+	if !emptyClaudePromptAfterEvent(output, pattern) || ctx.Err() != nil {
+		return
+	}
+	current, err := c.paneClient.GetText(ctx, tracker.PaneID, -c.config.OutputLines)
+	if err != nil || ctx.Err() != nil || !emptyClaudePromptAfterEvent(current, pattern) {
+		return
+	}
+	if compacted, _ := DetectCompactingBannerWithPattern(current, c.config.CompactionReminderRegex); !compacted {
+		return
+	}
+	if c.config.CompactionReminderPrompt != "" && strings.Contains(current, strings.TrimSpace(c.config.CompactionReminderPrompt)) {
 		return
 	}
 
@@ -1005,17 +1141,31 @@ func (c *Coordinator) handleRateLimitedState(ctx context.Context, tracker *PaneT
 // maxSelectSends bounds login-method selections per cycle.
 const maxSelectSends = 3
 
-// sendMethodSelect chooses option 1 (Claude account with subscription) in
-// the login-method menu. Claude Code's menus act on a digit at once, so "1"
-// goes alone: an Enter after it would land on the next screen, the OAuth code
-// prompt. If the menu is still showing on a later attempt with option 1
-// highlighted, Enter confirms it (for a menu where digits only move the
-// highlight).
-func (c *Coordinator) sendMethodSelect(ctx context.Context, tracker *PaneTracker, output string) {
-	time.Sleep(200 * time.Millisecond)
-	sends := tracker.CountSelectSend()
-	key := "1"
-	if sends > 1 && atBottom(output, Patterns.OptionOne) {
+// sendMethodSelect reads the current native menu and sends the subscription
+// option's digit alone. A subsequent Enter is permitted only while that same
+// labelled option is visibly highlighted in a freshly read native menu.
+func (c *Coordinator) sendMethodSelect(ctx context.Context, tracker *PaneTracker, _ string) {
+	if ctx.Err() != nil {
+		return
+	}
+	if tracker.TimeSinceStateChange() > c.config.StateTimeout {
+		c.retireInterruptedRecovery(tracker, "native subscription menu unavailable")
+		return
+	}
+	current, err := c.paneClient.GetText(ctx, tracker.PaneID, -c.config.OutputLines)
+	if err != nil || ctx.Err() != nil || strings.TrimSpace(StripANSI(current)) == "" {
+		return
+	}
+	key, highlighted := currentSubscriptionChoice(current)
+	if key == "" {
+		lines := resumeScreenLines(current)
+		if len(lines) > 0 && strings.EqualFold(lines[len(lines)-1], "Select login method:") {
+			return // Wait for the options to finish drawing, within StateTimeout.
+		}
+		c.retireInterruptedRecovery(tracker, "native subscription menu changed before selection")
+		return
+	}
+	if tracker.GetSelectSends() > 0 && highlighted {
 		key = "\n"
 	}
 	if err := c.paneClient.SendText(ctx, tracker.PaneID, key, true); err != nil {
@@ -1027,6 +1177,7 @@ func (c *Coordinator) sendMethodSelect(ctx context.Context, tracker *PaneTracker
 			"action", "inject_failed")
 		return
 	}
+	sends := tracker.CountSelectSend()
 	c.logger.Debug("injection succeeded",
 		"pane_id", tracker.PaneID,
 		"state", StateAwaitingMethodSelect.String(),
@@ -1239,6 +1390,7 @@ func (c *Coordinator) handleCodeReceivedState(ctx context.Context, tracker *Pane
 		tracker.SetState(StateFailed)
 		return
 	}
+	tracker.markCodeSubmitted(code)
 
 	c.logger.Debug("state transition",
 		"pane_id", tracker.PaneID,
@@ -1293,15 +1445,40 @@ func (c *Coordinator) handleAwaitingConfirmState(ctx context.Context, tracker *P
 	}
 }
 
-// continueSettle is how long the session gets to return to its prompt after
-// the post-login screen is dismissed.
-const continueSettle = 2 * time.Second
-
 func (c *Coordinator) handleResumingState(ctx context.Context, tracker *PaneTracker, output string) {
-	// Claude Code confirms a login with "Login successful. Press Enter to
-	// continue"; text typed on that screen is dropped (its newline only
-	// dismisses it), so dismiss it first, once per cycle.
-	if Patterns.PressEnter.MatchString(StripANSI(output)) && !tracker.MarkContinueSent() {
+	if ctx.Err() != nil {
+		return
+	}
+	if tracker.TimeSinceStateChange() > c.config.StateTimeout {
+		c.retireInterruptedRecovery(tracker, "native prompt unavailable after login")
+		return
+	}
+	// Completion text is a status observation, not proof that the pane still
+	// accepts native input. Re-read immediately before either possible write.
+	screen := InspectResumeScreen(output)
+	if screen == ResumeScreenContinue || screen == ResumeScreenReady {
+		current, err := c.paneClient.GetText(ctx, tracker.PaneID, -c.config.OutputLines)
+		if err != nil {
+			c.logger.Warn("cannot verify resume input", "pane_id", tracker.PaneID, "error", err)
+			screen = ResumeScreenUnknown
+		} else {
+			screen = InspectResumeScreen(current)
+		}
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if screen == ResumeScreenChanged {
+		c.retireInterruptedRecovery(tracker, "native input changed after login")
+		return
+	}
+	if screen == ResumeScreenUnknown || (screen == ResumeScreenContinue && tracker.HasSentContinue()) {
+		return
+	}
+	// Dismiss only the current confirmation screen, once successfully sent.
+	// Read the next rendered frame on a later poll; elapsed time never proves
+	// that the native prompt has returned.
+	if screen == ResumeScreenContinue {
 		if err := c.paneClient.SendText(ctx, tracker.PaneID, "\n", true); err != nil {
 			c.logger.Error("injection failed",
 				"pane_id", tracker.PaneID,
@@ -1311,15 +1488,12 @@ func (c *Coordinator) handleResumingState(ctx context.Context, tracker *PaneTrac
 				"action", "inject_failed")
 			return
 		}
-		tracker.SetCooldown("continue", continueSettle)
+		tracker.MarkContinueSent()
 		c.logger.Info("dismissed post-login screen",
 			"pane_id", tracker.PaneID,
 			"state", StateResuming.String(),
 			"request_id", tracker.GetRequestID(),
 			"action", "inject_continue")
-		return
-	}
-	if tracker.IsOnCooldown("continue") {
 		return
 	}
 
@@ -1342,8 +1516,13 @@ func (c *Coordinator) handleResumingState(ctx context.Context, tracker *PaneTrac
 		"account", tracker.GetUsedAccount(),
 		"action", "inject_resume")
 
-	time.Sleep(500 * time.Millisecond)
-	if err := sendKeys(ctx, c.paneClient, tracker.PaneID, PromptKeys(c.config.ResumePrompt)); err != nil {
+	// The frame is empty: no line-clearing keys are needed, and they could
+	// erase input if the user types between observing the pane and this write.
+	prompt := c.config.ResumePrompt
+	if !strings.HasSuffix(prompt, "\n") && !strings.HasSuffix(prompt, "\r") {
+		prompt += "\n"
+	}
+	if err := c.paneClient.SendText(ctx, tracker.PaneID, prompt, true); err != nil {
 		c.logger.Error("injection failed",
 			"pane_id", tracker.PaneID,
 			"state", StateResuming.String(),
@@ -1417,6 +1596,16 @@ func (c *Coordinator) ReceiveAuthResponse(resp AuthResponse) error {
 	if req.response != nil {
 		c.mu.Unlock()
 		return c.replayResult(req, resp)
+	}
+	if req.claimID != resp.ClaimID {
+		c.mu.Unlock()
+		return ErrAuthClaimConflict
+	}
+	// A claimed browser attempt cannot deliver after its lease, even if the
+	// pane monitor has not polled yet. Accepted responses still replay above.
+	if req.claimID != "" && !time.Now().Before(req.ClaimedAt.Add(c.config.AuthTimeout)) {
+		c.mu.Unlock()
+		return ErrAuthRequestClosed
 	}
 
 	tracker := c.trackers[req.PaneID]
@@ -1505,8 +1694,8 @@ func (c *Coordinator) GetPendingRequests() []*AuthRequest {
 	return c.pendingSnapshotsLocked()
 }
 
-// ClaimPendingRequests returns the pending requests for an agent to work on
-// and records when each was first claimed, which starts its AuthTimeout.
+// ClaimPendingRequests retains the legacy bulk-claim contract. New agents use
+// GetQueuedRequests and ClaimAuthRequest so browser queues do not spend leases.
 func (c *Coordinator) ClaimPendingRequests() []*AuthRequest {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1516,7 +1705,100 @@ func (c *Coordinator) ClaimPendingRequests() []*AuthRequest {
 			req.ClaimedAt = now
 		}
 	}
-	return c.pendingSnapshotsLocked()
+	pending := c.pendingSnapshotsLocked()
+	legacy := pending[:0]
+	for _, req := range pending {
+		if req.claimID == "" {
+			legacy = append(legacy, req)
+		}
+	}
+	return legacy
+}
+
+// GetQueuedRequests lists work without starting any timeout. Leased work is
+// omitted: another agent already owns it, including legacy bulk claims.
+func (c *Coordinator) GetQueuedRequests() []*AuthRequest {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	pending := c.pendingSnapshotsLocked()
+	queued := pending[:0]
+	for _, req := range pending {
+		if req.ClaimedAt.IsZero() {
+			queued = append(queued, req)
+		}
+	}
+	return queued
+}
+
+// ClaimAuthRequest starts one nonrenewable browser attempt after an agent has
+// acquired its browser slot. Repeating the same claim is idempotent; a competing
+// agent or a superseded native challenge cannot acquire it. The remaining time
+// is relative so machines do not need synchronized wall clocks.
+func (c *Coordinator) ClaimAuthRequest(ctx context.Context, requestID, requestURL, claimID string) (time.Duration, error) {
+	if strings.TrimSpace(requestID) == "" || requestURL == "" || strings.TrimSpace(claimID) == "" || len(claimID) > 128 {
+		return 0, ErrInvalidAuthClaim
+	}
+	c.mu.RLock()
+	req, err := c.claimableRequestLocked(requestID, requestURL, claimID)
+	paneID := 0
+	if err == nil {
+		paneID = req.PaneID
+	}
+	c.mu.RUnlock()
+	if err != nil {
+		return 0, err
+	}
+
+	// Check the live screen too: a user may have replaced the challenge since
+	// it was listed, before the monitor's next poll. Do no terminal I/O under
+	// the coordinator lock, then recheck the request before publishing a lease.
+	output, err := c.paneClient.GetText(ctx, paneID, -c.config.OutputLines)
+	if err != nil {
+		return 0, errors.New("cannot verify native login challenge")
+	}
+	if activeCodePromptURL(output) != requestURL {
+		return 0, fmt.Errorf("%w: native login challenge changed", ErrAuthRequestClosed)
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	req, err = c.claimableRequestLocked(requestID, requestURL, claimID)
+	if err != nil {
+		return 0, err
+	}
+	if req.ClaimedAt.IsZero() {
+		req.ClaimedAt = time.Now()
+		req.claimID = claimID
+	}
+	return time.Until(req.ClaimedAt.Add(c.config.AuthTimeout)), nil
+}
+
+// claimableRequestLocked requires c.mu and performs no I/O or mutation.
+func (c *Coordinator) claimableRequestLocked(requestID, requestURL, claimID string) (*AuthRequest, error) {
+	req := c.requests[requestID]
+	if req == nil {
+		if c.closed[requestID] != nil {
+			return nil, ErrAuthRequestClosed
+		}
+		return nil, ErrUnknownAuthRequest
+	}
+	tracker := c.trackers[req.PaneID]
+	if req.Status != RequestPending || req.response != nil || tracker == nil ||
+		tracker.GetRequestID() != requestID || tracker.GetState() != StateAuthPending ||
+		req.URL != requestURL || tracker.GetOAuthURL() != requestURL {
+		return nil, ErrAuthRequestClosed
+	}
+	if !req.ClaimedAt.IsZero() {
+		if !time.Now().Before(req.ClaimedAt.Add(c.config.AuthTimeout)) {
+			return nil, ErrAuthRequestClosed
+		}
+		if req.claimID != claimID {
+			return nil, ErrAuthClaimConflict
+		}
+	}
+	return req, nil
 }
 
 // requestClaimedAt returns when an agent first claimed the request (zero if

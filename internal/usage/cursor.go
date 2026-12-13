@@ -48,12 +48,9 @@ func NewCursorFetcher() *CursorFetcher {
 // optionally prefixed with "cursor-root:". The machine-global Cursor config
 // is never consulted.
 func (f *CursorFetcher) Fetch(ctx context.Context, locator string) (*UsageInfo, error) {
-	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
-	defer cancel()
-	now := time.Now()
 	info := &UsageInfo{
 		Provider:    "cursor",
-		FetchedAt:   now,
+		FetchedAt:   time.Now(),
 		Source:      SourceAPI,
 		QuotaStatus: QuotaUnavailable,
 	}
@@ -83,6 +80,31 @@ func (f *CursorFetcher) Fetch(ctx context.Context, locator string) (*UsageInfo, 
 		info.Error = "cursor access token is missing or unreadable"
 		info.QuotaNote = info.Error
 		return info, nil
+	}
+	info, err = f.fetchAccessToken(ctx, token)
+	if err != nil {
+		return info, err
+	}
+	if id, err := nativeCredentialIdentity("cursor", data); err == nil && live {
+		info.AccountID = id.AccountID
+		if info.AccountID == "" {
+			info.AccountID = id.Email
+		}
+	} else if email := cursorAccountEmail(root, authPath); email != "" {
+		info.AccountID = email
+	}
+	return info, nil
+}
+
+// fetchAccessToken measures a previously selected session without reopening
+// its source or consulting another account's native configuration.
+func (f *CursorFetcher) fetchAccessToken(ctx context.Context, token string) (*UsageInfo, error) {
+	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	now := time.Now()
+	info := &UsageInfo{Provider: "cursor", FetchedAt: now, Source: SourceAPI, QuotaStatus: QuotaUnavailable}
+	if f == nil {
+		f = NewCursorFetcher()
 	}
 
 	// Included remaining/limit lives on GetCurrentPeriodUsage. The limit-status
@@ -144,14 +166,6 @@ func (f *CursorFetcher) Fetch(ctx context.Context, locator string) (*UsageInfo, 
 		if name := parseCursorPlanName(planBody); name != "" {
 			info.PlanType = name
 		}
-	}
-	if id, err := nativeCredentialIdentity("cursor", data); err == nil && live {
-		info.AccountID = id.AccountID
-		if info.AccountID == "" {
-			info.AccountID = id.Email
-		}
-	} else if email := cursorAccountEmail(root, authPath); email != "" {
-		info.AccountID = email
 	}
 	// A numeric pool does not override a provider-reported restriction. Until
 	// routing understands the stage's model scope, keep it out of selection.

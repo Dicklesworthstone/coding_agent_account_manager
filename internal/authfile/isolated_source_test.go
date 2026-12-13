@@ -154,7 +154,7 @@ func TestIsolatedClaudeSelectsLegacyWithoutMixingNamespaces(t *testing.T) {
 			// Policy and identity alone do not select XDG in the provider.
 			putIsolatedTestFile(t, filepath.Join(xdg, "settings.json"), `{"model":"xdg-model"}`)
 			putIsolatedTestFile(t, filepath.Join(xdg, ".claude.json"), `{"oauthAccount":{"accountUuid":"stale-xdg"}}`)
-			selected, captures, err := selectIsolatedClaudeLayout(root, 4096, 4096)
+			selected, captures, err := selectIsolatedClaudeLayout(root, 4096, 4096, "oauth")
 			if err != nil || selected.configDir != legacy || len(captures) != 2 {
 				t.Fatalf("legacy source not selected: %v", err)
 			}
@@ -183,7 +183,7 @@ func TestIsolatedClaudeXDGPrimaryPresenceNeverFallsBack(t *testing.T) {
 				legacy := filepath.Join(root, "home", ".claude")
 				putIsolatedTestFile(t, filepath.Join(legacy, ".credentials.json"), `{"claudeAiOauth":{"accessToken":"legacy-access","refreshToken":"legacy-refresh"}}`)
 				putIsolatedTestFile(t, filepath.Join(xdg, name), data)
-				selected, captures, err := selectIsolatedClaudeLayout(root, 4096, 4096)
+				selected, captures, err := selectIsolatedClaudeLayout(root, 4096, 4096, "oauth")
 				if err != nil || selected.configDir != xdg || len(captures) != 2 {
 					t.Fatalf("incomplete XDG login fell back to legacy: %v", err)
 				}
@@ -201,7 +201,7 @@ func TestIsolatedClaudeLayoutRejectsUnsafeSelectorsAndStateFallback(t *testing.T
 			root := t.TempDir()
 			putIsolatedTestFile(t, filepath.Join(root, "home", ".claude", ".credentials.json"), `{}`)
 			putIsolatedTestFile(t, filepath.Join(root, "xdg_config", "claude-code", "settings.json"), data)
-			if _, _, err := selectIsolatedClaudeLayout(root, 4096, 4096); err == nil {
+			if _, _, err := selectIsolatedClaudeLayout(root, 4096, 4096, "oauth"); err == nil {
 				t.Fatal("unsafe XDG settings fell back to legacy")
 			}
 		})
@@ -210,7 +210,7 @@ func TestIsolatedClaudeLayoutRejectsUnsafeSelectorsAndStateFallback(t *testing.T
 	putIsolatedTestFile(t, filepath.Join(root, "home", ".claude", ".credentials.json"), `{}`)
 	putIsolatedTestFile(t, filepath.Join(root, "home", ".claude.json"), `{"oauthAccount":{"accountUuid":"home"}}`)
 	putIsolatedTestFile(t, filepath.Join(root, "home", ".claude", ".claude.json"), "{")
-	if _, _, err := selectIsolatedClaudeLayout(root, 4096, 4096); err == nil {
+	if _, _, err := selectIsolatedClaudeLayout(root, 4096, 4096, "oauth"); err == nil {
 		t.Fatal("malformed nested legacy state fell back to home state")
 	}
 }
@@ -228,7 +228,7 @@ func TestIsolatedClaudeLayoutDetectsSelectionChanges(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			selected, captures, err := selectIsolatedClaudeLayout(root, 4096, 4096)
+			selected, captures, err := selectIsolatedClaudeLayout(root, 4096, 4096, "oauth")
 			if err != nil || selected.configDir != legacy {
 				t.Fatalf("capture legacy: %v", err)
 			}
@@ -282,7 +282,7 @@ func TestIsolatedClaudeLayoutRejectsLinksAndOversizedFiles(t *testing.T) {
 			if err := os.Symlink(target, path); err != nil {
 				t.Skipf("symlinks unavailable: %v", err)
 			}
-			if _, _, err := selectIsolatedClaudeLayout(root, 4096, 4096); err == nil {
+			if _, _, err := selectIsolatedClaudeLayout(root, 4096, 4096, "oauth"); err == nil {
 				t.Fatal("linked source accepted")
 			}
 		})
@@ -290,7 +290,7 @@ func TestIsolatedClaudeLayoutRejectsLinksAndOversizedFiles(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "home", ".claude", ".credentials.json")
 	putIsolatedTestFile(t, path, "12345")
-	if _, _, err := selectIsolatedClaudeLayout(root, 4, 4096); err == nil {
+	if _, _, err := selectIsolatedClaudeLayout(root, 4, 4096, "oauth"); err == nil {
 		t.Fatal("oversized legacy credential accepted")
 	}
 }
@@ -345,7 +345,7 @@ func TestIsolatedClaudeXDGRejectsConflictingLegacyAccount(t *testing.T) {
 				putIsolatedTestFile(t, filepath.Join(legacy, "settings.json"), `{"apiKeyHelper":"must-not-execute"}`)
 			}
 			putIsolatedTestFile(t, state, `{"oauthAccount":{"accountUuid":"other-account"}}`)
-			if _, _, err := selectIsolatedClaudeLayout(root, 4096, 4096); err == nil {
+			if _, _, err := selectIsolatedClaudeLayout(root, 4096, 4096, "oauth"); err == nil {
 				t.Fatal("export accepted accounts that the Claude provider refuses to launch")
 			}
 		})
@@ -382,7 +382,7 @@ func TestIsolatedClaudeXDGDoesNotExportLegacyGuard(t *testing.T) {
 				putIsolatedTestFile(t, filepath.Join(root, "home", ".claude.json"), `{"oauthAccount":{"accountUuid":"ignored-home-id"}}`)
 				putIsolatedTestFile(t, filepath.Join(legacy, ".claude.json"), `{"oauthAccount":{"accountUuid":"same-id"}}`)
 			}
-			selected, captures, err := selectIsolatedClaudeLayout(root, 4096, 4096)
+			selected, captures, err := selectIsolatedClaudeLayout(root, 4096, 4096, "oauth")
 			if err != nil || selected.configDir != xdg || len(captures) != 2 {
 				t.Fatalf("valid XDG source rejected: %v", err)
 			}
@@ -410,7 +410,7 @@ func TestIsolatedClaudeXDGGuardsLegacyChanges(t *testing.T) {
 				putIsolatedTestFile(t, filepath.Join(legacy, ".credentials.json"), `{"claudeAiOauth":{"accessToken":"ignored"}}`)
 				putIsolatedTestFile(t, filepath.Join(root, "home", ".claude.json"), `{"oauthAccount":{"accountUuid":"one"}}`)
 			}
-			selected, captures, err := selectIsolatedClaudeLayout(root, 4096, 4096)
+			selected, captures, err := selectIsolatedClaudeLayout(root, 4096, 4096, "oauth")
 			if err != nil || selected.configDir != xdg {
 				t.Fatalf("capture XDG: %v", err)
 			}
@@ -456,7 +456,7 @@ func TestIsolatedClaudeLegacySettingsParticipateInConflicts(t *testing.T) {
 		putIsolatedTestFile(t, filepath.Join(root, "xdg_config", "claude-code", ".credentials.json"), `{"claudeAiOauth":{"accountId":"one"}}`)
 		putIsolatedTestFile(t, filepath.Join(root, "home", ".claude", "settings.json"), settings)
 		putIsolatedTestFile(t, filepath.Join(root, "home", ".claude.json"), `{"oauthAccount":{"accountUuid":"two"}}`)
-		_, _, err := selectIsolatedClaudeLayout(root, 4096, 4096)
+		_, _, err := selectIsolatedClaudeLayout(root, 4096, 4096, "oauth")
 		if err == nil || !strings.Contains(err.Error(), "conflicting accounts") {
 			t.Fatalf("legacy auth settings hid the conflict: %v", err)
 		}

@@ -2,17 +2,22 @@
 package profile
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/claudesettings"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 )
 
@@ -660,6 +665,112 @@ func TestStoreLoadCorruptedProfileJSON(t *testing.T) {
 	}
 }
 
+func TestLoadRegistrationBindsTheSelectedAccount(t *testing.T) {
+	store := NewStore(t.TempDir())
+	work, err := store.Create("codex", "work", "oauth")
+	if err != nil {
+		t.Fatal(err)
+	}
+	personal, err := store.Create("codex", "personal", "oauth")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, tool, path string }{
+		{"personal", "codex", work.BasePath},
+		{"work", "gemini", work.BasePath},
+		{"work", "codex", personal.BasePath},
+	} {
+		metadata := *work
+		metadata.Name, metadata.Provider, metadata.BasePath = tc.name, tc.tool, tc.path
+		data, err := json.Marshal(metadata)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(work.MetaPath(), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := store.Load("codex", "work"); err == nil || got != nil {
+			t.Fatalf("loaded mismatched registration %+v", tc)
+		}
+		list, err := store.List("codex")
+		if err != nil || len(list) != 1 || list[0].Name != "personal" {
+			t.Fatalf("routable accounts = %v, %v", list, err)
+		}
+	}
+}
+
+func TestLoadRegistrationKeepsMigratedProfilesInTheNewStore(t *testing.T) {
+	xdg, home := t.TempDir(), t.TempDir()
+	t.Setenv("XDG_DATA_HOME", xdg)
+	t.Setenv("CAAM_HOME", home)
+	store := NewStore(DefaultStorePath())
+	work, err := store.Create("codex", "work", "oauth")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, recorded := range []string{"", filepath.Join(xdg, "caam", "profiles", "codex", "work")} {
+		metadata := *work
+		metadata.BasePath = recorded
+		data, err := json.Marshal(metadata)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(work.MetaPath(), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		p, check, err := store.LoadRegistration("codex", "work")
+		if err != nil || p.BasePath != work.BasePath {
+			t.Fatalf("registered path = %v, %v", p, err)
+		}
+		replacement := work.MetaPath() + ".new"
+		if err := os.WriteFile(replacement, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(replacement, work.MetaPath()); err != nil {
+			t.Fatal(err)
+		}
+		if check() == nil {
+			t.Fatal("accepted a replacement registration with identical metadata")
+		}
+	}
+}
+
+func TestLoadRegistrationRejectsLinkedEntriesButAllowsLinkedStoreRoot(t *testing.T) {
+	root := t.TempDir()
+	store := NewStore(root)
+	work, err := store.Create("codex", "work", "oauth")
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(t.TempDir(), "accounts")
+	if err := os.Symlink(root, alias); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	got, err := NewStore(alias).Load("codex", "work")
+	if err != nil || got.BasePath != filepath.Join(alias, "codex", "work") {
+		t.Fatalf("linked store = %v, %v", got, err)
+	}
+	for _, path := range []string{work.MetaPath(), work.BasePath, filepath.Dir(work.BasePath)} {
+		t.Run(filepath.Base(path), func(t *testing.T) {
+			if err := os.Rename(path, path+".original"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(path+".original", path); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.Load("codex", "work"); err == nil {
+				t.Fatalf("accepted a link at %s", path)
+			}
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(path+".original", path); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestStoreCreatedProfileLockRoundTrip(t *testing.T) {
 	store := NewStore(t.TempDir())
 	prof, err := store.Create("codex", "lock-test", "oauth")
@@ -681,6 +792,261 @@ func TestStoreCreatedProfileLockRoundTrip(t *testing.T) {
 	}
 	if prof.IsLocked() {
 		t.Fatal("profile should be unlocked")
+	}
+}
+
+func TestStoreWithLockedProfileOwnsAccountUntilReturn(t *testing.T) {
+	for _, outcome := range []string{"success", "failure", "cancellation"} {
+		t.Run(outcome, func(t *testing.T) {
+			store := NewStore(t.TempDir())
+			prof := seedImportProfile(t, store, "work")
+			before := snapshotImportProfile(t, prof.BasePath)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			nativeErr := errors.New("native login failed")
+			called := false
+			err := store.WithLockedProfile(ctx, "codex", "work", func(locked *Profile) error {
+				called = true
+				if locked.BasePath != prof.BasePath || locked.AuthMode != "api-key" || locked.BrowserCommand != "configured-browser" {
+					t.Fatalf("operation received wrong registration: %+v", locked)
+				}
+				info, err := locked.GetLockInfo()
+				if err != nil || info == nil || info.PID != os.Getpid() {
+					t.Fatalf("operation does not own its session lock: %+v, %v", info, err)
+				}
+				if err := locked.LockWithCleanup(); err == nil {
+					t.Fatal("a runner acquired the account during login")
+				}
+				prepared := false
+				if _, err := store.Import(context.Background(), "codex", "work", "oauth", true, func(*Profile) error {
+					prepared = true
+					return nil
+				}); err == nil || prepared {
+					t.Fatal("forced import started while login owned the account")
+				}
+				if err := store.Delete("codex", "work"); err == nil {
+					t.Fatal("account deleted while login owned it")
+				}
+				if _, err := store.Clone("codex", "work", "copy", CloneOptions{WithAuth: true}); err == nil {
+					t.Fatal("credentials cloned during native login")
+				}
+				if _, err := store.Create("codex", "other", "oauth"); err != nil {
+					t.Fatalf("unrelated account was blocked: %v", err)
+				}
+				switch outcome {
+				case "cancellation":
+					cancel()
+					return nativeErr
+				case "failure":
+					return nativeErr
+				default:
+					return nil
+				}
+			})
+			if !called {
+				t.Fatalf("operation was not reached: %v", err)
+			}
+			if outcome == "success" && err != nil {
+				t.Fatalf("successful operation: %v", err)
+			}
+			if outcome != "success" && !errors.Is(err, nativeErr) {
+				t.Fatalf("lost native failure: %v", err)
+			}
+			if outcome == "cancellation" && !errors.Is(err, context.Canceled) {
+				t.Fatalf("lost cancellation: %v", err)
+			}
+			if after := snapshotImportProfile(t, prof.BasePath); !reflect.DeepEqual(after, before) {
+				t.Fatal("login ownership changed unrelated profile data or left a lock")
+			}
+			if err := prof.LockWithCleanup(); err != nil {
+				t.Fatalf("session or mutation lock was not released: %v", err)
+			}
+			if err := prof.Unlock(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestStoreWithLockedProfileRejectsBeforeMutation(t *testing.T) {
+	for _, reason := range []string{"missing", "canceled", "invalid registration", "live session"} {
+		t.Run(reason, func(t *testing.T) {
+			root := t.TempDir()
+			store := NewStore(filepath.Join(root, "profiles"))
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if reason != "missing" {
+				prof := seedImportProfile(t, store, "work")
+				switch reason {
+				case "canceled":
+					cancel()
+				case "invalid registration":
+					metadataPath := prof.MetaPath()
+					prof.BasePath = filepath.Join(root, "another-account")
+					data, err := json.Marshal(prof)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(metadataPath, data, 0600); err != nil {
+						t.Fatal(err)
+					}
+				case "live session":
+					if err := prof.Lock(); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			before := snapshotImportProfile(t, root)
+			called := false
+			err := store.WithLockedProfile(ctx, "codex", "work", func(*Profile) error {
+				called = true
+				return nil
+			})
+			if err == nil || called {
+				t.Fatalf("unsafe login reached operation: called=%v, err=%v", called, err)
+			}
+			if reason == "missing" && !errors.Is(err, ErrNotFound) {
+				t.Fatalf("missing account error = %v", err)
+			}
+			if reason == "canceled" && !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled operation error = %v", err)
+			}
+			if after := snapshotImportProfile(t, root); !reflect.DeepEqual(after, before) {
+				t.Fatal("rejected login modified the filesystem")
+			}
+		})
+	}
+}
+
+func TestStoreWithLockedProfileRecoversStaleSession(t *testing.T) {
+	store := NewStore(t.TempDir())
+	prof := seedImportProfile(t, store, "work")
+	if err := os.WriteFile(prof.LockPath(), []byte(`{"pid":99999999,"locked_at":"2025-01-01T00:00:00Z"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WithLockedProfile(context.Background(), "codex", "work", func(locked *Profile) error {
+		info, err := locked.GetLockInfo()
+		if err != nil || info == nil || info.PID != os.Getpid() {
+			t.Fatalf("stale session was not replaced by owned lock: %+v, %v", info, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if prof.IsLocked() {
+		t.Fatal("recovered session remained locked")
+	}
+}
+
+func TestStoreWithStoppedProfilePreservesExistingLocks(t *testing.T) {
+	for _, pid := range []int{os.Getpid(), 99999999} {
+		t.Run(fmt.Sprintf("pid=%d", pid), func(t *testing.T) {
+			store := NewStore(t.TempDir())
+			prof := seedImportProfile(t, store, "work")
+			data := []byte(fmt.Sprintf(`{"pid":%d,"locked_at":"2025-01-01T00:00:00Z"}`, pid))
+			if err := os.WriteFile(prof.LockPath(), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.Lstat(prof.LockPath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			called := false
+			err = store.WithStoppedProfile(context.Background(), "codex", "work", func(*Profile, func() error) error {
+				called = true
+				return nil
+			})
+			if err == nil || called {
+				t.Fatal("stopped-profile operation took over an existing session")
+			}
+			after, err := os.Lstat(prof.LockPath())
+			got, readErr := os.ReadFile(prof.LockPath())
+			if err != nil || readErr != nil || !os.SameFile(before, after) || !bytes.Equal(got, data) {
+				t.Fatal("stopped-profile operation replaced or cleared a preexisting lock")
+			}
+		})
+	}
+}
+
+func TestStoreWithStoppedProfileBindsOwnershipGuard(t *testing.T) {
+	store := NewStore(t.TempDir())
+	prof := seedImportProfile(t, store, "work")
+	replacement := []byte(`{"pid":99999999,"locked_at":"2025-01-01T00:00:00Z"}`)
+	if err := store.WithStoppedProfile(context.Background(), "codex", "work", func(locked *Profile, check func() error) error {
+		if err := check(); err != nil {
+			t.Fatalf("new reservation has no valid ownership guard: %v", err)
+		}
+		if err := locked.LockWithCleanup(); err == nil {
+			t.Fatal("a new managed session entered a stopped-profile operation")
+		}
+		if err := os.Rename(locked.LockPath(), locked.LockPath()+".preceding"); err != nil {
+			return err
+		}
+		if err := os.WriteFile(locked.LockPath(), replacement, 0600); err != nil {
+			return err
+		}
+		if err := check(); err == nil {
+			t.Fatal("ownership guard accepted an independently replaced session lock")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(prof.LockPath()); err != nil || !bytes.Equal(got, replacement) {
+		t.Fatal("reservation cleanup removed another owner's lock")
+	}
+	missing := store.ProfilePath("codex", "missing")
+	if err := store.WithStoppedProfile(context.Background(), "codex", "missing", func(*Profile, func() error) error {
+		t.Fatal("operation entered an unregistered profile")
+		return nil
+	}); err == nil {
+		t.Fatal("missing registration was reserved")
+	}
+	if _, err := os.Lstat(missing); !os.IsNotExist(err) {
+		t.Fatalf("reservation recreated a missing account directory: %v", err)
+	}
+}
+
+func TestStoreWithLockedProfilePreservesReplacementLock(t *testing.T) {
+	store := NewStore(t.TempDir())
+	prof := seedImportProfile(t, store, "work")
+	replacement := []byte(fmt.Sprintf(`{"pid":%d,"locked_at":"2025-01-01T00:00:00Z"}`, os.Getpid()))
+	var replacementInfo os.FileInfo
+	if err := store.WithLockedProfile(context.Background(), "codex", "work", func(locked *Profile) error {
+		if err := os.Rename(locked.LockPath(), filepath.Join(t.TempDir(), "original.lock")); err != nil {
+			return err
+		}
+		if err := os.WriteFile(locked.LockPath(), replacement, 0600); err != nil {
+			return err
+		}
+		var err error
+		replacementInfo, err = os.Lstat(locked.LockPath())
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	current, err := os.Lstat(prof.LockPath())
+	if err != nil || !os.SameFile(replacementInfo, current) {
+		t.Fatalf("cleanup removed or replaced another owner's lock: %v", err)
+	}
+	data, err := os.ReadFile(prof.LockPath())
+	if err != nil || !bytes.Equal(data, replacement) {
+		t.Fatalf("replacement lock contents changed: %v", err)
+	}
+	unlock, err := store.lockMutation("codex", "work")
+	if err != nil {
+		t.Fatalf("mutation lock was retained: %v", err)
+	}
+	unlock()
+}
+
+func TestRegisteredLockDoesNotRecreateMissingProfile(t *testing.T) {
+	prof := &Profile{Name: "missing", BasePath: filepath.Join(t.TempDir(), "missing")}
+	if _, err := prof.createLockFile(false); err == nil {
+		t.Fatal("locked a missing account directory")
+	}
+	if _, err := os.Lstat(prof.BasePath); !os.IsNotExist(err) {
+		t.Fatalf("lock acquisition recreated the missing account: %v", err)
 	}
 }
 
@@ -1000,6 +1366,291 @@ func TestStoreCloneWithoutAuth(t *testing.T) {
 	}
 }
 
+func TestStoreCloneClaudePolicyWithoutAuthentication(t *testing.T) {
+	for _, mode := range []string{"shared", "per-profile"} {
+		for _, layout := range []string{"legacy", "xdg"} {
+			t.Run(mode+"/"+layout, func(t *testing.T) {
+				t.Setenv("HOME", t.TempDir())
+				t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+				writeClaudeCloneFile(t, claudesettings.CAAMConfigPath(), fmt.Sprintf(`{"claude_settings":{"mode":%q,"profile_keys":["hooks","privateOption"],"shared_env_keys":["LANG"]}}`, mode))
+				writeClaudeCloneFile(t, filepath.Join(os.Getenv("HOME"), ".claude", "settings.json"), `{"model":"native-account-policy","env":{"ANTHROPIC_API_KEY":"synthetic-native-key"}}`)
+				store := NewStore(t.TempDir())
+				source, err := store.Create("claude", "source", "oauth")
+				if err != nil {
+					t.Fatal(err)
+				}
+				selected := filepath.Join(source.XDGConfigPath(), "claude-code")
+				ignored := filepath.Join(source.HomePath(), ".claude")
+				state := filepath.Join(selected, ".claude.json")
+				if layout == "legacy" {
+					selected, ignored = ignored, selected
+					state = filepath.Join(source.HomePath(), ".claude.json")
+				}
+				writeClaudeCloneFile(t, filepath.Join(ignored, "settings.json"), `{"model":"ignored-store-policy"}`)
+				writeClaudeCloneFile(t, filepath.Join(selected, ".credentials.json"), `{"claudeAiOauth":{"accessToken":"synthetic-source-token","refreshToken":"synthetic-source-refresh"}}`)
+				writeClaudeCloneFile(t, filepath.Join(selected, "settings.json"), `{"model":"source-model","permissions":{"deny":["Bash(rm *)"]},"apiKeyHelper":"private-helper","forceLoginOrgUUID":"private-org","hooks":{"Stop":["private-command"]},"privateOption":"private-value","env":{"ANTHROPIC_API_KEY":"synthetic-private-key","PRIVATE_VALUE":"private","LANG":"C.UTF-8"},"futureWorkflow":9007199254740993}`)
+				writeClaudeCloneFile(t, state, `{"oauthAccount":{"accountUuid":"private-account"},"oauthToken":"synthetic-private-token","cachedUsageUtilization":{"used":99},"unknownAccountCache":"private","userID":"source-installation","theme":"dark","lspRecommendationDisabled":false,"lspRecommendationIgnoredCount":0,"lspRecommendationNeverPlugins":[],"hooks":{"Stop":["private-command"]},"projects":{"/repo":{"allowedTools":["Read"],"hasTrustDialogAccepted":true,"lastSessionId":"private-session","lastCost":123}}}`)
+				beforeSource := snapshotImportProfile(t, source.BasePath)
+				beforeNative := snapshotImportProfile(t, os.Getenv("HOME"))
+				cloned, err := store.Clone("claude", "source", "new-account", CloneOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				targetDir := filepath.Join(cloned.XDGConfigPath(), "claude-code")
+				if dir, err := cloned.ClaudeConfigDir(); err != nil || dir != targetDir {
+					t.Fatalf("clone policy is not in its selected native store: %q, %v", dir, err)
+				}
+				assertClaudeCloneJSON(t, filepath.Join(targetDir, "settings.json"), `{"model":"source-model","permissions":{"deny":["Bash(rm *)"]},"env":{"LANG":"C.UTF-8"},"futureWorkflow":9007199254740993}`)
+				assertClaudeCloneJSON(t, filepath.Join(targetDir, ".claude.json"), `{"theme":"dark","lspRecommendationDisabled":false,"lspRecommendationIgnoredCount":0,"lspRecommendationNeverPlugins":[],"projects":{"/repo":{"allowedTools":["Read"],"hasTrustDialogAccepted":true}}}`)
+				for _, path := range []string{filepath.Join(targetDir, ".credentials.json"), filepath.Join(targetDir, "auth.json"), filepath.Join(cloned.BasePath, "api_key_helper.sh")} {
+					if _, err := os.Lstat(path); !os.IsNotExist(err) {
+						t.Fatalf("credential-free clone copied an account artifact %s: %v", path, err)
+					}
+				}
+				if got := snapshotImportProfile(t, source.BasePath); !reflect.DeepEqual(got, beforeSource) {
+					t.Fatal("cloning workflow policy changed the source account")
+				}
+				if got := snapshotImportProfile(t, os.Getenv("HOME")); !reflect.DeepEqual(got, beforeNative) {
+					t.Fatal("cloning workflow policy changed the native account")
+				}
+			})
+		}
+	}
+}
+
+func TestStoreCloneClaudeManagedAPIKeyHelper(t *testing.T) {
+	for _, withAuth := range []bool{false, true} {
+		t.Run(fmt.Sprintf("with_auth=%t", withAuth), func(t *testing.T) {
+			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+			store := NewStore(t.TempDir())
+			source, err := store.Create("claude", "source", "api-key")
+			if err != nil {
+				t.Fatal(err)
+			}
+			helperPath := filepath.Join(source.BasePath, "api_key_helper.sh")
+			helperBytes := claudesettings.APIKeyHelperScript(source.Name)
+			if err := os.WriteFile(helperPath, helperBytes, 0700); err != nil {
+				t.Fatal(err)
+			}
+			sourceDir := filepath.Join(source.XDGConfigPath(), "claude-code")
+			settings, err := json.Marshal(map[string]interface{}{"apiKeyHelper": helperPath, "model": "source-model", "env": map[string]string{"ANTHROPIC_API_KEY": "synthetic-account-key"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeClaudeCloneFile(t, filepath.Join(sourceDir, "settings.json"), string(settings))
+			writeClaudeCloneFile(t, filepath.Join(sourceDir, ".credentials.json"), `{"claudeAiOauth":{"accessToken":"synthetic-preserved-fallback"}}`)
+			before := snapshotImportProfile(t, source.BasePath)
+			cloned, err := store.Clone("claude", "source", "new-account", CloneOptions{WithAuth: withAuth})
+			if err != nil {
+				t.Fatal(err)
+			}
+			clonedHelper := filepath.Join(cloned.BasePath, "api_key_helper.sh")
+			gotHelper, err := os.ReadFile(clonedHelper)
+			if err != nil {
+				t.Fatalf("clone lacks its own helper: %v", err)
+			}
+			account := cloned.Name
+			if withAuth {
+				account = source.Name
+				if !bytes.Equal(gotHelper, helperBytes) {
+					t.Fatal("same-account clone changed the selected helper's account lookup")
+				}
+			} else if bytes.Equal(gotHelper, helperBytes) {
+				t.Fatal("new-account clone retained the source keychain lookup")
+			}
+			want := map[string]interface{}{"apiKeyHelper": clonedHelper, "model": "source-model"}
+			if withAuth {
+				want["env"] = map[string]string{"ANTHROPIC_API_KEY": "synthetic-account-key"}
+			}
+			wantJSON, err := json.Marshal(want)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertClaudeCloneJSON(t, filepath.Join(cloned.XDGConfigPath(), "claude-code", "settings.json"), string(wantJSON))
+			credentialPath := filepath.Join(cloned.XDGConfigPath(), "claude-code", ".credentials.json")
+			if credential, err := os.ReadFile(credentialPath); withAuth {
+				if err != nil || string(credential) != `{"claudeAiOauth":{"accessToken":"synthetic-preserved-fallback"}}` {
+					t.Fatalf("same-account clone changed its raw credential: %q, %v", credential, err)
+				}
+			} else if !os.IsNotExist(err) {
+				t.Fatalf("new-account clone copied raw authentication: %v", err)
+			}
+			if got := snapshotImportProfile(t, source.BasePath); !reflect.DeepEqual(got, before) {
+				t.Fatal("cloning changed source files")
+			}
+			// The copied helper must remain usable after its source directory
+			// becomes unavailable. A fixture keychain returns only its selected
+			// account name; the real keychain and credentials are never queried.
+			if err := os.Rename(source.BasePath, source.BasePath+".moved"); err != nil {
+				t.Fatal(err)
+			}
+			if runtime.GOOS != "windows" {
+				bin := t.TempDir()
+				mock := "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = -a ]; then printf '%s' \"$2\"; exit 0; fi\n  shift\ndone\nexit 1\n"
+				if err := os.WriteFile(filepath.Join(bin, "security"), []byte(mock), 0700); err != nil {
+					t.Fatal(err)
+				}
+				command := exec.Command("/bin/bash", clonedHelper)
+				command.Env = []string{"HOME=" + t.TempDir(), "PATH=" + bin}
+				output, err := command.CombinedOutput()
+				if err != nil || strings.TrimSpace(string(output)) != "caam-claude-"+account {
+					t.Fatalf("independent helper selected a different account: %q, %v", output, err)
+				}
+			}
+		})
+	}
+}
+
+func TestStoreCloneClaudeFailurePreservesExistingTarget(t *testing.T) {
+	for _, failure := range []string{"malformed legacy state", "malformed settings", "missing managed helper", "empty managed helper"} {
+		t.Run(failure, func(t *testing.T) {
+			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+			store := NewStore(t.TempDir())
+			source, err := store.Create("claude", "source", "api-key")
+			if err != nil {
+				t.Fatal(err)
+			}
+			target, err := store.Create("claude", "target", "oauth")
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeClaudeCloneFile(t, filepath.Join(target.HomePath(), ".claude", ".credentials.json"), `{"claudeAiOauth":{"accessToken":"synthetic-original-target"}}`)
+			helper := filepath.Join(source.BasePath, "api_key_helper.sh")
+			settings, _ := json.Marshal(map[string]string{"model": "source-model", "apiKeyHelper": helper})
+			dir := filepath.Join(source.XDGConfigPath(), "claude-code")
+			writeClaudeCloneFile(t, filepath.Join(dir, "settings.json"), string(settings))
+			writeClaudeCloneFile(t, filepath.Join(dir, ".claude.json"), `{"theme":"dark"}`)
+			withAuth := strings.Contains(failure, "helper")
+			switch failure {
+			case "malformed legacy state":
+				writeClaudeCloneFile(t, filepath.Join(dir, ".claude.json"), `{"projects":{"/repo":true}}`)
+			case "malformed settings":
+				writeClaudeCloneFile(t, filepath.Join(dir, "settings.json"), `{"env":[]}`)
+			case "empty managed helper":
+				writeClaudeCloneFile(t, helper, "")
+			}
+			beforeTarget := snapshotImportProfile(t, target.BasePath)
+			beforeSource := snapshotImportProfile(t, source.BasePath)
+			if _, err := store.Clone("claude", "source", "target", CloneOptions{Force: true, WithAuth: withAuth}); err == nil {
+				t.Fatal("clone published an invalid policy or broken managed helper")
+			}
+			if got := snapshotImportProfile(t, target.BasePath); !reflect.DeepEqual(got, beforeTarget) {
+				t.Fatal("failed clone changed the existing target")
+			}
+			if got := snapshotImportProfile(t, source.BasePath); !reflect.DeepEqual(got, beforeSource) {
+				t.Fatal("failed clone changed the source account")
+			}
+		})
+	}
+}
+
+func TestStoreCloneClaudeExternalHelperRemainsExternal(t *testing.T) {
+	store := NewStore(t.TempDir())
+	source, err := store.Create("claude", "source", "api-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := "{\n  \"apiKeyHelper\": \"external-helper --account explicitly-selected\",\n  \"model\": \"source-model\"\n}\n"
+	relative := filepath.Join("xdg_config", "claude-code", "settings.json")
+	writeClaudeCloneFile(t, filepath.Join(source.BasePath, relative), body)
+	cloned, err := store.Clone("claude", "source", "target", CloneOptions{WithAuth: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(cloned.BasePath, relative))
+	if err != nil || string(got) != body {
+		t.Fatalf("clone rewrote a custom external helper command: %q, %v", got, err)
+	}
+	if _, err := os.Lstat(filepath.Join(cloned.BasePath, "api_key_helper.sh")); !os.IsNotExist(err) {
+		t.Fatalf("clone guessed a replacement for an external helper: %v", err)
+	}
+}
+
+func TestClaudeCloneRejectsChangedSourcesBeforePublication(t *testing.T) {
+	for _, change := range []string{"settings", "state", "policy", "selected store", "helper"} {
+		t.Run(change, func(t *testing.T) {
+			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+			store := NewStore(t.TempDir())
+			source, err := store.Create("claude", "source", "api-key")
+			if err != nil {
+				t.Fatal(err)
+			}
+			target, err := store.Create("claude", "target", "oauth")
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeClaudeCloneFile(t, filepath.Join(target.HomePath(), "keep.json"), `{"account":"existing"}`)
+			before := snapshotImportProfile(t, target.BasePath)
+			dir := filepath.Join(source.HomePath(), ".claude")
+			helper := filepath.Join(source.BasePath, "api_key_helper.sh")
+			settings, _ := json.Marshal(map[string]string{"model": "source-model", "apiKeyHelper": helper})
+			writeClaudeCloneFile(t, filepath.Join(dir, "settings.json"), string(settings))
+			writeClaudeCloneFile(t, filepath.Join(source.HomePath(), ".claude.json"), `{"theme":"dark"}`)
+			writeClaudeCloneFile(t, helper, string(claudesettings.APIKeyHelperScript("source")))
+			_, err = store.Import(context.Background(), "claude", "target", "api-key", true, func(prepared *Profile) error {
+				withAuth := change == "helper"
+				if withAuth {
+					if err := copyAuthFiles(source, prepared); err != nil {
+						return err
+					}
+				}
+				if err := cloneClaudeConfiguration(source, prepared, target.BasePath, withAuth); err != nil {
+					return err
+				}
+				switch change {
+				case "settings":
+					writeClaudeCloneFile(t, filepath.Join(dir, "settings.json"), `{"model":"changed-policy"}`)
+				case "state":
+					writeClaudeCloneFile(t, filepath.Join(source.HomePath(), ".claude.json"), `{"theme":"light"}`)
+				case "policy":
+					writeClaudeCloneFile(t, claudesettings.CAAMConfigPath(), `{"claude_settings":{"profile_keys":["model"]}}`)
+				case "selected store":
+					writeClaudeCloneFile(t, filepath.Join(source.XDGConfigPath(), "claude-code", ".credentials.json"), `{"claudeAiOauth":{"accessToken":"synthetic-new-store"}}`)
+				case "helper":
+					writeClaudeCloneFile(t, helper, string(claudesettings.APIKeyHelperScript("different-account")))
+				}
+				return nil
+			})
+			if err == nil || !strings.Contains(err.Error(), "source changed") {
+				t.Fatalf("changed source did not stop final clone publication: %v", err)
+			}
+			if got := snapshotImportProfile(t, target.BasePath); !reflect.DeepEqual(got, before) {
+				t.Fatal("source-change rejection altered the existing target")
+			}
+		})
+	}
+}
+
+func writeClaudeCloneFile(t *testing.T, path, data string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertClaudeCloneJSON(t *testing.T, path, want string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decode := func(data []byte) interface{} {
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.UseNumber()
+		var result interface{}
+		if err := decoder.Decode(&result); err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	if !reflect.DeepEqual(decode(data), decode([]byte(want))) {
+		t.Fatalf("unexpected cloned policy in %s: %s", path, data)
+	}
+}
+
 // TestStoreCloneWithAuthSymlinkedCodexHome reproduces issue #60: when a
 // profile's codex_home is a symlink (the layout caam creates when it adopts a
 // pre-existing account), `clone --with-auth` used to silently produce an empty
@@ -1024,6 +1675,30 @@ func TestStoreCloneWithAuthSymlinkedCodexHome(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(realCodex, "auth.json"), authContent, 0600); err != nil {
 		t.Fatalf("WriteFile() error = %v", err)
 	}
+	const sourceConfig = "sqlite_home = '/source/database'\nmodel = 'codex'\n"
+	if err := os.WriteFile(filepath.Join(realCodex, "config.toml"), []byte(sourceConfig), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runtimeFiles := []string{"state_5.sqlite", "memories_v2_1.sqlite-wal", "thread_history_1.sqlite-journal", "LOGS_42.sqlite-SHM", ".codex-nfs-migration.lock"}
+	for _, name := range append(runtimeFiles, "plugin.sqlite") {
+		if err := os.WriteFile(filepath.Join(realCodex, name), []byte("source"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runtimeDirs := []string{"app-server-control", "app-server-daemon", "MCP-OAUTH-LOCKS", "db-backups", "state_5.sqlite_wal_migration_backup"}
+	for _, name := range runtimeDirs {
+		dir := filepath.Join(realCodex, name)
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "running.lock"), []byte("source"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Some older layouts link IPC to a live runtime directory outside the home.
+	if err := os.Symlink(t.TempDir(), filepath.Join(realCodex, "ipc")); err != nil {
+		t.Fatal(err)
+	}
 
 	codexHome := source.CodexHomePath()
 	_ = os.RemoveAll(codexHome)
@@ -1042,6 +1717,24 @@ func TestStoreCloneWithAuthSymlinkedCodexHome(t *testing.T) {
 	}
 	if string(got) != string(authContent) {
 		t.Errorf("cloned auth content = %q, want %q", string(got), string(authContent))
+	}
+	cfg, err := os.ReadFile(filepath.Join(cloned.CodexHomePath(), "config.toml"))
+	if err != nil || !strings.Contains(string(cfg), "model = 'codex'") || strings.Contains(string(cfg), "sqlite_home") {
+		t.Fatalf("cloned config = %q: %v", cfg, err)
+	}
+	if cfg, err := os.ReadFile(filepath.Join(realCodex, "config.toml")); err != nil || string(cfg) != sourceConfig {
+		t.Fatal("clone changed the source database location")
+	}
+	if data, err := os.ReadFile(filepath.Join(cloned.CodexHomePath(), "plugin.sqlite")); err != nil || string(data) != "source" {
+		t.Fatal("clone lost an unrelated plugin file")
+	}
+	for _, name := range append(append(runtimeDirs, "ipc"), runtimeFiles...) {
+		if _, err := os.Lstat(filepath.Join(cloned.CodexHomePath(), name)); !os.IsNotExist(err) {
+			t.Errorf("cloned source runtime entry %q: %v", name, err)
+		}
+		if _, err := os.Lstat(filepath.Join(realCodex, name)); err != nil {
+			t.Errorf("lost source runtime entry %q: %v", name, err)
+		}
 	}
 
 	if n := cloned.CountAuthFiles(); n == 0 {

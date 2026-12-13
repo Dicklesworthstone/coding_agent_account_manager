@@ -183,8 +183,7 @@ func (p *Provider) ValidateProfile(ctx context.Context, prof *profile.Profile) e
 
 // DetectExistingAuth detects existing Grok Build authentication files.
 func (p *Provider) DetectExistingAuth() (*provider.AuthDetection, error) {
-	spec := p.AuthFiles()[0]
-	return provider.DetectAuthJSON(p.ID(), spec.Path, spec.Description), nil
+	return provider.DetectAuthJSON(p, profileGrokHome), nil
 }
 
 // ImportAuth imports detected auth files into a profile directory.

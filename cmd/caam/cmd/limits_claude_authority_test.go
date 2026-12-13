@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/usage"
 )
 
@@ -43,6 +44,9 @@ func TestLimitsClaudeVaultCredentialAuthority(t *testing.T) {
 					"available":  subscriptionQuotaResponse("claude", 40),
 				})
 				f := newNamespaceFixture(t)
+				// The transport's token names are response fixtures, not extra
+				// saved accounts competing with seat and available below.
+				vault = authfile.NewVault(f.vaultDir)
 				f.lookup.VaultDir = getVaultDir()
 				f.isolatedClaude(t, "seat", time.Now().Add(time.Hour), true)
 				oldProfiles := profileStore

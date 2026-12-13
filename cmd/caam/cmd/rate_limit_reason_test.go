@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
+	cursorprovider "github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/cursor"
 )
 
 // TestGetHealthReasonRateLimitCap covers PR #82: an active rate-limit cooldown
@@ -132,7 +134,7 @@ func TestApplyLiveExpiryMarksClaudeSelfRefreshing(t *testing.T) {
 	}
 }
 
-func TestCursorHealthUsesIsolatedPathsAndClearsSessionExpiry(t *testing.T) {
+func TestCursorIsolatedAndSavedHealthUseTheirOwnCredentials(t *testing.T) {
 	livePaths := setupCursorHealthVault(t)
 	profileStore = profile.NewStore(filepath.Join(t.TempDir(), "profiles"))
 	prof, err := profileStore.Create("cursor", "seat", "oauth")
@@ -141,40 +143,47 @@ func TestCursorHealthUsesIsolatedPathsAndClearsSessionExpiry(t *testing.T) {
 	}
 	now := time.Now().Truncate(time.Second)
 	expiry := now.Add(8 * 24 * time.Hour)
+	savedExpiry := now.Add(-24 * time.Hour)
 	paths := authfile.ResolveCursorPaths(prof.HomePath(), runtime.GOOS, func(string) string { return "" })
 	writeNativeTestCredential(t, paths.AuthFile, string(cursorHealthCredential(t, expiry, false)))
 	// Neither ambient paths nor the profile's separate XDG directory are
 	// where Cursor's provider launches the isolated CLI.
 	writeNativeTestCredential(t, livePaths.AuthFile, string(cursorHealthCredential(t, now.Add(40*24*time.Hour), false)))
 	writeNativeTestCredential(t, filepath.Join(prof.XDGConfigPath(), "cursor", "auth.json"), string(cursorHealthCredential(t, now.Add(-time.Hour), false)))
-	writeNativeTestCredential(t, filepath.Join(vault.ProfilePath("cursor", "seat"), "auth.json"), string(cursorHealthCredential(t, now.Add(-24*time.Hour), false)))
+	writeNativeTestCredential(t, filepath.Join(vault.ProfilePath("cursor", "seat"), "auth.json"), string(cursorHealthCredential(t, savedExpiry, false)))
 	if err := healthStore.SetTokenExpiry("cursor", "seat", now.Add(-40*24*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 
-	ph := buildProfileHealth("cursor", "seat")
-	if !ph.TokenExpiresAt.Equal(expiry) || ph.ReloginWarningLead != health.CursorReloginLead || ph.CredentialRenewable() {
-		t.Fatalf("isolated Cursor health used another credential source: %+v", ph)
+	assertSavedHealth := func() {
+		t.Helper()
+		ph := buildProfileHealth("cursor", "seat")
+		if !ph.TokenExpiresAt.Equal(savedExpiry) || ph.ReloginWarningLead != health.CursorReloginLead || ph.CredentialRenewable() {
+			t.Fatalf("saved Cursor account borrowed isolated credential health: %+v", ph)
+		}
+		assertCursorSignals(t, health.CredentialSignals(ph, health.DefaultHealthConfig()), true, false)
+	}
+	assertSavedHealth()
+	native := cursorprovider.New()
+	isolated, err := native.ValidateToken(context.Background(), prof, true)
+	if err != nil || isolated == nil || !isolated.Valid || !isolated.ExpiresAt.Equal(expiry) {
+		t.Fatalf("isolated Cursor validation used another credential source: %+v, %v", isolated, err)
 	}
 	writeNativeTestCredential(t, paths.AuthFile, string(cursorHealthCredential(t, time.Time{}, true)))
-	ph = buildProfileHealth("cursor", "seat")
-	if !ph.TokenExpiresAt.IsZero() || !ph.SelfRefreshing || !ph.TokenRenewable || ph.ReloginWarningLead != 0 {
-		t.Fatalf("API-key-only isolated login inherited stale session expiry: %+v", ph)
+	assertSavedHealth()
+	isolated, err = native.ValidateToken(context.Background(), prof, true)
+	if err != nil || isolated == nil || !isolated.Valid || !isolated.ExpiresAt.IsZero() {
+		t.Fatalf("API-key-only isolated login inherited stale session expiry: %+v, %v", isolated, err)
 	}
-	assertCursorSignals(t, health.CredentialSignals(ph, health.DefaultHealthConfig()), false, true)
 
-	// An existing opaque or damaged isolated login is newer evidence than
-	// the parseable, expired vault snapshot. Only a missing isolated auth
-	// file permits the vault fallback.
+	// Neither an opaque nor a damaged isolated login can clear the saved
+	// account's expired deadline; isolated validation keeps its own result.
 	for _, data := range []string{`{"accessToken":"SYNTHETIC-OPAQUE"}`, `{"accessToken":`} {
 		writeNativeTestCredential(t, paths.AuthFile, data)
-		ph = buildProfileHealth("cursor", "seat")
-		if !ph.TokenExpiresAt.IsZero() || ph.CredentialRenewable() || ph.ReloginWarningLead != 0 {
-			t.Fatalf("unparseable isolated login inherited the vault deadline: %+v", ph)
-		}
-		signals := health.CredentialSignals(ph, health.DefaultHealthConfig())
-		if signals.LoginRequired != nil || signals.LaunchUsable != nil || signals.RefreshDue != nil {
-			t.Errorf("unparseable isolated expiry must remain unknown: %+v", signals)
+		assertSavedHealth()
+		isolated, err = native.ValidateToken(context.Background(), prof, true)
+		if err != nil || isolated == nil || !isolated.ExpiresAt.IsZero() {
+			t.Fatalf("unparseable isolated expiry borrowed another source: %+v, %v", isolated, err)
 		}
 	}
 	if _, err := profileStore.Create("cursor", "missing-auth", "oauth"); err != nil {
@@ -182,12 +191,12 @@ func TestCursorHealthUsesIsolatedPathsAndClearsSessionExpiry(t *testing.T) {
 	}
 	writeNativeTestCredential(t, filepath.Join(vault.ProfilePath("cursor", "missing-auth"), "auth.json"), string(cursorHealthCredential(t, expiry, false)))
 	if ph := buildProfileHealth("cursor", "missing-auth"); !ph.TokenExpiresAt.Equal(expiry) {
-		t.Fatalf("missing isolated credential prevented valid vault fallback: %+v", ph)
+		t.Fatalf("missing isolated credential changed saved account expiry: %+v", ph)
 	}
 
 	// The live helper must make the same decision when the active session is
 	// replaced with an API key with no access token yet.
-	ph = &health.ProfileHealth{TokenExpiresAt: now.Add(-time.Hour), ReloginWarningLead: health.CursorReloginLead}
+	ph := &health.ProfileHealth{TokenExpiresAt: now.Add(-time.Hour), ReloginWarningLead: health.CursorReloginLead}
 	writeNativeTestCredential(t, livePaths.AuthFile, string(cursorHealthCredential(t, time.Time{}, true)))
 	applyLiveExpiry("cursor", ph)
 	if !ph.TokenExpiresAt.IsZero() || !ph.SelfRefreshing || !ph.TokenRenewable || ph.ReloginWarningLead != 0 {

@@ -1,10 +1,13 @@
 package shallow
 
 import (
+	"database/sql"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	_ "modernc.org/sqlite"
 )
 
 // multiHome lays down a real HOME that already contains identity-bearing files
@@ -127,6 +130,9 @@ func TestCreateCodexProfile(t *testing.T) {
 	if !strings.Contains(string(cfg), `cli_auth_credentials_store = "file"`) {
 		t.Fatalf("config.toml missing file-store enforcement: %q", cfg)
 	}
+	if !strings.Contains(string(cfg), `mcp_oauth_credentials_store = "file"`) {
+		t.Fatalf("config.toml missing MCP file store: %q", cfg)
+	}
 
 	// Non-auth codex state (sessions) passes through as a symlink.
 	target := mustSymlink(t, filepath.Join(got, ".codex", "sessions"), ".codex/sessions")
@@ -147,6 +153,178 @@ func TestCreateCodexProfile(t *testing.T) {
 	}
 }
 
+// Each Codex daemon must be able to claim the same endpoint names while the
+// host daemon and the other profile are already using theirs (issue #146).
+func TestCreateCodexProfilesKeepRuntimeEndpointsPrivate(t *testing.T) {
+	home := multiHome(t)
+	mgr, err := NewManager(t.TempDir(), home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimEndpoints := func(home string) {
+		t.Helper()
+		for _, endpoint := range []string{
+			"app-server-control/app-server-startup.lock",
+			"app-server-daemon/daemon.pid.lock",
+			"ipc/ipc.sock",
+			"mcp-oauth-locks/file-store.lock",
+			"secrets/mcp_oauth.age",
+		} {
+			path := filepath.Join(home, ".codex", filepath.FromSlash(endpoint))
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+			if err != nil {
+				t.Fatalf("claim private endpoint %s: %v", path, err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	claimEndpoints(home)
+	for _, name := range []string{"alice", "bob"} {
+		profileHome, err := mgr.Create(name, CreateOptions{Provider: "codex"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		claimEndpoints(profileHome)
+	}
+}
+
+func TestCodexRuntimeUnlinkPreservesConcurrentPrivateDirectory(t *testing.T) {
+	// Model the second launcher reaching unlink after the first has already
+	// replaced the shared link with an empty private control directory.
+	dir := t.TempDir()
+	const name = "app-server-control"
+	path := filepath.Join(dir, name)
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	parent, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parent.Close()
+	if err := unlinkCodexRuntimeLink(parent, name); err == nil {
+		t.Fatal("unlink accepted a private directory")
+	}
+	if st, err := os.Lstat(path); err != nil || !st.IsDir() {
+		t.Fatalf("private directory was lost: %v", err)
+	}
+}
+
+func TestCodexProfilesUseIndependentLiveDatabases(t *testing.T) {
+	host := multiHome(t)
+	openState := func(home string) *sql.DB {
+		t.Helper()
+		db, err := sql.Open("sqlite", filepath.Join(home, ".codex", "state_5.sqlite"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil {
+			t.Fatal(err)
+		}
+		return db
+	}
+	recordAccount := func(db *sql.DB, account string) {
+		t.Helper()
+		if _, err := db.Exec("CREATE TABLE enrollment (account TEXT)"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec("INSERT INTO enrollment VALUES (?)", account); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	hostDB := openState(host)
+	recordAccount(hostDB, "host")
+	mgr, err := NewManager(t.TempDir(), host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := map[string]*sql.DB{"host": hostDB}
+	for _, name := range []string{"new", "legacy"} {
+		home, err := mgr.Create(name, CreateOptions{Provider: "codex"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, file := range []string{"state_5.sqlite", "state_5.sqlite-shm", "state_5.sqlite-wal"} {
+			local := filepath.Join(home, ".codex", file)
+			if _, err := os.Lstat(local); !os.IsNotExist(err) {
+				t.Fatalf("new profile inherited %s: %v", file, err)
+			}
+			if name == "legacy" {
+				if err := os.Symlink(filepath.Join(host, ".codex", file), local); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if name == "legacy" {
+			if err := mgr.PrepareCodexLaunch(name, true); err == nil {
+				t.Fatal("read-only export accepted host database links")
+			}
+			mustSymlink(t, filepath.Join(home, ".codex", "state_5.sqlite"), "legacy database")
+		}
+		if err := mgr.PrepareCodexLaunch(name, false); err != nil {
+			t.Fatal(err)
+		}
+		open[name] = openState(home)
+		recordAccount(open[name], name)
+		if err := mgr.PrepareCodexLaunch(name, true); err != nil {
+			t.Fatalf("export with an active private database: %v", err)
+		}
+	}
+	for name, db := range open {
+		var account string
+		if err := db.QueryRow("SELECT account FROM enrollment").Scan(&account); err != nil || account != name {
+			t.Errorf("database for %s returned %q: %v", name, account, err)
+		}
+	}
+}
+
+func TestCreateCodexProfileKeepsMCPCredentialsPrivate(t *testing.T) {
+	for _, hostName := range []string{".credentials.json", ".Credentials.JSON"} {
+		t.Run(hostName, func(t *testing.T) {
+			host := multiHome(t)
+			hostFile := filepath.Join(host, ".codex", hostName)
+			writeFile(t, hostFile, "host MCP login")
+			mgr, err := NewManager(t.TempDir(), host)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"alice", "bob"} {
+				home, err := mgr.Create(name, CreateOptions{Provider: "codex"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Lstat(filepath.Join(home, ".codex", hostName)); !os.IsNotExist(err) {
+					t.Fatalf("new profile %s inherited the host MCP credential entry: %v", name, err)
+				}
+				writeFile(t, filepath.Join(home, ".codex", ".credentials.json"), name)
+			}
+			for _, name := range []string{"alice", "bob"} {
+				if got := readFile(t, filepath.Join(mgr.BaseDir(), name, ".codex", ".credentials.json")); got != name {
+					t.Fatalf("profile %s read another MCP login", name)
+				}
+			}
+			if got := readFile(t, hostFile); got != "host MCP login" {
+				t.Fatal("profile changed host MCP credentials")
+			}
+		})
+	}
+}
+
+func TestCreateCodexProfilePreservesDisabledMCPOAuth(t *testing.T) {
+	const disabled = `mcp_oauth_credentials_store = "disabled"`
+	_, home, _ := codexFixture(t, disabled+"\n")
+	if body := readFile(t, filepath.Join(home, ".codex", "config.toml")); !strings.Contains(body, disabled) {
+		t.Fatal("profile creation enabled explicitly disabled MCP OAuth storage")
+	}
+}
+
 // TestCreateCodexProfilePreservesMCPConfig is the #46 property: a shallow codex
 // profile must carry the user's real ~/.codex/config.toml (including
 // [mcp_servers.*] sections) into the shallow HOME, while still forcing
@@ -157,7 +335,7 @@ func TestCreateCodexProfilePreservesMCPConfig(t *testing.T) {
 
 	// Give the real HOME a codex config with an MCP section AND a non-file
 	// credential store, so we prove BOTH preservation and enforcement.
-	realConfig := "cli_auth_credentials_store = \"keychain\"\n\n" +
+	realConfig := "cli_auth_credentials_store = \"keychain\"\nmcp_oauth_credentials_store = \"keyring\"\n\n" +
 		"[mcp_servers.tavily]\n" +
 		"command = \"npx\"\n" +
 		"args = [\"-y\", \"tavily-mcp\"]\n\n" +
@@ -194,8 +372,10 @@ func TestCreateCodexProfilePreservesMCPConfig(t *testing.T) {
 	if !strings.Contains(body, `cli_auth_credentials_store = "file"`) {
 		t.Fatalf("shallow config.toml did not enforce file credential store:\n%s", body)
 	}
-	if strings.Contains(body, `"keychain"`) {
-		t.Fatalf("shallow config.toml kept the keychain credential store:\n%s", body)
+	root, _, _ := strings.Cut(body, "[mcp_servers.")
+	if !strings.Contains(root, `mcp_oauth_credentials_store = "file"`) || strings.Contains(root, `"keyring"`) ||
+		strings.Contains(root, `"keychain"`) {
+		t.Fatalf("shallow config.toml did not select private stores for both logins:\n%s", body)
 	}
 
 	// Editing the shallow config must NOT mutate the user's real config.

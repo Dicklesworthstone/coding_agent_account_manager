@@ -27,6 +27,7 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/notify"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/refresh"
+	caamsync "github.com/Dicklesworthstone/coding_agent_account_manager/internal/sync"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/update"
 )
 
@@ -680,6 +681,75 @@ func TestDaemonStartAndStop(t *testing.T) {
 
 }
 
+func TestDaemonJoinsAutomaticSyncBeforeReleasingPIDAndLog(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("CAAM_HOME", filepath.Join(root, "caam"))
+	pidPath := filepath.Join(root, "owned.pid")
+	previousPIDPath := PIDFilePath()
+	SetPIDFilePath(pidPath)
+	t.Cleanup(func() { SetPIDFilePath(previousPIDPath) })
+	vault := authfile.NewVault(filepath.Join(root, "vault"))
+	d := New(vault, health.NewStorage(filepath.Join(root, "health.json")), &Config{
+		CheckInterval: time.Hour, LogPath: filepath.Join(root, "daemon.log"),
+	})
+	started := make(chan string, 1)
+	canceled := make(chan struct{})
+	allowExit := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(allowExit) }) }
+	defer release()
+	d.autoSyncRun = func(ctx context.Context, cfg caamsync.AutoSyncConfig) error {
+		started <- cfg.VaultPath
+		<-ctx.Done()
+		close(canceled)
+		<-allowExit
+		return nil
+	}
+	stop := startDaemonForTest(t, d)
+	select {
+	case path := <-started:
+		if path != vault.BasePath() {
+			t.Fatal("daemon automatic worker selected a different vault")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("daemon did not start its automatic worker")
+	}
+	stopped := make(chan error, 1)
+	go func() { stopped <- d.Stop() }()
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop did not cancel the automatic worker")
+	}
+	select {
+	case err := <-stopped:
+		t.Fatalf("Stop returned before the worker joined: %v", err)
+	default:
+	}
+	if _, err := os.Stat(pidPath); err != nil {
+		t.Fatalf("Stop released the PID before the worker joined: %v", err)
+	}
+	if d.logFile == nil {
+		t.Fatal("Stop closed the log before the worker joined")
+	}
+	if _, err := d.logFile.Stat(); err != nil {
+		t.Fatalf("worker's log was already closed: %v", err)
+	}
+	release()
+	select {
+	case err := <-stopped:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop did not complete after worker exit")
+	}
+	stop()
+	if _, err := os.Stat(pidPath); !os.IsNotExist(err) {
+		t.Fatal("joined worker prevented final PID cleanup")
+	}
+}
+
 func TestDaemonDoubleStart(t *testing.T) {
 	tmpDir := t.TempDir()
 	originalPath := PIDFilePath()
@@ -751,11 +821,14 @@ func TestGetDaemonStatus_Running(t *testing.T) {
 	SetPIDFilePath(customPath)
 	defer SetPIDFilePath(originalPath)
 
-	// Write our own PID (current process)
-	if err := os.WriteFile(customPath, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0600); err != nil {
-		t.Fatalf("WriteFile failed: %v", err)
+	d := New(authfile.NewVault(tmpDir), nil, DefaultConfig())
+	if err := d.acquirePIDLock(); err != nil {
+		t.Fatal(err)
 	}
-	defer os.Remove(customPath)
+	defer d.pidFile.Close()
+	if err := d.publishPID(); err != nil {
+		t.Fatal(err)
+	}
 
 	// GetDaemonStatus should report running
 	running, pid, err := GetDaemonStatus()
@@ -888,6 +961,13 @@ func TestDaemon_AcquirePIDLock_Success(t *testing.T) {
 		t.Fatalf("acquirePIDLock() error = %v", err)
 	}
 
+	// Owning the lock while initialization is in progress is not readiness.
+	if running, _, err := GetDaemonStatus(); err != nil || running {
+		t.Fatalf("initializing daemon reported ready: running=%v, err=%v", running, err)
+	}
+	if err := d.publishPID(); err != nil {
+		t.Fatal(err)
+	}
 	// Verify PID file was written
 	data, err := os.ReadFile(pidPath)
 	if err != nil {
@@ -932,6 +1012,12 @@ func TestDaemon_AcquirePIDLock_StalePID(t *testing.T) {
 		t.Fatalf("acquirePIDLock() with stale PID error = %v", err)
 	}
 
+	if running, _, err := GetDaemonStatus(); err != nil || running {
+		t.Fatalf("stale PID survived startup preflight: running=%v, err=%v", running, err)
+	}
+	if err := d.publishPID(); err != nil {
+		t.Fatal(err)
+	}
 	// Verify our PID was written
 	data, _ := os.ReadFile(pidPath)
 	var pid int
@@ -1673,11 +1759,14 @@ func writeDaemonCodexAuth(t *testing.T, path, token string, refreshed, expiry ti
 	if err != nil {
 		t.Fatal(err)
 	}
+	tokens := map[string]any{
+		"access_token": "e30." + base64.RawURLEncoding.EncodeToString(claims) + ".synthetic",
+	}
+	if token != "" {
+		tokens["refresh_token"] = token
+	}
 	writeDaemonAuthJSON(t, path, map[string]any{
-		"tokens": map[string]any{
-			"access_token":  "e30." + base64.RawURLEncoding.EncodeToString(claims) + ".synthetic",
-			"refresh_token": token,
-		},
+		"tokens":       tokens,
 		"last_refresh": refreshed.Format(time.RFC3339Nano),
 	})
 }
@@ -1704,7 +1793,8 @@ func TestDaemonCodexStaleSkipLiftsAfterBackup(t *testing.T) {
 				return &refresh.TokenResponse{AccessToken: token, RefreshToken: "synthetic-rotated", ExpiresIn: 3600}, nil
 			}
 			t.Cleanup(func() { refresh.RefreshCodexToken = original })
-			d := New(vault, store, &Config{UseAuthPool: pooled, RefreshThreshold: 10 * time.Minute})
+			alerts := &recordingAlerts{}
+			d := New(vault, store, &Config{UseAuthPool: pooled, RefreshThreshold: 10 * time.Minute, Notifier: alerts})
 			d.ctx = context.Background()
 			var output bytes.Buffer
 			d.logger = log.New(&output, "", 0)
@@ -1732,6 +1822,9 @@ func TestDaemonCodexStaleSkipLiftsAfterBackup(t *testing.T) {
 			}
 			if stats := d.GetStats(); stats.RefreshCount != 0 || stats.RefreshErrors != 0 {
 				t.Fatalf("stale skip changed counters: %+v", stats)
+			}
+			if got := alerts.snapshot(); len(got) != 0 {
+				t.Fatalf("stale skip sent a failure notification: %+v", got)
 			}
 			if pooled {
 				p := d.authPool.GetProfile("codex", "work")
@@ -1808,6 +1901,14 @@ func TestClassicDaemonRecoversExpiredRenewableCredentials(t *testing.T) {
 			store := health.NewStorage(filepath.Join(t.TempDir(), "health.json"))
 			path := filepath.Join(vault.ProfilePath("codex", "work"), "auth.json")
 			writeDaemonCodexAuth(t, path, tc.refresh, time.Now().Add(-2*time.Hour), time.Now().Add(tc.ttl))
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			selected, err := authfile.ParseCodexCredential(data)
+			if err != nil || selected.HasRefresh != (tc.refresh != "") {
+				t.Fatalf("renewal fixture does not represent its intended credential: %v", err)
+			}
 			calls := 0
 			original := refresh.RefreshCodexToken
 			refresh.RefreshCodexToken = func(_ context.Context, token string) (*refresh.TokenResponse, error) {
@@ -1842,6 +1943,55 @@ func TestClassicDaemonRecoversExpiredRenewableCredentials(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestClassicDaemonReportsMalformedEmptyRefreshCredential(t *testing.T) {
+	t.Setenv("CAAM_HOME", t.TempDir())
+	t.Setenv("CODEX_HOME", t.TempDir())
+	vault := authfile.NewVault(t.TempDir())
+	healthPath := filepath.Join(t.TempDir(), "health.json")
+	store := health.NewStorage(healthPath)
+	path := vault.BackupPath("codex", "work", "auth.json")
+	expired := "e30." + base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"synthetic-account","exp":1}`)) + ".synthetic"
+	writeDaemonAuthJSON(t, path, map[string]any{
+		"tokens": map[string]any{"access_token": expired, "refresh_token": ""},
+	})
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authfile.ParseCodexCredential(before); err == nil || !strings.Contains(err.Error(), "refresh credential is empty") {
+		t.Fatalf("malformed fixture no longer exercises the existing parser contract: %v", err)
+	}
+	calls := 0
+	original := refresh.RefreshCodexToken
+	refresh.RefreshCodexToken = func(context.Context, string) (*refresh.TokenResponse, error) {
+		calls++
+		return nil, errors.New("unexpected synthetic token exchange")
+	}
+	t.Cleanup(func() { refresh.RefreshCodexToken = original })
+	d := New(vault, store, nil)
+	d.ctx = context.Background()
+	var output bytes.Buffer
+	d.logger = log.New(&output, "", 0)
+	d.checkProfile("codex", "work")
+	d.checkProfile("codex", "work")
+	if stats := d.GetStats(); calls != 0 || stats.RefreshCount != 0 || stats.RefreshErrors != 2 {
+		t.Fatalf("malformed credential was skipped or exchanged: calls=%d stats=%+v", calls, stats)
+	}
+	if strings.Count(output.String(), "refresh preflight failed:") != 2 || strings.Contains(output.String(), "refreshing token") {
+		t.Fatalf("malformed credential outcome was misreported: %s", output.String())
+	}
+	if after, err := os.ReadFile(path); err != nil || !bytes.Equal(before, after) {
+		t.Fatal("preflight failure changed the malformed credential")
+	}
+	if _, err := os.Stat(healthPath); !os.IsNotExist(err) {
+		t.Fatal("local parse failure wrote a provider verdict")
+	}
+	stored, err := store.Load()
+	if err != nil || len(stored.Profiles) != 0 {
+		t.Fatal("local parse failure created provider health evidence")
 	}
 }
 
@@ -1963,7 +2113,8 @@ func TestDaemonPreservesRenewalWhenActiveLoginChanges(t *testing.T) {
 				}, nil
 			}
 			t.Cleanup(func() { refresh.RefreshCodexToken = original })
-			d := New(vault, store, &Config{UseAuthPool: pooled, RefreshThreshold: 10 * time.Minute})
+			alerts := &recordingAlerts{}
+			d := New(vault, store, &Config{UseAuthPool: pooled, RefreshThreshold: 10 * time.Minute, Notifier: alerts})
 			d.ctx = context.Background()
 			var output bytes.Buffer
 			d.logger = log.New(&output, "", 0)
@@ -1991,6 +2142,9 @@ func TestDaemonPreservesRenewalWhenActiveLoginChanges(t *testing.T) {
 			}
 			if stats := d.GetStats(); stats.RefreshCount != 1 || stats.RefreshErrors != 0 {
 				t.Errorf("delivery warning counted as a refresh failure: %+v", stats)
+			}
+			if got := alerts.snapshot(); len(got) != 0 {
+				t.Errorf("successful renewal sent a failure notification: %+v", got)
 			}
 			if !strings.Contains(output.String(), "delivery warning") || strings.Contains(output.String(), "refresh failed") {
 				t.Errorf("delivery outcome misreported: %s", output.String())
@@ -2427,6 +2581,167 @@ func (r *recordingAlerts) snapshot() []*notify.Alert {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]*notify.Alert(nil), r.alerts...)
+}
+
+func TestPoolRefreshFailureAlerts(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		failure  error
+		level    notify.AlertLevel
+		title    string
+		rejected bool
+		cooldown bool
+	}{
+		{
+			name: "provider rejection", rejected: true,
+			failure: fmt.Errorf("token exchange: %w", &refresh.RefreshRejectedError{Provider: "codex", StatusCode: 400, Code: "invalid_grant"}),
+			level:   notify.Critical, title: "Login required",
+		},
+		{
+			name: "reused refresh token", rejected: true,
+			failure: fmt.Errorf("token exchange: %w", refresh.ErrRefreshTokenReused),
+			level:   notify.Critical, title: "Login required",
+		},
+		{
+			name: "transient timeout", failure: context.DeadlineExceeded,
+			level: notify.Warning, title: "Token refresh failed",
+		},
+		{
+			name: "transient timeout during cooldown", failure: context.DeadlineExceeded, cooldown: true,
+			level: notify.Warning, title: "Token refresh failed",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("CAAM_HOME", t.TempDir())
+			t.Setenv("CODEX_HOME", t.TempDir())
+			vault := authfile.NewVault(t.TempDir())
+			store := health.NewStorage(filepath.Join(t.TempDir(), "health.json"))
+			path := filepath.Join(vault.ProfilePath("codex", "work"), "auth.json")
+			writeDaemonCodexAuth(t, path, "synthetic-alert-refresh", time.Now(), time.Now().Add(time.Minute))
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			alerts := &recordingAlerts{}
+			d := New(vault, store, &Config{
+				UseAuthPool: true, RefreshThreshold: 10 * time.Minute,
+				Notifier: alerts, AlertInterval: time.Hour,
+			})
+			defer d.poolMonitor.Stop()
+			d.logger = log.New(io.Discard, "", 0)
+			calls := 0
+			var cooldownUntil time.Time
+			original := refresh.RefreshCodexToken
+			refresh.RefreshCodexToken = func(context.Context, string) (*refresh.TokenResponse, error) {
+				calls++
+				if tc.cooldown {
+					d.authPool.SetCooldown("codex", "work", 10*time.Minute)
+					cooldownUntil = d.authPool.GetProfile("codex", "work").CooldownUntil
+				}
+				return nil, tc.failure
+			}
+			t.Cleanup(func() { refresh.RefreshCodexToken = original })
+			if err := d.poolMonitor.ForceRefresh(context.Background(), "codex", "work"); err == nil {
+				t.Fatal("failed native exchange reported success")
+			}
+			got := alerts.snapshot()
+			if calls != 1 || len(got) != 1 {
+				t.Fatalf("first pool failure: exchanges=%d alerts=%d; want one of each", calls, len(got))
+			}
+			if got[0].Level != tc.level || got[0].Title != tc.title || got[0].Profile != "codex/work" || got[0].Timestamp.IsZero() {
+				t.Fatalf("wrong pool alert: %+v", got[0])
+			}
+			if tc.rejected {
+				if !strings.Contains(got[0].Action, "log in to codex again") || !strings.Contains(got[0].Action, "caam backup codex work") {
+					t.Fatalf("rejected login has no recovery guidance: %+v", got[0])
+				}
+				current := d.authPool.GetProfile("codex", "work")
+				if current == nil || current.Status != authpool.PoolStatusError || len(d.authPool.GetProfilesNeedingRefresh("")) != 0 {
+					t.Fatalf("rejected grant remains eligible for automatic refresh: %+v", current)
+				}
+				if ph := d.getProfileHealth("codex", "work"); ph == nil || !ph.ProviderRejected() {
+					t.Fatalf("rejection lost its credential-bound provider evidence: %+v", ph)
+				}
+			} else if !strings.Contains(got[0].Action, "caam refresh codex work") {
+				t.Fatalf("transient failure has no retry guidance: %+v", got[0])
+			}
+
+			// A permanent refusal cannot be retried; a transient retry is still
+			// allowed, but the existing notifier throttles its duplicate alert.
+			if err := d.poolMonitor.ForceRefresh(context.Background(), "codex", "work"); err == nil {
+				t.Fatal("second refresh unexpectedly succeeded")
+			}
+			wantCalls := 2
+			if tc.rejected || tc.cooldown {
+				wantCalls = 1
+			}
+			if calls != wantCalls || len(alerts.snapshot()) != 1 {
+				t.Fatalf("repeat changed refresh eligibility or bypassed notification throttling: exchanges=%d alerts=%d", calls, len(alerts.snapshot()))
+			}
+			if stats := d.GetStats(); stats.RefreshErrors != int64(wantCalls) || stats.RefreshCount != 0 {
+				t.Fatalf("notification changed refresh accounting: %+v", stats)
+			}
+			if tc.cooldown {
+				current := d.authPool.GetProfile("codex", "work")
+				if current.Status != authpool.PoolStatusCooldown || !current.CooldownUntil.Equal(cooldownUntil) {
+					t.Fatalf("refresh notification discarded the concurrent cooldown: %+v", current)
+				}
+			}
+			if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, before) {
+				t.Fatalf("failed refresh modified saved credentials: %v", err)
+			}
+		})
+	}
+}
+
+func TestPoolRefreshDoesNotAlertForInterruptedWork(t *testing.T) {
+	for _, replaced := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replaced=%t", replaced), func(t *testing.T) {
+			t.Setenv("CAAM_HOME", t.TempDir())
+			t.Setenv("CODEX_HOME", t.TempDir())
+			vault := authfile.NewVault(t.TempDir())
+			store := health.NewStorage(filepath.Join(t.TempDir(), "health.json"))
+			path := filepath.Join(vault.ProfilePath("codex", "work"), "auth.json")
+			writeDaemonCodexAuth(t, path, "synthetic-pending-refresh", time.Now(), time.Now().Add(time.Minute))
+			alerts := &recordingAlerts{}
+			d := New(vault, store, &Config{UseAuthPool: true, RefreshThreshold: 10 * time.Minute, Notifier: alerts})
+			defer d.poolMonitor.Stop()
+			d.logger = log.New(io.Discard, "", 0)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			calls := 0
+			original := refresh.RefreshCodexToken
+			refresh.RefreshCodexToken = func(ctx context.Context, _ string) (*refresh.TokenResponse, error) {
+				calls++
+				if replaced {
+					// A rejection of the old request says nothing about the login
+					// installed while that request was in flight.
+					writeDaemonCodexAuth(t, path, "synthetic-replacement", time.Now(), time.Now().Add(time.Hour))
+					return nil, &refresh.RefreshRejectedError{Provider: "codex", StatusCode: 401}
+				}
+				cancel()
+				return nil, ctx.Err()
+			}
+			t.Cleanup(func() { refresh.RefreshCodexToken = original })
+			err := d.poolMonitor.ForceRefresh(ctx, "codex", "work")
+			if replaced && !errors.Is(err, refresh.ErrCredentialChanged) || !replaced && !errors.Is(err, context.Canceled) {
+				t.Fatalf("interrupted refresh lost its outcome: %v", err)
+			}
+			if calls != 1 || len(alerts.snapshot()) != 0 {
+				t.Fatalf("interrupted request sent an alert: exchanges=%d alerts=%+v", calls, alerts.snapshot())
+			}
+			if stats := d.GetStats(); stats.RefreshErrors != 0 || stats.RefreshCount != 0 {
+				t.Fatalf("interrupted request counted as success or failure: %+v", stats)
+			}
+			current := d.authPool.GetProfile("codex", "work")
+			if current == nil || current.Status != authpool.PoolStatusReady || current.ErrorCount != 0 || !current.LastRefresh.IsZero() {
+				t.Fatalf("interruption poisoned current account eligibility: %+v", current)
+			}
+			if ph := d.getProfileHealth("codex", "work"); ph == nil || ph.ProviderRejected() {
+				t.Fatalf("interruption rejected the current login: %+v", ph)
+			}
+		})
+	}
 }
 
 func TestRefreshFailureAlerts(t *testing.T) {

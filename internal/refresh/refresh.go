@@ -9,12 +9,14 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	caamdb "github.com/Dicklesworthstone/coding_agent_account_manager/internal/db"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	profilepkg "github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
+	caamsync "github.com/Dicklesworthstone/coding_agent_account_manager/internal/sync"
 )
 
 // maxErrorBodySize limits how much of an error response body we read.
@@ -71,9 +73,12 @@ func Preflight(provider, profile string, vault *authfile.Vault) error {
 		return &UnsupportedError{Provider: provider, Reason: "refresh requires an exact user profile name; system and recovery snapshots cannot be refreshed; restore credentials into a named account first"}
 	}
 	vaultPath := vault.ProfilePath(provider, profile)
+	var path string
 	switch provider {
 	case "codex":
-		if _, err := refreshSourcePath(provider, vaultPath); err != nil {
+		var err error
+		path, err = refreshSourcePath(provider, vaultPath)
+		if err != nil {
 			return err
 		}
 		for _, spec := range authfile.CodexAuthFiles().Files {
@@ -82,8 +87,11 @@ func Preflight(provider, profile string, vault *authfile.Vault) error {
 			}
 		}
 	case "gemini":
-		_, _, err := readGeminiADC(vaultPath)
-		return err
+		var err error
+		_, path, err = readGeminiADC(vaultPath)
+		if err != nil {
+			return err
+		}
 	case "cursor":
 		info, err := health.ParseCursorExpiry(filepath.Join(vaultPath, "auth.json"))
 		if err == nil && info.SelfRefreshing {
@@ -91,7 +99,11 @@ func Preflight(provider, profile string, vault *authfile.Vault) error {
 		}
 		return &UnsupportedError{Provider: provider, Reason: "Cursor session logins cannot refresh. " + health.CursorReloginInstructions(profile)}
 	}
-	return nil
+	source, err := readCredentialSnapshot(path)
+	if err != nil {
+		return err
+	}
+	return checkSpentRefresh(vault, provider, profile, source.data)
 }
 
 // RefreshProfile orchestrates the refresh for a specific provider/profile.
@@ -117,100 +129,185 @@ func RefreshProfile(ctx context.Context, provider, profile string, vault *authfi
 		return err
 	}
 	source.provider = provider
-	deliveries := captureRefreshDeliveries(provider, profile, source, options)
-	release, err := acquireRefreshLocks(ctx, source, deliveries)
+	grantPath, err := refreshGrantLockPath(vault, provider, source.data)
 	if err != nil {
 		return err
 	}
-	defer release()
-	// Another CAAM refresh may have completed while this invocation waited.
-	// It must not exchange either the spent token or the newly rotated token.
+	grantLock, err := acquireRefreshPathLock(ctx, grantPath)
+	if err != nil {
+		return err
+	}
+	defer grantLock.release()
+	// Different names and access generations can share a single-use renewal
+	// token. Wait for that token before discovering destinations, then retain
+	// the caller's original generation instead of refreshing its successor.
 	if err := source.unchanged(); err != nil {
 		return err
 	}
-	if err := Preflight(provider, profile, vault); err != nil {
+	spent, err := readSpentRefreshReceipt(grantLock.file)
+	if err != nil {
 		return err
 	}
-	if err := checkRefreshSource(provider, vaultPath, source); err != nil {
+	if spent {
+		return &SpentCredentialError{Provider: provider, Profile: profile}
+	}
+	deliveries, owners, err := captureRefreshDeliveries(provider, profile, vault, source, options)
+	if err != nil {
 		return err
 	}
-	for _, delivery := range deliveries {
-		if err := delivery.source.unchanged(); err != nil {
+	// Managed runners and native login own the same registration/session
+	// locks. Reserve every matching isolated owner before exchanging a grant
+	// so a newly started process cannot retain the predecessor in memory.
+	return withRefreshProfileOwners(ctx, options.profiles, owners, func() error {
+		release, err := acquireRefreshLocks(ctx, source, deliveries)
+		if err != nil {
 			return err
 		}
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+		defer func() {
+			if release != nil {
+				release()
+			}
+		}()
+		// Another CAAM refresh may have completed while this invocation waited.
+		// It must not exchange either the spent token or the newly rotated token.
+		if err := source.unchanged(); err != nil {
+			return err
+		}
+		if err := Preflight(provider, profile, vault); err != nil {
+			return err
+		}
+		if err := checkRefreshSource(provider, vaultPath, source); err != nil {
+			return err
+		}
+		for _, delivery := range deliveries {
+			if err := delivery.source.unchanged(); err != nil {
+				return err
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := grantLock.unchanged(); err != nil {
+			return err
+		}
 
-	// Both provider verdicts and response merging use these exact request
-	// bytes. A later login at the same pathname is never their subject.
-	fingerprint := health.CodexCredentialFingerprint(source.data)
-	build, err := exchangeRefresh(ctx, provider, source.data)
-	if changed := source.unchanged(); changed != nil {
-		return changed
-	}
-	if changed := checkRefreshSource(provider, vaultPath, source); changed != nil {
-		return changed
-	}
-	if err != nil {
-		// A refusal by the token endpoint is the provider saying this
-		// credential is dead. Record it so ls/status stop calling the
-		// profile healthy (issue #108).
-		var rejected *RefreshRejectedError
-		reason := "exchange_failed"
-		switch {
-		case errors.Is(err, ErrRefreshTokenReused):
-			reason = "refresh_token_reused"
-			recordProviderVerdict(store, provider, profile, false, reason, fingerprint)
-		case errors.As(err, &rejected):
-			reason = rejected.Reason()
-			recordProviderVerdict(store, provider, profile, false, reason, fingerprint)
+		// Both provider verdicts and response merging use these exact request
+		// bytes. A later login at the same pathname is never their subject.
+		fingerprint := refreshCredentialFingerprint(provider, source.data)
+		build, err := exchangeRefresh(ctx, provider, source.data)
+		var updated []byte
+		var buildErr, receiptErr error
+		if err == nil {
+			updated, buildErr = build(source.data)
+			if buildErr == nil {
+				var successorDigest string
+				successorDigest, buildErr = refreshGrantDigest(provider, updated)
+				if buildErr == nil && filepath.Base(grantPath) != ".caam-refresh-"+successorDigest+".lock" {
+					// The endpoint has consumed the predecessor even if a native
+					// writer replaced our source during the exchange. Fence every
+					// remaining copy before returning a changed-source result.
+					receiptErr = grantLock.markRefreshSpent()
+				}
+			}
+		}
+		if changed := source.unchanged(); changed != nil {
+			if receiptErr != nil {
+				return &AcceptedRefreshError{Destinations: []string{"changed source", "consumed-token receipt: " + receiptErr.Error()}}
+			}
+			return changed
+		}
+		if changed := checkRefreshSource(provider, vaultPath, source); changed != nil {
+			if receiptErr != nil {
+				return &AcceptedRefreshError{Destinations: []string{"changed source selection", "consumed-token receipt: " + receiptErr.Error()}}
+			}
+			return changed
+		}
+		if err != nil {
+			// A refusal by the token endpoint is the provider saying this
+			// credential is dead. Record it so ls/status stop calling the
+			// profile healthy (issue #108).
+			var rejected *RefreshRejectedError
+			reason := "exchange_failed"
+			switch {
+			case errors.Is(err, ErrRefreshTokenReused):
+				reason = "refresh_token_reused"
+				recordProviderVerdict(store, provider, profile, false, reason, fingerprint)
+			case errors.As(err, &rejected):
+				reason = rejected.Reason()
+				recordProviderVerdict(store, provider, profile, false, reason, fingerprint)
+			}
+			options.recordActivity(caamdb.Event{
+				Type:        caamdb.EventError,
+				Provider:    provider,
+				ProfileName: profile,
+				Details:     map[string]any{"operation": "refresh", "reason": reason},
+			})
+			// Wrap refresh_token_reused with profile context for actionable error messages.
+			if errors.Is(err, ErrRefreshTokenReused) {
+				return &RefreshTokenReusedError{Provider: provider, Profile: profile}
+			}
+			return err
+		}
+
+		if buildErr != nil {
+			return buildErr
+		}
+		if err := source.publish(updated); err != nil {
+			if receiptErr != nil {
+				return &AcceptedRefreshError{Destinations: []string{"source publication: " + err.Error(), "consumed-token receipt: " + receiptErr.Error()}}
+			}
+			return err
+		}
+		recordProviderVerdict(store, provider, profile, true, "", refreshCredentialFingerprint(provider, updated))
+		var skipped []string
+		if receiptErr != nil {
+			skipped = append(skipped, "consumed-token receipt: "+receiptErr.Error())
+		}
+		published := []string{profile}
+		for _, delivery := range deliveries {
+			// Keep destination-local metadata and settings rather than restoring
+			// the vault's entire fileset. Only its captured token generation changes.
+			data, buildErr := build(delivery.source.data)
+			if buildErr != nil || delivery.source.publish(data) != nil {
+				skipped = append(skipped, delivery.label)
+				continue
+			}
+			if delivery.vaultProfile != "" {
+				published = append(published, delivery.vaultProfile)
+				recordProviderVerdict(store, provider, delivery.vaultProfile, true, "", refreshCredentialFingerprint(provider, data))
+			}
+		}
+		// The refreshed vault grant is already accepted, including when a captured
+		// live destination changed. Release credential locks before durable enqueue.
+		release()
+		release = nil
+		grantLock.release()
+		for _, name := range published {
+			queueErr := caamsync.QueuePublishedProfile(ctx, vault.BasePath(), provider, name, "refresh")
+			if queueErr != nil {
+				// Preserve the accepted-renewal classifier: this is an undelivered
+				// synchronization task, never a rejected or retryable token exchange.
+				skipped = append(skipped, "automatic sync queue for "+name+": "+queueErr.Error())
+			}
+		}
+		details := map[string]any{"operation": "refresh"}
+		if len(published) > 1 {
+			details["published_profiles"] = published
+		}
+		if len(skipped) > 0 {
+			details["undelivered"] = skipped
 		}
 		options.recordActivity(caamdb.Event{
-			Type:        caamdb.EventError,
+			Type:        caamdb.EventRefresh,
 			Provider:    provider,
 			ProfileName: profile,
-			Details:     map[string]any{"operation": "refresh", "reason": reason},
+			Details:     details,
 		})
-		// Wrap refresh_token_reused with profile context for actionable error messages.
-		if errors.Is(err, ErrRefreshTokenReused) {
-			return &RefreshTokenReusedError{Provider: provider, Profile: profile}
+		if len(skipped) > 0 {
+			return &DeliveryError{Destinations: skipped}
 		}
-		return err
-	}
-
-	updated, err := build(source.data)
-	if err != nil {
-		return err
-	}
-	if err := source.publish(updated); err != nil {
-		return err
-	}
-	recordProviderVerdict(store, provider, profile, true, "", health.CodexCredentialFingerprint(updated))
-	var skipped []string
-	for _, delivery := range deliveries {
-		// Keep destination-local metadata and settings rather than restoring
-		// the vault's entire fileset. Only its captured token generation changes.
-		data, buildErr := build(delivery.source.data)
-		if buildErr != nil || delivery.source.publish(data) != nil {
-			skipped = append(skipped, delivery.label)
-		}
-	}
-	details := map[string]any{"operation": "refresh"}
-	if len(skipped) > 0 {
-		details["undelivered"] = skipped
-	}
-	options.recordActivity(caamdb.Event{
-		Type:        caamdb.EventRefresh,
-		Provider:    provider,
-		ProfileName: profile,
-		Details:     details,
+		return nil
 	})
-	if len(skipped) > 0 {
-		return &DeliveryError{Destinations: skipped}
-	}
-	return nil
 }
 
 // recordProviderVerdict stores a provider's answer about a profile's
@@ -224,6 +321,19 @@ func recordProviderVerdict(store *health.Storage, provider, profile string, acce
 		Reason:      reason,
 		Fingerprint: fingerprint,
 	})
+}
+
+// Gemini renews the flat ADC grant. An unrelated nested tokens object must
+// not fingerprint its request or attach a verdict to another credential.
+func refreshCredentialFingerprint(provider string, data []byte) string {
+	if provider == "gemini" {
+		adc, err := parseADC(data)
+		if err != nil {
+			return ""
+		}
+		data, _ = json.Marshal(map[string]string{"refresh_token": adc.RefreshToken})
+	}
+	return health.CodexCredentialFingerprint(data)
 }
 
 func refreshClaude(ctx context.Context, vaultPath string) error {
@@ -281,33 +391,51 @@ func exchangeRefresh(ctx context.Context, provider string, data []byte) (func([]
 			return nil, err
 		}
 		response, err := RefreshCodexToken(ctx, token)
-		return func(before []byte) ([]byte, error) { return updatedCodexAuth(before, response) }, err
+		refreshedAt := time.Now().UTC()
+		return func(before []byte) ([]byte, error) { return updatedCodexAuth(before, response, refreshedAt) }, err
 	}
 	adc, err := parseADC(data)
 	if err != nil {
 		return nil, err
 	}
 	response, err := RefreshGeminiToken(ctx, adc.ClientID, adc.ClientSecret, adc.RefreshToken)
-	return func(before []byte) ([]byte, error) { return updatedGeminiAuth(before, response, true) }, err
+	refreshedAt := time.Now().UTC()
+	return func(before []byte) ([]byte, error) { return updatedGeminiAuth(before, response, true, refreshedAt) }, err
 }
 
 // Codex's nested store is authoritative when present. A leftover flat token
 // must not refresh one grant and then be merged into another nested grant.
 func codexRefreshToken(data []byte) (string, error) {
+	selected, err := authfile.ParseCodexCredential(data)
+	if err != nil {
+		return "", fmt.Errorf("invalid selected Codex credential: %w", err)
+	}
+	if selected.Mode != "oauth" {
+		return "", &UnsupportedError{Provider: "codex", Reason: "the selected API key does not use OAuth token refresh"}
+	}
+	if !selected.HasRefresh {
+		return "", &UnsupportedError{Provider: "codex", Reason: "the selected OAuth access token has no refresh token; authenticate again when it expires"}
+	}
 	var auth map[string]json.RawMessage
 	if err := json.Unmarshal(data, &auth); err != nil {
 		return "", fmt.Errorf("invalid Codex credential object")
 	}
-	if nested, exists := auth["tokens"]; exists {
-		var tokens struct {
-			Refresh string `json:"refresh_token"`
-		}
-		if json.Unmarshal(nested, &tokens) != nil || tokens.Refresh == "" {
+	if nested, exists := auth["tokens"]; exists && strings.TrimSpace(string(nested)) != "null" {
+		var tokens map[string]json.RawMessage
+		if json.Unmarshal(nested, &tokens) != nil || tokens == nil {
 			return "", fmt.Errorf("nested Codex credential has no refresh token")
 		}
-		return tokens.Refresh, nil
+		auth = tokens
 	}
-	return refreshTokenFromJSON(data)
+	// The shared parser above rejects conflicting aliases and grants before
+	// any request. Use exactly the selected entry, including native aliases.
+	for _, key := range []string{"refresh_token", "refreshToken"} {
+		var token string
+		if json.Unmarshal(auth[key], &token) == nil && strings.TrimSpace(token) != "" {
+			return strings.TrimSpace(token), nil
+		}
+	}
+	return "", fmt.Errorf("selected Codex credential has no refresh token")
 }
 
 // readGeminiADC uses the same credential precedence before and after migration.
@@ -318,14 +446,16 @@ func readGeminiADC(vaultPath string) (*ADC, string, error) {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, "", fmt.Errorf("read Gemini auth selection: %w", err)
 	}
+	var settingsData []byte
 	if settings != nil {
-		selected, err := authfile.GeminiSelectedAuthType(settings.data)
-		if err != nil {
-			return nil, "", fmt.Errorf("read Gemini auth selection: %w", err)
-		}
-		if selected == "gemini-api-key" || selected == "vertex-ai" {
-			return nil, "", &UnsupportedError{Provider: "gemini", Reason: "the selected authentication method does not use the saved OAuth cache"}
-		}
+		settingsData = settings.data
+	}
+	selected, err := health.GeminiAuthMethod(vaultPath, settingsData)
+	if err != nil {
+		return nil, "", fmt.Errorf("read Gemini auth selection: %w", err)
+	}
+	if selected == "gemini-api-key" || selected == "vertex-ai" {
+		return nil, "", &UnsupportedError{Provider: "gemini", Reason: "the selected authentication method does not use the saved OAuth cache"}
 	}
 	for _, name := range []string{"oauth_creds.json", "oauth_credentials.json", "settings.json"} {
 		candidate := filepath.Join(vaultPath, name)

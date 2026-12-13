@@ -414,6 +414,13 @@ func restoreAddLogin(ctx context.Context, cmd *cobra.Command, fileSet authfile.A
 			return authfile.RestoreLoggedOutAuth(fileSet, before, expected)
 		})
 	}
+	if fileSet.Tool == "gemini" {
+		outgoing, err := vault.RecoverGeminiEnrollment(fileSet, before, expected, previous)
+		if outgoing != "" {
+			fmt.Fprintf(cmd.ErrOrStderr(), "Post-login Gemini files saved at %s\n", vault.ProfilePath(fileSet.Tool, outgoing))
+		}
+		return err
+	}
 	result, err := vault.Switch(fileSet, previous, authfile.SwitchOptions{
 		BackupMode: "always", ExpectedLive: expected,
 	})
@@ -455,10 +462,20 @@ func runToolLogin(ctx context.Context, tool string, deviceCode bool) error {
 	if err != nil {
 		return err
 	}
+	environment := provider.CredentialEnvironment(tool, provider.AuthModeOAuth, nil)
+	if tool == "agy" {
+		// Enrollment must write to the same store that its later backup reads.
+		// No prior account is required to prepare a first native login.
+		plan, err := provider.NativeEnvironment(ctx, tool, "", nil, nil)
+		if err != nil {
+			return err
+		}
+		environment = plan.Environment
+	}
 	cmd := execCommand(ctx, bin, args...)
 	// Enrollment must not silently reuse an ambient API key or session token.
 	// Keep native paths, unrelated providers, and explicit command additions.
-	cmd.Env = provider.MergeEnvironment(cmd.Environ(), provider.CredentialEnvironment(tool, provider.AuthModeOAuth, nil), nil)
+	cmd.Env = provider.MergeEnvironment(cmd.Environ(), environment, nil)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr

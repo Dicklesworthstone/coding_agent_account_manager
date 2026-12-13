@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -11,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/codexconfig"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/codex"
 )
 
@@ -31,7 +33,9 @@ import (
 //  1. caam-enforced. `cli_auth_credentials_store = "file"` is what keeps a
 //     shallow profile's credentials in its own HOME rather than a shared
 //     keychain. It is forced on every sync and is never taken from the real
-//     config, whatever the real config says.
+//     config, whatever the real config says. MCP OAuth also uses file storage
+//     unless explicitly disabled by the profile or shared policy. The root
+//     sqlite_home setting is omitted so the selected profile owns its state.
 //
 //  2. Profile-local mutable. Runtime state, hook trust and project trust are
 //     decisions made inside THIS profile's home, about this profile. They are
@@ -63,11 +67,36 @@ import (
 // library would mean re-emitting the whole file and losing exactly what the
 // issue asks to keep.
 
-// codexEnforcedRootKey is the credential-store setting caam owns outright.
 const (
 	codexCredentialStoreKey  = "cli_auth_credentials_store"
 	codexCredentialStoreLine = `cli_auth_credentials_store = "file"`
 )
+
+// prepareCodexCredentialStores keeps credentials and the SQLite state in the profile,
+// including for a legacy profile launched with --no-sync-config.
+func prepareCodexCredentialStores(dir string, readOnly bool) error {
+	path := filepath.Join(dir, "config.toml")
+	data, err := codex.ReadStoreConfigFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	cli, err := codexconfig.WithFileStore(data, err == nil)
+	if err != nil {
+		return err
+	}
+	stores, err := codexconfig.WithPrivateMCPStore(cli, nil)
+	if err != nil {
+		return err
+	}
+	updated, err := codexconfig.WithoutSQLiteHome(stores)
+	if err != nil || bytes.Equal(data, updated) {
+		return err
+	}
+	if readOnly {
+		return errors.New("Codex profile must select private credential and SQLite storage; run shallow-spawn without --print-env to prepare it")
+	}
+	return writeFileAtomic(path, updated, 0o600)
+}
 
 // codexProfileLocalSections are table paths whose entire subtree belongs to the
 // profile. Neither read from the real config nor overwritten in the profile.
@@ -126,28 +155,139 @@ func (m *Manager) codexPrivateHome(name string) (string, error) {
 	return dir, nil
 }
 
-// PrepareCodexStore enforces file-backed credentials independently of shared
-// workflow configuration. A read-only export cannot repair a changed store.
-func (m *Manager) PrepareCodexStore(name string, readOnly bool) error {
+// PrepareCodexLaunch checks the profile's daemon endpoints and credential store
+// even when shared config sync is disabled. Environment exports only inspect.
+func (m *Manager) PrepareCodexLaunch(name string, readOnly bool) error {
 	dir, err := m.codexPrivateHome(name)
 	if err != nil {
 		return err
 	}
-	if !readOnly {
-		return codex.EnsureFileCredentialStore(dir)
-	}
-	data, err := codex.ReadStoreConfigFile(filepath.Join(dir, "config.toml"))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := m.prepareCodexPrivatePaths(dir, readOnly); err != nil {
 		return err
 	}
-	updated, err := codex.WithFileCredentialStore(data)
+	return prepareCodexCredentialStores(dir, readOnly)
+}
+
+func (m *Manager) prepareCodexPrivatePaths(dir string, readOnly bool) error {
+	// Keep inspection and unlink anchored to the same directory. A profile
+	// replacement during repair must never redirect an unlink into the host.
+	base, err := os.OpenRoot(m.baseDir)
 	if err != nil {
 		return err
 	}
-	if !bytes.Equal(updated, data) {
-		return fmt.Errorf("Codex profile %q must select file credential storage; run shallow-spawn without --print-env to prepare it", name)
+	defer base.Close()
+	rel, err := filepath.Rel(m.baseDir, dir)
+	if err != nil {
+		return err
+	}
+	root, err := base.OpenRoot(rel)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	entries, err := fs.ReadDir(root.FS(), ".")
+	if err != nil {
+		return err
+	}
+	privateDirs := append([]string(nil), codexPrivateDirs...)
+	for _, entry := range entries {
+		name := entry.Name()
+		var label string
+		switch {
+		case strings.EqualFold(name, codexMCPCredentialsFile):
+			label = "MCP credentials"
+		case codexconfig.IsSQLiteStateFile(name):
+			label = "SQLite state"
+		case codexconfig.IsSQLiteMigrationDir(name):
+			privateDirs = append(privateDirs, name)
+			continue
+		default:
+			continue
+		}
+		if err := m.prepareCodexPrivateFile(root, name, label, readOnly); err != nil {
+			return err
+		}
+	}
+	for _, name := range privateDirs {
+		path := filepath.Join(root.Name(), name)
+		info, err := root.Lstat(name)
+		if errors.Is(err, os.ErrNotExist) {
+			continue // Codex will create its private directory on first use.
+		}
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			continue // A profile may already have a live daemon here.
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			return fmt.Errorf("expected a private Codex runtime directory at %s", path)
+		}
+		if readOnly {
+			return fmt.Errorf("Codex runtime directory %s is shared; run shallow-spawn without --print-env to detach the link", path)
+		}
+		// Old shallow profiles mirrored these names regardless of whether
+		// the host had a live socket. Detach the link, even if dangling.
+		parent, err := root.Open(".")
+		if err != nil {
+			return err
+		}
+		err = unlinkCodexRuntimeLink(parent, name)
+		parent.Close()
+		if err != nil {
+			current, statErr := root.Lstat(name)
+			if errors.Is(statErr, os.ErrNotExist) || (statErr == nil && current.IsDir()) {
+				continue // Another launch has already detached the link.
+			}
+			return fmt.Errorf("detach shared Codex runtime directory %s: %w", path, err)
+		}
 	}
 	return nil
+}
+
+// Older profiles can mirror host credentials, databases, and journals. Retire
+// only the link created by the shallow layout, without opening its target.
+func (m *Manager) prepareCodexPrivateFile(root *os.Root, name, label string, readOnly bool) error {
+	path := filepath.Join(root.Name(), name)
+	info, err := root.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.Mode().IsRegular() {
+		err := authfile.CheckSingleFileLink(path, info)
+		if codexconfig.IsSQLiteStateFile(name) && errors.Is(err, os.ErrNotExist) {
+			return nil // SQLite may remove its journal between inspection and open.
+		}
+		return err
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		return fmt.Errorf("Codex %s at %s must be a private regular file", label, path)
+	}
+	target, err := root.Readlink(name)
+	if err != nil {
+		return err
+	}
+	if target != filepath.Join(m.realHome, ".codex", name) {
+		return fmt.Errorf("Codex %s at %s use a custom link; this profile requires a private file", label, path)
+	}
+	if readOnly {
+		return fmt.Errorf("Codex %s at %s are shared; run shallow-spawn without --print-env to detach the link", label, path)
+	}
+	if err := retireInheritedAuth(root, name, info, nil); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	// A concurrent launch may already have installed the first private grant.
+	info, err = root.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return authfile.CheckSingleFileLink(path, info)
 }
 
 // SyncCodexConfig refreshes the shared settings of a codex shallow profile's
@@ -202,16 +342,27 @@ func (m *Manager) SyncCodexConfig(name string) ([]string, error) {
 // mergeCodexConfig splices the shared parts of realRaw into profileRaw and
 // returns the result plus the names of what changed.
 func mergeCodexConfig(realRaw, profileRaw []byte) ([]byte, []string, error) {
-	real, err := parseTOMLBlocks(realRaw)
+	sharedSettings, err := codexconfig.WithoutSQLiteHome(realRaw)
 	if err != nil {
 		return nil, nil, fmt.Errorf("real .codex/config.toml: %w", err)
 	}
-	profile, err := parseTOMLBlocks(profileRaw)
+	profileSettings, err := codexconfig.WithoutSQLiteHome(profileRaw)
+	if err != nil {
+		return nil, nil, fmt.Errorf("profile .codex/config.toml: %w", err)
+	}
+	real, err := parseTOMLBlocks(sharedSettings)
+	if err != nil {
+		return nil, nil, fmt.Errorf("real .codex/config.toml: %w", err)
+	}
+	profile, err := parseTOMLBlocks(profileSettings)
 	if err != nil {
 		return nil, nil, fmt.Errorf("profile .codex/config.toml: %w", err)
 	}
 
 	changedSet := map[string]bool{}
+	if !bytes.Equal(profileRaw, profileSettings) {
+		changedSet[codexconfig.SQLiteHomeKey] = true
+	}
 	mergeCodexRoot(real, profile, changedSet)
 	mergeCodexSections(real, profile, changedSet)
 
@@ -237,22 +388,30 @@ func mergeCodexConfig(realRaw, profileRaw []byte) ([]byte, []string, error) {
 	if !bytes.Equal(rendered, managed) {
 		changedSet[codexCredentialStoreKey] = true
 	}
+	private, err := codexconfig.WithPrivateMCPStore(managed, realRaw)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !bytes.Equal(managed, private) {
+		changedSet[codexconfig.MCPStoreKey] = true
+	}
 	changed := make([]string, 0, len(changedSet))
 	for k := range changedSet {
 		changed = append(changed, k)
 	}
 	sort.Strings(changed)
-	return managed, changed, nil
+	return private, changed, nil
 }
 
 // isCodexStoreKey recognizes the same top-level key when the user's host
-// TOML quotes or escapes its name. Never merge the host store selection.
+// TOML quotes or escapes its name. Both settings have a separate merge policy.
 func isCodexStoreKey(key string) bool {
-	if key == codexCredentialStoreKey || key == "'"+codexCredentialStoreKey+"'" {
-		return true
+	if decoded, err := strconv.Unquote(key); err == nil {
+		key = decoded
+	} else if len(key) >= 2 && key[0] == '\'' && key[len(key)-1] == '\'' {
+		key = key[1 : len(key)-1]
 	}
-	decoded, err := strconv.Unquote(key)
-	return err == nil && decoded == codexCredentialStoreKey
+	return key == codexCredentialStoreKey || key == codexconfig.MCPStoreKey
 }
 
 // mergeCodexRoot refreshes shared root settings, preserving the profile store.

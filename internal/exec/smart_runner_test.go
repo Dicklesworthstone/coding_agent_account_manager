@@ -381,10 +381,20 @@ func TestSmartRunnerRecordsLimitWhenNoBackupExists(t *testing.T) {
 	writeSmartSwitchFile(t, livePath, current)
 	sr := NewSmartRunner(&Runner{}, SmartRunnerOptions{Vault: vault, DB: db, Rotation: rotation.NewSelector(rotation.AlgorithmSmart, nil, db), Notifier: &mockNotifier{}})
 	sr.currentProfile = "current"
-	sr.loginHandler = handoff.GetHandler("codex")
+	sr.loginHandler = &smartSwitchLoginHandler{
+		LoginHandler: handoff.GetHandler("codex"),
+		trigger: func() error {
+			t.Fatal("selection attempted a login without a backup")
+			return nil
+		},
+	}
 	sr.handleRateLimit(context.Background())
 	if sr.getState() != HandoffFailed {
 		t.Fatalf("state = %s, want failed without backup", sr.getState())
+	}
+	alerts := sr.notifier.(*mockNotifier).alerts
+	if len(alerts) == 0 || !strings.Contains(alerts[len(alerts)-1].Message, "no other profiles available") {
+		t.Fatalf("no-backup fixture did not reach selection: %+v", alerts)
 	}
 	cooldown, err := db.ActiveCooldown("codex", "current", time.Now())
 	if err != nil || cooldown == nil {
@@ -439,7 +449,7 @@ func TestSmartRunnerHandoffPreservesActualCredentialOwner(t *testing.T) {
 			livePath := filepath.Join(codexHome, "auth.json")
 			writeSmartSwitchFile(t, alicePath, alice)
 			writeSmartSwitchFile(t, bobPath, bob)
-			writeSmartSwitchFile(t, livePath, live)
+			writeSmartSwitchFile(t, livePath, alice)
 
 			notifier := &mockNotifier{}
 			sr := NewSmartRunner(&Runner{}, SmartRunnerOptions{
@@ -450,6 +460,11 @@ func TestSmartRunnerHandoffPreservesActualCredentialOwner(t *testing.T) {
 			})
 			sr.currentProfile = "alice"
 			var err error
+			sr.currentIdentity, err = authfile.CaptureLiveIdentity(authfile.CodexAuthFiles())
+			if err != nil || sr.currentIdentity == nil {
+				t.Fatalf("capture process account before native changes: %v", err)
+			}
+			writeSmartSwitchFile(t, livePath, live)
 			sr.detector, err = ratelimit.NewDetector(ratelimit.ProviderCodex, nil)
 			if err != nil {
 				t.Fatal(err)
@@ -532,10 +547,341 @@ func TestSmartRunnerHandoffPreservesActualCredentialOwner(t *testing.T) {
 	}
 }
 
+func TestSmartRunnerRollbackDoesNotAdoptIndependentNamedAccount(t *testing.T) {
+	cfg := smartRetryPolicy(3, 0)
+	cfg.CooldownDuration = config.Duration(time.Minute)
+	sr, livePath, credentials := newSmartRetryRunner(t, []string{"alice", "bob", "carol"}, cfg)
+	db, err := caamdb.OpenAt(filepath.Join(t.TempDir(), "caam.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	sr.db = db
+	sr.authPool = authpool.NewAuthPool()
+	for _, name := range []string{"alice", "bob", "carol"} {
+		sr.authPool.AddProfile("codex", name)
+	}
+	// The running process captured alice. A separate native login then
+	// selects another *saved* account, so CurrentProfile can resolve carol.
+	writeSmartSwitchFile(t, livePath, credentials["carol"])
+	logins := 0
+	sr.loginHandler = &smartSwitchLoginHandler{LoginHandler: handoff.GetHandler("codex"), trigger: func() error {
+		logins++
+		assertSmartSwitchFile(t, livePath, credentials["bob"])
+		return fmt.Errorf("synthetic login failure")
+	}}
+	sr.handleRateLimit(context.Background())
+	if logins != 1 || sr.handoffAttempts != 1 || sr.handoffCount != 0 || sr.getState() != HandoffFailed || sr.currentProfile != "" || sr.currentIdentity != nil {
+		t.Fatalf("rollback adopted an unrelated native account: logins=%d attempts=%d successes=%d state=%s profile=%q", logins, sr.handoffAttempts, sr.handoffCount, sr.getState(), sr.currentProfile)
+	}
+	assertSmartSwitchFile(t, livePath, credentials["carol"])
+	if cooldown, err := db.ActiveCooldown("codex", "alice", time.Now()); err != nil || cooldown == nil {
+		t.Fatalf("original process lost its cooldown: %+v %v", cooldown, err)
+	}
+	alerts := len(sr.notifier.(*mockNotifier).alerts)
+	sr.handleRateLimit(context.Background())
+	if logins != 1 || sr.handoffAttempts != 1 || len(sr.notifier.(*mockNotifier).alerts) != alerts || sr.getState() != HandoffFailed {
+		t.Fatal("another detector callback resumed the unrelated account")
+	}
+	if cooldown, err := db.ActiveCooldown("codex", "carol", time.Now()); err != nil || cooldown != nil {
+		t.Fatalf("process cooldown was attributed to independent carol: %+v %v", cooldown, err)
+	}
+	if sr.authPool.GetProfile("codex", "carol").IsInCooldown() {
+		t.Fatal("independent carol was cooled down in the in-memory pool")
+	}
+	assertSmartSwitchFile(t, livePath, credentials["carol"])
+	for name, data := range credentials {
+		assertSmartSwitchFile(t, sr.vault.BackupPath("codex", name, "auth.json"), data)
+	}
+}
+
+func TestSmartRunnerGeminiSelectsCompatibleBackupBeforeQuotaAndSwitch(t *testing.T) {
+	for _, scenario := range []string{"compatible fallback", "candidate changes during quota refresh", "post-login external auth", "consumed before login"} {
+		t.Run(scenario, func(t *testing.T) {
+			opts, _, nativeDir := setupGeminiNativeRunner(t, "oauth-personal")
+			vault := authfile.NewVault(filepath.Join(t.TempDir(), "vault"))
+			fileSet := authfile.GeminiAuthFiles()
+			if err := vault.Backup(fileSet, "active"); err != nil {
+				t.Fatal(err)
+			}
+			plan, err := authfile.CaptureGeminiLaunchPlan(fileSet, opts.WorkDir, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"a-key", "b-other-project", "c-ready", "d-ready"} {
+				mode, dotenv := "oauth-personal", "GOOGLE_CLOUD_PROJECT=selected-project\n"
+				if name == "a-key" {
+					mode, dotenv = "gemini-api-key", "GEMINI_API_KEY=synthetic-other-key\n"
+				} else if name == "b-other-project" {
+					dotenv = "GOOGLE_CLOUD_PROJECT=another-project\n"
+				}
+				writeSmartSwitchFile(t, vault.BackupPath("gemini", name, "settings.json"), []byte(`{"security":{"auth":{"selectedType":"`+mode+`","useExternal":false}}}`))
+				writeSmartSwitchFile(t, vault.BackupPath("gemini", name, "oauth_creds.json"), []byte(fmt.Sprintf(`{"access_token":%q,"refresh_token":%q,"client_id":"synthetic-client","expiry_date":4102444800000}`, "synthetic-"+name, "synthetic-refresh-"+name)))
+				writeSmartSwitchFile(t, vault.BackupPath("gemini", name, ".env"), []byte(dotenv))
+			}
+			sr := NewSmartRunner(&Runner{}, SmartRunnerOptions{
+				Vault: vault, Notifier: &mockNotifier{}, RetryConfig: smartRetryPolicy(3, 0),
+				Rotation: rotation.NewSelector(rotation.AlgorithmRoundRobin, nil, nil),
+			})
+			sr.currentProfile, sr.currentIdentity, sr.geminiLaunch = "active", plan.Identity(), plan
+			sr.detector, err = ratelimit.NewDetector(ratelimit.ProviderGemini, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			changed := false
+			sr.beforeSelection = func(_ context.Context, names []string) error {
+				for _, name := range names {
+					if name == "a-key" || name == "b-other-project" || name == "active" {
+						t.Fatalf("quota was requested for an account incompatible with the running process: %s", name)
+					}
+				}
+				if scenario == "candidate changes during quota refresh" && !changed {
+					changed = true
+					writeSmartSwitchFile(t, vault.BackupPath("gemini", "c-ready", ".env"), []byte("GOOGLE_CLOUD_PROJECT=changed-project\n"))
+				}
+				return nil
+			}
+			want := "c-ready"
+			if scenario == "candidate changes during quota refresh" {
+				want = "d-ready"
+			}
+			logins := 0
+			sr.loginHandler = &smartSwitchLoginHandler{LoginHandler: handoff.GetHandler("gemini"), trigger: func() error {
+				logins++
+				data, err := os.ReadFile(filepath.Join(nativeDir, "oauth_creds.json"))
+				if err != nil || !strings.Contains(string(data), "synthetic-"+want) {
+					t.Fatal("handoff did not install the compatible selected grant")
+				}
+				if scenario == "post-login external auth" {
+					writeSmartSwitchFile(t, filepath.Join(nativeDir, "settings.json"), []byte(`{"security":{"auth":{"selectedType":"oauth-personal","useExternal":true}}}`))
+				}
+				sr.loginDone <- loginResult{success: true}
+				return nil
+			}}
+			var ctx context.Context = context.Background()
+			consumed := false
+			if scenario == "consumed before login" {
+				ctx = &handoffCheckpointContext{Context: ctx, inspect: func() {
+					if consumed || !sr.mu.TryLock() {
+						return
+					}
+					installed := sr.state == SwappingAuth && sr.currentProfile == want
+					sr.mu.Unlock()
+					if !installed {
+						return
+					}
+					consumed = true
+					path, err := vault.RenewalReceiptPath("gemini", "synthetic-client", "synthetic-refresh-"+want)
+					if err != nil {
+						t.Fatal(err)
+					}
+					writeSmartSwitchFile(t, path, []byte(authfile.ConsumedRenewalReceipt))
+				}}
+			}
+			sr.handleRateLimit(ctx)
+			if scenario == "consumed before login" {
+				if !consumed || logins != 0 || sr.handoffAttempts != 1 || sr.handoffCount != 0 || sr.currentProfile != "active" {
+					t.Fatalf("known-consumed installed grant reached /auth: injected=%v logins=%d attempts=%d completed=%d profile=%s", consumed, logins, sr.handoffAttempts, sr.handoffCount, sr.currentProfile)
+				}
+				assertSmartSwitchFile(t, filepath.Join(nativeDir, "oauth_creds.json"), []byte(`{"access_token":"synthetic-selected-oauth","refresh_token":"synthetic-selected-refresh"}`))
+				data, err := os.ReadFile(vault.BackupPath("gemini", want, "oauth_creds.json"))
+				if err != nil || !strings.Contains(string(data), "synthetic-refresh-"+want) {
+					t.Fatal("refused handoff lost the saved recovery evidence")
+				}
+				return
+			}
+			if logins != 1 || sr.handoffAttempts != 1 || sr.triedProfiles["a-key"] || sr.triedProfiles["b-other-project"] {
+				t.Fatalf("incompatible profiles consumed attempts: logins=%d attempts=%d", logins, sr.handoffAttempts)
+			}
+			if scenario == "candidate changes during quota refresh" && sr.triedProfiles["c-ready"] {
+				t.Fatal("changed candidate consumed a handoff attempt")
+			}
+			if scenario == "post-login external auth" {
+				if sr.handoffCount != 0 || sr.currentProfile != "" || sr.currentIdentity != nil || sr.getState() != HandoffFailed {
+					t.Fatal("post-login auth-policy change was reported as a successful account switch")
+				}
+				assertSmartSwitchFile(t, filepath.Join(nativeDir, "settings.json"), []byte(`{"security":{"auth":{"selectedType":"oauth-personal","useExternal":true}}}`))
+			} else if sr.handoffCount != 1 || sr.currentProfile != want || sr.getState() != Running {
+				t.Fatalf("compatible backup was not used: state=%s profile=%q count=%d", sr.getState(), sr.currentProfile, sr.handoffCount)
+			}
+		})
+	}
+}
+
+func TestSmartRunnerConfirmsNativeLoginBeforeCompletingHandoff(t *testing.T) {
+	for _, scenario := range []string{"unchanged", "renewed", "different account", "kept live different account", "kept live cancelled renewal", "kept live login failure", "no credential", "malformed", "cancelled renewal"} {
+		t.Run(scenario, func(t *testing.T) {
+			keptLive := strings.HasPrefix(scenario, "kept live ")
+			root := t.TempDir()
+			t.Setenv("CAAM_HOME", filepath.Join(root, "caam"))
+			t.Setenv("GEMINI_HOME", filepath.Join(root, "gemini"))
+			vault := authfile.NewVault(filepath.Join(root, "vault"))
+			settings := []byte(`{"security":{"auth":{"selectedType":"oauth-personal"}}}`)
+			credentials := map[string][]byte{
+				"alice": []byte(`{"access_token":"synthetic-alice","refresh_token":"synthetic-alice-refresh","expiry_date":1900000000000}`),
+				"bob":   []byte(`{"access_token":"synthetic-bob","refresh_token":"synthetic-bob-refresh","expiry_date":1900000000000}`),
+				"carol": []byte(`{"access_token":"synthetic-carol","refresh_token":"synthetic-carol-refresh","expiry_date":1900000000000}`),
+			}
+			bobIDToken := "e30." + base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"synthetic-bob-user","email":"bob@example.com"}`)) + ".synthetic"
+			if keptLive {
+				credentials["bob"] = []byte(fmt.Sprintf(`{"access_token":"synthetic-bob","refresh_token":"synthetic-bob-refresh","id_token":%q,"expiry_date":1900000000000}`, bobIDToken))
+			}
+			for name, data := range credentials {
+				writeSmartSwitchFile(t, vault.BackupPath("gemini", name, "settings.json"), settings)
+				writeSmartSwitchFile(t, vault.BackupPath("gemini", name, "oauth_creds.json"), data)
+			}
+			livePath := filepath.Join(root, "gemini", "oauth_creds.json")
+			writeSmartSwitchFile(t, filepath.Join(root, "gemini", "settings.json"), settings)
+			writeSmartSwitchFile(t, livePath, credentials["alice"])
+			db, err := caamdb.OpenAt(filepath.Join(root, "events.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			sr := NewSmartRunner(&Runner{}, SmartRunnerOptions{
+				Vault: vault, DB: db, Notifier: &mockNotifier{}, RetryConfig: smartRetryPolicy(3, 0),
+				Rotation: rotation.NewSelector(rotation.AlgorithmRoundRobin, nil, db),
+			})
+			sr.currentProfile = "alice"
+			sr.currentIdentity, err = authfile.CaptureLiveIdentity(authfile.GeminiAuthFiles())
+			if err != nil || sr.currentIdentity == nil {
+				t.Fatalf("capture initial Gemini account: %v", err)
+			}
+			sr.detector, err = ratelimit.NewDetector(ratelimit.ProviderGemini, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			completed := credentials["bob"]
+			installed := credentials["bob"]
+			switch scenario {
+			case "renewed", "cancelled renewal":
+				completed = []byte(`{"access_token":"synthetic-bob-renewed","refresh_token":"synthetic-bob-refresh","expiry_date":1900003600000}`)
+			case "different account", "kept live different account":
+				completed = credentials["carol"]
+			case "no credential":
+				completed = []byte(`{}`)
+			case "malformed":
+				completed = []byte(`{"access_token":`)
+			}
+			if keptLive {
+				installed = []byte(fmt.Sprintf(`{"access_token":"synthetic-bob-renewed","refresh_token":"synthetic-bob-refresh","id_token":%q,"expiry_date":1900003600000}`, bobIDToken))
+				if scenario == "kept live cancelled renewal" {
+					completed = []byte(fmt.Sprintf(`{"access_token":"synthetic-bob-login-renewed","refresh_token":"synthetic-bob-refresh","id_token":%q,"expiry_date":1900007200000}`, bobIDToken))
+				} else if scenario == "kept live login failure" {
+					completed = installed
+				}
+				selections := 0
+				sr.beforeSelection = func(context.Context, []string) error {
+					selections++
+					if selections == 2 {
+						// Another native login installed a fresher selected
+						// account during backoff. Switch keeps it without a
+						// recovery capture, so failure must clear attribution
+						// independently of the rollback path.
+						writeSmartSwitchFile(t, livePath, installed)
+					}
+					return nil
+				}
+			}
+			var completedInfo os.FileInfo
+			logins := 0
+			sr.loginHandler = &smartSwitchLoginHandler{LoginHandler: handoff.GetHandler("gemini"), trigger: func() error {
+				logins++
+				assertSmartSwitchFile(t, livePath, installed)
+				if scenario == "kept live login failure" {
+					completedInfo, err = os.Stat(livePath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return fmt.Errorf("synthetic login failure")
+				}
+				if scenario != "unchanged" {
+					writeSmartSwitchFile(t, livePath, completed)
+				}
+				completedInfo, err = os.Stat(livePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if scenario == "cancelled renewal" || scenario == "kept live cancelled renewal" {
+					cancel()
+				}
+				sr.loginDone <- loginResult{success: true}
+				return nil
+			}}
+			sr.handleRateLimit(ctx)
+			accepted := scenario == "unchanged" || scenario == "renewed"
+			if logins != 1 || sr.handoffAttempts != 1 {
+				t.Fatalf("handoff did not reach the native login: logins=%d attempts=%d", logins, sr.handoffAttempts)
+			}
+			if accepted {
+				observed, captureErr := authfile.CaptureLiveIdentity(authfile.GeminiAuthFiles())
+				if captureErr != nil || sr.currentProfile != "bob" || sr.handoffCount != 1 || sr.getState() != Running || !sr.currentIdentity.SameCredential(observed) {
+					t.Fatalf("confirmed login did not complete with its new grant: state=%s profile=%q successes=%d error=%v", sr.getState(), sr.currentProfile, sr.handoffCount, captureErr)
+				}
+			} else if sr.currentProfile != "" || sr.currentIdentity != nil || sr.handoffCount != 0 || sr.getState() != HandoffFailed {
+				t.Fatalf("unconfirmed login was attributed or completed: state=%s profile=%q successes=%d", sr.getState(), sr.currentProfile, sr.handoffCount)
+			}
+			// Failed confirmation must not roll back a new native grant, even
+			// when another known saved account now owns it or it is incomplete.
+			assertSmartSwitchFile(t, livePath, completed)
+			after, statErr := os.Stat(livePath)
+			if statErr != nil || !os.SameFile(completedInfo, after) || completedInfo.Mode() != after.Mode() || !completedInfo.ModTime().Equal(after.ModTime()) {
+				t.Fatalf("confirmation or recovery rewrote the post-login credential: %v", statErr)
+			}
+			events, err := db.GetEvents("gemini", "bob", time.Time{}, 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switches := 0
+			for _, event := range events {
+				if event.Type == caamdb.EventSwitch {
+					switches++
+				}
+			}
+			if (switches == 1) != accepted || switches > 1 {
+				t.Fatalf("recorded switches=%d, accepted=%v", switches, accepted)
+			}
+			if !accepted {
+				alerts := len(sr.notifier.(*mockNotifier).alerts)
+				sr.handleRateLimit(context.Background())
+				if logins != 1 || len(sr.notifier.(*mockNotifier).alerts) != alerts {
+					t.Fatal("uncertain login resumed automatic handoff")
+				}
+				for _, name := range []string{"bob", "carol"} {
+					if cooldown, err := db.ActiveCooldown("gemini", name, time.Now()); err != nil || cooldown != nil {
+						t.Fatalf("unconfirmed account %s received the running process's cooldown: %v", name, err)
+					}
+				}
+			}
+			for name, data := range credentials {
+				assertSmartSwitchFile(t, vault.BackupPath("gemini", name, "oauth_creds.json"), data)
+			}
+		})
+	}
+}
+
 type smartSwitchLoginHandler struct {
 	handoff.LoginHandler
 	trigger func() error
 }
+
+// Inject at the existing post-switch cancellation checkpoint without replacing
+// the production handoff or relying on polling a transient state.
+type handoffCheckpointContext struct {
+	context.Context
+	inspect func()
+}
+
+func (ctx *handoffCheckpointContext) Err() error {
+	ctx.inspect()
+	return ctx.Context.Err()
+}
+
+// These transaction tests provide a synthetic in-session login protocol. The
+// native Codex handler deliberately cannot perform that transition.
+func (h *smartSwitchLoginHandler) PreflightLogin() error { return nil }
 
 func (h *smartSwitchLoginHandler) TriggerLogin(pty.Controller) error { return h.trigger() }
 
@@ -604,11 +950,115 @@ func newSmartRetryRunner(t *testing.T, names []string, cfg *config.WrapConfig, c
 	sr := NewSmartRunner(&Runner{}, opts)
 	sr.currentProfile = names[0]
 	var err error
+	sr.currentIdentity, err = authfile.CaptureLiveIdentity(authfile.CodexAuthFiles())
+	if err != nil || sr.currentIdentity == nil {
+		t.Fatalf("capture attempted account: %v", err)
+	}
 	sr.detector, err = ratelimit.NewDetector(ratelimit.ProviderCodex, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return sr, livePath, credentials
+}
+
+func TestSmartRunnerExcludesCapturedAccountAliases(t *testing.T) {
+	for _, failFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failed login=%v", failFirst), func(t *testing.T) {
+			sr, livePath, credentials := newSmartRetryRunner(t, []string{"alice", "a-alice-alias", "bob", "carol", "z-bob-alias"}, smartRetryPolicy(5, 0))
+			writeSmartSwitchFile(t, sr.vault.BackupPath("codex", "a-alice-alias", "auth.json"), credentials["alice"])
+			writeSmartSwitchFile(t, sr.vault.BackupPath("codex", "z-bob-alias", "auth.json"), credentials["bob"])
+			// The process identity stays frozen when its original saved profile
+			// is replaced. An alias must not become a fresh account as a result.
+			writeSmartSwitchFile(t, sr.vault.BackupPath("codex", "alice", "auth.json"), smartSwitchCredentials("replacement", time.Now()))
+			var attempts []string
+			sr.beforeSelection = func(_ context.Context, names []string) error {
+				for _, name := range names {
+					if name == "a-alice-alias" || len(attempts) > 0 && name == "z-bob-alias" {
+						t.Fatalf("attempted alias reached quota refresh: %v", names)
+					}
+				}
+				return nil
+			}
+			sr.loginHandler = &smartSwitchLoginHandler{LoginHandler: handoff.GetHandler("codex"), trigger: func() error {
+				attempts = append(attempts, sr.currentProfile)
+				if len(attempts) == 1 && failFirst {
+					return fmt.Errorf("synthetic login failure")
+				}
+				sr.loginDone <- loginResult{success: true}
+				return nil
+			}}
+			for i := 0; i < 6 && sr.getState() == Running; i++ {
+				sr.handleRateLimit(context.Background())
+				if i == 0 {
+					// Mutate after any guarded rollback has finished. A change
+					// during recovery must instead stop recovery itself.
+					writeSmartSwitchFile(t, sr.vault.BackupPath("codex", "bob", "auth.json"), smartSwitchCredentials("replacement-bob", time.Now()))
+				}
+			}
+			wantSuccesses := 2
+			if failFirst {
+				wantSuccesses = 1
+			}
+			if !reflect.DeepEqual(attempts, []string{"bob", "carol"}) || sr.handoffAttempts != 2 || sr.handoffCount != wantSuccesses || sr.currentProfile != "carol" || sr.getState() != HandoffFailed {
+				t.Fatalf("aliases caused another handoff: attempts=%v charged=%d successes=%d current=%s state=%s", attempts, sr.handoffAttempts, sr.handoffCount, sr.currentProfile, sr.getState())
+			}
+			assertSmartSwitchFile(t, livePath, credentials["carol"])
+		})
+	}
+}
+
+func TestSmartRunner_CodexRefusesUnsupportedHandoffBeforeSelection(t *testing.T) {
+	sr, livePath, credentials := newSmartRetryRunner(t, []string{"alice", "bob"}, smartRetryPolicy(3, 0))
+	db, err := caamdb.OpenAt(filepath.Join(t.TempDir(), "caam.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	sr.db = db
+	sr.authPool = authpool.NewAuthPool()
+	sr.authPool.AddProfile("codex", "alice")
+	sr.loginHandler = handoff.GetHandler("codex")
+	ctrl := &fakeController{}
+	sr.ptyController = ctrl
+	sr.beforeSelection = func(context.Context, []string) error {
+		t.Fatal("unsupported handoff queried backup accounts")
+		return nil
+	}
+
+	sr.handleRateLimit(context.Background())
+	if sr.getState() != HandoffFailed || sr.currentProfile != "alice" || sr.handoffAttempts != 0 || sr.handoffCount != 0 {
+		t.Fatalf("unsupported handoff changed session state: state=%s profile=%s attempts=%d count=%d",
+			sr.getState(), sr.currentProfile, sr.handoffAttempts, sr.handoffCount)
+	}
+	if !sr.rateLimitHit || !sr.triedProfiles["alice"] {
+		t.Fatal("unsupported handoff discarded the observed rate limit")
+	}
+	cooldown, err := db.ActiveCooldown("codex", "alice", time.Now())
+	if err != nil || cooldown == nil || !sr.authPool.GetProfile("codex", "alice").IsInCooldown() {
+		t.Fatalf("unsupported handoff did not retain account cooldown: %+v, %v", cooldown, err)
+	}
+	assertSmartSwitchFile(t, livePath, credentials["alice"])
+	for name, want := range credentials {
+		assertSmartSwitchFile(t, sr.vault.BackupPath("codex", name, "auth.json"), want)
+	}
+	profiles, err := sr.vault.List("codex")
+	if err != nil || len(profiles) != 2 {
+		t.Fatalf("unsupported handoff changed vault inventory: profiles=%v err=%v", profiles, err)
+	}
+	if ctrl.calls != 0 || ctrl.injected() != "" {
+		t.Fatal("unsupported handoff injected terminal input")
+	}
+	notifier := sr.notifier.(*mockNotifier)
+	if len(notifier.alerts) != 1 || !strings.Contains(notifier.alerts[0].Message, "no in-session login command") ||
+		!strings.Contains(notifier.alerts[0].Action, "Exit Codex") ||
+		!strings.Contains(notifier.alerts[0].Action, "caam activate codex <profile>") ||
+		!strings.Contains(notifier.alerts[0].Action, "codex resume") {
+		t.Fatalf("missing actionable shell/resume guidance: %+v", notifier.alerts)
+	}
+	sr.handleRateLimit(context.Background())
+	if len(notifier.alerts) != 1 {
+		t.Fatal("repeated rate-limit output restarted the unsupported transition")
+	}
 }
 
 func TestSmartRunner_RefreshesQuotaBeforeRecoveryAndActivation(t *testing.T) {
@@ -623,6 +1073,7 @@ func TestSmartRunner_RefreshesQuotaBeforeRecoveryAndActivation(t *testing.T) {
 		{name: "candidate refresh error", stopAt: 1, failure: "error"},
 		{name: "candidate refresh cancellation", stopAt: 1, failure: "cancel"},
 		{name: "exhausted after backoff", stopAt: 2, failure: "quota"},
+		{name: "another account recovers during backoff", stopAt: 2, failure: "replace"},
 		{name: "unmeasured after backoff", stopAt: 2, failure: "missing"},
 		{name: "refresh error after backoff", stopAt: 2, failure: "error"},
 		{name: "refresh cancellation after backoff", stopAt: 2, failure: "cancel"},
@@ -653,7 +1104,7 @@ func TestSmartRunner_RefreshesQuotaBeforeRecoveryAndActivation(t *testing.T) {
 							}
 							if len(refreshes) == tc.stopAt {
 								switch tc.failure {
-								case "quota":
+								case "quota", "replace":
 									snapshot["bob"].SecondaryPercent = 100
 									snapshot["bob"].AvailScore = 0
 								case "missing":
@@ -666,6 +1117,10 @@ func TestSmartRunner_RefreshesQuotaBeforeRecoveryAndActivation(t *testing.T) {
 									cancel()
 									return ctx.Err()
 								}
+							}
+							if tc.failure == "replace" && len(refreshes) == 3 {
+								snapshot["carol"].SecondaryPercent = 20
+								snapshot["carol"].AvailScore = 80
 							}
 							selector.SetUsageData(snapshot)
 							return nil
@@ -685,6 +1140,9 @@ func TestSmartRunner_RefreshesQuotaBeforeRecoveryAndActivation(t *testing.T) {
 				start := time.Now()
 				sr.handleRateLimit(ctx)
 				wantRefreshes := [][]string{{"bob", "carol"}, {"bob"}}
+				if tc.stopAt == 2 && (tc.failure == "quota" || tc.failure == "missing" || tc.failure == "replace") {
+					wantRefreshes = append(wantRefreshes, []string{"carol"})
+				}
 				wantElapsed := time.Minute
 				if tc.stopAt == 1 {
 					wantRefreshes = wantRefreshes[:1]
@@ -700,14 +1158,21 @@ func TestSmartRunner_RefreshesQuotaBeforeRecoveryAndActivation(t *testing.T) {
 					t.Fatal("the original account's rate limit was lost")
 				}
 
-				if tc.stopAt == 0 {
-					if !reflect.DeepEqual(logins, []string{"bob"}) ||
+				if tc.stopAt == 0 || tc.failure == "replace" {
+					wantProfile := "bob"
+					if tc.failure == "replace" {
+						wantProfile = "carol"
+						if sr.triedProfiles["bob"] {
+							t.Fatal("skipped backup was charged a handoff")
+						}
+					}
+					if !reflect.DeepEqual(logins, []string{wantProfile}) ||
 						sr.handoffAttempts != 1 || sr.handoffCount != 1 ||
-						sr.currentProfile != "bob" || sr.getState() != Running {
+						sr.currentProfile != wantProfile || sr.getState() != Running {
 						t.Fatalf("eligible backup did not complete handoff: logins=%v attempts=%d successes=%d profile=%s state=%s",
 							logins, sr.handoffAttempts, sr.handoffCount, sr.currentProfile, sr.getState())
 					}
-					assertSmartSwitchFile(t, livePath, credentials["bob"])
+					assertSmartSwitchFile(t, livePath, credentials[wantProfile])
 					return
 				}
 
@@ -898,6 +1363,63 @@ func TestSmartRunner_CooldownHonorsRetryAfter(t *testing.T) {
 	}
 }
 
+func TestSmartRunnerAccountCooldownKeepsCapturedIdentityForLateHeaders(t *testing.T) {
+	cfg := smartRetryPolicy(0, 0)
+	cfg.CooldownDuration = config.Duration(time.Minute)
+	sr, _, credentials := newSmartRetryRunner(t, []string{"alice", "bob"}, cfg)
+	attempted := sr.currentIdentity
+	writeSmartSwitchFile(t, sr.vault.BackupPath("codex", "renamed", "auth.json"), credentials["alice"])
+	path := filepath.Join(t.TempDir(), "caam.db")
+	db, err := caamdb.OpenAt(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sr.db = db
+	sr.authPool = authpool.NewAuthPool()
+	sr.authPool.AddProfile("codex", "alice")
+	// This name-based entry may belong to a previously saved account. It
+	// must remain conservative in the legacy pool without contaminating the
+	// new account's durable deadline.
+	sr.authPool.SetCooldown("codex", "alice", 24*time.Hour)
+	sr.loginHandler = handoff.GetHandler("codex")
+	sr.handleRateLimit(context.Background())
+	now := time.Now()
+	initial, err := db.ActiveCooldownForAccount("codex", "renamed", attempted, now)
+	if err != nil || initial == nil || initial.CooldownUntil.After(now.Add(2*time.Minute)) {
+		t.Fatalf("legacy pool deadline contaminated actual account: %+v, %v", initial, err)
+	}
+	// A saved replacement and a new current identity after the limit must
+	// not reattribute a fragmented header from the original child.
+	writeSmartSwitchFile(t, sr.vault.BackupPath("codex", "alice", "auth.json"), credentials["bob"])
+	replacement, err := sr.vault.CaptureProfileIdentity(authfile.CodexAuthFiles(), "alice")
+	if err != nil || replacement == nil {
+		t.Fatalf("capture replacement: %v", err)
+	}
+	sr.currentIdentity = replacement
+	start := time.Now()
+	sr.detector.Check("Retry-After: 10800")
+	sr.extendRateLimitCooldown()
+	end := time.Now()
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = caamdb.OpenAt(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	extended, err := db.ActiveCooldownForAccount("codex", "renamed", attempted, end)
+	if err != nil || extended == nil || extended.CooldownUntil.Before(start.Add(3*time.Hour).Truncate(time.Second)) || extended.CooldownUntil.After(end.Add(3*time.Hour)) {
+		t.Fatalf("late header lost attempted account or deadline after reopen: %+v, %v", extended, err)
+	}
+	if event, err := db.ActiveCooldownForAccount("codex", "alice", replacement, end); err != nil || event != nil {
+		t.Fatalf("late header restricted replacement: %+v, %v", event, err)
+	}
+	if until := sr.authPool.GetProfile("codex", "alice").CooldownUntil; until.Before(end.Add(23 * time.Hour)) {
+		t.Fatalf("legacy pool deadline was shortened: %s", until)
+	}
+}
+
 func TestSmartRunner_ServerCooldownPreventsEarlyReselection(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := smartRetryPolicy(0, 0)
@@ -963,6 +1485,197 @@ func TestSmartRunner_CancelBackoffBeforeChangingAuth(t *testing.T) {
 			assertSmartSwitchFile(t, livePath, credentials["alice"])
 			for name, want := range credentials {
 				assertSmartSwitchFile(t, sr.vault.BackupPath("codex", name, "auth.json"), want)
+			}
+		})
+	}
+}
+
+func TestSmartRunnerCancellationDuringSwapOrLoginRestoresOutgoingAccount(t *testing.T) {
+	for _, phase := range []string{"during swap", "ready success"} {
+		t.Run(phase, func(t *testing.T) {
+			sr, livePath, credentials := newSmartRetryRunner(t, []string{"alice", "bob"}, smartRetryPolicy(3, 0))
+			originalIdentity := sr.currentIdentity
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			logins := 0
+			sr.loginHandler = &smartSwitchLoginHandler{LoginHandler: handoff.GetHandler("codex"), trigger: func() error {
+				logins++
+				if phase == "during swap" {
+					return fmt.Errorf("login must not start after cancellation")
+				}
+				// Both events are ready before the completion select. Neither
+				// receive order may turn cancellation into a successful handoff.
+				sr.loginDone <- loginResult{success: true}
+				cancel()
+				return nil
+			}}
+			var interrupted <-chan bool
+			var lockResult <-chan error
+			if phase == "during swap" {
+				locked, release := make(chan struct{}), make(chan struct{})
+				lockDone, cancelDone := make(chan error, 1), make(chan bool, 1)
+				lockResult, interrupted = lockDone, cancelDone
+				go func() {
+					lockDone <- sr.vault.WithMutationLock(func() error {
+						close(locked)
+						<-release
+						return nil
+					})
+				}()
+				select {
+				case <-locked:
+				case err := <-lockDone:
+					t.Fatalf("hold mutation lock: %v", err)
+				}
+				go func() {
+					ticker := time.NewTicker(time.Millisecond)
+					defer ticker.Stop()
+					deadline := time.NewTimer(5 * time.Second)
+					defer deadline.Stop()
+					for {
+						if sr.getState() == SwappingAuth {
+							// The held lock prevents publication until after this
+							// cancellation, making the ordering deterministic.
+							cancel()
+							close(release)
+							cancelDone <- true
+							return
+						}
+						select {
+						case <-ticker.C:
+						case <-deadline.C:
+							cancel()
+							close(release)
+							cancelDone <- false
+							return
+						}
+					}
+				}()
+			}
+			sr.handleRateLimit(ctx)
+			if interrupted != nil {
+				observed, lockErr := <-interrupted, <-lockResult
+				if !observed || lockErr != nil {
+					t.Fatalf("did not interrupt a pending swap: observed=%v lock=%v", observed, lockErr)
+				}
+			}
+			wantLogins := 0
+			if phase == "ready success" {
+				wantLogins = 1
+			}
+			if logins != wantLogins || sr.handoffAttempts != 1 || sr.handoffCount != 0 || sr.currentProfile != "alice" || sr.getState() != Running || !sr.currentIdentity.SameAccount(originalIdentity) {
+				t.Fatalf("cancelled handoff advanced or lost recovery: logins=%d attempts=%d successes=%d current=%s state=%s", logins, sr.handoffAttempts, sr.handoffCount, sr.currentProfile, sr.getState())
+			}
+			assertSmartSwitchFile(t, livePath, credentials["alice"])
+			for name, data := range credentials {
+				assertSmartSwitchFile(t, sr.vault.BackupPath("codex", name, "auth.json"), data)
+			}
+		})
+	}
+}
+
+func TestSmartRunnerPreservesMeasuredGenerationThroughPendingSwap(t *testing.T) {
+	for _, clearUsage := range []bool{false, true} {
+		t.Run(fmt.Sprintf("clear usage after selection=%t", clearUsage), func(t *testing.T) {
+			sr, livePath, credentials := newSmartRetryRunner(t, []string{"alice", "bob"}, smartRetryPolicy(3, 0))
+			sr.rotation.SetVaultPath(sr.vault.BasePath())
+			originalIdentity := sr.currentIdentity
+			liveBefore, err := os.Stat(livePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The access and renewal tokens are identical across these two
+			// grants; only the selected workspace changes after measurement.
+			credentials["bob"] = []byte(`{"tokens":{"access_token":"synthetic-backup","refresh_token":"synthetic-renewal","account_id":"workspace-a"}}`)
+			replacement := []byte(`{"tokens":{"access_token":"synthetic-backup","refresh_token":"synthetic-renewal","account_id":"workspace-b"}}`)
+			targetPath := sr.vault.BackupPath("codex", "bob", "auth.json")
+			writeSmartSwitchFile(t, targetPath, credentials["bob"])
+			measured, err := sr.vault.CaptureProfileIdentity(authfile.CodexAuthFiles(), "bob")
+			if err != nil || measured == nil {
+				t.Fatalf("capture measured backup: %v", err)
+			}
+			refreshes := 0
+			sr.beforeSelection = func(ctx context.Context, names []string) error {
+				refreshes++
+				if !reflect.DeepEqual(names, []string{"bob"}) {
+					return fmt.Errorf("unexpected quota candidates: %v", names)
+				}
+				sr.rotation.SetUsageData(map[string]*rotation.UsageInfo{
+					"bob": {
+						ProfileName:        "bob",
+						SecondaryPercent:   20,
+						AvailScore:         80,
+						CredentialIdentity: measured,
+					},
+				})
+				return ctx.Err()
+			}
+			logins := 0
+			sr.loginHandler = &smartSwitchLoginHandler{LoginHandler: handoff.GetHandler("codex"), trigger: func() error {
+				logins++
+				sr.loginDone <- loginResult{success: true}
+				return nil
+			}}
+
+			locked, release := make(chan struct{}), make(chan struct{})
+			lockDone, replaced := make(chan error, 1), make(chan error, 1)
+			go func() {
+				lockDone <- sr.vault.WithMutationLock(func() error {
+					close(locked)
+					<-release
+					return nil
+				})
+			}()
+			select {
+			case <-locked:
+			case err := <-lockDone:
+				t.Fatalf("hold mutation lock: %v", err)
+			}
+			go func() {
+				defer close(release)
+				ticker := time.NewTicker(time.Millisecond)
+				defer ticker.Stop()
+				deadline := time.NewTimer(5 * time.Second)
+				defer deadline.Stop()
+				for {
+					if sr.getState() == SwappingAuth {
+						// Both selections have completed, but Switch cannot
+						// inspect or publish its incoming grant until release.
+						if clearUsage {
+							sr.rotation.SetUsageData(nil)
+						}
+						replaced <- os.WriteFile(targetPath, replacement, 0600)
+						return
+					}
+					select {
+					case <-ticker.C:
+					case <-deadline.C:
+						replaced <- fmt.Errorf("handoff did not reach the pending swap")
+						return
+					}
+				}
+			}()
+			sr.handleRateLimit(context.Background())
+			if replaceErr, lockErr := <-replaced, <-lockDone; replaceErr != nil || lockErr != nil {
+				t.Fatalf("replace selected grant before activation: replacement=%v lock=%v", replaceErr, lockErr)
+			}
+			if refreshes != 2 || logins != 0 || sr.handoffAttempts != 1 || sr.handoffCount != 0 || sr.currentProfile != "alice" || sr.getState() != HandoffFailed || !sr.currentIdentity.SameCredential(originalIdentity) {
+				t.Fatalf("replacement borrowed earlier quota or advanced handoff: refreshes=%d logins=%d attempts=%d successes=%d current=%s state=%s", refreshes, logins, sr.handoffAttempts, sr.handoffCount, sr.currentProfile, sr.getState())
+			}
+			alerts := sr.notifier.(*mockNotifier).alerts
+			if len(alerts) == 0 || !strings.Contains(alerts[len(alerts)-1].Message, "incoming credential changed since eligibility was checked") {
+				t.Fatalf("handoff did not report the changed measured grant: %+v", alerts)
+			}
+			assertSmartSwitchFile(t, livePath, credentials["alice"])
+			assertSmartSwitchFile(t, sr.vault.BackupPath("codex", "alice", "auth.json"), credentials["alice"])
+			assertSmartSwitchFile(t, targetPath, replacement)
+			liveAfter, err := os.Stat(livePath)
+			if err != nil || !os.SameFile(liveBefore, liveAfter) || liveBefore.Mode() != liveAfter.Mode() || !liveBefore.ModTime().Equal(liveAfter.ModTime()) {
+				t.Fatalf("refused handoff rewrote native credentials: %v", err)
+			}
+			profiles, err := sr.vault.List("codex")
+			if err != nil || !reflect.DeepEqual(profiles, []string{"alice", "bob"}) {
+				t.Fatalf("refused handoff changed vault inventory: profiles=%v error=%v", profiles, err)
 			}
 		})
 	}
@@ -1045,6 +1758,169 @@ func (c *smartRetryOutputController) ReadOutput() (string, error) {
 		return output, finalError
 	}
 	return output, nil
+}
+
+func TestSmartRunner_AGYQuotaUpdatesCooldownBeforeTerminalEOF(t *testing.T) {
+	const quotaDuration = 104*time.Hour + 54*time.Minute + 45*time.Second
+	for _, retries := range []int{0, 3} {
+		t.Run(fmt.Sprintf("retries=%d", retries), func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("GEMINI_HOME", filepath.Join(root, "gemini"))
+			t.Setenv("CAAM_KEYCHAIN", "0")
+			vault := authfile.NewVault(filepath.Join(root, "vault"))
+			credential := []byte(`{"token":"synthetic-agy-limited","id_token_email":"limited@example.com"}`)
+			savedPath := vault.BackupPath("agy", "limited", "antigravity-oauth-token")
+			livePath := authfile.AntigravityAuthFiles().Files[0].Path
+			writeSmartSwitchFile(t, savedPath, credential)
+			writeSmartSwitchFile(t, livePath, credential)
+			databasePath := filepath.Join(root, "usage.db")
+			database, err := caamdb.OpenAt(databasePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer database.Close()
+			pool := authpool.NewAuthPool()
+			pool.AddProfile("agy", "limited")
+			sr := NewSmartRunner(&Runner{}, SmartRunnerOptions{
+				Vault: vault, DB: database, AuthPool: pool, Notifier: &mockNotifier{},
+				RetryConfig: smartRetryPolicy(retries, 0), CooldownDuration: time.Minute,
+				BeforeSelection: func(context.Context, []string) error {
+					t.Error("observation-only AGY queried recovery accounts")
+					return errors.New("unexpected selection")
+				},
+			})
+			sr.currentProfile = "limited"
+			sr.loginHandler = handoff.GetHandler("agy")
+			sr.detector, err = ratelimit.NewDetector(ratelimit.ProviderAGY, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			input := &fakeController{}
+			sr.ptyController = input
+			output := &smartRetryOutputController{output: []string{
+				"\x1b[3", "3m⚠ Individual quo", "ta reached.\x1b[0m ",
+				"Please upgrade your subscription to increase your limits. Resets in 104h", "54m", "45s.",
+			}}
+			output.beforeRead = func() {
+				if len(output.output) == 0 && (!sr.detector.Detected() || sr.detector.QuotaReset().IsZero()) {
+					t.Error("AGY warning waited for newline or EOF before observation")
+				}
+			}
+			start := time.Now()
+			done := make(chan struct{})
+			sr.monitorOutput(context.Background(), output, done, nil)
+			<-done
+			sr.wg.Wait()
+			end := time.Now()
+			if !sr.rateLimitHit || sr.getState() != HandoffFailed || sr.currentProfile != "limited" || sr.handoffAttempts != 0 || input.calls != 0 {
+				t.Fatalf("observation mutated session or failed to detect quota: state=%s profile=%s attempts=%d input=%d", sr.getState(), sr.currentProfile, sr.handoffAttempts, input.calls)
+			}
+			assertSmartSwitchFile(t, livePath, credential)
+			assertSmartSwitchFile(t, savedPath, credential)
+			reader, err := caamdb.OpenAt(databasePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			for _, after := range []time.Duration{0, 2 * time.Hour, 100 * time.Hour} {
+				cooldown, err := reader.ActiveCooldown("agy", "limited", end.Add(after))
+				if err != nil || cooldown == nil {
+					t.Fatalf("cooldown expired after only %v: %+v %v", after, cooldown, err)
+				}
+				if cooldown.CooldownUntil.Before(start.Add(quotaDuration).Truncate(time.Second)) || cooldown.CooldownUntil.After(end.Add(quotaDuration)) {
+					t.Fatalf("saved reset lost its duration: %+v", cooldown)
+				}
+			}
+			if until := pool.GetProfile("agy", "limited").CooldownUntil; until.Before(start.Add(quotaDuration)) || until.After(end.Add(quotaDuration)) {
+				t.Fatalf("pool did not receive the multi-day reset: %v", until)
+			}
+			for _, algorithm := range []rotation.Algorithm{rotation.AlgorithmSmart, rotation.AlgorithmRandom, rotation.AlgorithmRoundRobin} {
+				selector := rotation.NewSelector(algorithm, nil, reader)
+				selector.SetVaultPath(vault.BasePath())
+				if selected, err := selector.Select("agy", []string{"limited"}, ""); err == nil || selected != nil {
+					t.Fatalf("%s selected the exhausted account: %+v %v", algorithm, selected, err)
+				}
+			}
+			notifier := sr.notifier.(*mockNotifier)
+			if len(notifier.alerts) != 1 || !strings.Contains(notifier.alerts[0].Action, "restart agy") {
+				t.Fatalf("missing restart guidance: %+v", notifier.alerts)
+			}
+		})
+	}
+}
+
+func TestSmartRunnerAGYExplicitStorageDoesNotCoolNativeAccount(t *testing.T) {
+	for _, storage := range []string{"1", "0", ""} {
+		t.Run(fmt.Sprintf("storage=%q", storage), func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("GEMINI_HOME", filepath.Join(root, "gemini"))
+			t.Setenv("CAAM_KEYCHAIN", "0")
+			t.Setenv(provider.AgyFileStorageEnv, "1")
+			vault := authfile.NewVault(filepath.Join(root, "vault"))
+			credential := []byte(`{"token":"synthetic-native-agy","id_token_email":"native@example.com"}`)
+			savedPath := vault.BackupPath("agy", "native", "antigravity-oauth-token")
+			livePath := authfile.AntigravityAuthFiles().Files[0].Path
+			writeSmartSwitchFile(t, savedPath, credential)
+			writeSmartSwitchFile(t, livePath, credential)
+			database, err := caamdb.OpenAt(filepath.Join(root, "usage.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer database.Close()
+			pool := authpool.NewAuthPool()
+			pool.AddProfile("agy", "native")
+			reportPath := filepath.Join(root, "child-storage.txt")
+			oldExec := ExecCommand
+			ExecCommand = func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+				return exec.CommandContext(ctx, "sh", "-c", `printf '%s:%s' "${AGY_CLI_FORCE_FILE_TOKEN_STORAGE+present}" "${AGY_CLI_FORCE_FILE_TOKEN_STORAGE-}" > "$1"
+printf '%s\n' 'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 104h54m45s.' >&2
+exit 23`, "agy-storage-test", reportPath)
+			}
+			t.Cleanup(func() { ExecCommand = oldExec })
+			notifier := &mockNotifier{}
+			sr := NewSmartRunner(&Runner{}, SmartRunnerOptions{
+				Vault: vault, DB: database, AuthPool: pool, Notifier: notifier,
+				RetryConfig: smartRetryPolicy(3, 0), CooldownDuration: time.Minute,
+				BeforeSelection: func(context.Context, []string) error {
+					t.Error("explicit Antigravity credentials queried native recovery accounts")
+					return errors.New("unexpected selection")
+				},
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			err = sr.Run(ctx, RunOptions{
+				Profile:  &profile.Profile{Name: "native", Provider: "agy"},
+				Provider: &mockProvider{id: "agy", defaultBin: "agy"}, UseGlobalEnv: true,
+				Env: map[string]string{provider.AgyFileStorageEnv: storage},
+			})
+			var exitErr *ExitCodeError
+			if !errors.As(err, &exitErr) || exitErr.Code != 23 {
+				t.Fatalf("explicit-storage child exit changed: %v", err)
+			}
+			assertSmartSwitchFile(t, reportPath, []byte("present:"+storage))
+			if !sr.rateLimitHit || sr.handoffAttempts != 0 || len(notifier.alerts) != 1 {
+				t.Fatalf("explicit-storage quota observation changed: hit=%v attempts=%d alerts=%d", sr.rateLimitHit, sr.handoffAttempts, len(notifier.alerts))
+			}
+			if sr.currentProfile != "" || sr.currentIdentity != nil || sr.identityError == nil {
+				t.Error("explicit child storage borrowed the native account's attribution")
+			}
+			if until := pool.GetProfile("agy", "native").CooldownUntil; !until.IsZero() {
+				t.Errorf("another storage backend cooled the native account in memory until %v", until)
+			}
+			if cooldown, err := database.ActiveCooldown("agy", "native", time.Now()); err != nil || cooldown != nil {
+				t.Errorf("another storage backend persisted a native cooldown: %+v, %v", cooldown, err)
+			}
+			sessions, err := database.GetWrapSessions("agy", time.Now().Add(-time.Hour), 10)
+			if err != nil || len(sessions) != 0 {
+				t.Errorf("explicit-storage session borrowed native account history: %+v, %v", sessions, err)
+			}
+			assertSmartSwitchFile(t, livePath, credential)
+			assertSmartSwitchFile(t, savedPath, credential)
+			if os.Getenv(provider.AgyFileStorageEnv) != "1" {
+				t.Fatal("explicit child selection changed the parent's storage backend")
+			}
+		})
+	}
 }
 
 func TestSmartRunner_LoginOutputFragments(t *testing.T) {
@@ -1540,6 +2416,15 @@ func TestSmartRunner_LateRetryAfterWithoutHandoff(t *testing.T) {
 				sr.authPool = authpool.NewAuthPool()
 				sr.authPool.AddProfile("codex", "alice")
 				sr.loginHandler = handoff.GetHandler("codex")
+				if tc.retries > 0 {
+					sr.loginHandler = &smartSwitchLoginHandler{
+						LoginHandler: handoff.GetHandler("codex"),
+						trigger: func() error {
+							t.Fatal("late-header fixture attempted a login without a backup")
+							return nil
+						},
+					}
+				}
 				reads := 0
 				done := make(chan struct{})
 				sr.monitorOutput(context.Background(), &smartRetryOutputController{
@@ -1553,6 +2438,12 @@ func TestSmartRunner_LateRetryAfterWithoutHandoff(t *testing.T) {
 				}, done, nil)
 				<-done
 				sr.wg.Wait()
+				if tc.retries > 0 {
+					alerts := sr.notifier.(*mockNotifier).alerts
+					if len(alerts) == 0 || !strings.Contains(alerts[len(alerts)-1].Message, "no other profiles available") {
+						t.Fatalf("late-header fixture did not reach selection: %+v", alerts)
+					}
+				}
 				deadline := sr.detector.RetryAfter()
 				cooldown, err := db.ActiveCooldown("codex", "alice", time.Now())
 				if deadline.IsZero() || err != nil || cooldown == nil || cooldown.CooldownUntil.Before(deadline.Truncate(time.Second)) {
@@ -1731,6 +2622,153 @@ func TestSmartRunner_Run_UseGlobalEnv(t *testing.T) {
 			t.Fatalf("provider env missing from isolated run: %v", env)
 		}
 	})
+}
+
+func TestSmartRunnerRunCapturesNativeAccountBeforeChildStarts(t *testing.T) {
+	sr, livePath, credentials := newSmartRetryRunner(t, []string{"alice", "bob"}, smartRetryPolicy(3, 0))
+	attempted := sr.currentIdentity
+	// A profile name is just a label: its saved snapshot may already belong
+	// to a different account from the live login used by a native launch.
+	writeSmartSwitchFile(t, sr.vault.BackupPath("codex", "alice", "auth.json"), credentials["bob"])
+	oldExec := ExecCommand
+	ExecCommand = func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+		// Changes after the launch observation must not rewrite history.
+		writeSmartSwitchFile(t, livePath, credentials["bob"])
+		return exec.CommandContext(ctx, "sh", "-c", "true")
+	}
+	t.Cleanup(func() { ExecCommand = oldExec })
+	prof, err := profile.NewStore(t.TempDir()).Create("codex", "alice", "oauth")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sr.Run(context.Background(), RunOptions{
+		Profile: prof, Provider: &mockProvider{id: "codex", defaultBin: "codex"}, UseGlobalEnv: true,
+	}); err != nil {
+		t.Fatalf("native launch failed: %v", err)
+	}
+	if sr.identityError != nil || !sr.currentIdentity.SameAccount(attempted) {
+		t.Fatalf("native launch borrowed the saved label or observed too late: %v", sr.identityError)
+	}
+	current, err := authfile.CaptureLiveIdentity(authfile.CodexAuthFiles())
+	if err != nil || sr.currentIdentity.SameAccount(current) {
+		t.Fatalf("captured identity followed a later native login: %v", err)
+	}
+}
+
+func TestSmartRunnerRunPreventsVaultHandoffForDifferentChildCredentials(t *testing.T) {
+	for _, mode := range []string{"isolated", "explicit key", "explicit HOME", "explicit GEMINI_HOME", "explicit GEMINI_CLI_HOME"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("CAAM_HOME", filepath.Join(root, "caam"))
+			nativeHome := filepath.Join(root, "native")
+			t.Setenv("GEMINI_HOME", nativeHome)
+			nativeSettings := []byte(`{"selectedAuthType":"gemini-api-key"}`)
+			nativeKey := []byte("GEMINI_API_KEY=synthetic-native\n")
+			writeSmartSwitchFile(t, filepath.Join(nativeHome, "settings.json"), nativeSettings)
+			writeSmartSwitchFile(t, filepath.Join(nativeHome, ".env"), nativeKey)
+			vault := authfile.NewVault(filepath.Join(root, "vault"))
+			for _, name := range []string{"shared", "backup"} {
+				writeSmartSwitchFile(t, vault.BackupPath("gemini", name, "settings.json"), nativeSettings)
+				writeSmartSwitchFile(t, vault.BackupPath("gemini", name, ".env"), []byte("GEMINI_API_KEY=synthetic-"+name+"\n"))
+			}
+			prof, err := profile.NewStore(filepath.Join(root, "profiles")).Create("gemini", "shared", "oauth")
+			if err != nil {
+				t.Fatal(err)
+			}
+			prov := &mockProvider{id: "gemini", defaultBin: "gemini", envVars: map[string]string{"HOME": prof.HomePath(), "GEMINI_HOME": filepath.Join(prof.HomePath(), ".gemini")}}
+			opts := RunOptions{Profile: prof, Provider: prov, UseGlobalEnv: mode != "isolated", Env: map[string]string{}}
+			switch mode {
+			case "explicit key":
+				opts.Env["GEMINI_API_KEY"] = "synthetic-explicit"
+			case "explicit HOME", "explicit GEMINI_HOME", "explicit GEMINI_CLI_HOME":
+				opts.Env[strings.TrimPrefix(mode, "explicit ")] = filepath.Join(root, "different-home")
+			}
+			var command *exec.Cmd
+			oldExec := ExecCommand
+			ExecCommand = func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+				command = exec.CommandContext(ctx, "sh", "-c", "true")
+				return command
+			}
+			t.Cleanup(func() { ExecCommand = oldExec })
+			probes := 0
+			sr := NewSmartRunner(&Runner{}, SmartRunnerOptions{
+				Vault: vault, Rotation: rotation.NewSelector(rotation.AlgorithmRoundRobin, nil, nil), RetryConfig: smartRetryPolicy(3, 0),
+				BeforeSelection: func(context.Context, []string) error { probes++; return nil },
+			})
+			if err := sr.Run(context.Background(), opts); err != nil || command == nil {
+				t.Fatalf("independent launch must still work: %v", err)
+			}
+			for key, value := range opts.Env {
+				if !strings.Contains("\n"+strings.Join(command.Env, "\n")+"\n", "\n"+key+"="+value+"\n") {
+					t.Fatalf("launch lost caller override %s", key)
+				}
+			}
+			if sr.currentIdentity != nil || sr.identityError == nil {
+				t.Fatal("launch borrowed a same-named native or vault identity")
+			}
+			sr.handleRateLimit(context.Background())
+			if probes != 0 || sr.handoffAttempts != 0 || sr.getState() != HandoffFailed || !sr.rateLimitHit {
+				t.Fatalf("unrelated native vault entered handoff: probes=%d attempts=%d state=%s", probes, sr.handoffAttempts, sr.getState())
+			}
+			assertSmartSwitchFile(t, filepath.Join(nativeHome, "settings.json"), nativeSettings)
+			assertSmartSwitchFile(t, filepath.Join(nativeHome, ".env"), nativeKey)
+			for _, name := range []string{"shared", "backup"} {
+				assertSmartSwitchFile(t, vault.BackupPath("gemini", name, "settings.json"), nativeSettings)
+				assertSmartSwitchFile(t, vault.BackupPath("gemini", name, ".env"), []byte("GEMINI_API_KEY=synthetic-"+name+"\n"))
+			}
+		})
+	}
+}
+
+func TestCaptureHandoffIdentityHonorsClaudeConfigDirOverride(t *testing.T) {
+	root := t.TempDir()
+	nativeHome := filepath.Join(root, "native")
+	t.Setenv("CLAUDE_CONFIG_DIR", nativeHome)
+	t.Setenv("CAAM_KEYCHAIN", "0")
+	credential := []byte(`{"claudeAiOauth":{"accessToken":"synthetic-native-access","refreshToken":"synthetic-native-refresh","expiresAt":4102444800000}}`)
+	path := filepath.Join(nativeHome, ".credentials.json")
+	writeSmartSwitchFile(t, path, credential)
+	// Claude currently bypasses SmartRunner's PTY path. Test the observation
+	// boundary directly so the helper follows Claude's native path authority.
+	opts := RunOptions{
+		Provider: &mockProvider{id: "claude"}, UseGlobalEnv: true,
+		Env: map[string]string{"CLAUDE_CONFIG_DIR": nativeHome},
+	}
+	identity, err := captureHandoffIdentity(opts)
+	if err != nil || identity == nil {
+		t.Fatalf("unchanged native path must remain observable: %v", err)
+	}
+	opts.Env["CLAUDE_CONFIG_DIR"] = filepath.Join(root, "different-home")
+	identity, err = captureHandoffIdentity(opts)
+	if err == nil || identity != nil || !strings.Contains(err.Error(), "CLAUDE_CONFIG_DIR") {
+		t.Fatalf("explicit Claude home borrowed native credentials: %v", err)
+	}
+	assertSmartSwitchFile(t, path, credential)
+}
+
+func TestCaptureHandoffIdentityRejectsAgyStorageOverride(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("GEMINI_HOME", filepath.Join(root, "gemini"))
+	t.Setenv("CAAM_KEYCHAIN", "0")
+	credential := []byte(`{"token":"synthetic-native-agy","id_token_email":"native@example.com"}`)
+	path := authfile.AntigravityAuthFiles().Files[0].Path
+	writeSmartSwitchFile(t, path, credential)
+	opts := RunOptions{
+		Provider: &mockProvider{id: "agy"}, UseGlobalEnv: true,
+		Env: map[string]string{"EDITOR": "vim"},
+	}
+	identity, err := captureHandoffIdentity(opts)
+	if err != nil || identity == nil {
+		t.Fatalf("unrelated caller input lost the native account: %v", err)
+	}
+	for _, storage := range []string{"1", "0", ""} {
+		opts.Env[provider.AgyFileStorageEnv] = storage
+		identity, err := captureHandoffIdentity(opts)
+		if err == nil || identity != nil {
+			t.Errorf("explicit storage %q borrowed native credentials: %v", storage, err)
+		}
+	}
+	assertSmartSwitchFile(t, path, credential)
 }
 
 func TestSmartRunnerRollbackRequiresTheInstalledGeneration(t *testing.T) {

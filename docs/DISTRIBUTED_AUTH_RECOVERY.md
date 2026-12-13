@@ -49,8 +49,8 @@ User has 7+ Claude Max accounts and runs multiple Claude Code sessions on a remo
 │  └──────────────────────┘              │                        │
 └────────────────────────────────────────│────────────────────────┘
                                          ↑
-                SSH connection opened    │  (agent polls /auth/pending,
-                by the local agent       │   posts /auth/complete)
+                SSH connection opened    │  (agent polls /auth/queue,
+                by the local agent       │   claims, posts /auth/complete)
                                          │
 ┌─────────────────────────────────────────────────────────────────┐
 │                      LOCAL (Mac Mini)                            │
@@ -91,7 +91,7 @@ User has 7+ Claude Max accounts and runs multiple Claude Code sessions on a remo
 5. auth-coordinator extracts OAuth URL from pane output
    ↓
 6. auth-coordinator publishes a pending request; the local auth-agent picks it
-   up from GET /auth/pending over its SSH connection
+   up from GET /auth/queue over its SSH connection without starting a timeout
    {
      "id": "uuid",
      "pane_id": 123,
@@ -99,22 +99,28 @@ User has 7+ Claude Max accounts and runs multiple Claude Code sessions on a remo
      "created_at": "2026-01-12T15:30:00Z"
    }
    ↓
-7. auth-agent opens URL in chromedp-controlled Chrome
+7. auth-agent waits for its shared browser, then POSTs /auth/claim with the
+   request ID, exact URL and a unique claim ID. The coordinator rechecks the
+   native login prompt and starts a nonrenewable timeout for that attempt.
+   The agent opens the URL in chromedp-controlled Chrome only after acceptance.
    ↓
 8. auth-agent selects Google account (Least Recently Used)
    ↓
 9. auth-agent extracts challenge code from page
    ↓
-10. auth-agent POSTs /auth/complete and retries until acknowledged
+10. auth-agent POSTs /auth/complete and retries until acknowledged, for up to
+    90 seconds and within the remaining claim deadline and caller cancellation
     {
       "request_id": "uuid",
+      "claim_id": "attempt-uuid",
       "code": "XXXX-XXXX",
       "account": "alice@gmail.com"
     }
     ↓
 11. auth-coordinator injects code + "\n" into pane (once, even if redelivered)
     ↓
-12. auth-coordinator detects login success → injects resume prompt
+12. auth-coordinator detects login success, waits for a verified empty native
+    prompt, and submits the resume prompt without clearing the input line
     "proceed. Reread AGENTS.md so it's still fresh in your mind. Use ultrathink.\n"
     ↓
 13. Session resumes automatically
@@ -276,8 +282,10 @@ any host failed or was rolled back.
   request gets `404`; a response with neither (or both) `code` and `error` gets
   `400`.
 - The agent retries transport errors, `5xx`, `408`, and `429` with exponential
-  backoff for up to 90 seconds, treats every other status as final, and reports
-  success (and records account usage) only after a `2xx` acknowledgement.
+  backoff for up to 90 seconds, bounded by the remaining claim deadline and
+  caller cancellation. It treats every other status as final and reports
+  success (and records account usage) only after a `2xx` acknowledgement. The
+  server's replay window does not extend the current agent's retry deadline.
 
 #### Responsibilities
 
@@ -290,51 +298,21 @@ any host failed or was rolled back.
 
 #### State Machine
 
-```
-                    ┌──────────────────┐
-                    │      IDLE        │
-                    └────────┬─────────┘
-                             │ detect "You've hit your limit"
-                             ↓
-                    ┌──────────────────┐
-                    │  RATE_LIMITED    │
-                    └────────┬─────────┘
-                             │ type /login
-                             ↓
-                    ┌──────────────────┐
-                    │ AWAITING_METHOD  │
-                    └────────┬─────────┘
-                             │ detect "Select login method:" → press "1"
-                             ↓
-                    ┌──────────────────┐
-                    │  AWAITING_URL    │
-                    └────────┬─────────┘
-                             │ extract OAuth URL
-                             ↓
-                    ┌──────────────────┐
-                    │ AUTH_PENDING     │──────┐
-                    └────────┬─────────┘      │
-                             │ receive code   │ timeout (5m after an agent fetches it)
-                             ↓                │
-                    ┌──────────────────┐      │
-                    │ CODE_RECEIVED    │      │
-                    └────────┬─────────┘      │
-                             │ inject code    │
-                             ↓                │
-                    ┌──────────────────┐      │
-                    │ AWAITING_CONFIRM │      │
-                    └────────┬─────────┘      │
-                             │ detect success │
-                             ↓                ↓
-                    ┌──────────────────┐  ┌───────────┐
-                    │    RESUMING      │  │  FAILED   │
-                    └────────┬─────────┘  └───────────┘
-                             │ inject resume prompt
-                             ↓
-                    ┌──────────────────┐
-                    │      IDLE        │
-                    └──────────────────┘
-```
+| State | Next action or transition |
+|-------|---------------------------|
+| `IDLE` | Detect a native rate limit, or adopt a current native login already in progress. |
+| `PREPARING_LOGIN` | Dismiss a recognized current limit menu once, then wait for an empty native input frame before submitting `/login`. |
+| `RATE_LIMITED` | `/login` was submitted; wait for the native subscription menu or OAuth challenge. |
+| `AWAITING_METHOD_SELECT` | Re-read the current menu and choose the option labelled Claude account with subscription. |
+| `AWAITING_URL` | Capture the current OAuth URL and publish an authentication request. |
+| `AUTH_PENDING` | Wait for a browser claim and response; the five-minute default timeout starts with the claim. |
+| `CODE_RECEIVED` | Check the exact challenge and empty code field before delivering the accepted code. |
+| `AWAITING_CONFIRM` | Observe native login success or failure. |
+| `RESUMING` | Dismiss a current confirmation screen, then submit the resume prompt only into empty native input. |
+| `FAILED` | Retry within the budget through guarded login preparation, or cancel an owned challenge while all accounts are held. |
+
+A changed or ambiguous input surface ends automatic recovery for that attempt.
+Transient redraws receive a bounded wait; elapsed time never authorizes a key.
 
 #### Pattern Detection
 
@@ -344,13 +322,13 @@ scrollback the most recent one decides the state.
 
 | Pattern | Matches (case-insensitive) | Leads to |
 |---------|----------------------------|----------|
-| `RateLimit` | `You've hit your limit · resets …`; `You've hit your session/usage/weekly/Opus/Sonnet/Fable/usage credit limit · resets …` and `You're out of usage credits · resets …` at the start of a line (Claude Code 2.1+); `Claude usage limit reached … reset at …`; `5-hour/Weekly/Opus limit reached ∙ resets …`. The reset must be on the same line. | inject `/login` |
-| `SelectMethod` | `Select login method:` | press `1` alone (the menu acts on the digit; an Enter would reach the code prompt that follows); if the menu stays with option 1 highlighted (`OptionOne`), press Enter |
+| `RateLimit` | `You've hit your limit · resets …`; `You've hit your session/usage/weekly/Opus/Sonnet/Fable/usage credit limit · resets …` and `You're out of usage credits · resets …` at the start of a line (Claude Code 2.1+); `Claude usage limit reached … reset at …`; `5-hour/Weekly/Opus limit reached ∙ resets …`. The reset must be on the same line. | prepare a guarded `/login` |
+| `SelectMethod` | `Select login method:` | read the current complete menu and send the subscription option's digit alone; on a later poll, Enter may confirm that same highlighted subscription option |
 | `OAuthURL` | `https://claude.ai/oauth/authorize?…` (the newest one) | publish auth request |
 | `PastePrompt` | `Paste code here if prompted` | wait for the code |
-| `LoginSuccess` | `Logged in as`, `Login successful`, `Successfully authenticated/logged in`, `Welcome back` | resume |
-| `PressEnter` | `Press Enter to continue` | while resuming, send one Enter first: text typed on that screen is dropped |
-| `RateLimitMenu` | `What do you want to do?` / `Stop and wait for limit to reset` near the bottom of the pane | close the menu with Esc before typing `/login` |
+| `LoginSuccess` | `Logged in as`, `Login successful`, `Successfully authenticated/logged in`, `Welcome back` | observe success; resume only when the current native input frame is empty |
+| `PressEnter` | `Press Enter to continue` | while resuming, dismiss a current post-login confirmation screen once, then inspect the next rendered screen |
+| `RateLimitMenu` | `What do you want to do?` / `Stop and wait for limit to reset` near the bottom of the pane | verify the current complete native menu, close it with Esc once, and wait for the empty input frame |
 | `Busy` | `esc to interrupt` (Claude Code's working spinner) near the bottom of the pane | not a limit: a banner in a working session is text it printed, so nothing is typed |
 | `LoginFailed` | `Login failed`, `Authentication error`, `Invalid code`, `expired`, `Error signing` | retry `/login` within the budget, then fail |
 
@@ -358,7 +336,8 @@ At a usage limit Claude Code opens a `What do you want to do?` menu. Its
 options depend on the account and can put `Switch to usage credits` or `Add
 funds to continue with usage credits` first. Typed into the menu, `/login` is
 ignored and its Enter picks the highlighted option, which could buy extra
-usage. So `/login` is typed as separate keys (`coordinator.LoginKeys`):
+usage. Explicit `caam wezterm login-all claude` and the `caam run` handoff
+use separate keys (`coordinator.LoginKeys`):
 1. Esc, only when the menu is on screen; Claude Code treats it like `Stop and
    wait for limit to reset`.
 2. Ctrl+E then Ctrl+U, to empty the prompt line. Claude Code can prefill
@@ -366,9 +345,19 @@ usage. So `/login` is typed as separate keys (`coordinator.LoginKeys`):
    message. Ctrl+Y brings back what was cleared.
 3. `/login` and Enter.
 
-`caam wezterm recover`, `caam wezterm login-all claude`, and the `caam run`
-handoff type the same keys. The resume prompt after a login also goes into a
-prompt line emptied with Ctrl+E Ctrl+U.
+Automatic local and distributed recovery preserve existing drafts. The
+distributed coordinator re-reads the current screen before each action. It
+sends Escape only to a recognized complete limit menu or the exact login
+challenge owned by a retry, then waits for a subsequent empty native composer
+with a recognized Claude footer. It submits `/login` in one write without
+Ctrl+E or Ctrl+U. A nonempty `continue` prefill is preserved like any other draft.
+
+Retries may cancel an empty field for their exact OAuth challenge, or a field
+containing the code that this attempt actually submitted. A different challenge
+or human-entered code stops the attempt. An all-accounts-held response likewise
+cancels only the owned empty challenge; it cannot send Escape to a replacement
+terminal session. Failed writes do not count as successful login, menu selection,
+or cancellation. Post-login resume uses the separate empty-input checks below.
 
 #### Guarded code delivery
 
@@ -390,39 +379,93 @@ ANSI styling and wrapped OAuth URLs remain supported. The check uses the most
 recent terminal observation; reading a pane and sending input are separate
 operations and cannot exclude simultaneous human input between them.
 
+#### Guarded resume
+
+Login-success text is status evidence, not permission to type into a pane.
+Before dismissing a post-login confirmation or submitting the resume prompt,
+recovery reads the current screen again. Resume submission requires an empty
+native Claude input frame, followed only by recognized native footer text when
+present. Local recovery first identifies a Claude pane; after its header scrolls
+away, an empty native frame with an exact recognized native footer can still
+authorize resume. A bare frame or generic confirmation screen requires live
+Claude evidence. Bare shell prompts, historical success messages, menus, and
+nonempty drafts—including `continue`
+or box characters—do not authorize submission. Normal/visual editor modes and
+unrecognized custom status lines require manual continuation.
+
+Text-only captures can leave restored conversation history indistinguishable
+from a multiline draft. Earlier prompt markers or numbered choices after the
+last visible login confirmation therefore require manual continuation. This
+also applies before automatic local or distributed recovery types `/login`.
+
+Blank or partial redraws get a bounded wait. A changed input surface or a
+resume prompt that remains unavailable ends that attempt without clearing the
+line or retrying `/login`. The resume text is sent in one write, with a final
+Enter added when a custom `--resume-prompt` has no terminator. A failed write
+does not report the recovery as complete; local `--auto` recovery returns a
+failure status if any pane action fails. As with code delivery, a pane read
+and a write cannot exclude simultaneous human input between them.
+
 #### HTTP API
 
 ```
 GET /health                      (no token required)
   Response: { "status": "ok", "backend": "wezterm", ... }
 
-GET /auth/pending                (agents only: fetching claims each request)
+GET /auth/queue                  (read-only list of unclaimed browser work)
+  Header: X-Caam-Auth-Claim: 1
   Response: [{ "id": "uuid", "pane_id": 123, "url": "...", "created_at": "...",
-               "claimed_at": "...", "status": "pending",
+               "status": "pending",
                "limited_account": "alice@gmail.com",           (when known)
                "limit_reset": "3pm (America/New_York)" }]
 
+POST /auth/claim                 (after acquiring the shared browser)
+  Request: { "request_id": "uuid", "url": "exact queued URL", "claim_id": "attempt-uuid" }
+  Response: 200 { "request_id": "uuid", "claim_id": "attempt-uuid", "valid_for_ms": 300000 }
+            400 invalid body, 401 bad token, 404 unknown request,
+            409 another owner, 410 changed/closed/expired request
+  Retrying the same claim ID returns the remaining time; it never extends it.
+
+GET /auth/pending                (legacy agents only; fetching bulk-claims work)
+  Response: same request array, excluding claims owned by current agents
+
 POST /auth/complete              (alias: /auth/submit)
-  Request: { "request_id": "uuid", "code": "XXXX-XXXX", "account": "alice@gmail.com" }
-       or: { "request_id": "uuid", "error": "why the browser flow failed" }
-       or: { "request_id": "uuid", "error": "...", "retry_after": "2026-10-07T19:00:00Z" }
+  Request: { "request_id": "uuid", "claim_id": "attempt-uuid", "code": "XXXX-XXXX", "account": "alice@gmail.com" }
+       or: { "request_id": "uuid", "claim_id": "attempt-uuid", "error": "why the browser flow failed" }
+       or: { "request_id": "uuid", "claim_id": "attempt-uuid", "error": "...", "retry_after": "2026-10-07T19:00:00Z" }
            (declined: every account is at its limit; the pane is left until then)
   Response: 200 { "status": "accepted", "request_id": "uuid" }   (also for identical redelivery)
             400 invalid body, 401 bad token, 404 unknown request,
-            409 different response already accepted, 410 request closed
+            409 different accepted response or missing/wrong claim owner,
+            410 request closed or claim expired
 
 GET /status
   Response: {
+    "running": true,
+    "version": "...",
+    "backend": "wezterm",
+    "pane_count": 3,
     "panes": [
-      { "id": 123, "state": "IDLE", "last_check": "..." },
-      { "id": 456, "state": "AUTH_PENDING", "request_id": "uuid",
+      { "pane_id": 123, "state": "IDLE", "state_entered": "..." },
+      { "pane_id": 456, "state": "AUTH_PENDING", "request_id": "uuid",
         "limited_account": "alice@gmail.com", "limit_reset": "3pm (America/New_York)" },
-      { "id": 789, "state": "IDLE", "hold_until": "2026-10-07T19:00:00Z" }   (no account free until then)
+      { "pane_id": 789, "state": "IDLE", "hold_until": "2026-10-07T19:00:00Z" }   (no account free until then)
     ],
-    "pending_auths": 2,
-    "completed_today": 15
+    "pending_auths": 2
   }
 ```
+
+Queued requests do not consume `auth_timeout` while another pane uses the
+browser. An agent can cancel while waiting without claiming that request.
+Once claimed, browser work and completion delivery must finish within the
+remaining timeout; a late code is discarded. An identical response already
+accepted by the coordinator can still be acknowledged after the deadline,
+without injecting it twice. Legacy bulk claims use their original completion
+format without `claim_id`.
+
+Current agents require the queue/claim capability. Upgrade older coordinators
+with `caam update --remotes`; an unsupported coordinator produces an explicit
+upgrade error and is never polled through the mutating legacy endpoint.
 
 #### Code Location
 
@@ -537,6 +580,11 @@ The default resume prompt includes the AGENTS reminder and trailing newline.
 
 The distributed coordinator can optionally inject a reminder when Claude shows the
 compaction banner ("Conversation compacted · ctrl+o for history").
+
+The banner alone does not authorize typing. The coordinator requires a current
+empty native composer with a recognized Claude footer, re-reads the screen
+immediately before sending, and confirms that the compaction event is still
+present. Drafts, busy sessions, menus and shell prompts receive no reminder.
 
 As of **January 23, 2026**, this is an internal coordinator config (no CLI flag yet).
 Config fields in `internal/coordinator.Config`:
@@ -778,7 +826,7 @@ installs passes it) and by `caam auth-coordinator status`.
 | `bind` | `127.0.0.1` | Listen host. A non-loopback bind is refused unless `auth_token` is set. |
 | `port` | `7890` | Listen port. |
 | `poll_interval` | `500ms` | How often panes are scanned. |
-| `auth_timeout` | `5m` | How long an agent has to answer a request after it first fetches it (`claimed_at`). Requests no agent has fetched wait without a limit, so panes recover when a sleeping agent machine wakes up. |
+| `auth_timeout` | `5m` | How long a claimed browser attempt has to finish (`claimed_at`). Listing queued work starts no timer: panes wait while the browser handles other requests or the agent machine sleeps. Legacy agents start the timer when they fetch `/auth/pending`. |
 | `state_timeout` | `30s` | How long a pane may sit in a transitional state. |
 | `resume_prompt` | see above | Text injected after a successful login. |
 | `resume_cooldown` | `10s` | Wait after login success before injecting the resume prompt. |

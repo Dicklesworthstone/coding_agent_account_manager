@@ -248,6 +248,109 @@ test.describe("with a running caam serve", () => {
     await expect(saved).toBeVisible({ timeout: 5_000 });
   });
 
+  test("saves the selected isolated account without reading the same-named vault or live login", async ({ page }) => {
+    const name = "e2e-isolated-work";
+    const target = "e2e-isolated-snapshot";
+    const dataRoot = path.join(home, ".local", "share", "caam");
+    const profileRoot = path.join(dataRoot, "profiles", "codex", name);
+    const sourcePath = path.join(profileRoot, "codex_home", "auth.json");
+    const nativePath = path.join(home, ".codex", "auth.json");
+    const savedPath = path.join(dataRoot, "vault", "codex", name, "auth.json");
+    const credential = (account: string) => JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: `synthetic-browser-${account}` });
+    const live = credential("host-A"), isolated = credential("isolated-B"), existing = credential("vault-C");
+    for (const [file, contents] of [[nativePath, live], [savedPath, existing], [sourcePath, isolated]]) {
+      mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      writeFileSync(file, contents, { mode: 0o600 });
+    }
+    const metadata = JSON.stringify({ name, provider: "codex", auth_mode: "api-key", base_path: profileRoot, description: "Isolated browser fixture B" });
+    writeFileSync(path.join(profileRoot, "profile.json"), metadata, { mode: 0o600 });
+    const mutations: { url: string; body: unknown }[] = [];
+    page.on("request", (request) => {
+      if (request.method() === "POST" && request.url().startsWith(apiBase + "/api/v1/actions/")) {
+        mutations.push({ url: request.url(), body: request.postDataJSON() });
+      }
+    });
+    const link = new URL(dashboardLink);
+    link.pathname = "/profiles";
+    await page.goto(link.href);
+    const table = page.getByRole("table", { name: "Isolated profiles", exact: true });
+    await expect(table).toContainText("Isolated browser fixture B");
+    await expect(table.getByRole("button", { name: /Activate/ })).toHaveCount(0);
+    await table.getByRole("button", { name: `Prepare snapshot of isolated codex profile ${name}` }).click();
+    const save = page.getByRole("button", { name: "Save isolated snapshot", exact: true });
+    await expect(save).toBeDisabled();
+    await expect(page.getByText(`Vault snapshot codex/${name} already exists.`, { exact: false })).toBeVisible();
+    await page.getByLabel("New vault snapshot name", { exact: true }).fill(target);
+    const confirmation = await answerConfirmation(page, () => save.click(), true);
+    expect(confirmation).toContain(`stopped isolated codex/${name} login to a new vault snapshot codex/${target}`);
+    await expect(page.getByText(`Saved isolated codex/${name} to vault codex/${target}. The live login was not changed.`, { exact: true })).toBeVisible();
+    expect(mutations).toEqual([{ url: apiBase + "/api/v1/actions/backup-isolated",
+      body: { source: "isolated", tool: "codex", source_profile: name, profile: target } }]);
+    expect(readFileSync(path.join(dataRoot, "vault", "codex", target, "auth.json"), "utf8")).toBe(isolated);
+    expect(readFileSync(sourcePath, "utf8")).toBe(isolated);
+    expect(readFileSync(nativePath, "utf8")).toBe(live);
+    expect(readFileSync(savedPath, "utf8")).toBe(existing);
+    expect(readFileSync(path.join(profileRoot, "profile.json"), "utf8")).toBe(metadata);
+  });
+
+  test("measures the selected vault quota without claiming capacity from isolated or API-key logins", async ({ page }) => {
+    const name = "e2e-quota-work";
+    const dataRoot = path.join(home, ".local", "share", "caam");
+    const savedPath = path.join(dataRoot, "vault", "codex", name, "auth.json");
+    const profileRoot = path.join(dataRoot, "profiles", "codex", name);
+    const isolatedPath = path.join(profileRoot, "codex_home", "auth.json");
+    const nativePath = path.join(home, ".codex", "auth.json");
+    const saved = JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: "synthetic-quota-vault-key",
+      tokens: { access_token: "synthetic-unused-vault-oauth" } });
+    const isolated = JSON.stringify({ tokens: { access_token: "synthetic-quota-isolated-oauth", refresh_token: "synthetic-quota-isolated-renewal" } });
+    const native = JSON.stringify({ tokens: { access_token: "synthetic-quota-native-oauth" } });
+    for (const [file, body] of [[savedPath, saved], [isolatedPath, isolated], [nativePath, native]]) {
+      mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      writeFileSync(file, body, { mode: 0o600 });
+    }
+    const registration = JSON.stringify({ name, provider: "codex", auth_mode: "oauth", base_path: profileRoot });
+    writeFileSync(path.join(profileRoot, "profile.json"), registration, { mode: 0o600 });
+    const quotaRequests: unknown[] = [];
+    const pendingProfiles = new Set<Request>();
+    let lastProfileActivity = Date.now();
+    page.on("request", (request) => {
+      if (request.url() === apiBase + "/api/v1/actions/quota") quotaRequests.push(request.postDataJSON());
+      if (request.url() === apiBase + "/api/v1/profiles") { pendingProfiles.add(request); lastProfileActivity = Date.now(); }
+    });
+    const settled = (request: Request) => { if (pendingProfiles.delete(request)) lastProfileActivity = Date.now(); };
+    page.on("requestfinished", settled);
+    page.on("requestfailed", settled);
+    const link = new URL(dashboardLink);
+    link.pathname = "/usage";
+    await page.goto(link.href);
+    await expect(page.getByText("Live updates", { exact: true })).toBeVisible();
+    await page.getByLabel("Quota provider", { exact: true }).selectOption("codex");
+    await page.getByLabel("Vault account", { exact: true }).selectOption(name);
+    await expect.poll(() => pendingProfiles.size === 0 && Date.now() - lastProfileActivity >= 500).toBe(true);
+    expect(quotaRequests).toEqual([]);
+    const responsePromise = page.waitForResponse(apiBase + "/api/v1/actions/quota");
+    await page.getByRole("button", { name: "Refresh quota", exact: true }).click();
+    const response = await responsePromise;
+    expect(response.status()).toBe(200);
+    const result = await response.json();
+    expect(result).toMatchObject({ source: "vault", tool: "codex", results: [{ profile: name, status: "unsupported", windows: [] }] });
+    expect(result.results[0].headroom_percent).toBeUndefined();
+    expect(JSON.stringify(result)).not.toContain("synthetic-");
+    const table = page.getByRole("table", { name: "Measured vault subscription quota" });
+    await expect(table).toContainText(`codex/${name}`);
+    await expect(table).toContainText("Unknown");
+    await expect(table).toContainText("Unsupported login");
+    expect(quotaRequests).toEqual([{ source: "vault", tool: "codex", profiles: [name] }]);
+    expect(readFileSync(savedPath, "utf8")).toBe(saved);
+    expect(readFileSync(isolatedPath, "utf8")).toBe(isolated);
+    expect(readFileSync(nativePath, "utf8")).toBe(native);
+    expect(readFileSync(path.join(profileRoot, "profile.json"), "utf8")).toBe(registration);
+    writeFileSync(savedPath, JSON.stringify({ OPENAI_API_KEY: "synthetic-quota-replacement-key" }), { mode: 0o600 });
+    await expect(page.getByText(/Saved-account state changed after this request began/)).toBeVisible({ timeout: 5_000 });
+    await expect(table).toHaveCount(0);
+    expect(quotaRequests).toHaveLength(1);
+  });
+
   test("asks for a new token after it is rejected", async ({ page }) => {
     await page.goto(`/#${new URLSearchParams({ token: "wrong", api: apiBase })}`);
     await expect(page.getByText("caam rejected the token. Paste the current one.")).toBeVisible();

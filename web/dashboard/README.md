@@ -3,7 +3,7 @@
 A local web UI for CAAM, built with Next.js. Each page uses the real loopback API:
 
 - **Dashboard:** current tool logins, saved profiles, health needing attention, and coordinator reachability.
-- **Profiles:** search saved names, descriptions, tags, and account details. Filter by provider and exact tag. Inspect health and Claude organization ownership before activating a profile or saving the current login.
+- **Profiles:** search saved names, descriptions, tags, and account details. Filter by provider and exact tag. Inspect health and Claude organization ownership before activating a vault snapshot, save the current login, or save a stopped isolated account into a new vault snapshot.
 - **Coordinators:** configured endpoints, transport, observed status, and connection guidance.
 - **Activity:** recent recorded switches, logins, refreshes, errors, and cooldowns.
 - **Usage:** recorded activations, errors, and completed-session time for the last hour, 24 hours, 7 days, or 30 days.
@@ -65,6 +65,58 @@ requires a separate checkbox and a confirmation naming the snapshot and explaini
 that its saved credentials will be replaced. Recovery snapshots are hidden by
 default and cannot be activated or replaced from the dashboard. The API also
 protects names created after the latest read.
+
+### Save an isolated account to the vault
+
+`caam setup` and `caam auth import` create isolated registrations. The Profiles
+page lists their Claude, Codex, and Gemini accounts in a separate **Isolated
+profiles** section. An isolated registration and a vault snapshot can have the
+same name while containing different logins; their actions remain separate.
+
+1. Finish login and stop the isolated session.
+2. Choose **Save snapshot** on that isolated account.
+3. Enter a new vault snapshot name and confirm the selected source and destination.
+4. After saving, the snapshot appears in the vault table. Activate it when you
+   intend to switch the native login.
+
+Saving reads the selected isolated account. It preserves the native login and
+the isolated registration, does not refresh tokens, and never overwrites an
+existing vault name. Both copies share the credential: refreshing one OAuth copy
+can invalidate the other, so keep the isolated session stopped while using its
+vault copy. Existing session locks must be resolved through the CLI.
+
+The supported snapshot sources are Claude OAuth, Codex file-backed credentials,
+and Gemini OAuth or stored API keys. Claude API-key registrations and Gemini
+external ADC registrations remain visible with an explanation that snapshotting
+is unavailable. Other providers remain CLI workflows. The inventory reads
+registration metadata and session locks only; it does not contact a provider or
+claim that the login works. Saving validates the credential through the same
+guarded operation as `caam profile backup`.
+
+These authenticated endpoints expose the workflow:
+
+- `GET /api/v1/isolated-profiles` returns `available`, `supported_tools`, and
+  registrations with `source: "isolated"`, `snapshot_available`, and an optional
+  `snapshot_reason`. An optional `tool=claude|codex|gemini` filters the inventory.
+- `POST /api/v1/actions/backup-isolated` accepts only the explicit source,
+  provider, source name, and new destination name:
+
+```json
+{
+  "source": "isolated",
+  "tool": "codex",
+  "source_profile": "work",
+  "profile": "work-snapshot"
+}
+```
+
+The response echoes that selection and includes `success`, `published`,
+`message`, and any `warnings`. `published: true` with `success: false` means the
+complete snapshot exists but its final durability check failed. Inspect the
+saved entry before retrying. Published snapshots are queued for configured
+automatic sync; a queue failure is reported separately and does not undo the
+snapshot. The dashboard refreshes the vault inventory after a reported
+publication and never retries an uncertain mutation automatically.
 
 Usage totals come from CAAM's recorded activity. A completed session is counted in
 full when its completion is recorded, so it may have begun before the selected

@@ -2,6 +2,7 @@ package rotation
 
 import (
 	"encoding/json"
+	"errors"
 	"math/rand"
 	"path/filepath"
 	"strings"
@@ -78,6 +79,59 @@ func TestNewSelector(t *testing.T) {
 	}
 	if s.algorithm != AlgorithmSmart {
 		t.Errorf("expected algorithm %q, got %q", AlgorithmSmart, s.algorithm)
+	}
+}
+
+func TestMixedQuotaAndCooldownFailureNamesEachCandidate(t *testing.T) {
+	db, err := caamdb.OpenAt(filepath.Join(t.TempDir(), "caam.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	now := time.Now()
+	if _, err := db.SetCooldown("agy", "cooling", now, time.Hour, "private provider response"); err != nil {
+		t.Fatal(err)
+	}
+	s := NewSelector(AlgorithmSmart, nil, db)
+	s.SetUsageData(map[string]*UsageInfo{
+		"cooling": {AvailScore: 100},
+		"spent":   {ScopedPercent: 100, ScopedLabel: "private provider model"},
+		"expired": {Error: "private provider response"},
+	})
+	s.SetProfileHealth(map[string]*health.ProfileHealth{
+		"expired": {TokenExpiresAt: now.Add(-time.Hour)},
+	})
+	result, err := s.Select("agy", []string{"spent", "expired", "cooling"}, "")
+	if result != nil || !errors.Is(err, ErrAllProfilesCooling) {
+		t.Fatalf("expected cooldown failure: result=%+v err=%v", result, err)
+	}
+	msg := err.Error()
+	last := -1
+	for _, want := range []string{
+		`"cooling": in cooldown (`,
+		`"expired": Login required: credential expired`,
+		`"spent": Model-scoped limit 100% used (exhausted)`,
+	} {
+		at := strings.Index(msg, want)
+		if at <= last {
+			t.Fatalf("missing or out-of-order rejection %q in %q", want, msg)
+		}
+		last = at
+	}
+	if strings.Contains(msg, "private provider") {
+		t.Fatalf("copied provider data into quota diagnostics: %q", msg)
+	}
+
+	s.SetUsageData(map[string]*UsageInfo{"spent": {Error: "private provider response"}})
+	_, err = s.Select("agy", []string{"spent", "cooling", "expired"}, "")
+	if err == nil || errors.Is(err, ErrAllProfilesCooling) {
+		t.Fatalf("unmeasured quota should fail before checking cooldown: %v", err)
+	}
+	for _, want := range []string{`"cooling": Usage data unavailable: no measured quota`,
+		`"expired": Login required`, `"spent": Usage data unavailable: quota read failed`} {
+		if !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "private provider") {
+			t.Fatalf("incorrect rejection diagnostics: %s", err)
+		}
 	}
 }
 

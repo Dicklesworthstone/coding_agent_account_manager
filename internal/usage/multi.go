@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -14,9 +15,245 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/codexconfig"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/logs"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/vaulttransfer"
 )
+
+var (
+	ErrSavedQuotaUnsupported = errors.New("selected authentication does not support subscription quota")
+	ErrSavedQuotaUnavailable = errors.New("saved quota credential is unavailable")
+	ErrSavedQuotaChanged     = errors.New("saved quota credential changed")
+)
+
+// SavedQuotaCredential owns one read-only subscription measurement. It pins the
+// complete saved profile, including its storage policy and parent directories;
+// a same-named isolated registration or current native login never participates.
+// Credential bytes are private and must never be returned to dashboard clients.
+type SavedQuotaCredential struct {
+	provider   string
+	request    ProfileCredential
+	identity   *authfile.AccountIdentity
+	nativeFile string
+	snapshot   *vaulttransfer.Snapshot
+}
+
+func (s *SavedQuotaCredential) String() string   { return "<saved quota credential>" }
+func (s *SavedQuotaCredential) GoString() string { return s.String() }
+
+// SupportsSavedQuota reports providers with a read-only, vault-bound quota
+// reader. Individual authentication modes and native platforms may still be
+// unavailable; they never fall back to another credential source.
+func SupportsSavedQuota(tool string) bool {
+	switch tool {
+	case "claude", "codex", "grok", "cursor", "agy":
+		return true
+	default:
+		return false
+	}
+}
+
+// CaptureSavedQuotaCredential shares the selectors used by saved-account
+// activation and CLI quota reads. It does not activate, renew, run helpers,
+// consult a keychain, or persist a provider verdict.
+func CaptureSavedQuotaCredential(vault *authfile.Vault, tool, name string) (*SavedQuotaCredential, error) {
+	if !SupportsSavedQuota(tool) {
+		return nil, ErrSavedQuotaUnsupported
+	}
+	if vault == nil || strings.TrimSpace(vault.BasePath()) == "" || !authfile.IsAutoSelectableProfile(name) {
+		return nil, ErrSavedQuotaUnavailable
+	}
+	dir, err := vaulttransfer.ProfilePath(vault.BasePath(), tool, name)
+	if err != nil {
+		return nil, ErrSavedQuotaUnavailable
+	}
+	snapshot, err := vaulttransfer.Capture(dir)
+	if err != nil || !snapshot.Exists() {
+		return nil, ErrSavedQuotaUnavailable
+	}
+	result := &SavedQuotaCredential{provider: tool, snapshot: snapshot}
+	for _, entry := range snapshot.Entries() {
+		if !entry.Dir && entry.Size > authfile.CredentialFileSizeLimit(tool, filepath.Base(entry.Name)) {
+			return nil, ErrSavedQuotaUnavailable
+		}
+	}
+	if tool == "codex" {
+		config, _, err := snapshot.ReadFile("config.toml")
+		if err != nil {
+			return nil, ErrSavedQuotaUnavailable
+		}
+		if err := codexconfig.CheckFileStoreData(config); err != nil {
+			if errors.Is(err, codexconfig.ErrNonFileStore) {
+				return nil, ErrSavedQuotaUnsupported
+			}
+			return nil, ErrSavedQuotaUnavailable
+		}
+		if endpoint := parseChatGPTBaseURL(string(config)); endpoint != "" && normalizeChatGPTBaseURL(endpoint) != CodexDefaultBaseURL {
+			return nil, ErrSavedQuotaUnsupported
+		}
+	}
+	files, ok := authfile.GetAuthFileSet(tool)
+	if !ok || vault.ValidateProfileForSelection(files, name) != nil {
+		return nil, ErrSavedQuotaUnavailable
+	}
+	identity, err := vault.CaptureProfileIdentity(files, name)
+	if err != nil {
+		return nil, ErrSavedQuotaUnavailable
+	}
+	if identity == nil {
+		return nil, ErrSavedQuotaUnsupported
+	}
+	result.identity = identity
+	switch tool {
+	case "claude":
+		selected, err := ReadClaudeProfileCredentials(dir)
+		if err != nil {
+			return nil, ErrSavedQuotaUnsupported
+		}
+		result.request = ProfileCredential{AccessToken: selected.AccessToken, AccountID: selected.AccountID}
+	case "codex":
+		data, present, err := snapshot.ReadFile("auth.json")
+		if err != nil || !present {
+			return nil, ErrSavedQuotaUnavailable
+		}
+		selected, err := authfile.ParseCodexCredential(data)
+		if err != nil {
+			return nil, ErrSavedQuotaUnavailable
+		}
+		if selected.Mode != "oauth" {
+			return nil, ErrSavedQuotaUnsupported
+		}
+		result.request = ProfileCredential{AccessToken: selected.AccessToken, AccountID: selected.AccountID}
+	case "cursor", "grok", "agy":
+		file := "auth.json"
+		if tool == "agy" {
+			file = agyCredentialName
+		}
+		data, present, err := snapshot.ReadFile(file)
+		if err != nil || !present || authfile.ValidateCredentialData(tool, file, data) != nil {
+			return nil, ErrSavedQuotaUnavailable
+		}
+		if tool == "grok" && authfile.ValidateGrokOAuthGrant(data) != nil {
+			// A private probe omits machine-specific config. It must not
+			// choose among several grants or a selected deployment key.
+			return nil, ErrSavedQuotaUnsupported
+		}
+		if tool == "cursor" {
+			// Native Cursor selects apiKey before accessToken. An ignored
+			// cached session must not measure another account's subscription.
+			var selected struct {
+				APIKey      string `json:"apiKey"`
+				AccessToken string `json:"accessToken"`
+			}
+			if json.Unmarshal(data, &selected) != nil {
+				return nil, ErrSavedQuotaUnavailable
+			}
+			if strings.TrimSpace(selected.APIKey) != "" {
+				return nil, fmt.Errorf("%w: Cursor API-key quota is unavailable", ErrSavedQuotaUnsupported)
+			}
+			result.request.AccessToken = selected.AccessToken
+		} else {
+			// Keep the snapshot's generation and checksum, not an entire
+			// credential document for every account waiting for a probe.
+			result.nativeFile = file
+		}
+	}
+	if strings.TrimSpace(result.request.AccessToken) == "" && result.nativeFile == "" {
+		return nil, ErrSavedQuotaUnavailable
+	}
+	if err := result.Check(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func (s *SavedQuotaCredential) Check() error {
+	if s == nil || s.snapshot == nil || s.snapshot.Check() != nil {
+		return ErrSavedQuotaChanged
+	}
+	return nil
+}
+
+// Fetch uses fixed provider endpoints or an access-only private native probe,
+// never ambient account configuration or an endpoint supplied by the browser.
+// A quota observation is discarded if its captured source changes in flight.
+func (s *SavedQuotaCredential) Fetch(ctx context.Context) (*UsageInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := s.Check(); err != nil {
+		return nil, err
+	}
+	var info *UsageInfo
+	var err error
+	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	switch s.provider {
+	case "claude":
+		fetcher := NewClaudeFetcher()
+		fetcher.client.CheckRedirect = noRedirect
+		info, err = fetcher.Fetch(ctx, s.request.AccessToken)
+	case "codex":
+		fetcher := NewCodexFetcher()
+		fetcher.baseURL = CodexDefaultBaseURL
+		fetcher.client.CheckRedirect = noRedirect
+		info, err = fetcher.FetchWithOptions(ctx, s.request.AccessToken, &CodexFetchOptions{AccountID: s.request.AccountID})
+	case "cursor":
+		fetcher := NewCursorFetcher()
+		// The API needs no native version discovery or ambient CLI process.
+		fetcher.ClientVersion = "cli-caam"
+		info, err = fetcher.fetchAccessToken(ctx, s.request.AccessToken)
+	case "grok", "agy":
+		// ReadFile checks the original file identity AND content digest.
+		// No mutable path or saved-profile name reaches the native reader.
+		auth, present, readErr := s.snapshot.ReadFile(s.nativeFile)
+		if readErr != nil || !present {
+			return nil, ErrSavedQuotaChanged
+		}
+		if s.provider == "grok" {
+			info, err = NewGrokFetcher().fetchCaptured(ctx, auth)
+		} else {
+			info, err = NewAgyFetcher().fetchCaptured(ctx, auth, s.Check)
+		}
+	default:
+		return nil, ErrSavedQuotaUnsupported
+	}
+	if checkErr := s.Check(); checkErr != nil {
+		return nil, checkErr
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if info != nil {
+		// Selection and activation must compare the exact credential used
+		// for this read, never a fresh lookup by the saved profile name.
+		info.CredentialIdentity = s.identity
+		markIncompleteNativeQuota(info)
+	}
+	return info, err
+}
+
+// Older consumers use Error as their eligibility check. Keep the precise
+// native status and display metadata, but never imply unmeasured capacity.
+func markIncompleteNativeQuota(info *UsageInfo) {
+	switch info.Provider {
+	case "grok", "cursor", "agy":
+		if !info.NumericQuotaKnown() && info.Error == "" {
+			info.Error = info.QuotaNote
+			if info.Error == "" {
+				info.Error = "numeric quota unavailable"
+			}
+		}
+	}
+}
+
+// ProfileCredential keeps the selected workspace paired with its access token
+// for one quota request. Native provider locators occupy AccessToken as before;
+// neither request credential nor workspace routing is serialized as profile data.
+type ProfileCredential struct {
+	AccessToken string `json:"-"`
+	AccountID   string `json:"-"`
+}
 
 // ProfileUsage combines usage info with profile metadata.
 type ProfileUsage struct {
@@ -68,6 +305,7 @@ type MultiProfileFetcher struct {
 	codexFetcher  *CodexFetcher
 	grokFetcher   *GrokFetcher
 	cursorFetcher *CursorFetcher
+	agyFetcher    *AgyFetcher
 	logScanner    logs.Scanner // Optional scanner for burn rate calculation
 }
 
@@ -91,6 +329,7 @@ func NewMultiProfileFetcher(opts ...FetcherOption) *MultiProfileFetcher {
 		codexFetcher:  NewCodexFetcher(),
 		grokFetcher:   NewGrokFetcher(),
 		cursorFetcher: NewCursorFetcher(),
+		agyFetcher:    NewAgyFetcher(),
 	}
 	for _, opt := range opts {
 		opt(m)
@@ -99,8 +338,8 @@ func NewMultiProfileFetcher(opts ...FetcherOption) *MultiProfileFetcher {
 }
 
 // FetchAllProfiles fetches usage for all profiles of a given provider.
-// profiles is a map of profile name to access token.
-func (m *MultiProfileFetcher) FetchAllProfiles(ctx context.Context, provider string, profiles map[string]string) []ProfileUsage {
+// profiles pairs each profile name with its selected credential and workspace.
+func (m *MultiProfileFetcher) FetchAllProfiles(ctx context.Context, provider string, profiles map[string]ProfileCredential) []ProfileUsage {
 	if m == nil {
 		m = &MultiProfileFetcher{}
 	}
@@ -108,6 +347,9 @@ func (m *MultiProfileFetcher) FetchAllProfiles(ctx context.Context, provider str
 	var wg sync.WaitGroup
 	results := make([]ProfileUsage, 0, len(profiles))
 	var mu sync.Mutex
+	// Native startup is costly; bound simultaneous AGY processes while
+	// retaining the caller's deadline for profiles waiting their turn.
+	agySlots := make(chan struct{}, 2)
 
 	// The logs are the same for every profile, and a busy machine has many
 	// megabytes of recent transcripts, so read them once per call rather than
@@ -130,10 +372,11 @@ func (m *MultiProfileFetcher) FetchAllProfiles(ctx context.Context, provider str
 		return burnScan
 	}
 
-	for name, token := range profiles {
+	for name, credential := range profiles {
 		wg.Add(1)
-		go func(name, token string) {
+		go func(name string, credential ProfileCredential) {
 			defer wg.Done()
+			token := credential.AccessToken
 
 			var info *UsageInfo
 			var err error
@@ -157,7 +400,7 @@ func (m *MultiProfileFetcher) FetchAllProfiles(ctx context.Context, provider str
 						Error:     "codex fetcher unavailable",
 					}
 				} else {
-					info, err = m.codexFetcher.Fetch(ctx, token)
+					info, err = m.codexFetcher.FetchWithOptions(ctx, token, &CodexFetchOptions{AccountID: credential.AccountID})
 				}
 			case "grok":
 				if m.grokFetcher == nil {
@@ -181,6 +424,18 @@ func (m *MultiProfileFetcher) FetchAllProfiles(ctx context.Context, provider str
 				} else {
 					info, err = m.cursorFetcher.Fetch(ctx, token)
 				}
+			case "agy":
+				if m.agyFetcher == nil {
+					info = &UsageInfo{Provider: provider, FetchedAt: time.Now(), QuotaStatus: QuotaUnavailable, Error: "agy fetcher unavailable"}
+				} else {
+					select {
+					case agySlots <- struct{}{}:
+						info, err = m.agyFetcher.Fetch(ctx, token)
+						<-agySlots
+					case <-ctx.Done():
+						info = &UsageInfo{Provider: provider, FetchedAt: time.Now(), QuotaStatus: QuotaUnavailable, Error: "agy quota request was canceled"}
+					}
+				}
 			default:
 				info = &UsageInfo{
 					Provider:  provider,
@@ -202,16 +457,7 @@ func (m *MultiProfileFetcher) FetchAllProfiles(ctx context.Context, provider str
 			} else if err != nil && info.Error == "" {
 				info.Error = err.Error()
 			}
-			// Older consumers (including recommendations and forecasts) use
-			// Error as their eligibility check. Keep the precise native status
-			// and display metadata, but do not let an incomplete row appear
-			// healthy to those consumers.
-			if (provider == "grok" || provider == "cursor") && !info.NumericQuotaKnown() && info.Error == "" {
-				info.Error = info.QuotaNote
-				if info.Error == "" {
-					info.Error = "numeric quota unavailable"
-				}
-			}
+			markIncompleteNativeQuota(info)
 
 			if info != nil {
 				info.ProfileName = name
@@ -235,7 +481,7 @@ func (m *MultiProfileFetcher) FetchAllProfiles(ctx context.Context, provider str
 				AccessToken: token,
 			})
 			mu.Unlock()
-		}(name, token)
+		}(name, credential)
 	}
 
 	wg.Wait()
@@ -261,7 +507,7 @@ func (m *MultiProfileFetcher) FetchAllProfiles(ctx context.Context, provider str
 
 // GetBestProfile returns the highest-scoring profile with usable quota below
 // its limits, or nil when every fetch failed or every account is exhausted.
-func (m *MultiProfileFetcher) GetBestProfile(ctx context.Context, provider string, profiles map[string]string) *ProfileUsage {
+func (m *MultiProfileFetcher) GetBestProfile(ctx context.Context, provider string, profiles map[string]ProfileCredential) *ProfileUsage {
 	results := m.GetProfilesAboveThreshold(ctx, provider, profiles, 1)
 	if len(results) > 0 {
 		return &results[0]
@@ -271,7 +517,7 @@ func (m *MultiProfileFetcher) GetBestProfile(ctx context.Context, provider strin
 
 // GetProfilesAboveThreshold returns profiles with usage below the threshold.
 // threshold is the maximum utilization (e.g., 0.8 for 80%).
-func (m *MultiProfileFetcher) GetProfilesAboveThreshold(ctx context.Context, provider string, profiles map[string]string, threshold float64) []ProfileUsage {
+func (m *MultiProfileFetcher) GetProfilesAboveThreshold(ctx context.Context, provider string, profiles map[string]ProfileCredential, threshold float64) []ProfileUsage {
 	return profilesBelowThreshold(m.FetchAllProfiles(ctx, provider, profiles), threshold)
 }
 
@@ -281,7 +527,7 @@ func (m *MultiProfileFetcher) GetProfilesAboveThreshold(ctx context.Context, pro
 func profilesBelowThreshold(results []ProfileUsage, threshold float64) []ProfileUsage {
 	available := make([]ProfileUsage, 0, len(results))
 	for _, p := range results {
-		if !p.Usage.NumericQuotaKnown() {
+		if !p.Usage.QuotaKnownForModel("", time.Now()) {
 			continue
 		}
 		if !p.Usage.IsNearLimit(threshold) {
@@ -544,41 +790,18 @@ func ReadCodexCredentials(path string) (accessToken string, accountID string, er
 // document. Callers can bind a provider request and its verdict to these same
 // bytes even when a native login replaces the file during the request.
 func ParseCodexCredentials(data []byte) (accessToken string, accountID string, err error) {
-	if _, selectedKey, err := authfile.CodexSelectedAPIKey(data); err != nil {
+	selected, err := authfile.ParseCodexCredential(data)
+	if err != nil {
 		return "", "", fmt.Errorf("invalid Codex credential selection")
-	} else if selectedKey {
+	}
+	if selected.Mode != "oauth" {
 		return "", "", fmt.Errorf("API key auth does not support usage fetch")
 	}
-
-	var creds struct {
-		// OAuth token format
-		Tokens *struct {
-			AccessToken string `json:"access_token"`
-			AccountID   string `json:"account_id"`
-		} `json:"tokens"`
-
-		AccessToken string `json:"access_token"`
-		AccountID   string `json:"account_id"`
-	}
-
-	if err := json.Unmarshal(data, &creds); err != nil {
-		return "", "", err
-	}
-
-	// Preserve the native OAuth formats and their nested-token precedence.
-	if creds.Tokens != nil && creds.Tokens.AccessToken != "" {
-		return creds.Tokens.AccessToken, creds.Tokens.AccountID, nil
-	}
-
-	if creds.AccessToken != "" {
-		return creds.AccessToken, creds.AccountID, nil
-	}
-
-	return "", "", fmt.Errorf("no access token found in credentials")
+	return selected.AccessToken, selected.AccountID, nil
 }
 
 // LoadProfileCredentials loads credentials for all profiles of a provider from the vault.
-func LoadProfileCredentials(vaultDir, provider string) (map[string]string, error) {
+func LoadProfileCredentials(vaultDir, provider string) (map[string]ProfileCredential, error) {
 	providerDir := filepath.Join(vaultDir, provider)
 	entries, err := os.ReadDir(providerDir)
 	if err != nil {
@@ -588,7 +811,7 @@ func LoadProfileCredentials(vaultDir, provider string) (map[string]string, error
 		return nil, err
 	}
 
-	credentials := make(map[string]string)
+	credentials := make(map[string]ProfileCredential)
 
 	for _, entry := range entries {
 		profileName := entry.Name()
@@ -598,27 +821,30 @@ func LoadProfileCredentials(vaultDir, provider string) (map[string]string, error
 
 		profileDir := filepath.Join(providerDir, profileName)
 
-		var token string
+		var credential ProfileCredential
 		var readErr error
 
 		switch provider {
 		case "claude":
 			selected, err := ReadClaudeProfileCredentials(profileDir)
-			token, readErr = selected.AccessToken, err
+			credential.AccessToken, credential.AccountID, readErr = selected.AccessToken, selected.AccountID, err
 		case "codex":
 			authPath := filepath.Join(profileDir, "auth.json")
-			token, _, readErr = ReadCodexCredentials(authPath)
+			credential.AccessToken, credential.AccountID, readErr = ReadCodexCredentials(authPath)
 		case "grok", "cursor":
 			authPath := filepath.Join(profileDir, "auth.json")
-			token, readErr = NativeCredentialLocator(provider, authPath)
+			credential.AccessToken, readErr = NativeCredentialLocator(provider, authPath)
+		case "agy":
+			authPath := filepath.Join(profileDir, agyCredentialName)
+			credential.AccessToken, readErr = NativeCredentialLocator(provider, authPath)
 		}
 
 		if readErr != nil {
 			continue // Skip profiles with invalid credentials
 		}
 
-		if token != "" {
-			credentials[profileName] = token
+		if credential.AccessToken != "" {
+			credentials[profileName] = credential
 		}
 	}
 

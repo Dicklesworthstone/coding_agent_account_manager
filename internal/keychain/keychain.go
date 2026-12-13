@@ -116,23 +116,31 @@ func classify(runErr error, stderr string) error {
 		return ErrNotFound
 	case strings.Contains(lower, "user interaction is not allowed"),
 		strings.Contains(lower, "interaction required"),
-		strings.Contains(lower, "denied"),
-		strings.Contains(lower, "keychain is locked"),
+		strings.Contains(lower, "keychain is locked"):
+		return interactionDenied()
+	case strings.Contains(lower, "denied"),
 		strings.Contains(lower, "authorization"),
 		strings.Contains(lower, "authentication"):
 		return fmt.Errorf("%w: %s", ErrDenied, msg)
 	}
 
 	var exitErr *exec.ExitError
-	if errors.As(runErr, &exitErr) && exitErr.ExitCode() == 44 {
-		// `security` reports errSecItemNotFound as 44 even when it says
-		// nothing on stderr.
-		return ErrNotFound
+	if errors.As(runErr, &exitErr) {
+		switch exitErr.ExitCode() {
+		case 36: // errSecInteractionNotAllowed
+			return interactionDenied()
+		case 44: // errSecItemNotFound
+			return ErrNotFound
+		}
 	}
 	if msg == "" {
 		return fmt.Errorf("keychain: security failed: %w", runErr)
 	}
 	return fmt.Errorf("keychain: security failed: %s", msg)
+}
+
+func interactionDenied() error {
+	return fmt.Errorf("%w: macOS cannot prompt for keychain access in this session (for example, a locked login keychain over SSH). Unlock the login keychain, or for an existing file-backed login use CAAM_KEYCHAIN=0 in caam. For Antigravity, set AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 for both agy and caam", ErrDenied)
 }
 
 // Get returns the secret stored for (service, account). When account is empty

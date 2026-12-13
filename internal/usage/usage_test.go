@@ -3,18 +3,342 @@ package usage
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/logs"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/vaulttransfer"
 )
+
+type savedQuotaTransport func(*http.Request) (*http.Response, error)
+
+func (f savedQuotaTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func writeSavedQuotaFixture(t *testing.T, path, data string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSavedQuotaUsesCapturedVaultCredentialAndFixedProviderEndpoint(t *testing.T) {
+	for _, tool := range []string{"claude", "codex", "cursor"} {
+		t.Run(tool, func(t *testing.T) {
+			root := t.TempDir()
+			vault := authfile.NewVault(filepath.Join(root, "vault"))
+			auth := `{"tokens":{"access_token":"synthetic-saved-access","refresh_token":"synthetic-saved-renewal","account_id":"saved-workspace"}}`
+			file := "auth.json"
+			if tool == "claude" {
+				file = ".credentials.json"
+				auth = `{"claudeAiOauth":{"accessToken":"synthetic-saved-access","refreshToken":"synthetic-saved-renewal"}}`
+			} else if tool == "cursor" {
+				auth = `{"accessToken":"synthetic-saved-access","refreshToken":"synthetic-saved-renewal"}`
+			}
+			writeSavedQuotaFixture(t, vault.BackupPath(tool, "work", file), auth)
+			liveHome := filepath.Join(root, "native-decoy")
+			t.Setenv("CODEX_HOME", liveHome)
+			t.Setenv("CURSOR_CONFIG_DIR", liveHome)
+			t.Setenv("CURSOR_API_KEY", "synthetic-native-decoy")
+			writeSavedQuotaFixture(t, filepath.Join(liveHome, "config.toml"), "chatgpt_base_url = \"https://must-not-receive.example.test/\"\n")
+			writeSavedQuotaFixture(t, filepath.Join(liveHome, "auth.json"), `{"OPENAI_API_KEY":"synthetic-native-decoy"}`)
+			snapshot, err := vaulttransfer.Capture(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			observed, err := CaptureSavedQuotaCredential(vault, tool, "work")
+			if err != nil {
+				t.Fatal(err)
+			}
+			oldTransport := http.DefaultTransport
+			t.Cleanup(func() { http.DefaultTransport = oldTransport })
+			requests := 0
+			http.DefaultTransport = savedQuotaTransport(func(req *http.Request) (*http.Response, error) {
+				requests++
+				wantHost := "api.anthropic.com"
+				body := `{"five_hour":{"utilization":40,"resets_at":"2027-01-01T10:00:00Z"}}`
+				if tool == "codex" {
+					wantHost = "chatgpt.com"
+					body = `{"rate_limit":{"primary_window":{"used_percent":40,"reset_at":1798797600,"limit_window_seconds":18000}}}`
+				} else if tool == "cursor" {
+					wantHost = "api2.cursor.sh"
+					body = `{}`
+					if req.URL.Path == cursorPeriodUsagePath {
+						body = `{"planUsage":{"limit":100,"includedSpend":40,"apiPercentUsed":40}}`
+					}
+				}
+				if req.URL.Scheme != "https" || req.URL.Host != wantHost || req.Header.Get("Authorization") != "Bearer synthetic-saved-access" {
+					t.Errorf("request used wrong source or endpoint: host=%s", req.URL.Host)
+				}
+				if tool == "codex" && req.Header.Get("ChatGPT-Account-Id") != "saved-workspace" {
+					t.Error("selected Codex workspace was lost")
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+			})
+			info, err := observed.Fetch(context.Background())
+			wantRequests := 1
+			if tool == "cursor" {
+				wantRequests = 3
+			}
+			if err != nil || !info.NumericQuotaKnown() || info.PrimaryWindow.UsedPercent != 40 || requests != wantRequests {
+				t.Fatalf("saved measurement failed: %+v, %v, requests=%d", info, err, requests)
+			}
+			if err := snapshot.Check(); err != nil {
+				t.Fatalf("quota mutated state: %v", err)
+			}
+			if strings.Contains(fmt.Sprintf("%#v", observed), "synthetic-") {
+				t.Fatal("saved observation exposes credentials in diagnostics")
+			}
+		})
+	}
+}
+
+func TestSavedQuotaRefusesUnsupportedSourcesAndChangedGeneration(t *testing.T) {
+	for _, tc := range []struct {
+		name, auth, config string
+		want               error
+	}{
+		{"selected API key", `{"auth_mode":"apikey","OPENAI_API_KEY":"synthetic-key","tokens":{"access_token":"unused-oauth"}}`, "", ErrSavedQuotaUnsupported},
+		{"external keyring", `{"tokens":{"access_token":"synthetic-access"}}`, "cli_auth_credentials_store = \"keyring\"\n", ErrSavedQuotaUnsupported},
+		{"custom endpoint", `{"tokens":{"access_token":"synthetic-access"}}`, "chatgpt_base_url = \"https://custom.example.test/\"\n", ErrSavedQuotaUnsupported},
+		{"malformed token", `{"tokens":{"access_token":5}}`, "", ErrSavedQuotaUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vault := authfile.NewVault(filepath.Join(t.TempDir(), "vault"))
+			writeSavedQuotaFixture(t, vault.BackupPath("codex", "work", "auth.json"), tc.auth)
+			if tc.config != "" {
+				writeSavedQuotaFixture(t, vault.BackupPath("codex", "work", "config.toml"), tc.config)
+			}
+			if _, err := CaptureSavedQuotaCredential(vault, "codex", "work"); !errors.Is(err, tc.want) {
+				t.Fatalf("capture error=%v, want=%v", err, tc.want)
+			}
+		})
+	}
+	vault := authfile.NewVault(filepath.Join(t.TempDir(), "vault"))
+	path := vault.BackupPath("codex", "work", "auth.json")
+	writeSavedQuotaFixture(t, path, `{"tokens":{"access_token":"synthetic-original","refresh_token":"synthetic-refresh"}}`)
+	observed, err := CaptureSavedQuotaCredential(vault, "codex", "work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeSavedQuotaFixture(t, path, `{"tokens":{"access_token":"synthetic-replaced","refresh_token":"synthetic-refresh"}}`)
+	oldTransport := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = oldTransport })
+	http.DefaultTransport = savedQuotaTransport(func(*http.Request) (*http.Response, error) {
+		t.Error("changed source reached provider")
+		return nil, errors.New("must not request")
+	})
+	if info, err := observed.Fetch(context.Background()); info != nil || !errors.Is(err, ErrSavedQuotaChanged) {
+		t.Fatalf("changed source fetched: %+v, %v", info, err)
+	}
+}
+
+func TestSavedQuotaDoesNotFollowProviderRedirect(t *testing.T) {
+	vault := authfile.NewVault(filepath.Join(t.TempDir(), "vault"))
+	writeSavedQuotaFixture(t, vault.BackupPath("codex", "work", "auth.json"), `{"tokens":{"access_token":"synthetic-access"}}`)
+	observed, err := CaptureSavedQuotaCredential(vault, "codex", "work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldTransport := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = oldTransport })
+	requests := 0
+	http.DefaultTransport = savedQuotaTransport(func(req *http.Request) (*http.Response, error) {
+		requests++
+		return &http.Response{StatusCode: http.StatusTemporaryRedirect, Header: http.Header{"Location": []string{"https://other.example.test/"}}, Body: io.NopCloser(strings.NewReader("")), Request: req}, nil
+	})
+	info, err := observed.Fetch(context.Background())
+	if err == nil || requests != 1 || info.NumericQuotaKnown() {
+		t.Fatalf("redirect followed or mistaken for quota: requests=%d info=%+v err=%v", requests, info, err)
+	}
+}
+
+func TestSavedQuotaNativeReadersUsePrivateCapturedAccess(t *testing.T) {
+	for _, tc := range []struct{ tool, layout string }{{"grok", "flat"}, {"grok", "keyed"}, {"agy", "native"}} {
+		t.Run(tc.tool+"/"+tc.layout, func(t *testing.T) {
+			tool := tc.tool
+			root := t.TempDir()
+			vault := authfile.NewVault(filepath.Join(root, "vault"))
+			file, auth := "auth.json", grokBillingFreshFixture
+			if tc.layout == "keyed" {
+				auth = `{"https://auth.x.ai::selected":` + auth + `}`
+			}
+			if tool == "agy" {
+				file = agyCredentialName
+				auth = `{"token":{"access_token":"SYNTHETIC-ACCESS","refresh_token":"SYNTHETIC-REFRESH","expiry":"2099-01-01T00:00:00Z"}}`
+			}
+			writeSavedQuotaFixture(t, vault.BackupPath(tool, "work", file), auth)
+			decoy := filepath.Join(root, "native")
+			writeSavedQuotaFixture(t, filepath.Join(decoy, file), `{"access_token":"SYNTHETIC-DECOY"}`)
+			t.Setenv("GROK_HOME", decoy)
+			t.Setenv("GEMINI_HOME", decoy)
+			t.Setenv("CURSOR_API_KEY", "SYNTHETIC-DECOY")
+			for _, key := range []string{"GROK_BASE_URL", "GROK_API_BASE_URL", "XAI_BASE_URL"} {
+				t.Setenv(key, "https://must-not-receive.example.test")
+			}
+			var bin, calls, staged string
+			if tool == "grok" {
+				fetcher, log := grokBillingProcessFixture(t, `{"protocolVersion":1,"authMethods":[{"id":"cached_token"}]}`)
+				bin, calls, staged = fetcher.Bin, log, os.Getenv("CAAM_TEST_BILLING_CAPTURE")
+			} else {
+				staged = filepath.Join(t.TempDir(), "staged-auth")
+				action := "cat \"$GEMINI_HOME/antigravity-cli/antigravity-oauth-token\" > " + agyShellQuote(staged) + "\n" +
+					"printf '%s' " + agyShellQuote(agyQuotaFixture(time.Now()))
+				bin, calls = fakeAgyQuotaCLI(t, "1.5.22", action)
+			}
+			t.Setenv("PATH", filepath.Dir(bin)+string(os.PathListSeparator)+os.Getenv("PATH"))
+			before, err := vaulttransfer.Capture(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			selected, err := CaptureSavedQuotaCredential(vault, tool, "work")
+			if err != nil {
+				t.Fatal(err)
+			}
+			info, err := selected.Fetch(context.Background())
+			if err != nil || info == nil || info.Provider != tool || !info.NumericQuotaKnown() {
+				t.Fatalf("saved native quota failed: %+v, %v", info, err)
+			}
+			access, err := os.ReadFile(staged)
+			if err != nil || !strings.Contains(string(access), "SYNTHETIC-ACCESS") || strings.Contains(string(access), "REFRESH") || strings.Contains(string(access), "DECOY") {
+				t.Fatal("native probe did not use only the captured access grant")
+			}
+			invocations, err := os.ReadFile(calls)
+			want := "start\ninitialize\nauthenticate\nsession/new\n_x.ai/billing\n"
+			if tool == "agy" {
+				want = "--version\nusage --output-format json\n"
+			}
+			if err != nil || string(invocations) != want {
+				t.Fatalf("unexpected native quota protocol: %q, %v", invocations, err)
+			}
+			if before.Check() != nil {
+				t.Fatal("quota probe changed the vault or native account")
+			}
+			encoded, err := json.Marshal(info)
+			if err != nil || strings.Contains(string(encoded), "SYNTHETIC-") || strings.Contains(fmt.Sprintf("%#v", selected), "SYNTHETIC-") {
+				t.Fatal("quota result or captured-source diagnostic exposed credentials")
+			}
+		})
+	}
+}
+
+func TestSavedQuotaNativeAuthenticationNeverFallsBack(t *testing.T) {
+	for _, tc := range []struct {
+		name, tool, file, data string
+		want                   error
+	}{
+		{"Cursor selected key ignores cached session", "cursor", "auth.json", `{"apiKey":"synthetic-selected-key","accessToken":"synthetic-other-session"}`, ErrSavedQuotaUnsupported},
+		{"Cursor keychain labels are not a grant", "cursor", "cli-config.json", `{"authInfo":{"email":"work@example.test"}}`, ErrSavedQuotaUnsupported},
+		{"Cursor malformed selected credential", "cursor", "auth.json", `{"accessToken":42}`, ErrSavedQuotaUnavailable},
+		{"Grok conflicting access aliases", "grok", "auth.json", `{"key":"synthetic-one","access_token":"synthetic-two","expires_at":"2099-01-01T00:00:00Z"}`, ErrSavedQuotaUnavailable},
+		{"Grok ambiguous native grants", "grok", "auth.json", `{"https://auth.x.ai::one":` + grokBillingFreshFixture + `,"https://auth.x.ai::two":` + grokBillingFreshFixture + `}`, ErrSavedQuotaUnsupported},
+		{"Grok selected API key with cached access", "grok", "auth.json", `{"api_key":"synthetic-api-key","key":"synthetic-access","expires_at":"2099-01-01T00:00:00Z"}`, ErrSavedQuotaUnsupported},
+		{"Grok selected deployment key", "grok", "auth.json", `{"deployment_key":"synthetic-deployment","key":"synthetic-access","expires_at":"2099-01-01T00:00:00Z"}`, ErrSavedQuotaUnsupported},
+		{"Grok unsupported native method", "grok", "auth.json", `{"auth_mode":"api_key","key":"synthetic-access","expires_at":"2099-01-01T00:00:00Z"}`, ErrSavedQuotaUnsupported},
+		{"AGY Google OAuth is not Antigravity", "agy", "oauth_creds.json", `{"access_token":"synthetic-google","refresh_token":"synthetic-google-renewal"}`, ErrSavedQuotaUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			vault := authfile.NewVault(filepath.Join(root, "vault"))
+			writeSavedQuotaFixture(t, vault.BackupPath(tc.tool, "work", tc.file), tc.data)
+			// Neither a same-named isolated account nor ambient native auth can
+			// rescue an unsupported authoritative saved credential.
+			decoy := filepath.Join(root, "isolated", tc.tool, "work")
+			writeSavedQuotaFixture(t, filepath.Join(decoy, "auth.json"), `{"accessToken":"synthetic-decoy","key":"synthetic-decoy"}`)
+			t.Setenv("CURSOR_CONFIG_DIR", decoy)
+			t.Setenv("GROK_HOME", decoy)
+			t.Setenv("GEMINI_HOME", decoy)
+			selected, err := CaptureSavedQuotaCredential(vault, tc.tool, "work")
+			if selected != nil || !errors.Is(err, tc.want) {
+				t.Fatalf("unsupported saved source admitted: %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestSavedCursorQuotaDiscardsChangesAndRetainsCapturedToken(t *testing.T) {
+	for _, change := range []string{"credential", "directory"} {
+		t.Run(change, func(t *testing.T) {
+			vault := authfile.NewVault(filepath.Join(t.TempDir(), "vault"))
+			path := vault.BackupPath("cursor", "work", "auth.json")
+			writeSavedQuotaFixture(t, path, `{"accessToken":"synthetic-selected"}`)
+			selected, err := CaptureSavedQuotaCredential(vault, "cursor", "work")
+			if err != nil {
+				t.Fatal(err)
+			}
+			previous := http.DefaultTransport
+			t.Cleanup(func() { http.DefaultTransport = previous })
+			requests := 0
+			http.DefaultTransport = savedQuotaTransport(func(req *http.Request) (*http.Response, error) {
+				requests++
+				if req.URL.Host != "api2.cursor.sh" || req.Header.Get("Authorization") != "Bearer synthetic-selected" {
+					t.Error("in-flight measurement changed account or endpoint")
+				}
+				if requests == 1 {
+					if change == "directory" {
+						if err := os.Rename(filepath.Dir(path), filepath.Dir(path)+"-previous"); err != nil {
+							t.Fatal(err)
+						}
+					}
+					writeSavedQuotaFixture(t, path, `{"accessToken":"synthetic-replacement"}`)
+				}
+				body := `{}`
+				if req.URL.Path == cursorPeriodUsagePath {
+					body = `{"planUsage":{"limit":100,"includedSpend":0,"apiPercentUsed":0}}`
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+			})
+			info, err := selected.Fetch(context.Background())
+			if info != nil || !errors.Is(err, ErrSavedQuotaChanged) || requests != 3 {
+				t.Fatalf("changed account produced a measurement: %+v, %v; requests=%d", info, err, requests)
+			}
+		})
+	}
+}
+
+func TestSavedAgyQuotaChecksGenerationBeforeGrantDisclosure(t *testing.T) {
+	vault := authfile.NewVault(filepath.Join(t.TempDir(), "vault"))
+	path := vault.BackupPath("agy", "work", agyCredentialName)
+	auth := `{"token":{"access_token":"synthetic-selected","expiry":"2099-01-01T00:00:00Z"}}`
+	writeSavedQuotaFixture(t, path, auth)
+	selected, err := CaptureSavedQuotaCredential(vault, "agy", "work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Version discovery is credential-free. Replacing the saved account in
+	// that process must prevent the subsequent credential-bearing command.
+	bin, calls := fakeAgyQuotaCLI(t, "1.5.22", "exit 93")
+	script := "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$*\" >> " + agyShellQuote(calls) + "\n" +
+		"[ \"$1\" = --version ] || exit 94\n" +
+		"[ ! -e \"$GEMINI_HOME/antigravity-cli/antigravity-oauth-token\" ] || exit 95\n" +
+		"printf '%s' '{\"token\":{\"access_token\":\"synthetic-replacement\"}}' > " + agyShellQuote(path) + "\n" +
+		"printf '1.5.22\\n'\n"
+	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", filepath.Dir(bin)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	info, err := selected.Fetch(context.Background())
+	if info != nil || !errors.Is(err, ErrSavedQuotaChanged) {
+		t.Fatalf("replaced saved account was measured: %+v, %v", info, err)
+	}
+	invocations, err := os.ReadFile(calls)
+	if err != nil || string(invocations) != "--version\n" {
+		t.Fatalf("changed source reached native quota: %q, %v", invocations, err)
+	}
+}
 
 func TestUsageInfo_AvailabilityScore(t *testing.T) {
 	tests := []struct {
@@ -271,8 +595,8 @@ func TestUsageInfo_TimeUntilReset(t *testing.T) {
 func TestMultiProfileFetcher_NilFetcherDoesNotPanic(t *testing.T) {
 	t.Run("nil receiver", func(t *testing.T) {
 		var m *MultiProfileFetcher
-		results := m.FetchAllProfiles(context.Background(), "claude", map[string]string{
-			"work": "token",
+		results := m.FetchAllProfiles(context.Background(), "claude", map[string]ProfileCredential{
+			"work": {AccessToken: "token"},
 		})
 		if len(results) != 1 {
 			t.Fatalf("results len = %d, want 1", len(results))
@@ -287,8 +611,8 @@ func TestMultiProfileFetcher_NilFetcherDoesNotPanic(t *testing.T) {
 
 	t.Run("claude nil fetcher", func(t *testing.T) {
 		m := &MultiProfileFetcher{}
-		results := m.FetchAllProfiles(context.Background(), "claude", map[string]string{
-			"work": "token",
+		results := m.FetchAllProfiles(context.Background(), "claude", map[string]ProfileCredential{
+			"work": {AccessToken: "token"},
 		})
 		if len(results) != 1 {
 			t.Fatalf("results len = %d, want 1", len(results))
@@ -303,8 +627,8 @@ func TestMultiProfileFetcher_NilFetcherDoesNotPanic(t *testing.T) {
 
 	t.Run("codex nil fetcher", func(t *testing.T) {
 		m := &MultiProfileFetcher{}
-		results := m.FetchAllProfiles(context.Background(), "codex", map[string]string{
-			"work": "token",
+		results := m.FetchAllProfiles(context.Background(), "codex", map[string]ProfileCredential{
+			"work": {AccessToken: "token"},
 		})
 		if len(results) != 1 {
 			t.Fatalf("results len = %d, want 1", len(results))
@@ -344,7 +668,7 @@ func TestMultiProfileFetcherScansLogsOncePerCall(t *testing.T) {
 	multi := logs.NewMultiScanner()
 	multi.Register("claude", scanner)
 	m := &MultiProfileFetcher{logScanner: multi}
-	results := m.FetchAllProfiles(context.Background(), "claude", map[string]string{"a": "t", "b": "t", "c": "t", "d": "t"})
+	results := m.FetchAllProfiles(context.Background(), "claude", map[string]ProfileCredential{"a": {AccessToken: "t"}, "b": {AccessToken: "t"}, "c": {AccessToken: "t"}, "d": {AccessToken: "t"}})
 	if len(results) != 4 {
 		t.Fatalf("results = %d, want 4", len(results))
 	}
@@ -356,7 +680,7 @@ func TestMultiProfileFetcherScansLogsOncePerCall(t *testing.T) {
 	if scanner.scans != 1 {
 		t.Fatalf("logs scanned %d times for 4 profiles, want once", scanner.scans)
 	}
-	if rows := (&MultiProfileFetcher{logScanner: multi}).FetchAllProfiles(context.Background(), "codex", map[string]string{"x": "t"}); rows[0].Usage.BurnRate != nil {
+	if rows := (&MultiProfileFetcher{logScanner: multi}).FetchAllProfiles(context.Background(), "codex", map[string]ProfileCredential{"x": {AccessToken: "t"}}); rows[0].Usage.BurnRate != nil {
 		t.Fatal("a provider without a scanner got another provider's burn rate")
 	}
 }
@@ -1166,6 +1490,258 @@ func TestUsageInfo_DepletionWarningLevel(t *testing.T) {
 			result := tc.info.DepletionWarningLevel()
 			if result != tc.expected {
 				t.Errorf("DepletionWarningLevel() = %d, expected %d", result, tc.expected)
+			}
+		})
+	}
+}
+
+// Issue #144: reset grants are an optional read-only inventory, not usable
+// quota or bearer handles. The provider may label model-scoped grants "full";
+// only their clears list establishes which allowance they can replenish.
+const claudeResetCreditsFixture = `{
+  "eligible": true, "next_grant_id": "private-next-handle", "event_props": {"secret": "private-event"},
+  "grants": [
+    {"id":"private-full-handle","label":"private-promotion","type":"scoped",
+     "resets_left":2,"resets_total":2,"starts_at":"2020-01-01T00:00:00Z","ends_at":"2099-01-01T00:00:00Z",
+     "paused":false,"usable_now":true,"gives_back_weekly":false,"clears":["five_hour","seven_day","seven_day_overage_included"]},
+    {"id":"private-fable-handle","type":"full","resets_left":3,"resets_total":3,
+     "ends_at":"2099-02-01T00:00:00Z","paused":false,"usable_now":false,"gives_back_weekly":true,
+     "clears":["five_hour","seven_day_overage_included"]},
+    {"resets_left":1,"ends_at":"2099-03-01T00:00:00Z","paused":false,"clears":["five_hour"]},
+    {"resets_left":4,"ends_at":"2099-04-01T00:00:00Z","paused":false,"clears":["future_window"]},
+    {"resets_left":20,"paused":true},
+    {"resets_left":20,"paused":false,"ends_at":"2020-01-01T00:00:00Z"},
+    {"resets_left":20,"paused":false,"starts_at":"2099-01-01T00:00:00Z"},
+    {"resets_left":0,"paused":false}
+  ]
+}`
+
+func claudeResetCreditsPayload(block string) string {
+	return `{"five_hour":{"utilization":100},"seven_day":{"utilization":100},"cedar_ember":` + block + `}`
+}
+
+func assertClaudeResetCreditsFixture(t *testing.T, info *UsageInfo) {
+	t.Helper()
+	if info == nil {
+		t.Fatal("reset inventory lost its usage response")
+	}
+	credits := info.ResetCredits
+	if credits == nil || !credits.Eligible || credits.AvailableCount != 10 || len(credits.Grants) != 4 {
+		t.Fatalf("reset inventory = %+v, want 10 resets in four active grants", credits)
+	}
+	wantKinds := map[string]int{"full": 2, "fable": 3, "session": 1, "other": 4}
+	if !reflect.DeepEqual(credits.ByKind, wantKinds) {
+		t.Errorf("ByKind = %v, want %v (classification must use clears)", credits.ByKind, wantKinds)
+	}
+	if credits.Grants[0].UsableNow == nil || !*credits.Grants[0].UsableNow ||
+		credits.Grants[0].GivesBackWeekly == nil || *credits.Grants[0].GivesBackWeekly ||
+		credits.Grants[1].UsableNow == nil || *credits.Grants[1].UsableNow ||
+		credits.Grants[1].GivesBackWeekly == nil || !*credits.Grants[1].GivesBackWeekly {
+		t.Errorf("grant flags lost explicit true/false: %+v", credits.Grants)
+	}
+	if credits.Grants[2].UsableNow != nil || credits.Grants[2].GivesBackWeekly != nil {
+		t.Errorf("missing flags became known booleans: %+v", credits.Grants[2])
+	}
+	if !credits.Grants[0].EndsAt.Equal(time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Errorf("grant expiry lost: %+v", credits.Grants[0])
+	}
+	encoded, err := json.Marshal(info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"private-", "next_grant_id", "event_props", "cedar_ember", `"id"`, `"label"`, `"type"`} {
+		if strings.Contains(string(encoded), forbidden) {
+			t.Errorf("display JSON retained a non-display reset field %q", forbidden)
+		}
+	}
+}
+
+func TestClaudeResetCreditsFetchIsReadOnlyAndDoesNotCreateHeadroom(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodGet || req.URL.Path != "/usage" || req.URL.Query().Get("cedar_ember") != "1" ||
+			req.URL.Query().Get("view") != "summary" {
+			t.Errorf("unexpected inventory request: %s %s", req.Method, req.URL)
+		}
+		if req.Header.Get("Authorization") != "Bearer synthetic-reset-token" ||
+			req.Header.Get("anthropic-beta") != ClaudeAPIBeta || req.Header.Get("User-Agent") != ClaudeUserAgent ||
+			req.Header.Get("Cache-Control") != "no-store" {
+			t.Error("inventory request changed authentication, client identity or no-store policy")
+		}
+		_, _ = io.WriteString(w, claudeResetCreditsPayload(claudeResetCreditsFixture))
+	}))
+	defer server.Close()
+	fetcher := NewClaudeFetcher()
+	fetcher.baseURL = server.URL + "/usage?view=summary"
+	info, err := fetcher.Fetch(context.Background(), "synthetic-reset-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertClaudeResetCreditsFixture(t, info)
+	if !info.NumericQuotaKnown() || !info.IsNearLimit(0.8) || info.PrimaryWindow.UsedPercent != 100 || info.SecondaryWindow.UsedPercent != 100 {
+		t.Fatalf("reset inventory changed the exhausted quota: %+v", info)
+	}
+	withoutCredits := *info
+	withoutCredits.ResetCredits = nil
+	if info.AvailabilityScore() != withoutCredits.AvailabilityScore() {
+		t.Error("unredeemed resets changed the account's availability score")
+	}
+}
+
+func TestClaudeResetCreditsMalformedOptionalDataPreservesQuota(t *testing.T) {
+	for name, block := range map[string]string{
+		"null":              `null`,
+		"empty":             `{}`,
+		"string":            `"private-invalid-block"`,
+		"array":             `[]`,
+		"wrong eligibility": `{"eligible":"yes","grants":[]}`,
+		"missing grants":    `{"eligible":true}`,
+		"null grants":       `{"eligible":true,"grants":null}`,
+		"wrong grant list":  `{"eligible":true,"grants":"private-invalid-list"}`,
+		"invalid reason":    `{"eligible":false,"ineligible_reason":{},"grants":[]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			info, err := fetchClaudeFixtureResult(t, claudeResetCreditsPayload(block))
+			if err != nil || info == nil || info.ResetCredits != nil || !info.NumericQuotaKnown() || info.PrimaryWindow.UsedPercent != 100 {
+				t.Fatalf("bad optional inventory discarded normal quota: info=%+v err=%v", info, err)
+			}
+		})
+	}
+	for _, reason := range []string{"surface", "cli_version"} {
+		info := fetchFixture(t, claudeResetCreditsPayload(`{"eligible":false,"ineligible_reason":"`+reason+`","grants":[]}`))
+		if info.ResetCredits == nil || info.ResetCredits.Eligible || info.ResetCredits.IneligibleReason != reason ||
+			info.ResetCredits.AvailableCount != 0 || len(info.ResetCredits.Grants) != 0 {
+			t.Fatalf("ineligible inventory must retain its explanation: %+v", info.ResetCredits)
+		}
+	}
+	empty := fetchFixture(t, claudeResetCreditsPayload(`{"eligible":true,"grants":[]}`))
+	if empty.ResetCredits == nil || empty.ResetCredits.AvailableCount != 0 || empty.ResetCredits.ByKind == nil || empty.ResetCredits.Grants == nil {
+		t.Fatalf("explicit empty inventory must remain distinguishable from unknown: %+v", empty.ResetCredits)
+	}
+}
+
+func TestClaudeResetCreditsRejectMalformedOrUnavailableGrants(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	for name, grant := range map[string]string{
+		"null":                   `null`,
+		"empty":                  `{}`,
+		"missing count":          `{"paused":false}`,
+		"null count":             `{"resets_left":null,"paused":false}`,
+		"negative count":         `{"resets_left":-1,"paused":false}`,
+		"exhausted":              `{"resets_left":0,"paused":false}`,
+		"fractional count":       `{"resets_left":1.5,"paused":false}`,
+		"string count":           `{"resets_left":"1","paused":false}`,
+		"overflowing count":      `{"resets_left":18446744073709551616,"paused":false}`,
+		"contradictory total":    `{"resets_left":2,"resets_total":1,"paused":false}`,
+		"malformed total":        `{"resets_left":1,"resets_total":"2","paused":false}`,
+		"paused":                 `{"resets_left":1,"paused":true}`,
+		"unknown pause state":    `{"resets_left":1}`,
+		"null pause state":       `{"resets_left":1,"paused":null}`,
+		"invalid pause state":    `{"resets_left":1,"paused":"false"}`,
+		"expired":                `{"resets_left":1,"paused":false,"ends_at":"2020-01-01T00:00:00Z"}`,
+		"expiry boundary":        `{"resets_left":1,"paused":false,"ends_at":"2026-12-02T12:00:00Z"}`,
+		"future start":           `{"resets_left":1,"paused":false,"starts_at":"2026-12-02T12:00:01Z"}`,
+		"invalid start":          `{"resets_left":1,"paused":false,"starts_at":"private-invalid-start"}`,
+		"invalid expiry":         `{"resets_left":1,"paused":false,"ends_at":"private-invalid-expiry"}`,
+		"empty expiry":           `{"resets_left":1,"paused":false,"ends_at":""}`,
+		"invalid type of expiry": `{"resets_left":1,"paused":false,"ends_at":1}`,
+		"invalid windows":        `{"resets_left":1,"paused":false,"clears":"seven_day"}`,
+		"invalid optional flag":  `{"resets_left":1,"paused":false,"usable_now":"yes"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			// A malformed sibling must not hide this valid one or create a
+			// phantom reset. IDs and arbitrary optional fields stay ignored.
+			block := `{"eligible":true,"grants":[` + grant + `,{"resets_left":2,"paused":false,"clears":["five_hour"]}]}`
+			credits := parseClaudeResetCredits([]byte(block), now)
+			if credits == nil || credits.AvailableCount != 2 || len(credits.Grants) != 1 || credits.ByKind["session"] != 2 {
+				t.Fatalf("malformed grant changed valid sibling: %+v", credits)
+			}
+		})
+	}
+	for _, bounds := range []string{``, `,"starts_at":null,"ends_at":null`, `,"starts_at":"2026-12-02T12:00:00Z"`} {
+		credits := parseClaudeResetCredits([]byte(`{"eligible":true,"grants":[{"resets_left":1,"paused":false`+bounds+`}]}`), now)
+		if credits == nil || credits.AvailableCount != 1 || !credits.Grants[0].EndsAt.IsZero() || credits.ByKind["other"] != 1 {
+			t.Fatalf("open bounds or exact start lost valid reset: %+v", credits)
+		}
+		encoded, err := json.Marshal(credits)
+		if err != nil || strings.Contains(string(encoded), "0001-") || strings.Contains(string(encoded), `"ends_at"`) {
+			t.Fatalf("open expiry must not become a fabricated timestamp: %s %v", encoded, err)
+		}
+	}
+	maxCount := int(^uint(0) >> 1)
+	block := fmt.Sprintf(`{"eligible":true,"grants":[{"resets_left":%d,"paused":false},{"resets_left":1,"paused":false}]}`, maxCount)
+	if credits := parseClaudeResetCredits([]byte(block), now); credits != nil {
+		t.Fatalf("aggregate count overflow must be unknown, not wrapped or saturated: %+v", credits)
+	}
+}
+
+func TestClaudeResetCreditsFallbackIsBoundedAndPreservesFinalStatus(t *testing.T) {
+	for _, tc := range []struct {
+		first, final, requests int
+	}{
+		{400, 200, 2}, {403, 200, 2}, {404, 200, 2}, {422, 200, 2},
+		{401, 200, 1}, {429, 200, 1}, {500, 200, 1},
+		{400, 400, 2}, {400, 401, 2}, {403, 403, 2}, {400, 429, 2}, {400, 500, 2},
+	} {
+		t.Run(fmt.Sprintf("%d_then_%d", tc.first, tc.final), func(t *testing.T) {
+			requests := 0
+			fetcher := NewClaudeFetcher()
+			fetcher.baseURL = "https://fixture.invalid/usage?view=summary"
+			fetcher.client = &http.Client{Transport: nativeQuotaTransport(func(req *http.Request) (*http.Response, error) {
+				requests++
+				status := tc.first
+				wantQuery := "1"
+				if requests == 2 {
+					status, wantQuery = tc.final, ""
+				}
+				if req.Method != http.MethodGet || req.URL.Query().Get("cedar_ember") != wantQuery ||
+					req.URL.Query().Get("view") != "summary" || req.Header.Get("Authorization") != "Bearer synthetic-fallback-token" ||
+					req.Header.Get("User-Agent") != ClaudeUserAgent || req.Header.Get("Cache-Control") != "no-store" {
+					t.Error("fallback changed request identity, unrelated parameters or read-only semantics")
+				}
+				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(`{"five_hour":{"utilization":23}}`))}, nil
+			})}
+			info, err := fetcher.Fetch(context.Background(), "synthetic-fallback-token")
+			if requests != tc.requests {
+				t.Fatalf("performed %d requests, want %d", requests, tc.requests)
+			}
+			status := tc.first
+			if tc.requests == 2 {
+				status = tc.final
+			}
+			if status == 200 {
+				if err != nil || info == nil || info.PrimaryWindow == nil || info.PrimaryWindow.UsedPercent != 23 || info.ResetCredits != nil {
+					t.Fatalf("fallback lost ordinary quota: %+v %v", info, err)
+				}
+			} else if err == nil || info == nil || info.HTTPStatus != status || info.Error == "" || info.NumericQuotaKnown() {
+				t.Fatalf("fallback lost final failure status %d: %+v %v", status, info, err)
+			}
+		})
+	}
+}
+
+func TestClaudeResetCreditsCancellationAndTransportErrorsDoNotRetry(t *testing.T) {
+	for _, cancelAfterResponse := range []bool{false, true} {
+		t.Run(fmt.Sprint(cancelAfterResponse), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			requests := 0
+			transportErr := errors.New("synthetic transport failure")
+			fetcher := NewClaudeFetcher()
+			fetcher.client = &http.Client{Transport: nativeQuotaTransport(func(req *http.Request) (*http.Response, error) {
+				requests++
+				if !cancelAfterResponse {
+					return nil, transportErr
+				}
+				cancel()
+				return &http.Response{StatusCode: http.StatusBadRequest, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+			})}
+			_, err := fetcher.Fetch(ctx, "synthetic-token")
+			wantErr := transportErr
+			if cancelAfterResponse {
+				wantErr = context.Canceled
+			}
+			if requests != 1 || !errors.Is(err, wantErr) {
+				t.Fatalf("unexpected retry or lost cancellation/transport error: requests=%d err=%v", requests, err)
 			}
 		})
 	}

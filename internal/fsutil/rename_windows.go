@@ -1,6 +1,6 @@
 //go:build windows
 
-package authfile
+package fsutil
 
 import (
 	"os"
@@ -8,9 +8,9 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// renameBackupNoReplace uses a same-volume move without replacement or copy
+// RenameNoReplace uses a same-volume move without replacement or copy
 // flags. An existing destination, including an empty directory, is preserved.
-func renameBackupNoReplace(from, to string) error {
+func RenameNoReplace(from, to string) error {
 	source, err := windows.UTF16PtrFromString(from)
 	if err != nil {
 		return &os.LinkError{Op: "rename", Old: from, New: to, Err: err}

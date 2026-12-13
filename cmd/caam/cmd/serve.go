@@ -129,7 +129,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 		logger.Warn("database unavailable, some features disabled", "error", err)
 	}
 
-	handlers := api.NewHandlers(vault, healthStore, db)
+	handlers := api.NewHandlers(vault, healthStore, db, profileStore)
 
 	// Create server config
 	serverCfg := api.DefaultConfig()

@@ -198,6 +198,19 @@ caam exec codex personal@gmail.com -- "review code"
 
 Each profile gets its own `$HOME` and `$CODEX_HOME` with symlinks to your real `.ssh`, `.gitconfig`, etc.
 
+For Codex, `caam exec` prepares legacy profiles to keep MCP OAuth logins in
+the profile's own credential file. An explicit `disabled` setting stays in
+effect. If `caam env` or `caam profile shell` reports that migration is
+needed, run `caam exec codex <profile> -- --version` once.
+
+Older adopted profiles can have a `codex_home` symlink to the host.
+Use `caam profile clone codex <source> <target> --with-auth` to make an
+independent copy with the selected credentials. The clone starts with fresh
+daemon sockets, PID files, locks, and Codex runtime databases. An isolated
+launch clears an inherited `CODEX_SQLITE_HOME`, so the default database
+location is the selected profile's Codex home. A full profile can still
+configure its own `sqlite_home` explicitly.
+
 **What is and isn't isolated inside a profile:**
 
 | Path | Treatment | Why |
@@ -229,16 +242,22 @@ Bring file-backed accounts from existing `~/.claude-*` directories into isolated
 CAAM profiles without changing the source directories:
 
 ```bash
-# Preview only; name each directory explicitly.
+# Preview all ~/.claude-* account directories, or supply individual paths.
+caam claude import-config-dirs --discover
 caam claude import-config-dirs ~/.claude-work ~/.claude-personal
 
-# Create the isolated profiles after reviewing the preview.
+# Import discovered accounts, or apply a specific list.
+caam claude import-config-dirs --discover --apply
 caam claude import-config-dirs ~/.claude-work ~/.claude-personal --apply
 
 # Choose a destination name and receive a structured per-directory report.
 caam claude import-config-dirs /path/to/config --name work --apply --json
 caam exec claude work
 ```
+
+Discovery scans the immediate children of your home in name order and skips files,
+symlinks, nested directories, and the native `~/.claude` directory. Preview and
+apply each scan the directories present when that command runs.
 
 A directory named `.claude-work` maps to profile `work`; `--name` applies to one
 source. The command validates credentials and settings inside an unpublished
@@ -264,7 +283,7 @@ credential store. Keychain-only native logins use `caam auth import claude`.
 
 ### 3. Shallow Profiles (Concurrent Multi-Account Multiplexing)
 
-A "shallow" `$HOME` per identity: provider authentication files stay private while development tools and shared resources are linked back to your real `~/`. On macOS, Claude profiles also keep `Library` private to exclude Keychains. Designed for orchestrators that fan N parallel agent sessions across N accounts on the same machine.
+A "shallow" `$HOME` per identity: provider authentication files stay private while development tools and shared resources are linked back to your real `~/`. By default, Claude profiles on macOS also keep `Library` private to exclude Keychains; explicitly configured [host-Keychain setup-token seats](#claude-setup-token-seats-with-the-host-keychain) can share them. Designed for orchestrators that fan N parallel agent sessions across N accounts on the same machine.
 
 **Supported providers:** `claude`, `codex`, and `agy` (Antigravity). Each provider keeps its own identity files real and private, using the layouts below. The provider is inferred from `--from-vault <tool>/<profile>`, or set explicitly with `--tool claude|codex|agy` (defaults to `claude`). On spawn, caam repoints `HOME` at the shallow profile and pins the provider's home var (`CODEX_HOME` / `GEMINI_HOME`) so a stray inherited value can't pull the real identity back in.
 
@@ -288,7 +307,7 @@ caam shallow-spawn carol &   # session 3, carol's Antigravity identity
 wait
 ```
 
-Layout under `~/orch-homes/<name>/` — **claude** (the `codex` and `agy` real-file sets are listed below):
+Default layout under `~/orch-homes/<name>/` — **claude** (the `codex` and `agy` real-file sets are listed below):
 
 | Path | Real or symlink? | Why |
 |------|------------------|-----|
@@ -308,8 +327,33 @@ Per-provider real (private) files — everything else under the provider's home 
 | Provider | Real / private files | Spawn pins |
 |----------|----------------------|------------|
 | `claude` | `.claude/.credentials.json`, `.claude/.credentials.lock`, `.claude/settings.json`, `.claude.json`; optional `.claude/.caam-identity.json`, `.claude/meta.json`, `.claude/auth.json`, `.claude/.claude.json` | (none; `$HOME/.claude` is the config dir) |
-| `codex`  | `.codex/auth.json`, `.codex/config.toml` (file credential store enforced; shared tables refreshed from your real config on every spawn, hook/project/notice state kept private) | `CODEX_HOME=<profile>/.codex` |
-| `agy`    | `.gemini/antigravity-cli/antigravity-oauth-token` (+ optional `.gemini/google_accounts.json`, `.gemini/oauth_creds.json`); `.gemini/antigravity-cli/settings.json` is a separate private configuration copy seeded from your current real HOME | `GEMINI_HOME=<profile>/.gemini` |
+| `codex`  | `auth.json` (Codex login), `.credentials.json` (MCP OAuth logins), `config.toml`, `secrets/` (encrypted storage), `mcp-oauth-locks/` (refresh locks), and daemon directories `app-server-control/`, `app-server-daemon/`, and `ipc/`, all under `.codex/` | `CODEX_HOME=<profile>/.codex` |
+| `agy`    | `.gemini/antigravity-cli/antigravity-oauth-token` (+ optional `.gemini/google_accounts.json`, `.gemini/oauth_creds.json`); `.gemini/antigravity-cli/settings.json` is a separate private configuration copy seeded from your current real HOME | `GEMINI_HOME=<profile>/.gemini`, `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` |
+
+Each shallow Codex profile has its own daemon sockets, locks, and MCP OAuth
+logins. Profiles inherit the host's MCP server definitions. To sign in to one
+of those servers for a profile, run
+`caam shallow-spawn <name> -- codex mcp login <server>`. CAAM selects file
+storage in the base configuration, so ordinary MCP OAuth reads and writes
+use the profile's `$CODEX_HOME/.credentials.json`. An explicit
+`mcp_oauth_credentials_store = "disabled"` keeps local MCP OAuth storage off.
+Codex's own `--profile` settings and CLI overrides can supersede the base
+configuration. Even in file mode, `codex mcp logout <server>` can also
+attempt to delete the matching entry from the operating system's keyring.
+
+Shallow profiles also keep Codex's SQLite state and journals private. This
+includes the database where the daemon records remote-control enrollment.
+The host's root `sqlite_home` setting is omitted when creating or refreshing
+the profile. Session transcripts under `sessions/` still pass through. A
+separately configured `log_dir` can direct Codex logs outside the profile.
+
+On the first spawn after upgrading, CAAM detaches legacy links to the host's
+MCP credentials, daemon directories, and SQLite state, including with
+`--no-sync-config`. Close any processes still using the old links before
+relaunching that profile.
+If `--print-env` reports that the profile needs repair, run
+`caam shallow-spawn <name> -- true` once, then export again. Existing
+connections use their original daemon until you relaunch them.
 
 Antigravity settings contain machine configuration, including permissions,
 trusted workspaces, model preferences and telemetry. `caam backup agy` saves
@@ -318,6 +362,14 @@ settings. Older vault profiles may still contain a `settings.json` snapshot,
 which activation and shallow-profile creation ignore. New shallow profiles
 copy the current real-HOME settings when present, independently of their
 credential source. That copy stays private and is not refreshed on spawn.
+
+`caam status agy` recognizes a uniquely saved account after Antigravity renews
+its access token, using identity carried by the native credential. Exact token
+matches take precedence; duplicate identity matches are reported as ambiguous.
+Status also distinguishes the last account selected by CAAM from the current
+native login, so a later native login can be reported as activation drift.
+This is a read-only observation of credentials on disk or in the keychain;
+restart an already-running Antigravity session to load a newly activated account.
 
 Every shallow spawn, whatever its provider, scrubs every inherited provider-home override (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GEMINI_HOME`) plus `CAAM_HOME`/`XDG_DATA_HOME` before applying its own pins, so a shallow session started from inside another shallow session cannot inherit the outer profile's identity (issue #106).
 
@@ -344,8 +396,9 @@ repairing them.
 **Subcommands:**
 
 ```bash
-caam shallow-profile create <name> [--tool claude|codex|agy] [--from-vault <tool>/<profile>] [--from-file <path>] [--force] [--json]
+caam shallow-profile create <name> [--tool claude|codex|agy] [--from-vault <tool>/<profile>] [--from-file <path>] [--host-keychain] [--force] [--json]
 caam shallow-profile list [--json]
+caam shallow-profile keychain <name> [--host-keychain[=false]] [--json]
 caam shallow-profile delete <name> [--force] [--json]
 caam shallow-profile sync-config <name>|--all [--json]   # reconcile shared config with your real HOME
 caam shallow-spawn <name>                     # open the profile's own provider CLI (claude / codex / agy) in this terminal
@@ -391,11 +444,13 @@ or malformed documents are refused before any environment is printed. Run
 preparation, resolving any reported configuration errors before exporting.
 Missing private settings remain absent. On errors, shell output contains a
 failing `false` command; JSON mode leaves stdout empty and returns an error.
-Explicit setup-token input cannot be combined with environment export.
+Descriptor-based setup-token input cannot be combined with environment export.
+Recorded host-Keychain seats instead require an environment token as described
+below.
 
 #### One-launch Claude setup tokens
 
-Shallow launches remove inherited `CLAUDE_CODE_OAUTH_TOKEN` and
+Ordinary shallow launches remove inherited `CLAUDE_CODE_OAUTH_TOKEN` and
 `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR` values. An ambient credential must
 never silently replace the selected profile's identity. To deliberately use a
 `claude setup-token` credential for one launch, pass it through a dedicated
@@ -435,9 +490,10 @@ before reading the credential. An explicitly authorized token is placed in
 that child's `CLAUDE_CODE_OAUTH_TOKEN`; CAAM never stores it in profile
 metadata, settings, or the vault, and never adds it to arguments or prints
 it. The next launch again uses the profile's stored identity unless it
-receives its own explicit descriptor. Every nested shallow launch, including
-Codex and agy, removes the outer launch's Claude OAuth token and descriptor
-variable.
+receives its own explicit descriptor. Nested ordinary shallow launches,
+including Codex and agy, remove the outer launch's Claude OAuth token and
+descriptor variable. The recorded host-Keychain mode below deliberately
+requires a setup token on every launch instead.
 
 The token is still a credential in Claude's process environment and is
 available to its descendants in the normal way. This feature controls
@@ -450,9 +506,51 @@ so CAAM rejects the flag there. Use the Linux build inside WSL for this
 workflow. There is no fallback to ambient credentials or a persistent token
 store.
 
+#### Claude setup-token seats with the host Keychain
+
+For macOS orchestration that supplies a Claude setup token for each seat and
+needs the host Keychain for tools such as `gh` and git, opt in explicitly
+([issue #138](https://github.com/Dicklesworthstone/coding_agent_account_manager/issues/138)):
+
+```bash
+caam shallow-profile create seat-01 --tool claude --host-keychain
+# Or enable an existing profile, preserving its files and credentials:
+caam shallow-profile keychain seat-01 --host-keychain
+caam shallow-profile keychain seat-01 --json
+caam shallow-profile list
+```
+
+The choice is recorded in the profile's `.caam-shallow.json` metadata and shown
+in list output. Every launch, including a custom command such as `gh`, must
+receive a valid `CLAUDE_CODE_OAUTH_TOKEN` from the caller. A direct Claude launch
+can instead use `--claude-oauth-token-fd` as above; that explicit descriptor wins
+over an inherited token. Missing or invalid tokens stop the command before
+profile preparation. CAAM never prints or stores the token, and it never puts
+the token in command arguments.
+
+On macOS, this mode permits existing host `Library` and `Library/Preferences`
+links, including `com.apple.security.plist`. A normal spawn adds missing host
+Keychain links when needed without changing the host files. Claude Agent View
+is disabled, and private settings that replace the setup token, change its
+authentication route, or reenable Agent View are refused. This deliberately
+shares the host Keychain with the launched process and its descendants.
+
+`--print-env` requires the token in CAAM's environment. Its shell output checks
+and exports the caller's current token when evaluated, without containing the
+token value. JSON output adds
+`"required_environment":["CLAUDE_CODE_OAUTH_TOKEN"]`; wrappers must retain and
+validate that variable as well as applying the `set` and `unset` fields.
+Export remains read-only and does not create missing Keychain links.
+
+To restore the ordinary policy, run
+`caam shallow-profile keychain seat-01 --host-keychain=false`. This changes
+metadata only; it leaves shared files and links intact. If the ordinary checks
+then reject the layout, create a new ordinary profile. Native macOS behavior
+with `security`, `gh`, git and Claude still needs platform qualification.
+
 #### macOS: upgrading existing Claude shallow profiles
 
-New Claude shallow profiles use private `Library` and `Library/Preferences`
+By default, new Claude shallow profiles use private `Library` and `Library/Preferences`
 directories on macOS. Non-Keychain resources and ordinary app preferences
 are linked from your real HOME. `Library/Keychains` and the preference file
 `Library/Preferences/com.apple.security.plist` are excluded: the latter can
@@ -469,11 +567,14 @@ symlink's target. If a private `Library` already contains a `Keychains`
 entry or an existing symlink resolving into the host Keychain, launch stops
 and the entry is left untouched. New host entries are also checked before
 they are linked into a profile: Library-level aliases into Keychains and links
-that cannot be resolved stop creation or spawn. Existing private files and
+that cannot be resolved stop creation or spawn. If macOS removes an ordinary
+host Library entry, profiles that already linked to that exact entry can
+still launch or export their environment. CAAM checks the target again on
+each launch and export if the entry reappears. Existing private files and
 directories keep their contents. Ordinary preference links retain their
 passthrough behavior, including temporarily dangling links.
 
-If an existing profile exposes `Library/Preferences/com.apple.security.plist`,
+Without explicit host-Keychain mode, if an existing profile exposes `Library/Preferences/com.apple.security.plist`,
 normal launch, `--no-sync-config`, and environment export refuse it before
 changing the layout. CAAM neither reads the preference contents nor rewrites or
 removes the file. Create a new Claude shallow profile with this build and seed
@@ -497,15 +598,16 @@ Use the same `--base` or `CAAM_SHALLOW_HOMES_DIR` override as your usual
 launcher, if you have one. Linux and other providers retain their existing
 layouts.
 
-> **macOS Keychain note (#138):** Because macOS Claude shallow profiles withhold
+> **macOS Keychain note (#138):** Ordinary macOS Claude shallow profiles withhold
 > `Library/Keychains` to prevent Claude Code from reading the host login
 > Keychain, tools launched inside a shallow Claude session that rely on the
 > default macOS Keychain (`security default-keychain`, `gh` with keyring
 > storage, `git`'s `osxkeychain` credential helper, and interactive Claude
 > `/login`) can have no default keychain. Pinned host preferences are withheld
 > from new profiles and refused in existing profiles because they bypass
-> account isolation. Full native Keychain support for these tools remains open
-> in [issue #138](https://github.com/Dicklesworthstone/coding_agent_account_manager/issues/138).
+> account isolation. Setup-token seats can explicitly select the host-Keychain
+> mode described above. Native platform qualification remains open in
+> [issue #138](https://github.com/Dicklesworthstone/coding_agent_account_manager/issues/138).
 > Do **not** click "Reset To Defaults" if macOS prompts during `/login`. Instead,
 > seed Claude shallow credentials with
 > `caam shallow-profile create <name> --from-vault claude/<profile>`, and use
@@ -590,10 +692,10 @@ The providers preserve their respective configuration formats:
 - **Codex retains profile-only tables.** A table your profile has and your real
   HOME does not is left alone; the real side wins where it defines a setting.
 
-`cli_auth_credentials_store = "file"` is re-enforced on every codex sync, so a
-profile can never be talked into a shared keychain. Codex uses structural edits
-that preserve comments, key order and formatting; Claude writes private JSON
-documents. A second sync writes nothing. Pass `--no-sync-config` to skip policy
+CAAM enforces file storage for the Codex login and for enabled MCP OAuth
+storage on every shallow Codex sync. Codex uses structural edits that preserve
+comments, key order and formatting. Claude writes private JSON documents.
+A second sync writes nothing. Pass `--no-sync-config` to skip policy
 refresh. Claude settings must still be valid and private: old links to host
 settings are detached even with this flag, and preparation failures stop the
 launch. `--print-env` stays read-only.
@@ -631,7 +733,7 @@ launch. `--print-env` stays read-only.
 - `~/.claude/settings.json` — API key mode via `apiKeyHelper`
 - `~/Library/Application Support/Claude/config.json` — macOS: Claude Desktop's encrypted OAuth token cache (only its `oauth:tokenCache*` fields are tracked, so recent Claude Code builds can't reassert the previous account after a switch)
 
-**macOS login keychain:** on a Mac, Claude Code keeps the OAuth blob as a generic password in the login keychain (service `Claude Code-credentials`) and only falls back to `~/.claude/.credentials.json` when the keychain is unreachable. caam treats the keychain as authoritative and that file as its 0600 mirror: `backup` reads the item into the profile, `activate` writes the profile's token back into it, and `logout` removes it. A locked keychain, or a denied access prompt, fails `backup` and `activate` loudly rather than reporting a switch that did not happen. `caam doctor` reports the item's readability; `CAAM_KEYCHAIN=0` turns the bridge off and falls back to the file. On macOS, new Claude shallow profiles use private `Library` and `Library/Preferences` directories that exclude `Keychains` and `com.apple.security.plist`, keeping the host login Keychain out of HOME-based selection. Normal `shallow-spawn` repairs older whole-Library links when they expose no unsafe preference; profiles exposing the security preference require a new profile. See the [upgrade and environment-export guidance above](#macos-upgrading-existing-claude-shallow-profiles).
+**macOS login keychain:** on a Mac, Claude Code keeps the OAuth blob as a generic password in the login keychain (service `Claude Code-credentials`) and only falls back to `~/.claude/.credentials.json` when the keychain is unreachable. caam treats the keychain as authoritative and that file as its 0600 mirror: `backup` reads the item into the profile, `activate` writes the profile's token back into it, and `logout` removes it. A locked keychain, or a denied access prompt, fails `backup` and `activate` loudly rather than reporting a switch that did not happen. `caam doctor` reports the item's readability; `CAAM_KEYCHAIN=0` turns the bridge off and falls back to the file. By default, new Claude shallow profiles on macOS use private `Library` and `Library/Preferences` directories that exclude `Keychains` and `com.apple.security.plist`, keeping the host login Keychain out of HOME-based selection. Default-mode `shallow-spawn` repairs older whole-Library links when they expose no unsafe preference; profiles exposing the security preference require a new profile for default isolation. Explicit [host-Keychain setup-token seats](#claude-setup-token-seats-with-the-host-keychain) can retain supported host links when the caller supplies a setup token on every launch. See the [upgrade and environment-export guidance above](#macos-upgrading-existing-claude-shallow-profiles).
 
 **Login Command:** Inside Claude Code, type `/login`
 
@@ -793,6 +895,26 @@ are canonical, even when absent; CAAM does not borrow ignored legacy settings.
 Without the override, the sources are `~/.claude/settings.json` and
 `~/.claude.json`.
 
+Refresh the saved settings of an inactive vault profile without switching
+accounts:
+
+```bash
+caam claude refresh-settings work                  # read-only preview
+caam claude refresh-settings work --apply           # save shared preferences
+caam claude refresh-settings work --dry-run --json  # changed field names only
+```
+
+This uses the same policy for `settings.json` and `.claude.json`, including LSP
+recommendation preferences and project approvals. It preserves the saved
+account's credentials, identity, private environment and profile metadata.
+The native login and settings are read-only sources. A missing shared document
+keeps the corresponding saved policy; `per-profile` mode keeps both saved
+documents. Repeating an unchanged refresh does not rewrite those files.
+Changed sources or replaced destinations stop publication through the existing
+guarded settings batch. Recovery snapshots and internal transaction profiles
+are refused. This command targets vault profiles; isolated and shallow profiles
+refresh their shared policy during normal launch.
+
 Isolated Claude profiles use one native configuration directory consistently
 for environment exports, imports, health checks and launch. Existing XDG
 authentication in the profile's `xdg_config/claude-code` directory takes
@@ -810,7 +932,7 @@ inspection does not prepare, migrate or refresh files:
 ```bash
 caam env claude work                 # safely quoted shell assignments
 caam env claude work --json          # {"set": {...}, "unset": [...]}
-caam env claude work --unset --json  # {"set": {}, "unset": [...]}
+caam env claude work --unset --json  # restore paths from an applied export
 ```
 
 Profile execution, native login commands, shallow sessions, and `caam env`
@@ -819,11 +941,33 @@ file-backed login. For example, a Claude OAuth profile clears an inherited
 `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN`, while a Codex vault launch
 clears an inherited `OPENAI_API_KEY`. Other providers' keys remain available
 to workflow tools. Explicit API-key profile modes retain their documented
-enrollment or helper inputs; saved Codex and Gemini keys take precedence over
-ambient keys. Callers of the Go runner can also supply deliberate environment
-overrides. `caam env --json` describes removals in `unset`, and
-shell output applies them before exporting the profile paths. `--unset`
-clears those path overrides; it cannot restore earlier environment values.
+enrollment or helper inputs; saved Codex, Gemini and Cursor keys take precedence over
+ambient keys. A saved Codex key also clears an inherited `OPENAI_BASE_URL`, so
+the selected account is not silently sent to another endpoint. New Codex API-key
+profiles without a saved login retain their ambient enrollment key and endpoint.
+Callers of the Go runner can still supply deliberate key and endpoint overrides.
+`caam env --json` describes removals in `unset`, and
+shell output applies them before exporting the profile paths. Exports include
+`CAAM_ENV_CONTEXT`, a bounded record of original path values and variable names.
+For an isolated Antigravity profile, CAAM also selects file storage with
+`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`. The context remembers the prior boolean
+setting so switching providers or using `--unset` restores it, including the
+difference between an empty value and an absent variable.
+Keep that variable while the environment is active. It contains no API keys or
+tokens; deliberately exported saved keys remain credentials.
+
+`eval "$(caam env claude work --unset)"` restores the original path values,
+including whether each variable was absent or explicitly empty. Repeated
+selections retain the environment from before the first export; use the latest
+provider and profile with `--unset`. Later selections still find the original
+CAAM store and configuration when `HOME` or XDG paths point into a profile.
+Cleanup works even if that profile has since been removed or its configuration
+is invalid. Missing, malformed, or mismatched context produces a failing shell
+command and makes no environment changes. Removed or replaced API keys and
+tokens are cleared rather than restored. JSON callers must apply both `set`
+and `unset`, recording `CAAM_ENV_CONTEXT` before applying a selection and
+clearing it only after restoration succeeds, to preserve the same recovery
+behavior as shell output.
 
 **Notes:** Claude Max has a 5-hour rolling usage window. When you hit it, you'll see rate limit messages. Switch accounts to continue.
 
@@ -843,7 +987,7 @@ clears those path overrides; it cannot restore earlier environment values.
 
 **Notes:** Respects `CODEX_HOME`. CAAM enforces file-based auth storage by writing `cli_auth_credentials_store = "file"` to `~/.codex/config.toml` inside the profile.
 
-> **Running a `codex app-server` daemon?** Codex can run as a long-lived daemon (`codex app-server`, also `codex mcp-server`) that caches `auth.json` in memory at startup. Swapping the auth file on disk does **not** change the account that daemon serves until it is restarted. After `caam activate/switch/next codex`, CAAM detects a running daemon and prints a warning. Pass `--reload-daemon` to have CAAM `SIGTERM` the daemon (it respawns with the new auth on next use) — it never kills a daemon silently.
+> **Running a `codex app-server` daemon?** Codex can run as a long-lived daemon (`codex app-server`, also `codex mcp-server`) that caches `auth.json` in memory at startup. Swapping the auth file on disk does **not** change the account that daemon serves until it is restarted. After `caam activate/switch/next codex`, CAAM warns about daemons serving the Codex home whose `auth.json` it switched. Pass `--reload-daemon` to send those daemons `SIGTERM` so they read the new credentials on next use. On macOS and BSD, or when CAAM cannot read a daemon’s environment, restart the affected editor or daemon manually.
 
 ### Gemini CLI (Google One AI Premium)
 
@@ -887,6 +1031,14 @@ that token's deadline does not require a relogin. For unattended runs,
 saved-profile health uses only that profile's stored key, never an ambient
 environment key belonging to a different account.
 
+For an isolated `api-key` profile with a saved key, profile runs, shells and
+`caam env` select that exact key and clear inherited `CURSOR_AUTH_TOKEN`.
+They reject malformed or ambiguous saved credentials, and recheck the selected
+registration and credential source before starting the child or exporting the
+environment. A new profile with no saved login can still use `CURSOR_API_KEY`
+for enrollment. Shell and JSON exports contain the selected key; treat them as
+credentials. Environment cleanup records variable names without retaining keys.
+
 ### Grok Build (xAI)
 
 **Auth Files:**
@@ -900,6 +1052,26 @@ The native Grok CLI renews its OAuth access token when needed. Use
 `caam keepalive grok` to run that renewal path for idle live logins; CAAM does
 not replay refresh tokens from saved vault copies. A rejected or missing
 refresh credential requires `grok login` in the live home.
+
+A stopped isolated Grok OAuth account can be saved into the vault without
+changing the current native login:
+
+```bash
+caam profile backup grok work --as work-snapshot
+# Equivalent explicit source selection:
+caam backup grok work-snapshot --from-profile work
+```
+
+The dashboard offers the same action under **Profiles → Isolated profiles**.
+The snapshot preserves the selected `home/.grok/auth.json` exactly, including
+an expired grant that its owning native session can renew later. It requires
+one flat or keyed native OAuth grant and an explicitly registered OAuth profile.
+API/deployment keys, ambiguous grant collections, duplicate credential fields,
+session locks, source replacement, and existing destination names are rejected.
+Configuration, community CLI stores, and ambient credentials do not participate.
+Keep the isolated session stopped while using its vault copy. With automatic
+sync enabled, a new Grok snapshot can seed a login on a configured peer.
+Use `host-local` policy to queue only the logical profile metadata.
 
 **Caveats:**
 - **`GROK_DEPLOYMENT_KEY` precedence:** in enterprise/deployment setups this environment variable takes precedence over `auth.json`, so a swapped profile is silently ignored while it is set.
@@ -948,6 +1120,12 @@ Gemini recovery restores the exact captured settings. A successful
 the previous files. For first enrollment in a settings-only Gemini installation
 using linked files or Vertex AI application default credentials, use an isolated
 profile.
+
+To move a stopped isolated Gemini login into the vault, run
+`caam profile backup gemini work --as work-snapshot`. This saves the selected
+OAuth credential or stored Gemini API key under a new name. The active login
+stays in place until you run `caam activate gemini work-snapshot`. Vertex AI
+application default credentials remain in the isolated profile.
 
 Finish the native login normally. Claude and OpenCode use `auth login`; Gemini
 uses its interactive flow, followed by `/quit` after authentication. Ctrl+C
@@ -1008,7 +1186,7 @@ carol@gmail.com
 | `caam paths [tool]` | Show auth file locations for each tool |
 | `caam clear <tool>` | Remove auth files (logout state) |
 | `caam alias <tool> <profile> <alias>` | Create a short alias for a profile |
-| `caam rename <tool> <old> <new>` | Copy a vault profile to a new name (non-destructive). Isolated profiles are not renamed; save an isolated Claude login to the vault with `caam backup claude <name> --from-profile <isolated>` |
+| `caam rename <tool> <old> <new>` | Copy a vault profile to a new name (non-destructive). To save a stopped isolated Claude, Codex, Gemini, Antigravity, or Grok account to the vault, run `caam backup <tool> <name> --from-profile <isolated>` |
 | `caam keepalive [claude\|grok\|live-profile ...]` | Renew idle native logins in their owning homes; `--dry-run`, `--json`, `--print-systemd` |
 | `caam uninstall` | Restore originals from `_original` and remove caam data/config |
 
@@ -1058,6 +1236,94 @@ sel=$(caam ls claude | fzf --prompt 'claude> ') && [ -n "$sel" ] && caam activat
 ```
 
 ### Smart Profile Management
+
+#### Antigravity quota and recovery
+
+On macOS, if your Antigravity account uses the token file, export
+`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` in the environment used by both `agy`
+and `caam`. Backup, activation, logout, discovery and expiry checks then use
+the file under `~/.gemini/antigravity-cli/`. An existing desktop Keychain
+login can stay separate. Changing this setting selects a storage location and
+does not migrate credentials between locations.
+
+Managed native runs and sign-ins pass file-storage selection to `agy` when
+`GEMINI_HOME` or `CAAM_KEYCHAIN=0` makes CAAM use token files. Explicit child
+authentication or storage overrides keep their priority; their quota reports
+are not attributed to the native vault account.
+
+An isolated Antigravity account can enter the vault without changing the native
+login. After exiting its `caam exec agy` or `caam login agy` session, run:
+
+```bash
+caam profile backup agy work --as work-snapshot
+# Equivalent source selection through the ordinary backup command:
+caam backup agy work-snapshot --from-profile work
+```
+
+The dashboard's isolated-account list offers the same snapshot action. It saves
+only that registration's `antigravity-oauth-token`; shared Gemini credentials,
+machine settings and the native keychain are outside the snapshot. Existing
+vault names are never replaced, and changed or locked sources are refused.
+The copies share one OAuth grant, so keep the isolated session stopped while
+using the vault copy. Activate the snapshot explicitly when you want to switch
+the native account.
+
+Automatic sync retains its existing provider policy. Antigravity credential
+replication is not yet supported by the automatic transfer protocol: an enabled
+sync pool reports that limitation while preserving the successful local snapshot.
+An explicitly configured `host-local` policy can queue profile metadata.
+
+On Linux, `caam limits agy` reads the native CLI's five-hour and weekly quota
+for each model group. Use `--model gemini` or `--model claude` to select the
+Gemini or Claude/GPT group; without a model, every group constrains account
+selection. An exhausted third-party group does not hide usable Gemini capacity.
+
+```bash
+caam limits agy --model gemini
+caam limits agy --model claude --best
+caam limits agy --profile work --source isolated --format json
+caam limits agy --profile work --source live --model gemini
+```
+
+The probe requires a recognized AGY version at least 1.1.11. It uses the native
+read-only `/usage` command, or `agy usage` from version 1.5.22, in a temporary
+home containing only the selected access credential. It does not copy refresh
+tokens, user hooks, plugins, or project configuration. Expired access tokens
+need native renewal; the quota probe never renews a saved grant. For saved-source
+queries, back up the renewed login before measuring it. Missing, incomplete, or
+failed measurements cannot become available
+capacity. macOS and Windows probes report unavailable because their native
+system-keyring selection cannot yet be isolated; use `/usage` inside the selected
+Antigravity account on those platforms.
+
+On Linux, `--source live --profile work` can instead follow the native login's
+renewed access token without replacing the saved `work` snapshot. It honors
+`GEMINI_HOME` and requires either the exact saved token pair or the same renewal
+token, with consistent OAuth method, client and account evidence. Matching email
+labels alone cannot establish that relationship. If the native login belongs to
+another account, its renewal token changed, or either source changes during the
+probe, the reading is refused. A changed renewal token requires a fresh backup
+of the intended login. Shared Gemini account files are not used to identify the
+AGY account, and neither the saved credential nor the native login is modified.
+
+A quota reading expires at the reported reset for the selected model group.
+If that window resets while CAAM is choosing or switching accounts, CAAM
+stops using the old reading. Run the command again to measure the new window.
+
+`caam run agy` recognizes the native **Individual quota reached** warning and
+persists its reset deadline, including multi-day resets such as `104h54m45s`.
+The exhausted profile remains on cooldown until the latest of that deadline,
+the provider's Retry-After, and the configured local cooldown. Headless
+`caam run agy -- -p "..."` can retry with another account after the normal
+retry backoff; it does not wait days before trying a healthy account.
+
+For an interactive session, CAAM records the cooldown and leaves the running
+session's account alone. Exit AGY, run `caam next agy --dry-run` to preview an
+available account, activate it with `caam activate agy <profile>`, then restart
+AGY. Isolated `caam exec agy` sessions retain their own credential namespace and
+do not assign a cooldown to a same-named vault account.
+
+#### Model-aware account selection
 
 Claude reports a separate weekly allowance per model (Opus, Fable) alongside its
 applicable session and weekly windows, and an account can exhaust one of those while its
@@ -1223,6 +1489,32 @@ flag, and `fetched_at` set to the snapshot's own timestamp rather than the time
 caam read it. Only Claude keeps such a cache; `--cached` on another provider is
 an error rather than an empty table.
 
+#### Claude reset-credit inventory
+
+`caam limits claude` also reports banked limit resets when Claude supplies an
+inventory. The table groups remaining resets by the windows they clear:
+`full`, `fable`, `session`, or `other`, with the next reported expiry for each
+kind. It distinguishes saved resets from those the provider reports usable
+now. Expired, future, paused, depleted, and malformed grants are omitted.
+
+`--cached` reads the same inventory from that account's saved usage snapshot.
+The **AS OF** column retains the original timestamp, and readiness is labeled
+"usable at snapshot" because it can change without a new cache write. Grant
+expiry is checked at read time. A cache explicitly associated with another
+account supplies no reset inventory.
+
+JSON exposes the normalized inventory under `usage.reset_credits`, including
+`available_count`, `by_kind`, and each grant's reported expiry and optional
+`usable_now`/`gives_back_weekly` flags. An absent or unreadable inventory is
+omitted; a reported empty inventory has a zero count. An ineligible response
+includes its reason. Redemption handles and provider event data are excluded.
+
+CAAM requests the optional inventory with its own client identity. If the
+server rejects the optional query, it retries ordinary usage once. Provider
+eligibility restrictions still apply. Reading this inventory never redeems a
+reset or increases measured headroom: `--best`, ranking, precheck, and automatic
+rotation continue to use the account's actual quota.
+
 #### Picking a seat for new work: `caam limits --rank`
 
 `--best` answers *"which seat is idlest"*. That is the right question when you
@@ -1378,6 +1670,14 @@ Selection fails before changing live auth when every candidate needs a new
 login. Cooldown overrides do not bypass this check. Renewable access tokens
 remain eligible after their cached expiry; unknown expiry remains unknown.
 
+When selection uses a vault, it also inspects the saved native credential
+files. Missing, empty, malformed or unreadable authentication cannot be made
+eligible by cached health, available quota or a cooldown override. The native
+authentication choice remains authoritative: a selected API key ignores unused
+OAuth slots, while a selected OAuth login cannot borrow a different key or an
+obsolete credential cache. Passive validation and robot advice use the same
+check, and legacy supported files are read without migration or renewal.
+
 When quota data is requested, every algorithm and policy also requires a
 successful measurement and unspent general and applicable model quotas. This
 applies to Claude, Codex, Grok, and Cursor, including sole candidates and forced
@@ -1391,10 +1691,20 @@ precheck threshold. If the active account cannot be measured, or no replacement
 qualifies, the run keeps the current account and prints a notice. Weekly-only
 accounts remain eligible when their session limit is legitimately absent.
 
+On Linux, an Antigravity precheck measures the current native login after a
+same-account token renewal, even when its saved access token has expired. The
+saved grant must prove continuity with that native login; matching email labels
+alone are insufficient. Alternative accounts are still measured from their own
+saved credentials. If the native login or saved current account changes during
+probing, the run stops before rotation or launch so the decision cannot apply
+to another account. Reading current quota never renews or updates the saved login.
+
 With `--precheck`, automatic recovery also requires fresh, measured quota.
 Headless retries and supported interactive handoffs query the remaining
 candidates before selection, then recheck the chosen account after backoff and
-before changing live authentication. A failed read cannot reuse an earlier
+before changing live authentication. If that account disappeared or became
+ineligible, CAAM checks the other untried accounts and can use an eligible
+replacement in the same retry. A failed read cannot reuse an earlier
 positive measurement. Exhausted weekly and applicable model limits block a
 retry; the proactive threshold is a preference for the initial switch, not a
 hard ceiling on recovery. If no account is active, automatic initial selection
@@ -1411,6 +1721,24 @@ When `stealth.cooldown.enabled` is true in config, `caam activate` warns if the 
 When `stealth.rotation.enabled` is true, `caam activate <tool>` automatically falls back to rotation if the default profile is in cooldown.
 
 ### Replacing a Saved Credential Snapshot
+
+To save an imported or isolated Claude account into the vault, stop its isolated
+session and run:
+
+```bash
+caam profile backup claude work --as work-snapshot
+# The ordinary backup command accepts the same explicit source:
+caam backup claude work-snapshot --from-profile work
+```
+
+Modern OAuth credentials do not need an email or account record in
+`.claude.json`. The snapshot uses grant-bound ownership evidence when available
+and omits unverified account labels. A profile registered in `api-key` mode can
+also save its stored key, using the same credential selection and routing rules
+as isolated execution. External key helpers cannot be copied through this bridge.
+Neither command changes the native login or the source profile, and the vault
+destination must be new. OAuth snapshots share the original grant; keep that
+isolated session stopped while using its vault copy.
 
 `caam backup <tool> <profile>` captures and validates a complete snapshot before
 replacing a saved profile. Optional credential files that no longer exist are
@@ -1468,7 +1796,7 @@ outgoing profile, any automatic backup, and any profile updated with live tokens
 An incomplete workspace switch returns an error and keeps the previously recorded
 workspace name.
 
-Supported Codex and Gemini interactive handoffs capture the outgoing native
+Supported Gemini interactive handoffs capture the outgoing native
 files and the exact credential state being installed. If login fails, times out,
 or is cancelled, automatic recovery restores that captured state only while the
 installed files and relevant saved profiles remain unchanged. A newer native
@@ -1480,6 +1808,13 @@ After recovery, CAAM resolves the restored login's actual named owner before
 resuming automatic handling. An unknown owner stays in manual handling;
 `_backup_*` recovery directories never become the session account. The capture
 also supports in-process recovery with `auto_backup_before_switch: never`.
+
+Codex has no in-session login command. On a detected interactive rate limit,
+CAAM records the current account's cooldown and stops automatic handoff before
+selecting a backup or changing credentials. Exit Codex, run
+`caam activate codex <profile>` in your shell, then use `codex resume` to choose
+the session. Headless `caam run codex -- exec ...` commands retain automatic
+account retries.
 
 These checks run before each file publication, including immediately before an
 atomic file rename. Native clients do not share CAAM's vault lock, so the final
@@ -1633,8 +1968,9 @@ caam sync log --errors
 `--remote-path` specifies the remote CAAM **data directory**. Both discovery and
 transfer append `vault`, so `/srv/caam` selects `/srv/caam/vault`.
 
-Claude transfers and all metadata-only transfers require CAAM with **sync
-protocol 1 on both hosts**, with `caam` available to the remote SSH session.
+Credential transfers for Claude, Codex, Gemini, Cursor, Grok, and Antigravity
+and all metadata-only transfers require **sync protocol 1 on both hosts**.
+The remote SSH session needs a `caam` build that supports the selected provider.
 An older or unavailable peer produces an update error; these transfers never
 fall back to unguarded file copying.
 
@@ -1645,6 +1981,14 @@ proof or other arbitrary metadata, and it never replaces an existing profile.
 Each machine keeps its independently obtained login. See the [FAQ's sync policy
 example](#faq) for explicit policy overrides.
 
+After replication is explicitly enabled, a guarded transfer can populate the
+logical profile created by an earlier host-local sync. CAAM recognizes only its
+strict metadata-only seed layout and retains that seed as the predecessor.
+Unknown metadata, extra artifacts, malformed files and partial credentials do
+not qualify. A seed cannot overwrite a real login, and two seeds remain
+credentialless until one machine obtains a login. Automatic sync rechecks this
+transition when the policy changes.
+
 With Claude credential replication explicitly enabled, replacing an existing
 profile requires the exact access/refresh pair or matching verified account
 **and organization UUIDs** before freshness is considered. Shared email addresses
@@ -1653,8 +1997,54 @@ grants, a conflicting organization or unavailable selected-token expiry preserve
 existing profiles. These checks use captured files and cached proof offline;
 they do not refresh tokens or establish that an expired token is still usable.
 
-The guarded exchange transfers complete profiles and holds the managed vault
-locks while checking both source and destination generations through publication.
+Explicit Codex replication uses the same guarded exchange. It captures the
+selected `auth.json` and saved file-store policy without consulting either
+machine's ambient login. Existing OAuth profiles must share the exact grant or
+an unchanged refresh token in the same workspace, with no conflicting user
+claims. Only a strictly later known selected access-token expiry can replace a
+profile. A matching email or decoded JWT subject cannot authorize a different
+refresh-token family. Unknown or equal expiry preserves both profiles. A saved
+API key can seed a missing profile; a different key or authentication method is
+a conflict. Keychain, automatic and ephemeral credential stores are refused.
+This does not make sharing a rotating refresh-token family safe: Codex remains
+host-local by default, and independently rotated grants require separate
+profiles or a new native login.
+
+Gemini defaults to replication through the same guarded exchange. It reads the
+selected saved authentication method and OAuth cache, including native
+`oauth_creds.json`; an unused cache cannot supply identity or freshness for a
+selected API key. Existing OAuth profiles must share the same grant or stable
+refresh token and OAuth client credentials, with no conflicting account subject.
+Only a strictly later known credential expiry determines the transfer direction.
+File modification times, account labels and unrelated settings cannot make an
+older grant win. Equal or unknown expiry preserves existing profiles. A valid
+saved API key can seed a missing destination, but a different existing key
+is a conflict. Vertex ADC outside the saved profile is not transferred.
+
+Cursor also uses the guarded exchange for explicit and automatic replication.
+The selected `apiKey`, or the exact session `accessToken` and `refreshToken`
+pair, determines which credential is being copied. A saved API key takes
+precedence over cached session fields. Replication can populate a missing
+profile or an earlier host-local metadata seed. When both profiles already
+contain the same selected credential, synchronization leaves them unchanged;
+machine settings and cached-token changes do not force a replacement. A
+different key or session is a conflict, including when `--force` is requested.
+Modification times, account labels and later JWT expiry cannot prove continuity
+between different Cursor logins. This does not renew browser sessions or copy
+native keychains.
+
+Grok and Antigravity default to guarded replication. CAAM sends only the
+selected credential file and `meta.json` when present. Grok requires one
+native OAuth grant in `auth.json`. Antigravity uses `antigravity-oauth-token`.
+Machine settings and the shared Gemini cache stay on the source host.
+Replication can populate a missing profile or a host-local metadata seed.
+An identical credential file leaves both profiles intact. Any byte difference
+in the credential file, even after a native renewal, is a conflict. Use a
+separate name for an independent login or choose `host-local` to keep
+credentials on their original machines.
+
+The guarded exchange holds the managed vault locks while checking complete
+source and destination generations through publication.
 Replacements retain the complete previous profile in a private recovery directory;
 recovery avoids overwriting an independently changed login. Results identify the
 recovery path and its location: **remote** for a push, **local** for a pull.
@@ -1663,6 +2053,44 @@ recovery is reported. Profile and machine errors appear in the results and cause
 a failing exit status. Recovery handles returned errors per profile; it does not
 provide a transaction across machines or a crash-recovery guarantee.
 
+Sync settings, pending retries and history are saved under a cross-process lock.
+A long-running sync command preserves newer machine edits, disabled sync,
+acknowledged retries and independently appended history when it exits.
+Conflicting configuration edits require a reload and retry. Queue capacity
+errors preserve existing pending work, and malformed state is reported instead
+of being replaced with empty defaults. Each state file is published atomically;
+the files do not form a single crash-atomic transaction.
+
+#### Automatic synchronization
+
+Configure your peers, then enable automatic sync and keep the daemon running:
+
+```bash
+caam sync enable
+caam daemon start
+caam sync queue
+caam sync log --errors
+```
+
+Accepted native and isolated backups, token renewals and discovered logins create
+durable jobs for their actual vault profiles. Publication does not wait for SSH.
+The daemon reconciles saved profiles at startup and periodically, drains pending
+jobs, and retries unavailable peers with backoff. Jobs survive daemon restarts.
+A full or damaged queue produces a warning while preserving the accepted backup
+or renewal; existing pending jobs are never evicted to make room.
+
+Automatic transfers retain the provider policies above. Claude and Codex default
+to host-local metadata. Credential replication uses the guarded exchange for
+Claude, Codex, Gemini, Cursor, Grok, and Antigravity. OpenCode requires explicit host-local policy
+for automatic sync; its existing credential transfers remain available through
+explicit `caam sync`. Both hosts need the corresponding guarded peer support.
+
+`caam sync disable` pauses automatic dispatch while preserving pending jobs.
+Run `caam sync queue --process` for an explicit drain, including when automatic
+sync is disabled. New jobs retain their vault path; older retries without a
+vault path require this command and use the current configured vault. Removing
+a machine cancels its pending jobs and records the cancellation in history.
+
 ### Uninstall Notes
 
 `caam uninstall` restores auth from any available `_original` backups first, then removes caam’s data/config. Useful flags:
@@ -1670,6 +2098,41 @@ provide a transaction across machines or a crash-recovery guarantee.
 - `--dry-run` shows what would be restored/removed
 - `--keep-backups` keeps the vault after restoring originals
 - `--force` skips the confirmation prompt
+
+### OpenCode V2 accounts
+
+Use `caam opencode` with an installed OpenCode CLI that supports standalone
+`auth list --format json`, `auth export`, `auth import`, and `auth switch`.
+The account commands use the native database by default. Isolated profiles
+get private data, configuration, cache and service state directories.
+
+```bash
+caam opencode list --json
+caam opencode switch openai <credential-id>
+caam profile add opencode work
+caam opencode capture openai work
+caam opencode list --profile work
+caam opencode switch openai <credential-id> --profile work
+caam opencode activate openai work
+```
+
+Use the exact integration and credential IDs from the list. Stop the sessions
+before transferring a login. Capture copies the selected key or OAuth account
+into an existing isolated profile. Activate copies its selection back to the
+native database. Both verify the effective account and leave other integrations
+alone. Shared identities, environment-only logins and external credentials
+cannot be transferred independently.
+
+Both copies share one grant. Renewal on one side can invalidate the other.
+If the same ID already has different credentials, CAAM stops. A failed
+switch after import can leave the new account stored but inactive. Inspect
+both lists before retrying. CAAM never attempts logout to undo an import.
+
+File-backed OpenCode vault commands apply only to legacy `auth.json`.
+When a database is present or `OPENCODE_DB` is set, CAAM refuses to treat
+that file as the live selection. For a verified legacy client that still
+uses the file alongside a session database, set `CAAM_OPENCODE_LEGACY=1`
+for that command only.
 
 ### Profile Isolation (Advanced)
 
@@ -1683,8 +2146,40 @@ caam init --quick --provider codex --provider gemini
 
 Each imported login becomes an isolated profile named `default`.
 Repeated quick imports preserve an existing profile of that name.
+`caam setup` also opens the wizard. To keep another account after signing
+in with its native CLI, run `caam setup --yes --provider codex --name work`.
+The name applies to each selected provider. Use the same provider and name
+with `--dry-run --json` to preview the destinations.
 `--quick` skips browser and shell setup. Add `--install-shell` to
-write the shell integration to the detected shell's startup file.
+write the selected isolated accounts to the detected shell's startup file.
+For example, `caam setup --quick --provider codex --name work --install-shell`
+installs a `codex` wrapper that runs the imported `codex/work` account through
+`caam exec`. It leaves other providers' commands alone. Repeated setup keeps
+valid existing profiles, and preserves an older or customized shell integration
+while showing the exact replacement command to use.
+
+You can also select isolated accounts explicitly:
+
+```bash
+eval "$(caam shell init --profile codex/work --profile gemini/personal)"
+# Fish:
+caam shell init --fish --profile codex/work --profile gemini/personal | source
+```
+
+Each `--profile provider/name` wraps that provider's native CLI with the named
+isolated account, preserving its environment and session lock. These mappings
+keep the selected account and do not rotate vault accounts. Ordinary
+`caam shell init` retains automatic vault selection through `caam run`.
+Use `caam profile ls` to list the isolated accounts. Include `--install-shell`
+with `--dry-run --json` to inspect the exact proposed `shell_init` command.
+
+To capture future native logins as well, use
+`caam init --quick --provider codex --provider gemini --auto-discover`.
+After setup succeeds, run `caam daemon start`, or restart an existing daemon.
+The daemon saves subsequent account changes in the vault. An explicit
+`--provider` selection sets the capture scope. Omitting it preserves any
+previously configured scope, with all supported providers as the initial default.
+Include `--auto-discover` in a dry run to preview the config path and scope.
 
 `caam init --dry-run --provider codex --json` previews this unattended
 import without creating the data directory, migrating legacy data, or
@@ -1786,6 +2281,49 @@ saved configuration, rather than evidence of what an existing process loaded.
 Use `caam daemon logs` for discovery results and failures, or `caam watch` for
 foreground discovery without running the background daemon.
 
+### Refresh copied Codex and Gemini credentials
+
+`caam refresh` and the background refresh pool coordinate copies of the same
+Codex or Gemini renewal grant. Different profile names share one cross-process
+renewal lock within the vault, so two workers cannot independently exchange
+the same captured refresh token. A caller whose source changed while it waited
+skips that request instead of immediately refreshing the successor again.
+
+Successful refreshes update unchanged vault aliases and matching stopped
+isolated OAuth profiles with the complete returned token generation. Profile
+names, descriptions, settings, and other destination-local data remain intact.
+Matching managed isolated profiles are reserved until exchange and publication
+finish; an existing session lock blocks the operation, and another managed
+launch or login cannot start during it. Existing or replaced locks are preserved.
+
+When a validated response rotates the refresh token, CAAM records a nonsecret
+consumed-token receipt. A later CAAM refresh refuses that predecessor even if
+an independently edited or unwritable copy missed delivery. Recover that copy
+from the renewed saved login or sign in independently. A stable Gemini refresh
+token remains reusable. Published aliases receive accepted health evidence and
+automatic-sync queue entries; a response accepted by the provider but not saved
+locally is reported separately and does not mark the current login refreshed.
+
+Consumed-token receipts also exclude the affected grant from automatic account
+selection, activation, restore, and managed launch. CAAM checks the credential
+it will actually install or execute, including a final check before native
+startup or Gemini's in-session account handoff. A demonstrably newer,
+unconsumed native login can still be kept when its saved copy is stale. Stopped
+isolated profiles check their selected OAuth files when launched with `caam exec`
+or `caam resume`, including adopted profile homes. Environment overrides that
+select other credential paths are outside this managed-profile check.
+
+These checks are read-only. They do not mark an account rejected by its provider,
+create a failure cooldown, or prevent preserving outgoing credentials for
+inspection. Selected API keys and external authentication modes do not inherit
+receipts from unused OAuth caches. Gemini caches without a captured OAuth
+client ID cannot be matched to an ADC renewal receipt by account hints alone.
+
+This coordinates CAAM renewals sharing the same vault and the managed isolated
+profiles it reserves. Unmanaged native clients and other machines do not share
+those locks. It cannot resolve an uncertain token-endpoint request or a crash
+before CAAM records the successful response.
+
 ### Keep idle native logins alive
 
 Claude and Grok renew their OAuth grants through their own CLIs. An idle
@@ -1813,8 +2351,22 @@ and isolated homes. It respects `CLAUDE_CONFIG_DIR`, `GROK_HOME`, and the
 same `--base` setting as shallow-profile commands. A known matching Claude
 shallow home owns its account in preference to the host copy. Conflicting
 live owners, unknown identities, malformed credentials, and unknown expiry
-are reported without running the CLI. File-based keepalive cannot verify a
-Claude login held in the macOS login keychain and reports it as blocked.
+are reported without running the CLI.
+
+Claude's default macOS host login can also renew directly from its login
+keychain, including when no `.credentials.json` mirror exists. Discovery and
+dry runs read the selected authority without creating a mirror. The keychain
+selection stays bound through the native run and snapshot synchronization;
+an unavailable, denied, or changed keychain never falls back to stale file
+credentials. JSON results identify `credential_source` as `file` or `keychain`.
+Keychain renewal in configured, shallow, or isolated Claude homes remains
+blocked because those native keychain namespaces are not qualified.
+
+A keychain grant needs verified account and organization ownership before
+renewal: an exact credential-bound identity cache can provide it, or CAAM can
+verify a still-valid grant with the provider. An expired keychain grant without
+that proof requires native sign-in. A changed grant after renewal must also
+have verified ownership before it is accepted or copied to saved accounts.
 
 Keepalive renews **one live home per account**. Apart from the
 shallow-over-host case above, when two homes hold the same account (for
@@ -1833,6 +2385,8 @@ manual and scheduled renewals of the same grant. The minimum gap belongs
 to the account, so switching accounts in the same home does not inherit the
 previous login's throttle. Native child processes are stopped before the
 grant lock is released, and vault synchronization also has a bounded wait.
+The native command timeout does not include keychain reads; the keychain
+bridge bounds each `security` invocation separately at 60 seconds.
 
 Claude receives a one-word Haiku prompt in safe mode, with low effort, a
 one-turn limit, no tools, disabled user hooks and connectors, no MCP servers,
@@ -1985,6 +2539,14 @@ successful and the account stays eligible in the daemon and auth pool.
 These checks coordinate CAAM refreshes and detect intervening native writes;
 they do not lock arbitrary native CLI writers out of the filesystem.
 
+Gemini renewal saves a returned refresh token or ID token together with the
+new access token, while preserving optional tokens that Google omits or
+returns as null. Existing token aliases stay synchronized, and all captured
+matching copies receive the same expiry deadline. Malformed responses and
+inconsistent account subjects leave the saved login unchanged. Complete
+refresh-only ADC grants are supported, and rejection evidence follows the
+flat refresh grant that was actually exchanged.
+
 The default daemon also refreshes an already-expired access token when its
 credential is renewable. Sessions requiring a new login and credentials
 renewed by their own CLI remain outside CAAM's refresh path.
@@ -2029,9 +2591,9 @@ otherwise `agent`. The desktop editor's `cursor` command is not an agent
 installation. `caam login cursor <profile>` starts that CLI's browser login
 subcommand with the selected isolated environment. Inherited `CURSOR_AUTH_TOKEN`
 is removed from Cursor launches so it cannot override the chosen account;
-OAuth profiles also remove `CURSOR_API_KEY`, while explicit API-key profiles
-retain that supported input. An explicitly configured wrapper binary remains
-honored.
+OAuth profiles also remove `CURSOR_API_KEY`. Explicit API-key profiles use their
+saved key when present and retain the inherited enrollment key only while no
+login has been saved. An explicitly configured wrapper binary remains honored.
 
 Cursor browser/session logins have a fixed expiry in the `accessToken` JWT
 inside `auth.json`. A `refreshToken` field alone does **not** make this login
@@ -2078,6 +2640,23 @@ credentials, and a lone `refreshToken` do not count as a login. Metadata-only
 native-keychain compatibility applies when the credential file is absent;
 it supplies no expiry or proof that the provider still accepts the login.
 Passive checks make no provider request.
+
+To save a stopped isolated Cursor account for vault activation, use either form:
+
+```bash
+caam profile backup cursor work --as work-snapshot
+caam backup cursor work-snapshot --from-profile work
+```
+
+The source must explicitly select `oauth` or `api-key` and contain file-backed
+credentials. The snapshot preserves the selected `auth.json` exactly, including
+an API key that takes precedence over a cached session. It excludes machine
+settings and `cli-config.json`. The canonical platform path wins; the legacy
+isolated `home/.cursor/auth.json` is used only when the canonical file is absent.
+Neither ambient keys nor a native-keychain-only login can supply this snapshot.
+The operation leaves both the isolated source and current native login unchanged
+and requires a new vault name. It can preserve an expired session offline, but
+does not renew it or establish that a native keychain selects the saved account.
 
 #### Provider verification
 
@@ -2129,6 +2708,11 @@ caam validate codex work --active --timeout 10s --json
 caam validate gemini --active --json
 caam robot validate codex work --active --timeout 10s
 ```
+
+For a login you run with `caam exec`, use `caam profile verify codex work --json`.
+It checks the named isolated account and reports `source: "isolated"`, even
+when a vault snapshot has the same name. Claude and Gemini also support this
+command. A zero exit status means the provider accepted the credential.
 
 Active validation never activates a profile, exchanges a refresh token,
 executes an API-key helper, or changes credential and health files. It does not
@@ -2222,10 +2806,45 @@ When cooldown enforcement is enabled (`stealth.cooldown.enabled: true`), attempt
 ### Automatic Failover with `caam run`
 
 `caam run` retries headless commands that fail with a detected rate limit. It
-starts with the current saved account, marks a rate-limited account as exhausted,
+starts with the current native login, marks a rate-limited account as exhausted,
 selects an eligible alternative, waits for the configured backoff, and launches
 the same command again. Accounts exhausted during the run are not reused, even
 when the cooldown database is unavailable.
+
+Interactive `caam run` also uses the native account selected from the vault.
+Its account name is independent of the isolated-profile registry: running it
+does not create an isolated profile or lock or overwrite a same-named one.
+Use `caam exec` for an isolated profile's environment and saved resume state.
+
+Both interactive and headless runs check the actual live credential before
+their first attempt. A healthy renewed login remains usable when its older
+saved snapshot has expired or was rejected; a healthy backup cannot make an
+expired or rejected live login eligible. Account cooldowns and requested quota
+checks still apply. The first attempt preserves the captured native files and
+checks them again immediately before starting the child. Later headless retries
+activate the selected saved account normally.
+
+Every managed headless launch checks the activated native credential, home and
+credential-store selection again after command construction. If a native login
+or configuration changes before startup, CAAM refuses the launch and preserves
+that independent change. An account whose child never started is not charged a
+cooldown or counted as a completed retry. This prestart check does not lock a
+native client against later credential changes while it is running.
+
+Native Gemini launches pin the selected OAuth login or saved API key and cloud
+project context in the child environment, so a project `.env` cannot replace
+them. Headless retries rebuild that environment for each selected account.
+Project and system authentication policies are checked without changing them;
+conflicting policies or a source that changes before launch stop execution.
+Managed native execution requires Gemini's canonical `.gemini` home and native
+OAuth cache, or a saved API key. External ADC, encrypted-only credentials and
+legacy settings-only OAuth require their native setup instead.
+
+A running Gemini process keeps its environment for its lifetime. Interactive
+OAuth handoff therefore selects only saved accounts compatible with that
+environment and rechecks the chosen credential through installation and native
+login confirmation. Switching an API key or cloud project requires restarting
+the process; incompatible accounts do not consume a handoff attempt.
 
 ```bash
 # Native headless forms work from terminals and scripts
@@ -2265,9 +2884,11 @@ these in the `wrap` section of `~/.config/caam/config.json` (or
 ```
 
 Provider settings inherit omitted values and honor explicit zero and false.
-Explicit CLI flags take precedence. A zero cooldown disables persistent cooldown
-recording while accounts remain excluded for that run. Invalid effective retry
-settings fail before precheck or activation.
+Explicit CLI flags take precedence. A zero cooldown disables the local cooldown.
+A rate-limited child’s explicit provider deadline is still recorded when the
+database is available, even with zero retries. Accounts remain excluded for
+the rest of the run. Invalid effective retry settings fail before precheck or
+activation.
 
 When CLI output includes an explicit `Retry-After` header, CAAM waits at least
 until that deadline, including when it exceeds `max_delay`. This can only honor
@@ -2282,7 +2903,8 @@ Redirected input is captured privately before execution and replayed on each
 attempt, up to 16 MiB. Provide headless input through arguments, a pipe, or file
 redirection; headless invocations from a terminal do not collect keystrokes.
 Interactive sessions retain their terminal behavior and are never replayed as
-commands. Existing interactive handoffs use the same retry budget and backoff;
+commands. Supported Gemini interactive handoffs use the same retry budget and
+backoff. Interactive Codex stops at manual recovery before changing credentials;
 Claude's native interactive TUI continues to run directly.
 
 Supported interactive handoffs join login diagnostics across terminal reads.
@@ -2509,6 +3131,59 @@ snapshot; replacing an existing snapshot requires a separate opt-in and a
 confirmation naming that account. Failed or uncertain actions remain visible,
 and successful actions refresh the displayed state.
 
+The **Isolated profiles** section shows Claude, Codex, Gemini, Antigravity, Grok, and Cursor registrations
+created by setup, `caam auth import`, or `caam profile add`. Choose a stopped
+registration and a new vault name to save that account's login for later
+activation. This action reads the selected isolated account and leaves the
+current native login unchanged. Existing vault names cannot be overwritten.
+Accounts with identical names in the two sections remain separate sources.
+The snapshot shares its source credential; keep the isolated OAuth session
+stopped while using the vault copy. Unsupported authentication modes are shown
+with an explanation. Claude registrations support modern OAuth without legacy
+account labels and unambiguous stored API keys. Listing registrations does not
+verify their login health. Cursor registrations support explicit sessions and
+saved API keys from their file-backed credential store.
+
+Integrations can use `GET /api/v1/isolated-profiles` and
+`POST /api/v1/actions/backup-isolated` with `source: "isolated"`, `tool`,
+`source_profile`, and the new destination `profile`. A response can report
+`published: true` with `success: false` when the complete snapshot was saved
+but its durability could not be confirmed. Inspect the refreshed inventory
+before retrying. Published snapshots are queued for enabled automatic sync when
+the provider's transfer policy supports it. Antigravity, Grok, and Cursor
+snapshots can queue guarded credential replication under the default
+`replicate` policy. Peers preserve a different existing login as a conflict.
+
+The **Usage → Subscription quota** panel measures Claude, Codex, Grok, Cursor,
+and Antigravity quota from selected vault accounts. Choose a provider and
+account, then **Refresh quota**.
+The result includes the provider's general and model-specific windows, reset
+times, and the lowest remaining percentage across the reported limits. Each
+row shows when it was observed. Unsupported API-key or external-store logins,
+unavailable providers, and incomplete measurements show unknown headroom.
+Valid windows from an incomplete response remain visible without implying
+that the account has usable capacity.
+
+Quota requests are explicit and can be canceled. They use the selected saved
+credentials and standard provider endpoints or private native quota probes,
+without switching accounts, renewing tokens, or changing credential health. A saved-account change
+invalidates the displayed result; live updates do not trigger provider probes.
+The request accepts up to 32 accounts, shares a four-probe concurrency limit
+across dashboard clients, and bounds provider work and queue waits to 15 seconds.
+Integrations can use `POST /api/v1/actions/quota` with
+`{"source":"vault","tool":"codex","profiles":["work"]}`.
+
+Grok requires its native CLI on the API host and one saved native OAuth grant
+with more than 15 minutes of remaining validity. Ambiguous grant collections
+and API or deployment keys cannot supply subscription quota. Antigravity requires Linux, AGY 1.1.11
+or newer, and a usable saved access token. Both native probes receive only
+captured access credentials in a private home; renewal tokens and user settings
+are excluded. Cursor uses its saved session directly against the standard
+quota endpoint. A selected Cursor API key cannot borrow an ignored cached
+session, and Keychain account labels cannot substitute for saved credentials.
+Antigravity's Gemini and third-party model pools remain separate reported
+windows, with conservative headroom across all measured pools.
+
 Recorded activity reports logged activations, errors, and completed-session
 duration for the last hour, day, week, or month. A session counts in full when
 its completion is recorded. Provider quota and API-call totals are separate
@@ -2530,8 +3205,8 @@ coalesces notifications, rejects stale REST replies, and refetches current state
 on reconnect. Rejected credentials clear the connection; reconnects never retry
 mutations.
 
-The API observes local changes to saved profiles, native credential files and
-Claude identity sidecars, health metadata, recorded activity, and the auth-agent
+The API observes local changes to saved profiles, isolated registrations and
+session locks, native credential files and Claude identity sidecars, health metadata, recorded activity, and the auth-agent
 configuration. It coalesces filesystem notifications into `resync` events without
 reading credentials into the stream or polling providers. Missing directories and
 atomic replacements are tracked, and observation stops with the server. Native
@@ -2692,7 +3367,7 @@ Run `caam paths` to see current locations. If they change in a tool update, we'l
 
 **Q: Can I sync the vault across machines?**
 
-With care — and `caam sync` is now provider-aware about what is safe to move. Claude and Codex subscription OAuth uses a **rotating refresh-token family**: every refresh consumes the current refresh token, and replaying a stale copy from another machine can trip the provider's reuse detection and revoke the whole family (this bricked a real account — see issue #19). So by default those providers are **host-local**: `caam sync` can seed a missing logical profile with its description and tags, without copying credentials or identity proof. Each machine keeps its own independent grant via `caam add`; existing profiles are preserved. Gemini, OpenCode, and Cursor keep the old bidirectional `replicate` behavior. You can override per provider or per profile in `~/.config/caam/config.json`:
+With care — and `caam sync` is now provider-aware about what is safe to move. Claude and Codex subscription OAuth uses a **rotating refresh-token family**: every refresh consumes the current refresh token, and replaying a stale copy from another machine can trip the provider's reuse detection and revoke the whole family (this bricked a real account — see issue #19). So by default those providers are **host-local**: `caam sync` can seed a missing logical profile with its description and tags, without copying credentials or identity proof. Each machine keeps its own independent grant via `caam add`; existing profiles are preserved. Gemini defaults to guarded bidirectional replication with selected-grant ownership and expiry checks. Cursor also defaults to guarded replication, which seeds missing profiles and preserves different existing keys or sessions as conflicts. OpenCode retains its existing explicit `replicate` behavior. You can override per provider or per profile in `~/.config/caam/config.json`:
 
 ```json
 {
@@ -2705,7 +3380,7 @@ With care — and `caam sync` is now provider-aware about what is safe to move. 
 
 Forcing `replicate` for a rotating provider prints a loud warning whenever both machines already hold diverged copies, because converging them is exactly the revocation hazard. `caam sync status` shows the resolved policy per provider.
 
-Claude replication and metadata-only transfers require the guarded protocol on
+Claude, Codex, Gemini, Cursor, Grok, and Antigravity replication and metadata-only transfers require the guarded protocol on
 both hosts. See [Synchronizing Profiles over SSH](#synchronizing-profiles-over-ssh)
 for compatibility, account ownership checks and recovery reporting.
 

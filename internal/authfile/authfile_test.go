@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/fsutil"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 )
 
@@ -2425,7 +2426,7 @@ func TestRenameBackupNoReplace(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			err = renameBackupNoReplace(source, destination)
+			err = fsutil.RenameNoReplace(source, destination)
 			if kind == "absent" && supported {
 				if err != nil {
 					t.Fatalf("publish to an absent destination: %v", err)
@@ -2518,7 +2519,7 @@ func TestPublishNewBackupPreservesLastMomentDestination(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return renameBackupNoReplace(from, to)
+		return fsutil.RenameNoReplace(from, to)
 	}
 	err := publishBackupSnapshot(stage, destination, previous, nil, rename)
 	if !errors.Is(err, os.ErrExist) && !errors.Is(err, errors.ErrUnsupported) {

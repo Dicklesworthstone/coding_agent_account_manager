@@ -10,9 +10,12 @@
 package rotation
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -22,6 +25,9 @@ import (
 	caamdb "github.com/Dicklesworthstone/coding_agent_account_manager/internal/db"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 )
+
+// ErrAllProfilesCooling means every otherwise eligible account has a recorded cooldown.
+var ErrAllProfilesCooling = errors.New("all eligible profiles are in cooldown")
 
 // Algorithm identifies a rotation algorithm.
 type Algorithm string
@@ -85,6 +91,43 @@ type Result struct {
 	Alternatives []ProfileScore // Other profiles with their scores, sorted by score desc
 	Algorithm    Algorithm      // Which algorithm was used
 	Explanation  string         // One-line explanation of the choice (drain policy only)
+	// QuotaIdentity is the immutable credential observation that authorized
+	// this choice. Carry it into SwitchOptions.ExpectedIncoming; a later
+	// usage refresh must not rebind an already selected activation.
+	QuotaIdentity *authfile.AccountIdentity `json:"-"`
+	// QuotaValidUntil freezes the applicable reset together with the selected grant.
+	QuotaValidUntil time.Time `json:"-"`
+}
+
+// NativeSelection describes an already active login that passed the same
+// health, quota and cooldown checks as saved candidates. It authorizes keeping
+// that captured native state for a launch, never restoring a saved snapshot.
+type NativeSelection struct {
+	Profile  string
+	Identity *authfile.AccountIdentity
+	Snapshot *authfile.LiveAuthSnapshot
+	vault    *authfile.Vault
+	// quotaValidUntil only applies when a quota-aware decision selected this login.
+	quotaValidUntil time.Time
+}
+
+// CheckUnchanged repeats admission for the captured native grant immediately
+// before launch. A refresh can consume its token without changing an undelivered
+// native copy, so unchanged credential bytes alone do not establish eligibility.
+func (selection *NativeSelection) CheckUnchanged(fileSet authfile.AuthFileSet) error {
+	if selection == nil || selection.Snapshot == nil || selection.vault == nil {
+		return fmt.Errorf("native selection is unavailable")
+	}
+	if err := selection.Snapshot.CheckUnchanged(fileSet); err != nil {
+		return err
+	}
+	if err := selection.Snapshot.CheckRenewal(selection.vault); err != nil {
+		return err
+	}
+	if !selection.quotaValidUntil.IsZero() && !time.Now().Before(selection.quotaValidUntil) {
+		return fmt.Errorf("native account quota reset since measurement")
+	}
+	return nil
 }
 
 // UsageInfo represents validated real-time rate limit usage for a profile.
@@ -100,6 +143,11 @@ type UsageInfo struct {
 	AvailScore       int        // Availability score (0-100, higher is better)
 	ResetsAt         *time.Time // Earliest known quota reset time (nil if unknown)
 	Error            string     // Error message if fetch failed
+	// CredentialIdentity binds this measurement to the selected grant.
+	// Nil means the caller supplied no credential binding.
+	CredentialIdentity *authfile.AccountIdentity `json:"-"`
+	// QuotaValidUntil is zero unless crossing a reset invalidates this measurement.
+	QuotaValidUntil time.Time `json:"-"`
 }
 
 // scopedQuotaLabel names the model a scoped quota belongs to, for providers
@@ -117,6 +165,7 @@ type Selector struct {
 	algorithm      Algorithm
 	healthStore    *health.Storage
 	profileHealth  map[string]*health.ProfileHealth // Optional authoritative snapshots for isolated candidates
+	vaultPath      string                           // Explicit vault whose saved credentials will be restored
 	db             *caamdb.DB
 	rng            *rand.Rand
 	avoidRecent    time.Duration         // Don't select profiles used within this duration
@@ -192,11 +241,13 @@ func (s *Selector) SetUsageData(usage map[string]*UsageInfo) {
 	s.usageData = usage
 }
 
-// SetVaultPath binds credential hydration to the vault this selector will use.
+// SetVaultPath binds credential inspection and hydration to the vault this
+// selector will use. Missing or malformed saved credentials are ineligible.
 // A selector without a health store reads metadata next to that vault.
 func (s *Selector) SetVaultPath(root string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.vaultPath = root
 	if s.healthStore == nil {
 		s.healthStore = health.NewStorage(filepath.Join(filepath.Dir(root), "health.json"))
 	}
@@ -204,7 +255,7 @@ func (s *Selector) SetVaultPath(root string) {
 }
 
 // SetProfileHealth supplies authoritative health for the next selections,
-// keyed by candidate name. A non-nil map disables vault health lookup entirely:
+// keyed by candidate name. A non-nil map disables vault inspection entirely:
 // an absent or nil snapshot means unknown, never a same-named vault account.
 // Pass nil to resume reading the health store. Values are copied on assignment.
 func (s *Selector) SetProfileHealth(profiles map[string]*health.ProfileHealth) {
@@ -222,15 +273,14 @@ func (s *Selector) SetProfileHealth(profiles map[string]*health.ProfileHealth) {
 	}
 }
 
-func (s *Selector) healthFor(tool, name string) *health.ProfileHealth {
+func (s *Selector) healthFor(tool, name string) (*health.ProfileHealth, error) {
 	if s.profileHealth != nil {
-		return s.profileHealth[name]
+		return s.profileHealth[name], nil
 	}
 	if s.healthStore != nil {
-		h, _ := s.healthStore.GetProfile(tool, name)
-		return h
+		return s.healthStore.GetProfile(tool, name)
 	}
-	return nil
+	return nil, nil
 }
 
 // Select chooses a profile from the given list using the configured algorithm.
@@ -256,7 +306,100 @@ func (s *Selector) Select(tool string, profiles []string, currentProfile string)
 	if len(available) == 0 {
 		return nil, fmt.Errorf("no user profiles available for %s (only system or hidden entries found)", tool)
 	}
-	return s.selectEligible(tool, available, currentProfile)
+	return s.selectEligible(tool, available, currentProfile, nil)
+}
+
+// SelectBackup selects an untried account from the current vault inventory.
+// Excluded identities are observations captured when an account was attempted;
+// they remain valid if a saved profile is replaced, renamed, or removed later.
+// After backoff, pass the previously selected account as preferred. Recheck it
+// first, then measure and select the other candidates only if it disappeared
+// or became ineligible. Refresh errors and cancellation abort the operation.
+// A nil result with no error means there are no untried accounts. The result
+// freezes the quota identity for activation even if later usage is refreshed.
+func (s *Selector) SelectBackup(ctx context.Context, vault *authfile.Vault, tool string, tried map[string]bool, excluded []*authfile.AccountIdentity, preferred string, refresh func(context.Context, []string) error) (*Result, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	candidates, err := vault.ListCandidates(tool)
+	if err != nil {
+		return nil, fmt.Errorf("list backup profiles: %w", err)
+	}
+	candidates = slices.DeleteFunc(candidates, func(name string) bool { return tried[name] })
+	var fileSet authfile.AuthFileSet
+	if len(excluded) > 0 {
+		var ok bool
+		fileSet, ok = authfile.GetAuthFileSet(tool)
+		if !ok {
+			return nil, fmt.Errorf("unknown provider file set: %s", tool)
+		}
+	}
+	var invalidCandidate error
+	withoutExcluded := func(names []string) []string {
+		if len(excluded) == 0 {
+			return names
+		}
+		return slices.DeleteFunc(names, func(name string) bool {
+			identity, err := vault.CaptureProfileIdentity(fileSet, name)
+			if err != nil {
+				if invalidCandidate == nil {
+					invalidCandidate = fmt.Errorf("inspect backup profile %s: %w", name, err)
+				}
+				return true // An unreadable or invalid credential cannot be a backup.
+			}
+			for _, attempted := range excluded {
+				if identity.SameAccount(attempted) {
+					return true
+				}
+			}
+			return false
+		})
+	}
+	// Do not spend quota requests on aliases of already attempted accounts.
+	candidates = withoutExcluded(candidates)
+	check := func(names []string) error {
+		if refresh != nil {
+			if err := refresh(ctx, names); err != nil {
+				return fmt.Errorf("refresh backup profile eligibility: %w", err)
+			}
+		}
+		return ctx.Err()
+	}
+	if i := slices.Index(candidates, preferred); i >= 0 {
+		if err := check([]string{preferred}); err != nil {
+			return nil, err
+		}
+		// Refresh may replace credentials. Recheck the actual selected account
+		// before accepting the preferred profile after backoff.
+		if len(withoutExcluded([]string{preferred})) > 0 {
+			selected, err := s.Select(tool, []string{preferred}, "")
+			if err == nil {
+				return selected, nil
+			}
+			if len(candidates) == 1 {
+				return nil, err
+			}
+		}
+		candidates = slices.Delete(candidates, i, i+1)
+	}
+	candidates = withoutExcluded(candidates)
+	if len(candidates) == 0 {
+		return nil, invalidCandidate
+	}
+	if err := check(candidates); err != nil {
+		return nil, err
+	}
+	candidates = withoutExcluded(candidates)
+	if len(candidates) == 0 {
+		return nil, invalidCandidate
+	}
+	return s.Select(tool, candidates, "")
+}
+
+// SelectExplicit checks a caller-selected account, including an ordinary
+// hidden profile, and freezes the evidence needed for its guarded activation.
+func (s *Selector) SelectExplicit(tool, name string) (*Result, error) {
+	return s.selectExplicitAccount(tool, name, nil)
 }
 
 // CheckExplicit checks one caller-selected account without selecting a
@@ -264,18 +407,113 @@ func (s *Selector) Select(tool string, profiles []string, currentProfile string)
 // private transaction entries are not. Credential, requested quota, and
 // cooldown eligibility are identical to automatic selection.
 func (s *Selector) CheckExplicit(tool, name string) error {
+	return s.CheckExplicitAccount(tool, name, nil)
+}
+
+// CheckExplicitAccount uses a caller-observed live account for quota binding
+// and cooldown ownership. The observation applies only to this check; saved or
+// isolated selections keep their own credentials and lookup semantics.
+func (s *Selector) CheckExplicitAccount(tool, name string, account *authfile.AccountIdentity) error {
+	_, err := s.selectExplicitAccount(tool, name, account)
+	return err
+}
+
+// SelectNative checks the actual login used by a native launch. A saved
+// profile may still identify its owner after the native CLI has renewed or
+// replaced the grant; the saved grant's expiry and rejection must not prevent
+// using a healthy live credential. Conversely, a healthy backup cannot revive
+// an expired or rejected live login. No credentials or health records change.
+func (s *Selector) SelectNative(ctx context.Context, fileSet authfile.AuthFileSet, name string) (*NativeSelection, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !authfile.IsUserProfile(name) {
+		return nil, fmt.Errorf("profile %q is not a user account for %s", name, fileSet.Tool)
+	}
+	snapshot, err := authfile.CaptureLiveAuth(fileSet)
+	if err != nil {
+		return nil, fmt.Errorf("capture live %s credential configuration", fileSet.Tool)
+	}
+	account, err := authfile.CaptureLiveIdentity(fileSet)
+	if err != nil {
+		return nil, fmt.Errorf("read live %s account identity", fileSet.Tool)
+	}
+	info, err := health.ParseLiveExpiry(fileSet)
+	if err != nil && !errors.Is(err, health.ErrNoExpiry) && !errors.Is(err, health.ErrNoAuthFile) {
+		return nil, fmt.Errorf("read live %s credential: %w", fileSet.Tool, err)
+	}
+	if info == nil {
+		info = &health.ExpiryInfo{}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.vaultPath == "" {
+		return nil, fmt.Errorf("a vault is required to identify the active %s profile", fileSet.Tool)
+	}
+	owner, err := authfile.NewVault(s.vaultPath).CurrentProfile(fileSet)
+	if err != nil || owner != name {
+		return nil, fmt.Errorf("active %s profile changed before launch", fileSet.Tool)
+	}
+	ph := &health.ProfileHealth{}
+	if s.healthStore != nil {
+		stored, err := s.healthStore.GetProfile(fileSet.Tool, name)
+		if err != nil {
+			return nil, fmt.Errorf("read active credential health: %w", err)
+		}
+		if stored != nil {
+			*ph = *stored
+		}
+	}
+	// Retain provider-verification evidence, which is bound to its grant,
+	// while replacing every property derived from the saved credential.
+	ph.TokenExpiresAt = info.ExpiresAt
+	ph.SelfRefreshing = info.SelfRefreshing
+	ph.TokenRenewable = info.Renewable
+	ph.ReloginWarningLead = info.ReloginWarningLead
+	ph.CredentialFingerprint = info.Fingerprint
+	previous := s.profileHealth
+	s.profileHealth = map[string]*health.ProfileHealth{name: ph}
+	defer func() { s.profileHealth = previous }()
+	decision, err := s.selectEligible(fileSet.Tool, []string{name}, "", account)
+	if err != nil {
+		return nil, fmt.Errorf("active %s profile %q cannot launch: %w", fileSet.Tool, name, err)
+	}
+	selection := &NativeSelection{
+		Profile: name, Identity: account, Snapshot: snapshot, vault: authfile.NewVault(s.vaultPath),
+		quotaValidUntil: decision.QuotaValidUntil,
+	}
+	if err := selection.CheckUnchanged(fileSet); err != nil {
+		return nil, fmt.Errorf("live %s credential cannot launch: %w", fileSet.Tool, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return selection, nil
+}
+
+func (s *Selector) selectExplicitAccount(tool, name string, account *authfile.AccountIdentity) (*Result, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !authfile.IsUserProfile(name) {
-		return fmt.Errorf("profile %q is not a user account for %s", name, tool)
+		return nil, fmt.Errorf("profile %q is not a user account for %s", name, tool)
 	}
-	_, err := s.selectEligible(tool, []string{name}, "")
-	return err
+	return s.selectEligible(tool, []string{name}, "", account)
 }
 
 // selectEligible applies shared launch eligibility and ranking after the
 // caller has classified profile names. The caller must hold s.mu.
-func (s *Selector) selectEligible(tool string, available []string, currentProfile string) (*Result, error) {
+func (s *Selector) selectEligible(tool string, available []string, currentProfile string, account *authfile.AccountIdentity) (*Result, error) {
+	var vault *authfile.Vault
+	var fileSet authfile.AuthFileSet
+	if s.vaultPath != "" && s.profileHealth == nil {
+		var ok bool
+		fileSet, ok = authfile.GetAuthFileSet(tool)
+		if !ok {
+			return nil, fmt.Errorf("cannot inspect saved authentication for unsupported provider %s", tool)
+		}
+		vault = authfile.NewVault(s.vaultPath)
+	}
 
 	// Credential eligibility is independent of ranking, quota policy and a
 	// cooldown override. A rejected or hard-expired non-renewable credential
@@ -283,8 +521,30 @@ func (s *Selector) selectEligible(tool string, available []string, currentProfil
 	eligible := make([]string, 0, len(available))
 	var blocked []ProfileScore
 	var blockedNames []string
+	var unavailableNames []string
+	var snapshots map[string]*health.ProfileHealth
+	if s.healthStore != nil || s.profileHealth != nil {
+		snapshots = make(map[string]*health.ProfileHealth, len(available))
+	}
 	for _, name := range available {
-		h := s.healthFor(tool, name)
+		if vault != nil {
+			if err := vault.ValidateProfileForSelection(fileSet, name); err != nil {
+				reason := "Saved credential unavailable: missing, invalid, or unreadable native authentication"
+				if errors.Is(err, authfile.ErrConsumedRenewalToken) {
+					reason = "Saved renewal token was already replaced locally; recover the renewed login"
+				}
+				blocked = append(blocked, ProfileScore{Name: name, Score: -10000, Reasons: []Reason{{Text: reason}}})
+				unavailableNames = append(unavailableNames, name)
+				continue
+			}
+		}
+		h, err := s.healthFor(tool, name)
+		if err != nil {
+			return nil, fmt.Errorf("read credential health for %s/%s: %w", tool, name, err)
+		}
+		if snapshots != nil {
+			snapshots[name] = h
+		}
 		signals := health.CredentialSignals(h, health.DefaultHealthConfig())
 		if signals.LoginRequired != nil && *signals.LoginRequired {
 			reason := "Login required: credential expired and cannot be renewed"
@@ -298,8 +558,20 @@ func (s *Selector) selectEligible(tool string, available []string, currentProfil
 		eligible = append(eligible, name)
 	}
 	if len(eligible) == 0 {
+		if len(unavailableNames) > 0 {
+			reason := "saved credentials unavailable for " + strings.Join(unavailableNames, ", ")
+			if len(blockedNames) > 0 {
+				reason += "; login required for " + strings.Join(blockedNames, ", ")
+			}
+			return nil, fmt.Errorf("no launchable profiles for %s: %s; repair or replace the saved credentials before rotating", tool, reason)
+		}
 		return nil, fmt.Errorf("no launchable profiles for %s: login required for %s; log in again and save the replacement credentials before rotating", tool, strings.Join(blockedNames, ", "))
 	}
+
+	// Keep credential failures separate from quota display reasons, whose
+	// model labels are deliberately omitted from returned error diagnostics.
+	credentialBlocked, credentialEligible := blocked, eligible
+	var quotaChanges map[string]string
 
 	// Quota is an eligibility condition whenever it was requested, not a
 	// scoring hint. Apply it centrally so random/round-robin choices, drain
@@ -307,16 +579,61 @@ func (s *Selector) selectEligible(tool string, available []string, currentProfil
 	if s.usageData != nil {
 		measured := make([]string, 0, len(eligible))
 		for _, name := range eligible {
-			if reason := quotaIneligibilityReason(s.usageData[name]); reason != "" {
+			u := s.usageData[name]
+			reason := quotaIneligibilityReason(u, scopedQuotaLabel(u))
+			if reason == "" && u.CredentialIdentity != nil {
+				observed := account
+				if observed == nil && vault != nil {
+					// A valid replacement account must not inherit quota from
+					// the previous grant saved under this profile name.
+					var captureErr error
+					observed, captureErr = vault.CaptureProfileIdentity(fileSet, name)
+					if captureErr != nil {
+						observed = nil
+					}
+				}
+				if !u.CredentialIdentity.SameCredential(observed) {
+					reason = "Usage data unavailable: credential changed since quota measurement"
+					if quotaChanges == nil {
+						quotaChanges = make(map[string]string)
+					}
+					quotaChanges[name] = reason
+				}
+			}
+			if reason != "" {
 				blocked = append(blocked, ProfileScore{Name: name, Score: -10000, Reasons: []Reason{{Text: reason}}})
 			} else {
 				measured = append(measured, name)
 			}
 		}
 		if len(measured) == 0 {
-			return nil, fmt.Errorf("no %s profiles with measured available quota; refusing usage-aware activation", tool)
+			err := fmt.Errorf("no %s profiles with measured available quota; refusing usage-aware activation", tool)
+			return nil, selectionFailure(err, credentialBlocked, credentialEligible, s.usageData, nil, quotaChanges)
 		}
 		eligible = measured
+	}
+
+	// Read each deadline once. Ranking and the explanation must use the
+	// same observation, and a failed query cannot establish availability.
+	var cooldowns map[string]time.Duration
+	if s.db != nil && !s.ignoreCooldown {
+		cooldowns = make(map[string]time.Duration)
+		now := time.Now()
+		for _, name := range eligible {
+			var ev *caamdb.CooldownEvent
+			var err error
+			if account != nil {
+				ev, err = s.db.ActiveCooldownForAccount(tool, name, account, now)
+			} else {
+				ev, err = ActiveProfileCooldown(s.db, vault, tool, name, now)
+			}
+			if err != nil {
+				return nil, fmt.Errorf("read cooldown for %s/%s: %w", tool, name, err)
+			}
+			if ev != nil {
+				cooldowns[name] = ev.CooldownUntil.Sub(now)
+			}
+		}
 	}
 
 	// Opt-in drain policy overrides algorithm scoring (issue #81):
@@ -324,21 +641,74 @@ func (s *Selector) selectEligible(tool string, available []string, currentProfil
 	var result *Result
 	var err error
 	if s.policy == PolicyDrain {
-		result, err = s.selectDrain(tool, eligible)
+		result, err = s.selectDrain(tool, eligible, cooldowns)
 	} else {
 		switch s.algorithm {
 		case AlgorithmRandom:
-			result, err = s.selectRandom(tool, eligible)
+			result, err = s.selectRandom(tool, eligible, cooldowns)
 		case AlgorithmRoundRobin:
-			result, err = s.selectRoundRobin(tool, eligible, currentProfile)
+			result, err = s.selectRoundRobin(tool, eligible, currentProfile, cooldowns)
 		default:
-			result, err = s.selectSmart(tool, eligible)
+			result, err = s.selectSmart(tool, eligible, cooldowns, snapshots)
 		}
 	}
+	if errors.Is(err, ErrAllProfilesCooling) {
+		return nil, selectionFailure(err, credentialBlocked, credentialEligible, s.usageData, cooldowns, quotaChanges)
+	}
 	if result != nil {
+		if u := s.usageData[result.Selected]; u != nil {
+			// Cooldown reads and scoring may have crossed the selected window's reset.
+			if reason := QuotaIneligibilityReason(u); reason != "" {
+				return nil, fmt.Errorf("quota for %s/%s changed during selection: %s", tool, result.Selected, reason)
+			}
+			result.QuotaIdentity = u.CredentialIdentity
+			result.QuotaValidUntil = u.QuotaValidUntil
+		}
 		result.Alternatives = append(result.Alternatives, blocked...)
 	}
 	return result, err
+}
+
+// ActiveProfileCooldown combines manual name restrictions with automatic
+// account restrictions for the selected saved grant. Nil vault preserves
+// name-only semantics for inventories backed by isolated profile health.
+func ActiveProfileCooldown(db *caamdb.DB, vault *authfile.Vault, tool, name string, now time.Time) (*caamdb.CooldownEvent, error) {
+	if db == nil {
+		return nil, nil
+	}
+	if vault == nil {
+		return db.ActiveCooldown(tool, name, now)
+	}
+	files, ok := authfile.GetAuthFileSet(tool)
+	if !ok {
+		return nil, fmt.Errorf("unknown provider file set: %s", tool)
+	}
+	account, err := vault.CaptureProfileIdentity(files, name)
+	if err != nil {
+		return nil, fmt.Errorf("inspect cooldown account for %s/%s: %w", tool, name, err)
+	}
+	return db.ActiveCooldownForAccount(tool, name, account, now)
+}
+
+// selectionFailure reports why each candidate was excluded, using the same
+// snapshots that decided eligibility. The wrapped error retains its identity.
+func selectionFailure(cause error, credentialBlocked []ProfileScore, credentialEligible []string, usageData map[string]*UsageInfo, cooldowns map[string]time.Duration, quotaChanges map[string]string) error {
+	details := make([]string, 0, len(credentialBlocked)+len(credentialEligible))
+	for _, profile := range credentialBlocked {
+		details = append(details, fmt.Sprintf("%q: %s", profile.Name, profile.Reasons[0].Text))
+	}
+	for _, name := range credentialEligible {
+		reason := QuotaIneligibilityReason(usageData[name])
+		if changed := quotaChanges[name]; changed != "" {
+			reason = changed
+		}
+		if remaining, ok := cooldowns[name]; ok {
+			reason = fmt.Sprintf("in cooldown (%s remaining)", formatDuration(remaining))
+		}
+		details = append(details, fmt.Sprintf("%q: %s", name, reason))
+	}
+	sort.Strings(details)
+	return fmt.Errorf("%w (%s)", cause, strings.Join(details, "; "))
 }
 
 // selectDrain implements the opt-in drain-before-reset policy (issue #81).
@@ -350,7 +720,7 @@ func (s *Selector) selectEligible(tool string, available []string, currentProfil
 // times are held in reserve, ranked by availability so the fallback order
 // stays sensible. When quota was requested, failed or exhausted measurements
 // have already been excluded by Select; reserves still have measured headroom.
-func (s *Selector) selectDrain(tool string, profiles []string) (*Result, error) {
+func (s *Selector) selectDrain(tool string, profiles []string, cooldowns map[string]time.Duration) (*Result, error) {
 	now := time.Now()
 	var scores []ProfileScore
 	drainEligible := make(map[string]bool)
@@ -361,8 +731,7 @@ func (s *Selector) selectDrain(tool string, profiles []string) (*Result, error) 
 		score := ProfileScore{Name: p}
 
 		// Cooldown is disqualifying, same as the other selectors.
-		if s.isInCooldown(tool, p, now) {
-			remaining := s.cooldownRemaining(tool, p, now)
+		if remaining, cooling := cooldowns[p]; cooling {
 			score.Score = -10000
 			score.Reasons = append(score.Reasons, Reason{
 				Text:     fmt.Sprintf("In cooldown (%s remaining)", formatDuration(remaining)),
@@ -430,6 +799,11 @@ func (s *Selector) selectDrain(tool string, profiles []string) (*Result, error) 
 
 	// Sort by score descending; break ties by name for determinism.
 	sort.Slice(scores, func(i, j int) bool {
+		_, iCooling := cooldowns[scores[i].Name]
+		_, jCooling := cooldowns[scores[j].Name]
+		if iCooling != jCooling {
+			return !iCooling
+		}
 		if scores[i].Score != scores[j].Score {
 			return scores[i].Score > scores[j].Score
 		}
@@ -439,8 +813,8 @@ func (s *Selector) selectDrain(tool string, profiles []string) (*Result, error) 
 	if len(scores) == 0 {
 		return nil, fmt.Errorf("no profiles available for %s", tool)
 	}
-	if scores[0].Score < -9000 {
-		return nil, fmt.Errorf("all profiles for %s are in cooldown", tool)
+	if _, cooling := cooldowns[scores[0].Name]; cooling {
+		return nil, fmt.Errorf("%s: %w", tool, ErrAllProfilesCooling)
 	}
 
 	selected := scores[0]
@@ -471,15 +845,13 @@ func (s *Selector) selectDrain(tool string, profiles []string) (*Result, error) 
 }
 
 // selectRandom picks a profile at random.
-func (s *Selector) selectRandom(tool string, profiles []string) (*Result, error) {
+func (s *Selector) selectRandom(tool string, profiles []string, cooldowns map[string]time.Duration) (*Result, error) {
 	// Filter out profiles in cooldown
 	var eligible []string
 	var inCooldown []ProfileScore
 
-	now := time.Now()
 	for _, p := range profiles {
-		if s.isInCooldown(tool, p, now) {
-			remaining := s.cooldownRemaining(tool, p, now)
+		if remaining, cooling := cooldowns[p]; cooling {
 			inCooldown = append(inCooldown, ProfileScore{
 				Name:    p,
 				Score:   -10000,
@@ -491,7 +863,7 @@ func (s *Selector) selectRandom(tool string, profiles []string) (*Result, error)
 	}
 
 	if len(eligible) == 0 {
-		return nil, fmt.Errorf("all profiles for %s are in cooldown", tool)
+		return nil, fmt.Errorf("%s: %w", tool, ErrAllProfilesCooling)
 	}
 
 	idx := s.rng.Intn(len(eligible))
@@ -517,7 +889,7 @@ func (s *Selector) selectRandom(tool string, profiles []string) (*Result, error)
 }
 
 // selectRoundRobin picks the next profile in sequence.
-func (s *Selector) selectRoundRobin(tool string, profiles []string, currentProfile string) (*Result, error) {
+func (s *Selector) selectRoundRobin(tool string, profiles []string, currentProfile string, cooldowns map[string]time.Duration) (*Result, error) {
 	// Sort profiles for consistent ordering
 	sorted := make([]string, len(profiles))
 	copy(sorted, profiles)
@@ -533,12 +905,10 @@ func (s *Selector) selectRoundRobin(tool string, profiles []string, currentProfi
 	}
 
 	// Filter out profiles in cooldown, find next available
-	now := time.Now()
 	var alternatives []ProfileScore
 
 	for _, p := range sorted {
-		if s.isInCooldown(tool, p, now) {
-			remaining := s.cooldownRemaining(tool, p, now)
+		if remaining, cooling := cooldowns[p]; cooling {
 			alternatives = append(alternatives, ProfileScore{
 				Name:    p,
 				Score:   -10000,
@@ -552,10 +922,10 @@ func (s *Selector) selectRoundRobin(tool string, profiles []string, currentProfi
 		nextIdx := (currentIdx + 1 + i) % len(sorted)
 		candidate := sorted[nextIdx]
 
-		if !s.isInCooldown(tool, candidate, now) {
+		if _, cooling := cooldowns[candidate]; !cooling {
 			// Add all non-cooldown profiles to alternatives
 			for j, p := range sorted {
-				if !s.isInCooldown(tool, p, now) {
+				if _, cooling := cooldowns[p]; !cooling {
 					position := (j - currentIdx + len(sorted)) % len(sorted)
 					reasons := []Reason{{Text: fmt.Sprintf("Position %d in rotation", position), Positive: true}}
 					if p == candidate {
@@ -582,20 +952,18 @@ func (s *Selector) selectRoundRobin(tool string, profiles []string, currentProfi
 		}
 	}
 
-	return nil, fmt.Errorf("all profiles for %s are in cooldown", tool)
+	return nil, fmt.Errorf("%s: %w", tool, ErrAllProfilesCooling)
 }
 
 // selectSmart uses multi-factor scoring to select the best profile.
-func (s *Selector) selectSmart(tool string, profiles []string) (*Result, error) {
-	now := time.Now()
+func (s *Selector) selectSmart(tool string, profiles []string, cooldowns map[string]time.Duration, snapshots map[string]*health.ProfileHealth) (*Result, error) {
 	var scores []ProfileScore
 
 	for _, p := range profiles {
 		score := ProfileScore{Name: p, Score: 0}
 
 		// Factor 1: Cooldown (disqualifying)
-		if s.isInCooldown(tool, p, now) {
-			remaining := s.cooldownRemaining(tool, p, now)
+		if remaining, cooling := cooldowns[p]; cooling {
 			score.Score = -10000
 			score.Reasons = append(score.Reasons, Reason{
 				Text:     fmt.Sprintf("In cooldown (%s remaining)", formatDuration(remaining)),
@@ -606,8 +974,8 @@ func (s *Selector) selectSmart(tool string, profiles []string) (*Result, error) 
 		}
 
 		// Factor 2: Health status
-		if s.healthStore != nil || s.profileHealth != nil {
-			h := s.healthFor(tool, p)
+		if snapshots != nil {
+			h := snapshots[p]
 			if h != nil {
 				status := health.CalculateStatus(h)
 				switch status {
@@ -754,6 +1122,11 @@ func (s *Selector) selectSmart(tool string, profiles []string) (*Result, error) 
 
 	// Sort by score descending
 	sort.Slice(scores, func(i, j int) bool {
+		_, iCooling := cooldowns[scores[i].Name]
+		_, jCooling := cooldowns[scores[j].Name]
+		if iCooling != jCooling {
+			return !iCooling
+		}
 		return scores[i].Score > scores[j].Score
 	})
 
@@ -762,8 +1135,8 @@ func (s *Selector) selectSmart(tool string, profiles []string) (*Result, error) 
 		return nil, fmt.Errorf("no profiles available for %s", tool)
 	}
 
-	if scores[0].Score < -9000 {
-		return nil, fmt.Errorf("all profiles for %s are in cooldown", tool)
+	if _, cooling := cooldowns[scores[0].Name]; cooling {
+		return nil, fmt.Errorf("%s: %w", tool, ErrAllProfilesCooling)
 	}
 
 	return &Result{
@@ -787,37 +1160,6 @@ func planBonus(planType string) float64 {
 	default:
 		return 0
 	}
-}
-
-// isInCooldown checks if a profile is currently in cooldown.
-func (s *Selector) isInCooldown(tool, profile string, now time.Time) bool {
-	if s.db == nil || s.ignoreCooldown {
-		return false
-	}
-
-	ev, err := s.db.ActiveCooldown(tool, profile, now)
-	if err != nil || ev == nil {
-		return false
-	}
-	return true
-}
-
-// cooldownRemaining returns how long until cooldown expires.
-func (s *Selector) cooldownRemaining(tool, profile string, now time.Time) time.Duration {
-	if s.db == nil {
-		return 0
-	}
-
-	ev, err := s.db.ActiveCooldown(tool, profile, now)
-	if err != nil || ev == nil {
-		return 0
-	}
-
-	remaining := ev.CooldownUntil.Sub(now)
-	if remaining < 0 {
-		return 0
-	}
-	return remaining
 }
 
 // getLastActivation returns when a profile was last activated.

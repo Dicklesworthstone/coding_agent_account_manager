@@ -22,6 +22,33 @@ var ErrStaleCredential = errors.New("refresh skipped: newer live credential")
 // edited. Its result must not overwrite that newer generation or its verdict.
 var ErrCredentialChanged = errors.New("credential changed during refresh; current login was preserved")
 
+// ErrRefreshUnpublished means the provider accepted renewal, but CAAM could
+// not safely publish its successor. It is not a committed vault refresh or
+// evidence about whatever credential now occupies that profile.
+var ErrRefreshUnpublished = errors.New("accepted credential renewal could not be published")
+
+type AcceptedRefreshError struct{ Destinations []string }
+
+func (e *AcceptedRefreshError) Error() string {
+	return "credential renewal was accepted; publication incomplete for " + strings.Join(e.Destinations, ", ") + "; do not retry the preceding renewal token"
+}
+
+func (e *AcceptedRefreshError) Unwrap() error { return ErrRefreshUnpublished }
+
+// SpentCredentialError means CAAM already observed a successful exchange that
+// replaced this exact renewal token. A stale copy must never replay that token,
+// including when one of the original deliveries failed or was superseded.
+type SpentCredentialError struct {
+	Provider string
+	Profile  string
+}
+
+func (e *SpentCredentialError) Error() string {
+	return fmt.Sprintf("%s/%s: refresh skipped because this renewal token was already replaced; recover the renewed saved login or authenticate this account again", e.Provider, e.Profile)
+}
+
+func (e *SpentCredentialError) Unwrap() error { return ErrStaleCredential }
+
 // DeliveryError reports successful vault renewal whose captured live or
 // isolated copy could not be updated safely. The committed token must not be
 // rolled back, retried, or marked rejected because delivery was incomplete.
@@ -40,7 +67,7 @@ func IsDeliveryIncomplete(err error) bool {
 // can obsolete a request already in flight; that is not evidence that the new
 // login failed. Callers report it without applying a failure cooldown.
 func IsSkipped(err error) bool {
-	return errors.Is(err, ErrUnsupported) || errors.Is(err, ErrStaleCredential) || errors.Is(err, ErrCredentialChanged)
+	return errors.Is(err, ErrUnsupported) || errors.Is(err, ErrStaleCredential) || errors.Is(err, ErrCredentialChanged) || errors.Is(err, ErrRefreshUnpublished)
 }
 
 // ErrRefreshTokenReused indicates that the refresh token has already been

@@ -100,6 +100,9 @@ type ExpiryInfo struct {
 func ParseLiveExpiry(fileSet authfile.AuthFileSet) (*ExpiryInfo, error) {
 	name, data, err := authfile.ReadLiveCredential(fileSet)
 	if err != nil {
+		if errors.Is(err, authfile.ErrGeminiExternalADC) {
+			return nil, ErrNoExpiry
+		}
 		if errors.Is(err, authfile.ErrNoCredentials) {
 			return nil, ErrNoAuthFile
 		}
@@ -143,22 +146,6 @@ func ParseLiveExpiry(fileSet authfile.AuthFileSet) (*ExpiryInfo, error) {
 		}
 		info, err = parseCursorAuthJSON(data)
 	case "gemini":
-		if name == "settings.json" {
-			var selected struct {
-				Legacy   string `json:"selectedAuthType"`
-				Security struct {
-					Auth struct {
-						Type string `json:"selectedType"`
-					} `json:"auth"`
-				} `json:"security"`
-			}
-			if err := json.Unmarshal(data, &selected); err != nil {
-				return nil, err
-			}
-			if selected.Legacy == "vertex-ai" || selected.Security.Auth.Type == "vertex-ai" {
-				return nil, ErrNoExpiry
-			}
-		}
 		if name == ".env" {
 			info, err = parseLiveGeminiAPIKey(data)
 		} else {
@@ -202,9 +189,25 @@ func ParseClaudeCredentialExpiry(path string, data []byte) (*ExpiryInfo, error) 
 	if json.Unmarshal(data, &root) != nil || root == nil {
 		return nil, fmt.Errorf("invalid selected Claude credential document")
 	}
+	name := filepath.Base(path)
+	if name == "auth.json" || name == ".claude.json" {
+		// A key/session credential cannot inherit an OAuth deadline left in
+		// the same document. Ambiguous mixed modes also have no proven TTL.
+		for _, key := range []string{"apiKey", "api_key", "primaryApiKey", "sessionKey", "apiKeyHelper"} {
+			if raw, present := root[key]; present {
+				var value string
+				if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, &value) != nil {
+					return nil, fmt.Errorf("invalid selected Claude credential metadata")
+				}
+				if strings.TrimSpace(value) != "" {
+					return nil, ErrNoExpiry
+				}
+			}
+		}
+	}
 	var info *ExpiryInfo
 	var err error
-	switch filepath.Base(path) {
+	switch name {
 	case ".credentials.json":
 		if ok, shapeErr := authfile.ClaudeCredentialMaterial(data, ".credentials.json"); shapeErr != nil || !ok {
 			return nil, fmt.Errorf("invalid selected Claude OAuth credentials")
@@ -216,7 +219,11 @@ func ParseClaudeCredentialExpiry(path string, data []byte) (*ExpiryInfo, error) 
 	case ".claude.json":
 		raw, exists := root["oauthToken"]
 		if !exists {
-			return nil, ErrNoExpiry
+			// Older saved profiles stored the OAuth grant at the document
+			// root. Preserve that layout without taking expiry metadata from
+			// a sibling grant or from settings-only documents.
+			info, err = parseSavedClaudeOAuth(data)
+			break
 		}
 		var token string
 		if json.Unmarshal(raw, &token) == nil {
@@ -248,6 +255,30 @@ func ParseClaudeCredentialExpiry(path string, data []byte) (*ExpiryInfo, error) 
 // Metadata belongs only to this grant: an auth.json root cannot inherit nested
 // claudeAiOauth metadata, and an oauthToken object cannot inherit its parent's.
 func parseSavedClaudeOAuth(grant []byte) (*ExpiryInfo, error) {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(grant, &fields) != nil || fields == nil {
+		return nil, fmt.Errorf("invalid selected Claude OAuth grant")
+	}
+	// JSON null otherwise decodes silently into an empty Go string. A
+	// malformed access or renewal field is not evidence of a usable grant.
+	for _, keys := range [][]string{{"access_token", "accessToken"}, {"refresh_token", "refreshToken"}} {
+		var selected string
+		for _, key := range keys {
+			if raw, present := fields[key]; present {
+				var value string
+				if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, &value) != nil {
+					return nil, fmt.Errorf("invalid selected Claude OAuth grant")
+				}
+				value = strings.TrimSpace(value)
+				if selected != "" && value != "" && selected != value {
+					return nil, fmt.Errorf("conflicting selected Claude OAuth aliases")
+				}
+				if value != "" {
+					selected = value
+				}
+			}
+		}
+	}
 	var oauth oauthJSON
 	if json.Unmarshal(grant, &oauth) != nil {
 		return nil, fmt.Errorf("invalid selected Claude OAuth grant")
@@ -266,33 +297,28 @@ func parseSavedClaudeOAuth(grant []byte) (*ExpiryInfo, error) {
 			return info, nil
 		}
 	}
+	info.ExpiresAt = oauth.relativeExpiry()
+	return info, nil
+}
+
+// A lifetime in a saved grant starts when the provider issued it. Inspection
+// time (or the file's modification time after a copy) cannot supply that date.
+func (oauth oauthJSON) relativeExpiry() time.Time {
 	issued := parseExpiryField(oauth.IssuedAt)
 	if issued.IsZero() {
 		issued = parseExpiryField(oauth.IssuedTime)
 	}
 	if issued.IsZero() {
-		return info, nil // A saved lifetime alone is not a deadline.
+		return time.Time{}
 	}
 	const maxLifetimeSeconds int64 = (1<<63 - 1) / int64(time.Second)
 	for _, raw := range []any{oauth.ExpiresIn, oauth.ExpiresInCamel} {
-		var seconds int64
-		switch value := raw.(type) {
-		case float64:
-			if value > 0 && value <= float64(maxLifetimeSeconds) && value == float64(int64(value)) {
-				seconds = int64(value)
-			}
-		case string:
-			parsed, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
-			if err == nil {
-				seconds = parsed
-			}
-		}
+		seconds := parseExpiresIn(raw)
 		if seconds > 0 && seconds <= maxLifetimeSeconds {
-			info.ExpiresAt = issued.Add(time.Duration(seconds) * time.Second)
-			break
+			return issued.Add(time.Duration(seconds) * time.Second)
 		}
 	}
-	return info, nil
+	return time.Time{}
 }
 
 // Parse only the captured .env, following Gemini's stored-key syntax and mode
@@ -384,111 +410,56 @@ func ParseClaudeExpiry(authDir string) (*ExpiryInfo, error) {
 // parseClaudeExpiryFiles locates and parses the Claude credential file for
 // authDir ("" means the live locations under HOME / CLAUDE_CONFIG_DIR).
 func parseClaudeExpiryFiles(authDir string) (*ExpiryInfo, error) {
-	homeDir, _ := os.UserHomeDir()
-
 	if authDir == "" {
-		var (
-			info *ExpiryInfo
-			err  error
-		)
+		// Resolve the same bounded, captured native authority as live health
+		// checks. An explicit config directory owns this login; absent or
+		// malformed credentials there cannot borrow another account's TTL.
+		// The keychain remains authoritative when applicable, but passive
+		// expiry inspection must never create or overwrite its disk mirror.
+		return ParseLiveExpiry(authfile.ClaudeAuthFiles())
+	}
 
-		var authCandidates []string
-		if cfg := os.Getenv("CLAUDE_CONFIG_DIR"); cfg != "" {
-			authCandidates = append(authCandidates, filepath.Join(cfg, "auth.json"))
+	// Saved profiles have their own authority. A present primary owns the
+	// result even when it is empty, malformed, or has no expiry; a stale
+	// sibling must never lend it another account's deadline or refresh grant.
+	// The nested layout is supported only when no flat credential is selected.
+	found := false
+	for _, relative := range []string{".credentials.json", "auth.json", "settings.json", ".claude.json", "config.json", filepath.Join("claude-code", "auth.json")} {
+		path := filepath.Join(authDir, relative)
+		if _, err := os.Lstat(path); os.IsNotExist(err) {
+			continue
+		} else if err != nil {
+			return nil, err
 		}
-
-		xdgConfig := os.Getenv("XDG_CONFIG_HOME")
-		if xdgConfig == "" {
-			xdgConfig = filepath.Join(homeDir, ".config")
+		found = true
+		name := filepath.Base(path)
+		data, err := readBoundedAuthFile(path, authfile.CredentialFileSizeLimit("claude", name))
+		if err != nil {
+			return nil, err
 		}
-		authCandidates = append(authCandidates, filepath.Join(xdgConfig, "claude-code", "auth.json"))
-
-		for _, candidate := range authCandidates {
-			info, err = parseOAuthFile(candidate)
-			if err == nil {
-				info.Source = candidate
-				return info, nil
+		if name == ".credentials.json" || name == "auth.json" {
+			return ParseClaudeCredentialExpiry(path, data)
+		}
+		if name == ".claude.json" {
+			info, err := ParseClaudeCredentialExpiry(path, data)
+			if !errors.Is(err, ErrNoExpiry) {
+				return info, err
 			}
 		}
-
-		// System state probing - check the actual credentials file location.
-		// On macOS the live token is in the login keychain and this file is
-		// its mirror, so refresh it first or expiry reads as unknown (#98).
-		credentialsPath := filepath.Join(homeDir, ".claude", ".credentials.json")
-		_, _ = keychain.EnsureMirror(credentialsPath)
-		info, err = parseClaudeCredentialsFile(credentialsPath)
-		if err == nil {
-			info.Source = credentialsPath
-			return info, nil
+		hasAuth, err := authfile.ClaudeCredentialMaterial(data, name)
+		if err != nil {
+			return nil, fmt.Errorf("invalid selected Claude %s: %w", name, err)
 		}
-
-		// Fallback to legacy locations for backwards compatibility
-		claudeJsonPath := filepath.Join(homeDir, ".claude.json")
-		info, err = parseOAuthFile(claudeJsonPath)
-		if err == nil {
-			info.Source = claudeJsonPath
-			return info, nil
+		if hasAuth {
+			// Settings helpers and API/session keys carry no bound OAuth TTL.
+			// Passive inspection must neither run a helper nor read live auth.
+			return nil, ErrNoExpiry
 		}
-
-		if _, statErr := os.Stat(credentialsPath); os.IsNotExist(statErr) {
-			if _, statErr2 := os.Stat(claudeJsonPath); os.IsNotExist(statErr2) {
-				missing := true
-				for _, candidate := range authCandidates {
-					if _, statErr3 := os.Stat(candidate); !os.IsNotExist(statErr3) {
-						missing = false
-						break
-					}
-				}
-				if missing {
-					return nil, ErrNoAuthFile
-				}
-			}
-		}
-
+	}
+	if found {
 		return nil, ErrNoExpiry
 	}
-
-	// Vault/profile probing - check for credentials file in vault
-	credentialsPath := filepath.Join(authDir, ".credentials.json")
-	info, err := parseClaudeCredentialsFile(credentialsPath)
-	if err == nil {
-		info.Source = credentialsPath
-		return info, nil
-	}
-
-	// Fallback to legacy vault structure
-	claudeJsonPath := filepath.Join(authDir, ".claude.json")
-	info, err = parseOAuthFile(claudeJsonPath)
-	if err == nil {
-		info.Source = claudeJsonPath
-		return info, nil
-	}
-
-	flatAuthPath := filepath.Join(authDir, "auth.json")
-	info, err = parseOAuthFile(flatAuthPath)
-	if err == nil {
-		info.Source = flatAuthPath
-		return info, nil
-	}
-
-	nestedAuthPath := filepath.Join(authDir, "claude-code", "auth.json")
-	info, err = parseOAuthFile(nestedAuthPath)
-	if err == nil {
-		info.Source = nestedAuthPath
-		return info, nil
-	}
-
-	if _, statErr := os.Stat(credentialsPath); os.IsNotExist(statErr) {
-		if _, statErr2 := os.Stat(claudeJsonPath); os.IsNotExist(statErr2) {
-			if _, statErr3 := os.Stat(flatAuthPath); os.IsNotExist(statErr3) {
-				if _, statErr4 := os.Stat(nestedAuthPath); os.IsNotExist(statErr4) {
-					return nil, ErrNoAuthFile
-				}
-			}
-		}
-	}
-
-	return nil, ErrNoExpiry
+	return nil, ErrNoAuthFile
 }
 
 // claudeCredentialsJSON represents the Claude Code credentials file structure.
@@ -634,18 +605,28 @@ func ParseCodexCredentialExpiry(data []byte) (*ExpiryInfo, error) {
 // auth.json. CAAM also persists expires_at from the refresh response so opaque
 // access tokens retain their known lifetime.
 type codexTokensJSON struct {
-	IDToken      string `json:"id_token"`
-	AccessToken  string `json:"access_token"`
-	RefreshToken string `json:"refresh_token"`
-	ExpiresAt    any    `json:"expires_at"`
+	IDToken           string `json:"id_token"`
+	IDTokenCamel      string `json:"idToken"`
+	AccessToken       string `json:"access_token"`
+	AccessTokenCamel  string `json:"accessToken"`
+	Token             string `json:"token"`
+	RefreshToken      string `json:"refresh_token"`
+	RefreshTokenCamel string `json:"refreshToken"`
+	ExpiresAt         any    `json:"expires_at"`
+	ExpiresAtCamel    any    `json:"expiresAt"`
+	Expires           any    `json:"expires"`
 }
 
 // codexAuthJSON is the subset of a Codex auth.json needed to locate JWTs in
 // either layout (nested under "tokens", or flat at the top level).
 type codexAuthJSON struct {
-	IDToken     string          `json:"id_token"`
-	AccessToken string          `json:"access_token"`
-	Tokens      codexTokensJSON `json:"tokens"`
+	IDToken          string          `json:"id_token"`
+	IDTokenCamel     string          `json:"idToken"`
+	AccessToken      string          `json:"access_token"`
+	AccessTokenCamel string          `json:"accessToken"`
+	Token            string          `json:"token"`
+	Expires          any             `json:"expires"`
+	Tokens           codexTokensJSON `json:"tokens"`
 }
 
 // parseCodexAuthJSON extracts expiry info from the contents of a Codex
@@ -668,14 +649,17 @@ func parseCodexAuthJSON(data []byte) (*ExpiryInfo, error) {
 		return nil, fmt.Errorf("parse JSON: %w", err)
 	}
 
-	if auth.Tokens.RefreshToken != "" {
+	if strings.TrimSpace(auth.Tokens.RefreshToken) != "" || strings.TrimSpace(auth.Tokens.RefreshTokenCamel) != "" {
 		info.HasRefreshToken = true
 	}
 
 	if info.ExpiresAt.IsZero() {
+		info.ExpiresAt = parseExpiryField(auth.Expires)
+	}
+	if info.ExpiresAt.IsZero() {
 		// A native rotation can retain old CAAM metadata. The current access
 		// token's own expiry takes precedence over that cached timestamp.
-		for _, token := range []string{auth.Tokens.AccessToken, auth.AccessToken} {
+		for _, token := range []string{auth.Tokens.AccessToken, auth.Tokens.AccessTokenCamel, auth.Tokens.Token, auth.AccessToken, auth.AccessTokenCamel, auth.Token} {
 			if exp := jwtExpiry(token); !exp.IsZero() {
 				info.ExpiresAt = exp
 				break
@@ -683,10 +667,15 @@ func parseCodexAuthJSON(data []byte) (*ExpiryInfo, error) {
 		}
 	}
 	if info.ExpiresAt.IsZero() {
-		info.ExpiresAt = parseExpiryField(auth.Tokens.ExpiresAt)
+		for _, expiry := range []any{auth.Tokens.ExpiresAt, auth.Tokens.ExpiresAtCamel, auth.Tokens.Expires} {
+			if parsed := parseExpiryField(expiry); !parsed.IsZero() {
+				info.ExpiresAt = parsed
+				break
+			}
+		}
 	}
 	if info.ExpiresAt.IsZero() {
-		for _, token := range []string{auth.Tokens.IDToken, auth.IDToken} {
+		for _, token := range []string{auth.Tokens.IDToken, auth.Tokens.IDTokenCamel, auth.IDToken, auth.IDTokenCamel} {
 			if exp := jwtExpiry(token); !exp.IsZero() {
 				info.ExpiresAt = exp
 				break
@@ -834,13 +823,13 @@ func ParseGrokExpiry(authPath string) (*ExpiryInfo, error) {
 
 // ParseAgyExpiry extracts token expiry from an Antigravity OAuth token.
 // An empty path reads the live credential: the macOS login keychain when
-// GEMINI_HOME is unset, otherwise the token file under GEMINI_HOME or
+// the native keychain bridge is selected, otherwise the token file under GEMINI_HOME or
 // ~/.gemini/antigravity-cli. The current agy CLI nests the grant under
 // token. Older files store token as an opaque string, and a deadline is
 // then an absolute field on the file. A nested refresh token is renewed by
 // agy itself, so a short access TTL is not a fault. caam does not refresh agy.
 func ParseAgyExpiry(path string) (*ExpiryInfo, error) {
-	if path == "" && os.Getenv("GEMINI_HOME") == "" && keychain.Enabled() {
+	if path == "" && keychain.AgyEnabled() {
 		data, err := keychain.ReadAgy()
 		if err == nil {
 			info, parseErr := ParseAgyToken(data)
@@ -865,7 +854,7 @@ func ParseAgyExpiry(path string) (*ExpiryInfo, error) {
 		}
 		path = filepath.Join(geminiHome, "antigravity-cli", "antigravity-oauth-token")
 	}
-	data, err := os.ReadFile(path)
+	data, err := readBoundedAuthFile(path, authfile.MaxDiscoveryFileBytes)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, ErrNoAuthFile
@@ -895,26 +884,33 @@ func ParseAgyToken(data []byte) (*ExpiryInfo, error) {
 		return nil, fmt.Errorf("parse JSON: %w", err)
 	}
 	grant := trimmed
+	legacy := false
 	if raw, ok := root["token"]; ok {
 		token := bytes.TrimSpace(raw)
-		if len(token) == 0 || token[0] != '{' {
+		if len(token) > 0 && token[0] == '{' {
+			grant = token
+		} else {
 			// Legacy string, null, or a non-object token. Top-level OAuth
 			// fields still count; otherwise there is no deadline to report.
-			info, err := parseOAuthJSON(agyDropRelativeLifetime(trimmed))
-			if err != nil {
-				return nil, ErrNoExpiry
-			}
-			if info.HasRefreshToken {
-				info.Renewable = true
-				info.SelfRefreshing = true
-			}
-			return info, nil
+			legacy = true
 		}
-		grant = token
 	}
 	info, err := parseOAuthJSON(agyDropRelativeLifetime(grant))
 	if err != nil {
+		if legacy {
+			return nil, ErrNoExpiry
+		}
 		return nil, err
+	}
+	if info.Fingerprint == "" {
+		// Antigravity also accepts "token" as the access-token field of
+		// the selected grant. Bind its deadline to that credential.
+		var alias struct {
+			Token string `json:"token"`
+		}
+		if json.Unmarshal(grant, &alias) == nil {
+			info.Fingerprint = credentialFingerprint(alias.Token)
+		}
 	}
 	if info.HasRefreshToken {
 		info.Renewable = true
@@ -1001,32 +997,26 @@ func parseGrokAuthJSON(data []byte) (*ExpiryInfo, error) {
 // that needs a re-login (issue #102). SelfRefreshing is set only for an OAuth
 // cache that caam cannot renew itself (see geminiCLIRenews).
 func ParseGeminiExpiry(authDir string) (*ExpiryInfo, error) {
-	checkSystem := false
-	if authDir == "" {
-		checkSystem = true
-		geminiHome := os.Getenv("GEMINI_HOME")
-		if geminiHome == "" {
-			homeDir, _ := os.UserHomeDir()
-			geminiHome = filepath.Join(homeDir, ".gemini")
-		}
-		authDir = geminiHome
+	checkSystem := authDir == ""
+	if checkSystem {
+		authDir = authfile.GeminiHome()
 	}
 
 	// The selected method owns health. Old OAuth caches commonly remain after
 	// switching to an API key or Vertex and must not supply that method's TTL.
 	settingsPath := filepath.Join(authDir, "settings.json")
-	settings, settingsErr := readGeminiModeFile(settingsPath)
+	settings, settingsErr := readBoundedAuthFile(settingsPath, authfile.MaxDiscoveryFileBytes)
 	if settingsErr != nil && !os.IsNotExist(settingsErr) {
 		return nil, settingsErr
 	}
-	selected, err := authfile.GeminiSelectedAuthType(settings)
+	selected, err := GeminiAuthMethod(authDir, settings)
 	if err != nil {
-		return nil, fmt.Errorf("%w: Gemini settings: %v", authfile.ErrInvalidCredentials, err)
+		return nil, fmt.Errorf("%w: Gemini auth selection: %v", authfile.ErrInvalidCredentials, err)
 	}
 	switch selected {
 	case "gemini-api-key":
 		path := filepath.Join(authDir, ".env")
-		data, err := readGeminiModeFile(path)
+		data, err := readBoundedAuthFile(path, authfile.MaxDiscoveryFileBytes)
 		if err != nil {
 			return nil, fmt.Errorf("%w: selected Gemini API key: %v", authfile.ErrInvalidCredentials, err)
 		}
@@ -1037,12 +1027,7 @@ func ParseGeminiExpiry(authDir string) (*ExpiryInfo, error) {
 		return info, err
 	case "vertex-ai":
 		if checkSystem {
-			path := getADCPath()
-			if info, err := parseADCFile(path); err == nil {
-				info.Renewable = info.HasRefreshToken
-				info.Source = path
-				return info, nil
-			}
+			return systemGeminiADC(authDir, settings)
 		}
 		// The vault does not capture Vertex ADC. Do not borrow a different
 		// account's OAuth credential or the invoking user's ambient ADC.
@@ -1115,6 +1100,69 @@ func ParseGeminiExpiry(authDir string) (*ExpiryInfo, error) {
 	return nil, ErrNoExpiry
 }
 
+// GeminiAuthMethod resolves the account's captured settings and native dotenv.
+// Explicit settings take precedence, so an unrelated or unreadable dotenv
+// cannot prevent a selected OAuth grant from being inspected or renewed.
+func GeminiAuthMethod(authDir string, settings []byte) (string, error) {
+	selected, err := authfile.GeminiEffectiveAuthType(settings, nil)
+	if err != nil || selected != "" {
+		return selected, err
+	}
+	dotenv, err := readGeminiDotenv(authDir)
+	if err != nil {
+		return "", err
+	}
+	return authfile.GeminiEffectiveAuthType(settings, dotenv)
+}
+
+func readGeminiDotenv(authDir string) ([]byte, error) {
+	path := filepath.Join(authDir, ".env")
+	dotenv, err := readBoundedAuthFile(path, authfile.MaxDiscoveryFileBytes)
+	if os.IsNotExist(err) {
+		// A dangling link is a configured source, not proof of an empty home.
+		if _, linkErr := os.Lstat(path); os.IsNotExist(linkErr) {
+			return nil, nil
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read Gemini dotenv selection: %w", err)
+	}
+	return dotenv, nil
+}
+
+// Only a native system query may follow an external ADC reference. Dotenv
+// paths are subject to Gemini's process-environment precedence, including
+// explicitly empty environment variables. Never guess the native CLI's cwd.
+func systemGeminiADC(authDir string, settings []byte) (*ExpiryInfo, error) {
+	dotenv, err := readGeminiDotenv(authDir)
+	if err != nil {
+		return nil, err
+	}
+	if mode, err := authfile.GeminiEffectiveAuthType(settings, dotenv); err != nil || mode != "vertex-ai" {
+		return nil, ErrNoExpiry
+	}
+	values, err := authfile.ParseGeminiEnv(dotenv)
+	if err != nil {
+		return nil, fmt.Errorf("%w: Gemini ADC configuration: %v", authfile.ErrInvalidCredentials, err)
+	}
+	path := resolveADCPath(func(key string) string {
+		if value, ok := os.LookupEnv(key); ok {
+			return value
+		}
+		return values[key]
+	})
+	if !filepath.IsAbs(path) {
+		return nil, ErrNoExpiry
+	}
+	info, err := parseADCFile(path)
+	if err != nil {
+		return nil, ErrNoExpiry
+	}
+	info.Renewable = info.HasRefreshToken
+	info.Source = path
+	return info, nil
+}
+
 // parseGeminiOAuthFile parses a Gemini OAuth cache, or the grant in a legacy
 // settings-only profile, and records who renews it.
 func parseGeminiOAuthFile(path string) (*ExpiryInfo, error) {
@@ -1152,37 +1200,41 @@ func geminiCLIRenews(data []byte, info *ExpiryInfo) bool {
 	return client.ID == "" || client.Secret == ""
 }
 
-// readGeminiModeFile bounds the small settings/key files required to choose a
-// credential before opening any potentially unused OAuth cache.
-func readGeminiModeFile(path string) ([]byte, error) {
+// readBoundedAuthFile reads a regular credential or settings file within the
+// native size limit for that artifact.
+func readBoundedAuthFile(path string, limit int64) ([]byte, error) {
 	fi, err := os.Stat(path)
 	if err != nil {
 		return nil, err
 	}
-	if !fi.Mode().IsRegular() || fi.Size() > authfile.MaxDiscoveryFileBytes {
-		return nil, fmt.Errorf("%w: Gemini settings/key source must be a bounded regular file", authfile.ErrInvalidCredentials)
+	if !fi.Mode().IsRegular() || fi.Size() > limit {
+		return nil, fmt.Errorf("%w: credential source must be a bounded regular file", authfile.ErrInvalidCredentials)
 	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, authfile.MaxDiscoveryFileBytes+1))
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
 		return nil, err
 	}
-	if int64(len(data)) > authfile.MaxDiscoveryFileBytes {
-		return nil, fmt.Errorf("%w: Gemini settings/key source is too large", authfile.ErrInvalidCredentials)
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("%w: credential source is too large", authfile.ErrInvalidCredentials)
 	}
 	return data, nil
 }
 
 func getADCPath() string {
-	if path := os.Getenv("GOOGLE_APPLICATION_CREDENTIALS"); path != "" {
+	return resolveADCPath(os.Getenv)
+}
+
+func resolveADCPath(getenv func(string) string) string {
+	if path := getenv("GOOGLE_APPLICATION_CREDENTIALS"); path != "" {
 		return path
 	}
 
-	if configDir := os.Getenv("CLOUDSDK_CONFIG"); configDir != "" {
+	if configDir := getenv("CLOUDSDK_CONFIG"); configDir != "" {
 		return filepath.Join(configDir, "application_default_credentials.json")
 	}
 
@@ -1268,29 +1320,8 @@ func parseOAuthJSON(data []byte) (*ExpiryInfo, error) {
 		return info, nil
 	}
 
-	// Try expires_in with issued_at
-	if expiresIn := parseExpiresIn(oauth.ExpiresIn); expiresIn > 0 {
-		issuedAt := parseExpiryField(oauth.IssuedAt)
-		if issuedAt.IsZero() {
-			issuedAt = parseExpiryField(oauth.IssuedTime)
-		}
-		if issuedAt.IsZero() {
-			// If issued_at is missing, assume now (common for OAuth tokens).
-			issuedAt = time.Now()
-		}
-		info.ExpiresAt = issuedAt.Add(time.Duration(expiresIn) * time.Second)
-		return info, nil
-	}
-	if expiresIn := parseExpiresIn(oauth.ExpiresInCamel); expiresIn > 0 {
-		issuedAt := parseExpiryField(oauth.IssuedAt)
-		if issuedAt.IsZero() {
-			issuedAt = parseExpiryField(oauth.IssuedTime)
-		}
-		if issuedAt.IsZero() {
-			// Without issued_at, assume now (less accurate but better than nothing)
-			issuedAt = time.Now()
-		}
-		info.ExpiresAt = issuedAt.Add(time.Duration(expiresIn) * time.Second)
+	if expiry := oauth.relativeExpiry(); !expiry.IsZero() {
+		info.ExpiresAt = expiry
 		return info, nil
 	}
 
@@ -1313,7 +1344,7 @@ type adcJSON struct {
 // parseADCFile reads Google ADC credentials.
 // ADC files don't contain expiry - they contain refresh tokens.
 func parseADCFile(path string) (*ExpiryInfo, error) {
-	data, err := os.ReadFile(path)
+	data, err := readBoundedAuthFile(path, authfile.MaxDiscoveryFileBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -1428,16 +1459,18 @@ func parseExpiresIn(v any) int64 {
 
 	switch val := v.(type) {
 	case float64:
-		return int64(val)
+		if val == float64(int64(val)) {
+			return int64(val)
+		}
 	case int64:
 		return val
 	case int:
 		return int64(val)
 	case string:
 		// Sometimes expires_in is a string number
-		var n int64
-		fmt.Sscanf(val, "%d", &n)
-		return n
+		if n, err := strconv.ParseInt(strings.TrimSpace(val), 10, 64); err == nil {
+			return n
+		}
 	}
 
 	return 0

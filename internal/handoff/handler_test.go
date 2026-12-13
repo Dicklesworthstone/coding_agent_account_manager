@@ -1,6 +1,7 @@
 package handoff
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -36,6 +37,7 @@ func TestRegistry_Get(t *testing.T) {
 		{"claude", false},
 		{"codex", false},
 		{"gemini", false},
+		{"agy", false},
 		{"unknown", true},
 	}
 
@@ -61,6 +63,29 @@ func TestGetHandler(t *testing.T) {
 
 	if h.Provider() != "claude" {
 		t.Errorf("Provider() = %q, want claude", h.Provider())
+	}
+}
+
+func TestAGYHandlerObservesWithoutInteractiveAccountMutation(t *testing.T) {
+	h := GetHandler("agy")
+	if h == nil || h.Provider() != "agy" {
+		t.Fatal("AGY must enter the output-monitoring path")
+	}
+	if !errors.Is(h.PreflightLogin(), ErrInteractiveLoginUnsupported) || h.LoginCommand() != "" {
+		t.Fatal("AGY was exposed as a supported interactive login transition")
+	}
+	// A nil controller is intentional: an observation-only handler must not
+	// issue any terminal operation, even when called directly.
+	if !errors.Is(h.TriggerLogin(nil), ErrInteractiveLoginUnsupported) {
+		t.Fatal("AGY trigger did not refuse the unsupported transition")
+	}
+	for _, output := range []string{"Successfully authenticated", "Opening browser", "Authentication failed", "Individual quota reached"} {
+		if h.IsLoginInProgress(output) || h.IsLoginComplete(output) {
+			t.Fatal("ordinary AGY output was treated as an injected login")
+		}
+		if failed, _ := h.IsLoginFailed(output); failed {
+			t.Fatal("ordinary AGY output was treated as an injected login failure")
+		}
 	}
 }
 
@@ -221,8 +246,19 @@ func TestCodexLoginHandler(t *testing.T) {
 	})
 
 	t.Run("LoginCommand", func(t *testing.T) {
-		if h.LoginCommand() != "codex login" {
-			t.Errorf("LoginCommand() = %q, want 'codex login'", h.LoginCommand())
+		if h.LoginCommand() != "" {
+			t.Errorf("LoginCommand() = %q, want no in-session command", h.LoginCommand())
+		}
+	})
+
+	t.Run("RejectsUnsupportedTransition", func(t *testing.T) {
+		if err := h.PreflightLogin(); !errors.Is(err, ErrInteractiveLoginUnsupported) {
+			t.Fatalf("preflight = %v, want unsupported interactive login", err)
+		}
+		// A nil controller deliberately panics if the handler touches the
+		// terminal. Even a direct caller must never send a shell command.
+		if err := h.TriggerLogin(nil); !errors.Is(err, ErrInteractiveLoginUnsupported) {
+			t.Fatalf("trigger = %v, want unsupported interactive login", err)
 		}
 	})
 

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -13,6 +15,618 @@ import (
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 )
+
+func TestAccountIdentityUsesSelectedCredential(t *testing.T) {
+	for _, tc := range []struct {
+		name, tool  string
+		first, next map[string]string
+		match       bool
+	}{
+		{
+			name: "Codex key ignores leftover OAuth", tool: "codex", match: true,
+			first: map[string]string{"auth.json": `{"auth_mode":"apikey","OPENAI_API_KEY":"synthetic-key","tokens":{"access_token":"unused-one"}}`},
+			next:  map[string]string{"auth.json": `{"auth_mode":"api-key","apiKey":"synthetic-key","tokens":"unused malformed slot","display":"renamed"}`},
+		},
+		{
+			name: "Codex normalized aliases", tool: "codex", match: true,
+			first: map[string]string{"auth.json": `{"access_token":"synthetic-access","refresh_token":"synthetic-refresh","account_id":"workspace"}`},
+			next:  map[string]string{"auth.json": `{"tokens":{"accessToken":"synthetic-access","refreshToken":"synthetic-refresh","accountId":"workspace"},"last_refresh":"2026-12-03T12:00:00Z"}`},
+		},
+		{
+			name: "Codex access refresh retains grant", tool: "codex", match: true,
+			first: map[string]string{"auth.json": `{"access_token":"synthetic-first","refresh_token":"synthetic-refresh","account_id":"workspace"}`},
+			next:  map[string]string{"auth.json": `{"access_token":"synthetic-second","refresh_token":"synthetic-refresh","account_id":"workspace"}`},
+		},
+		{
+			name: "Codex workspace remains distinct", tool: "codex",
+			first: map[string]string{"auth.json": `{"access_token":"synthetic-access","refresh_token":"synthetic-refresh","account_id":"one"}`},
+			next:  map[string]string{"auth.json": `{"access_token":"synthetic-access","refresh_token":"synthetic-refresh","account_id":"two"}`},
+		},
+		{
+			name: "Codex key cannot alias OAuth", tool: "codex",
+			first: map[string]string{"auth.json": `{"auth_mode":"apikey","OPENAI_API_KEY":"synthetic-access"}`},
+			next:  map[string]string{"auth.json": `{"access_token":"synthetic-access"}`},
+		},
+		{
+			name: "Gemini access refresh retains grant", tool: "gemini", match: true,
+			first: map[string]string{"oauth_creds.json": `{"access_token":"synthetic-first","refresh_token":"synthetic-refresh","expiry_date":1900000000000}`},
+			next:  map[string]string{"oauth_creds.json": `{"accessToken":"synthetic-second","refreshToken":"synthetic-refresh","expiry_date":1900003600000}`},
+		},
+		{
+			name: "Gemini selected key ignores cache", tool: "gemini", match: true,
+			first: map[string]string{"settings.json": `{"selectedAuthType":"gemini-api-key"}`, ".env": "GEMINI_API_KEY=synthetic-key\n", "oauth_creds.json": `{"access_token":"unused-one"}`},
+			next:  map[string]string{"settings.json": `{"security":{"auth":{"selectedType":"gemini-api-key"}},"theme":"dark"}`, ".env": "export GEMINI_API_KEY='synthetic-key' # saved alias\n", "oauth_creds.json": `broken unused cache`},
+		},
+		{
+			name: "Claude legacy and modern exact pair", tool: "claude", match: true,
+			first: map[string]string{claudeCredentialsFile: `{"claudeAiOauth":{"accessToken":"synthetic-access","refreshToken":"synthetic-refresh","expiresAt":1900000000000}}`},
+			next:  map[string]string{"auth.json": `{"access_token":"synthetic-access","refresh_token":"synthetic-refresh","expires_at":1900003600,"display":"alias"}`},
+		},
+		{
+			name: "Claude shared refresh alone is not ownership", tool: "claude",
+			first: map[string]string{claudeCredentialsFile: `{"claudeAiOauth":{"accessToken":"synthetic-first","refreshToken":"synthetic-refresh"}}`},
+			next:  map[string]string{claudeCredentialsFile: `{"claudeAiOauth":{"accessToken":"synthetic-second","refreshToken":"synthetic-refresh"}}`},
+		},
+		{
+			name: "Claude helper is dynamic", tool: "claude",
+			first: map[string]string{"settings.json": `{"apiKeyHelper":"get-current-account"}`},
+			next:  map[string]string{"settings.json": `{"apiKeyHelper":"get-current-account"}`},
+		},
+		{
+			name: "Cursor key ignores unused session", tool: "cursor", match: true,
+			first: map[string]string{"auth.json": `{"apiKey":"synthetic-key","accessToken":"unused-one"}`},
+			next:  map[string]string{"auth.json": `{"apiKey":"synthetic-key","accessToken":"unused-two","expiresAt":1900000000000}`},
+		},
+		{
+			name: "Cursor metadata is not a grant", tool: "cursor",
+			first: map[string]string{"cli-config.json": `{"authInfo":{"email":"shared@example.com"}}`},
+			next:  map[string]string{"cli-config.json": `{"authInfo":{"email":"shared@example.com"}}`},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, fs, _ := discoveryFixture(t, tc.tool, tc.first)
+			writeSwitchProfile(t, v, tc.tool, "renamed", tc.next)
+			first, err := CaptureLiveIdentity(fs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			next, err := v.CaptureProfileIdentity(fs, "renamed")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if first.SameAccount(next) != tc.match || next.SameAccount(first) != tc.match {
+				t.Fatalf("selected credential alias match = %v; want %v", first.SameAccount(next), tc.match)
+			}
+			if first != nil {
+				data, err := first.MarshalBinary()
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, private := range []string{"synthetic", "unused", "example.com", "workspace"} {
+					if bytes.Contains(data, []byte(private)) {
+						t.Fatalf("persisted identity exposed private material %q", private)
+					}
+				}
+				reopened, err := ParseAccountIdentity(tc.tool, data)
+				if err != nil || !reopened.SameCredential(first) || reopened.SameAccount(next) != tc.match {
+					t.Fatalf("persisted identity changed account comparison: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestPersistedAccountIdentityRejectsMalformedRecords(t *testing.T) {
+	_, fs, _ := discoveryFixture(t, "codex", map[string]string{"auth.json": `{"access_token":"SYNTHETIC-PRIVATE-TOKEN","refresh_token":"SYNTHETIC-REFRESH","account_id":"SYNTHETIC-WORKSPACE"}`})
+	account, err := CaptureLiveIdentity(fs)
+	if err != nil || account == nil {
+		t.Fatalf("capture fixture account: %v", err)
+	}
+	data, err := account.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := string(data)
+	for _, invalid := range []string{
+		"", "null", "{}", strings.Repeat("x", 1025),
+		valid + `{}`, valid[:len(valid)-1] + `,"token":"SYNTHETIC-PRIVATE-TOKEN"}`,
+		strings.Replace(valid, `"version":1`, `"version":2`, 1),
+		strings.Replace(valid, `"version":1`, `"version":1,"version":1`, 1),
+		strings.Replace(valid, `"method":"oauth"`, `"method":"unknown"`, 1),
+		strings.Replace(valid, account.credential, "SYNTHETIC-PRIVATE-TOKEN", 1),
+		strings.Replace(valid, account.credential, strings.ToUpper(account.credential), 1),
+		strings.Replace(valid, account.credential, "", 1),
+	} {
+		if got, err := ParseAccountIdentity("codex", []byte(invalid)); err == nil || got != nil || strings.Contains(err.Error(), "SYNTHETIC") {
+			t.Fatalf("malformed record accepted or disclosed: identity=%v err=%v", got, err)
+		}
+	}
+	if _, err := ParseAccountIdentity("claude", data); err == nil {
+		t.Fatal("persisted identity crossed providers")
+	}
+	if _, err := (*AccountIdentity)(nil).MarshalBinary(); err == nil {
+		t.Fatal("unknown identity was persisted as a known account")
+	}
+}
+
+func TestSameCredentialDistinguishesAccountRenewal(t *testing.T) {
+	v, fs, _ := discoveryFixture(t, "codex", map[string]string{"auth.json": `{"access_token":"synthetic-before","refresh_token":"synthetic-refresh","account_id":"workspace"}`})
+	first, err := CaptureLiveIdentity(fs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeSwitchProfile(t, v, "codex", "renewed", map[string]string{"auth.json": `{"access_token":"synthetic-after","refresh_token":"synthetic-refresh","account_id":"workspace"}`})
+	renewed, err := v.CaptureProfileIdentity(fs, "renewed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !first.SameAccount(renewed) || first.SameCredential(renewed) || renewed.SameCredential(first) || first.SameCredential(nil) || (*AccountIdentity)(nil).SameCredential(first) {
+		t.Fatal("quota evidence outlived its selected credential generation")
+	}
+}
+
+func TestAccountIdentityFreezesAttemptAcrossProfileReplacement(t *testing.T) {
+	v, fs, liveDir, prior, target := switchRecoveryFixture(t, "codex")
+	attempted, err := CaptureLiveIdentity(fs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeSwitchProfile(t, v, "codex", "alias", prior)
+	writeSwitchProfile(t, v, "codex", "original", target)
+	writeFixtureFile(t, filepath.Join(liveDir, "auth.json"), target["auth.json"])
+	alias, err := v.CaptureProfileIdentity(fs, "alias")
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement, err := v.CaptureProfileIdentity(fs, "original")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !attempted.SameAccount(alias) || attempted.SameAccount(replacement) {
+		t.Fatal("replacing a profile or native credential changed the earlier attempt")
+	}
+	encoded, err := json.Marshal(attempted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(encoded) != "{}" || fmt.Sprintf("%v %+v %#v", attempted, attempted, attempted) != "<account identity> <account identity> <account identity>" {
+		t.Fatal("account observations exposed their internal material")
+	}
+	if attempted.SameAccount(nil) || (*AccountIdentity)(nil).SameAccount(attempted) {
+		t.Fatal("unknown identities matched a known account")
+	}
+}
+
+func TestAccountIdentityUsesBoundClaudeAccountAndOrganization(t *testing.T) {
+	f := newClaudeRotationFixture(t)
+	f.writeLive(aliceGen1, aliceSettings(1))
+	first, err := CaptureLiveIdentity(f.fileSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, credentials string
+		match             bool
+	}{
+		{"refreshed account", aliceGen2, true},
+		{"different organization", aliceTeamGen1, false},
+		{"different account", bobGen1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.writeProfile("candidate", tc.credentials, "")
+			candidate, err := f.vault.CaptureProfileIdentity(f.fileSet, "candidate")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if first.SameAccount(candidate) != tc.match {
+				t.Fatalf("bound owner match = %v", first.SameAccount(candidate))
+			}
+		})
+	}
+	// Replacing only the grant must not let an old owner proof identify it.
+	writeFixtureFile(t, f.profileFile("candidate", claudeCredentialsFile), aliceGen2)
+	if _, err := f.vault.CaptureProfileIdentity(f.fileSet, "candidate"); err == nil {
+		t.Fatal("stale binding identified a substituted credential")
+	}
+}
+
+func TestConfirmLiveAccountChecksSelectedGrantWithoutMutation(t *testing.T) {
+	const original = `{"access_token":"synthetic-first","refresh_token":"synthetic-refresh","account_id":"workspace-a"}`
+	for _, tc := range []struct {
+		name, credential string
+		accepted         bool
+	}{
+		{"unchanged", original, true},
+		{"access renewed", `{"access_token":"synthetic-renewed","refresh_token":"synthetic-refresh","account_id":"workspace-a"}`, true},
+		{"same tokens different workspace", `{"access_token":"synthetic-first","refresh_token":"synthetic-refresh","account_id":"workspace-b"}`, false},
+		{"unknown replacement", `{"access_token":"synthetic-other","refresh_token":"synthetic-other-refresh","account_id":"workspace-a"}`, false},
+		{"no credential", `{}`, false},
+		{"malformed credential", `{"access_token":`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, fs, liveDir := discoveryFixture(t, "codex", map[string]string{"auth.json": original})
+			expected, err := CaptureLiveIdentity(fs)
+			if err != nil || expected == nil {
+				t.Fatalf("capture initial account: %v", err)
+			}
+			path := filepath.Join(liveDir, "auth.json")
+			writeFixtureFile(t, path, tc.credential)
+			before, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			observed, err := v.ConfirmLiveAccount(context.Background(), fs, expected)
+			if (err == nil) != tc.accepted || (observed != nil) != tc.accepted {
+				t.Fatalf("confirmation accepted=%v, identity present=%v; want %v", err == nil, observed != nil, tc.accepted)
+			}
+			if tc.accepted {
+				current, captureErr := CaptureLiveIdentity(fs)
+				if captureErr != nil || !observed.SameCredential(current) || !expected.SameAccount(observed) {
+					t.Fatalf("confirmed identity did not describe the current same-account grant: %v", captureErr)
+				}
+			}
+			after, statErr := os.Stat(path)
+			if statErr != nil || readFixtureFile(t, path) != tc.credential || !os.SameFile(before, after) || before.Mode() != after.Mode() || !before.ModTime().Equal(after.ModTime()) {
+				t.Fatalf("confirmation changed native authentication: %v", statErr)
+			}
+			if observed, err := v.ConfirmLiveAccount(context.Background(), fs, nil); err == nil || observed != nil {
+				t.Fatal("unknown selected account authorized completion")
+			}
+		})
+	}
+}
+
+func TestConfirmLiveAccountVerifiesRotatedClaudeOwnership(t *testing.T) {
+	for _, scenario := range []string{
+		"unchanged", "renewed", "cached renewal", "different account", "different organization",
+		"unavailable", "wrong token proof", "cancelled", "source replaced", "proof replaced",
+	} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newClaudeRotationFixture(t)
+			f.writeLive(aliceGen1, aliceSettings(1))
+			expected, err := CaptureLiveIdentity(f.fileSet)
+			if err != nil || expected == nil {
+				t.Fatalf("capture original Claude account: %v", err)
+			}
+			next := aliceGen2
+			switch scenario {
+			case "unchanged":
+				next = aliceGen1
+			case "different account":
+				next = bobGen1
+			case "different organization":
+				next = aliceTeamGen1
+			}
+			writeFixtureFile(t, f.liveCreds, next)
+			if scenario == "cached renewal" {
+				f.writeProfile("renewed-copy", next, "")
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			verify := f.vault.ClaudeIdentityVerifier
+			calls := 0
+			cachePath := filepath.Join(filepath.Dir(f.liveCreds), identity.ClaudeIdentityCacheFile)
+			paths := []string{f.liveCreds, f.liveSettings, cachePath}
+			type capturedFile struct {
+				data string
+				info os.FileInfo
+			}
+			capture := func() map[string]capturedFile {
+				files := make(map[string]capturedFile)
+				for _, path := range paths {
+					info, err := os.Stat(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					files[path] = capturedFile{data: readFixtureFile(t, path), info: info}
+				}
+				return files
+			}
+			before := capture()
+			f.vault.ClaudeIdentityVerifier = func(ctx context.Context, credential []byte) (*identity.ClaudeIdentityBinding, error) {
+				calls++
+				if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > 5*time.Second {
+					t.Fatal("verification did not have a bounded deadline")
+				}
+				if string(credential) != next {
+					t.Fatal("verification did not use the captured new grant")
+				}
+				binding, err := verify(ctx, credential)
+				switch scenario {
+				case "unavailable":
+					return nil, fmt.Errorf("synthetic-private-token-must-not-escape")
+				case "wrong token proof":
+					return verify(ctx, []byte(aliceGen1))
+				case "cancelled":
+					cancel()
+				case "source replaced":
+					writeFixtureFile(t, f.liveCreds, bobGen1)
+					before = capture()
+				case "proof replaced":
+					changed := *binding
+					changed.Identity.OrganizationID = rotTeamOrg
+					metadata, marshalErr := json.Marshal(map[string]any{"claude_identity": &changed})
+					if marshalErr != nil {
+						t.Fatal(marshalErr)
+					}
+					writeFixtureFile(t, cachePath, string(metadata))
+					before = capture()
+				}
+				return binding, err
+			}
+			observed, err := f.vault.ConfirmLiveAccount(ctx, f.fileSet, expected)
+			accepted := scenario == "unchanged" || scenario == "renewed" || scenario == "cached renewal"
+			if (err == nil) != accepted || (observed != nil) != accepted {
+				t.Fatalf("confirmation accepted=%v identity present=%v; want %v: %v", err == nil, observed != nil, accepted, err)
+			}
+			wantCalls := 1
+			if scenario == "unchanged" || scenario == "cached renewal" {
+				wantCalls = 0
+			}
+			if calls != wantCalls {
+				t.Fatalf("provider calls=%d, want %d", calls, wantCalls)
+			}
+			if accepted && (!expected.SameAccount(observed) || scenario != "unchanged" && expected.SameCredential(observed)) {
+				t.Fatal("confirmation lost the stable account or retained the old token generation")
+			}
+			if scenario == "cancelled" && !errors.Is(err, context.Canceled) {
+				t.Fatalf("caller cancellation lost: %v", err)
+			}
+			if err != nil && strings.Contains(err.Error(), "synthetic-private-token") {
+				t.Fatal("verifier error exposed credential diagnostics")
+			}
+			for path, want := range before {
+				info, statErr := os.Stat(path)
+				if statErr != nil || readFixtureFile(t, path) != want.data || !os.SameFile(info, want.info) || info.Mode() != want.info.Mode() || !info.ModTime().Equal(want.info.ModTime()) {
+					t.Fatalf("confirmation rewrote credential or identity state at %s: %v", path, statErr)
+				}
+			}
+		})
+	}
+}
+
+func TestCodexAccountIdentityRejectsConflictingWorkspaceClaims(t *testing.T) {
+	token := discoveryJWT(t, map[string]interface{}{"sub": "user", "https://api.openai.com/auth": map[string]interface{}{"chatgpt_account_id": "workspace-a"}})
+	for _, auth := range []string{
+		fmt.Sprintf(`{"account_id":"workspace-b","access_token":%q}`, token),
+		fmt.Sprintf(`{"tokens":{"accountId":"workspace-b","accessToken":%q}}`, token),
+		`{"tokens":{"account_id":"workspace-a","accountId":"workspace-b","access_token":"opaque"}}`,
+	} {
+		v, fs, _ := discoveryFixture(t, "codex", map[string]string{"auth.json": auth})
+		writeSwitchProfile(t, v, "codex", "candidate", map[string]string{"auth.json": auth})
+		if _, err := CaptureLiveIdentity(fs); err == nil {
+			t.Fatal("conflicting native scope accepted")
+		}
+		if _, err := v.CaptureProfileIdentity(fs, "candidate"); err == nil {
+			t.Fatal("conflicting saved scope accepted")
+		}
+	}
+}
+
+func TestAccountIdentityUsesSelectedNestedCodexIdentity(t *testing.T) {
+	selected := discoveryJWT(t, map[string]interface{}{"sub": "selected-user", "https://api.openai.com/auth": map[string]interface{}{"chatgpt_account_id": "selected-workspace"}})
+	stale := discoveryJWT(t, map[string]interface{}{"sub": "stale-user", "https://api.openai.com/auth": map[string]interface{}{"chatgpt_account_id": "stale-workspace"}})
+	clean := fmt.Sprintf(`{"access_token":%q,"refresh_token":"synthetic-selected-refresh","account_id":"selected-workspace"}`, selected)
+	for _, rootFields := range []string{
+		fmt.Sprintf(`"account_id":"stale-workspace","id_token":%q`, stale),
+		`"account_id":null,"accountId":"stale-workspace","id_token":{"unused":true}`,
+	} {
+		v, fs, _ := discoveryFixture(t, "codex", map[string]string{"auth.json": clean})
+		// The selected token claims own the scope even without an account_id
+		// mirror inside tokens. A root selector cannot lend it another scope.
+		nested := fmt.Sprintf(`{%s,"tokens":{"access_token":%q,"refresh_token":"synthetic-selected-refresh"}}`, rootFields, selected)
+		writeSwitchProfile(t, v, "codex", "alias", map[string]string{"auth.json": nested})
+		first, err := CaptureLiveIdentity(fs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		alias, err := v.CaptureProfileIdentity(fs, "alias")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !first.SameAccount(alias) {
+			t.Fatal("unused root identity hid an exhausted selected-account alias")
+		}
+		parsed, err := ParseCodexCredential([]byte(nested))
+		if err != nil || parsed.AccountID != "selected-workspace" || parsed.Subject != "selected-user" || parsed.RefreshToken != "synthetic-selected-refresh" {
+			t.Fatalf("selected scope = %q, %v", parsed.AccountID, err)
+		}
+	}
+}
+
+func TestAccountIdentityScopesRotatedOAuthOwners(t *testing.T) {
+	for _, tc := range []struct {
+		name, tool, workspace, secondSubject, secondRefresh string
+		match                                               bool
+	}{
+		{"Codex both tokens rotated", "codex", "workspace", "alice", "second-refresh", true},
+		{"Codex different workspace member", "codex", "workspace", "bob", "first-refresh", false},
+		{"Codex unknown workspace different user", "codex", "", "bob", "first-refresh", false},
+		{"Gemini different user", "gemini", "", "bob", "first-refresh", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := func(subject, refresh string, generation int) map[string]string {
+				claims := map[string]interface{}{"sub": subject, "iat": 1700000000 + generation}
+				if tc.workspace != "" {
+					claims["https://api.openai.com/auth"] = map[string]interface{}{"chatgpt_account_id": tc.workspace}
+				}
+				token := discoveryJWT(t, claims)
+				name := "auth.json"
+				if tc.tool == "gemini" {
+					name = "oauth_creds.json"
+				}
+				return map[string]string{name: fmt.Sprintf(`{"access_token":%q,"refresh_token":%q,"id_token":%q}`, token, refresh, token)}
+			}
+			v, fs, _ := discoveryFixture(t, tc.tool, files("alice", "first-refresh", 1))
+			writeSwitchProfile(t, v, tc.tool, "candidate", files(tc.secondSubject, tc.secondRefresh, 2))
+			first, err := CaptureLiveIdentity(fs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			second, err := v.CaptureProfileIdentity(fs, "candidate")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if first.SameAccount(second) != tc.match {
+				t.Fatalf("rotated owner match = %v", first.SameAccount(second))
+			}
+		})
+	}
+}
+
+func TestSwitchExcludesAccountBeforePreservingOrInstalling(t *testing.T) {
+	for _, tool := range []string{"codex", "gemini"} {
+		t.Run(tool, func(t *testing.T) {
+			v, fs, liveDir, prior, target := switchRecoveryFixture(t, tool)
+			exhausted, err := v.CaptureProfileIdentity(fs, "target")
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeSwitchProfile(t, v, tool, "renamed", target)
+			result, err := v.Switch(fs, "renamed", SwitchOptions{BackupMode: "always", PreserveOriginal: true, ExcludedIdentities: []*AccountIdentity{exhausted}})
+			if err == nil || !strings.Contains(err.Error(), "already attempted") {
+				t.Fatalf("excluded switch = %+v, %v", result, err)
+			}
+			if result.RestoreStarted || result.AutoBackup != "" || result.OriginalBackup || result.InstalledIdentity != nil {
+				t.Fatalf("excluded alias caused a mutation: %+v", result)
+			}
+			for name, want := range prior {
+				if readFixtureFile(t, filepath.Join(liveDir, name)) != want {
+					t.Fatal("excluded alias changed the native login")
+				}
+			}
+			profiles, err := v.List(tool)
+			if err != nil || len(profiles) != 3 {
+				t.Fatalf("exclusion created a recovery profile: %v, %v", profiles, err)
+			}
+		})
+	}
+}
+
+func TestSwitchExpectedIncomingRejectsChangedGrantBeforeMutation(t *testing.T) {
+	for _, tool := range []string{"codex", "gemini"} {
+		for _, mutation := range []string{"replacement", "renewal"} {
+			t.Run(tool+"/"+mutation, func(t *testing.T) {
+				v, fs, liveDir, prior, target := switchRecoveryFixture(t, tool)
+				measured, err := v.CaptureProfileIdentity(fs, "target")
+				if err != nil || measured == nil {
+					t.Fatalf("capture measured target: %v", err)
+				}
+				changed := prior
+				if mutation == "renewal" {
+					changed = make(map[string]string, len(target))
+					for name, data := range target {
+						changed[name] = strings.ReplaceAll(data, "synthetic-target", "synthetic-renewed")
+					}
+				}
+				writeSwitchProfile(t, v, tool, "target", changed)
+				current, err := v.CaptureProfileIdentity(fs, "target")
+				if err != nil || current == nil || measured.SameCredential(current) || measured.SameAccount(current) != (mutation == "renewal") {
+					t.Fatalf("fixture did not change the expected account or grant: %v", err)
+				}
+				result, err := v.Switch(fs, "target", SwitchOptions{
+					BackupMode: "always", PreserveOriginal: true, ExpectedIncoming: measured,
+				})
+				if err == nil || !strings.Contains(err.Error(), "incoming credential changed") || result == nil {
+					t.Fatalf("changed grant inherited measured eligibility: %+v, %v", result, err)
+				}
+				if result.RestoreStarted || result.KeptLive || result.AutoBackup != "" || result.OriginalBackup || result.ResnapshottedProfile != "" || result.InstalledIdentity != nil {
+					t.Fatalf("stale quota caused a preservation or activation mutation: %+v", result)
+				}
+				for name, want := range prior {
+					if readFixtureFile(t, filepath.Join(liveDir, name)) != want || readFixtureFile(t, v.BackupPath(tool, "original", name)) != want {
+						t.Fatalf("rejected switch changed the outgoing %s", name)
+					}
+				}
+				for name, want := range changed {
+					if readFixtureFile(t, v.BackupPath(tool, "target", name)) != want {
+						t.Fatalf("rejected switch changed the incoming %s", name)
+					}
+				}
+				if profiles, err := v.List(tool); err != nil || !reflect.DeepEqual(profiles, []string{"original", "target"}) {
+					t.Fatalf("rejected switch created recovery profiles: %v, %v", profiles, err)
+				}
+				// A fresh measurement of the actual saved grant can authorize it.
+				result, err = v.Switch(fs, "target", SwitchOptions{ExpectedIncoming: current})
+				if err != nil || result == nil || !result.InstalledIdentity.SameCredential(current) {
+					t.Fatalf("current measured grant could not activate: %+v, %v", result, err)
+				}
+			})
+		}
+	}
+}
+
+func TestSwitchInstalledIdentityDescribesKeptLiveGrant(t *testing.T) {
+	old := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+	saved := selectedSwitchFiles(t, "codex", "", "same@example.com", old)
+	live := selectedSwitchFiles(t, "codex", "", "same@example.com", old.Add(time.Hour))
+	saved["auth.json"] = strings.ReplaceAll(saved["auth.json"], "synthetic-shared-refresh", "old-refresh")
+	v, fs, livePath := setupCodexRestore(t, []byte(saved["auth.json"]), []byte(live["auth.json"]))
+	actual, err := CaptureLiveIdentity(fs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	incoming, err := v.CaptureProfileIdentity(fs, "acct")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if actual.SameAccount(incoming) {
+		t.Fatal("fixture must lack enough owner proof to equate different grants")
+	}
+	result, err := v.Switch(fs, "acct", SwitchOptions{BackupMode: "always", ExcludedIdentities: []*AccountIdentity{actual}})
+	if err == nil || result.RestoreStarted || result.InstalledIdentity != nil || result.AutoBackup != "" {
+		t.Fatalf("kept exhausted live grant was not refused: %+v, %v", result, err)
+	}
+	if readFixtureFile(t, livePath) != live["auth.json"] {
+		t.Fatal("refused kept-live account changed")
+	}
+	result, err = v.Switch(fs, "acct", SwitchOptions{BackupMode: "always", PreserveOriginal: true, ExpectedIncoming: incoming})
+	if err == nil || !strings.Contains(err.Error(), "measured incoming account") || result.RestoreStarted || result.KeptLive || result.InstalledIdentity != nil || result.AutoBackup != "" || result.OriginalBackup {
+		t.Fatalf("same display email lent quota to an unproven kept-live account: %+v, %v", result, err)
+	}
+	if readFixtureFile(t, livePath) != live["auth.json"] || readFixtureFile(t, v.BackupPath("codex", "acct", "auth.json")) != saved["auth.json"] {
+		t.Fatal("refusing an unproven kept-live account changed credentials")
+	}
+	result, err = v.Switch(fs, "acct", SwitchOptions{})
+	if err != nil || !result.KeptLive || !result.InstalledIdentity.SameAccount(actual) || result.InstalledIdentity.SameAccount(incoming) {
+		t.Fatalf("kept-live identity described the stale saved grant: %+v, %v", result, err)
+	}
+}
+
+func TestSwitchInstalledIdentityUsesCapturedFileTarget(t *testing.T) {
+	for _, tc := range []struct{ tool, target, live string }{
+		{"codex", `{"access_token":"synthetic-target","refresh_token":"target-refresh"}`, `{"access_token":"synthetic-original","refresh_token":"original-refresh"}`},
+		{"grok", `{"access_token":"synthetic-target","refresh_token":"target-refresh"}`, `{"access_token":"synthetic-original","refresh_token":"original-refresh"}`},
+		{"opencode", `{"openai":{"type":"api","key":"synthetic-target"}}`, `{"openai":{"type":"api","key":"synthetic-original"}}`},
+		{"cursor", `{"apiKey":"synthetic-target"}`, `{"apiKey":"synthetic-original"}`},
+	} {
+		for _, emptyLive := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/empty=%v", tc.tool, emptyLive), func(t *testing.T) {
+				initial := map[string]string{"auth.json": tc.live}
+				if emptyLive {
+					initial = nil
+				}
+				v, fs, liveDir := discoveryFixture(t, tc.tool, initial)
+				writeSwitchProfile(t, v, tc.tool, "acct", map[string]string{"auth.json": tc.target})
+				expected, err := v.CaptureProfileIdentity(fs, "acct")
+				if err != nil {
+					t.Fatal(err)
+				}
+				result, err := v.Switch(fs, "acct", SwitchOptions{})
+				if err != nil || !result.InstalledIdentity.SameAccount(expected) || result.Recovery != nil {
+					t.Fatalf("ordinary activation failed to capture installed target: %+v, %v", result, err)
+				}
+				if readFixtureFile(t, filepath.Join(liveDir, "auth.json")) != tc.target {
+					t.Fatal("activation did not install selected bytes")
+				}
+				writeFixtureFile(t, v.BackupPath(tc.tool, "acct", "auth.json"), `{"access_token":"later-replacement"}`)
+				if !result.InstalledIdentity.SameAccount(expected) {
+					t.Fatal("installed observation changed after source replacement")
+				}
+			})
+		}
+	}
+}
 
 func TestHasAuthFilesReadOnlyFileSources(t *testing.T) {
 	for _, tc := range []struct {
@@ -512,9 +1126,16 @@ func TestSwitchKeepsNewerSameAccountBeforeAnyWrites(t *testing.T) {
 	f := newClaudeRotationFixture(t)
 	f.writeProfile("alice", aliceGen1, aliceSettings(1))
 	f.writeLive(aliceGen2, aliceSettings(9))
-	result, err := f.vault.Switch(f.fileSet, "alice", SwitchOptions{BackupMode: "always", PreserveOriginal: true})
+	measured, err := f.vault.CaptureProfileIdentity(f.fileSet, "alice")
+	if err != nil || measured == nil {
+		t.Fatalf("capture measured Claude account: %v", err)
+	}
+	result, err := f.vault.Switch(f.fileSet, "alice", SwitchOptions{BackupMode: "always", PreserveOriginal: true, ExpectedIncoming: measured})
 	if err != nil || !result.KeptLive || result.RestoreStarted || result.AutoBackup != "" || result.OriginalBackup {
 		t.Fatalf("same-account stale target should be an untouched success: %+v, %v", result, err)
+	}
+	if !measured.SameAccount(result.InstalledIdentity) || measured.SameCredential(result.InstalledIdentity) {
+		t.Fatal("kept-live result did not describe the proven renewed account")
 	}
 	if got := readFixtureFile(t, f.liveCreds); got != aliceGen2 {
 		t.Fatal("stale activation rolled back native Claude credentials")
@@ -639,6 +1260,200 @@ func writeSwitchProfile(t *testing.T, v *Vault, tool, name string, files map[str
 		if err := os.WriteFile(filepath.Join(dir, filename), []byte(data), 0600); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func writeConsumedRenewalFixture(t *testing.T, vault *Vault, tool, client, token string) {
+	t.Helper()
+	path, err := vault.RenewalReceiptPath(tool, client, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(ConsumedRenewalReceipt), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConsumedRenewalBlocksSelectionSwitchAndRestore(t *testing.T) {
+	for _, tool := range []string{"codex", "gemini"} {
+		for _, operation := range []string{"selection", "restore", "switch", "handoff"} {
+			t.Run(tool+"/"+operation, func(t *testing.T) {
+				filename, client := "auth.json", CodexOAuthClientID
+				incoming := `{"tokens":{"accessToken":"synthetic-saved-access","refreshToken":"synthetic-consumed"}}`
+				live := `{"access_token":"synthetic-independent-access","refresh_token":"synthetic-independent-renewal"}`
+				if tool == "gemini" {
+					filename, client = "oauth_creds.json", "synthetic-client"
+					incoming = `{"accessToken":"synthetic-saved-access","refreshToken":"synthetic-consumed","client_id":"synthetic-client","client_secret":"changed-secret"}`
+				}
+				v, fs, _ := discoveryFixture(t, tool, map[string]string{filename: live})
+				writeSwitchProfile(t, v, tool, "old-alias", map[string]string{filename: incoming})
+				writeConsumedRenewalFixture(t, v, tool, client, "synthetic-consumed")
+				before, err := CaptureLiveAuth(fs)
+				if err != nil {
+					t.Fatal(err)
+				}
+				switch operation {
+				case "selection":
+					err = v.ValidateProfileForSelection(fs, "old-alias")
+				case "restore":
+					err = v.Restore(fs, "old-alias")
+				default:
+					_, err = v.Switch(fs, "old-alias", SwitchOptions{PreserveOriginal: true, CaptureRecovery: operation == "handoff"})
+				}
+				if !errors.Is(err, ErrConsumedRenewalToken) {
+					t.Fatalf("consumed credential was admitted: %v", err)
+				}
+				if err := before.CheckUnchanged(fs); err != nil {
+					t.Fatalf("refused admission changed independent native login: %v", err)
+				}
+				if got := readFixtureFile(t, v.BackupPath(tool, "old-alias", filename)); got != incoming {
+					t.Fatal("refused admission rewrote the recoverable saved source")
+				}
+				profiles, err := v.List(tool)
+				if err != nil || len(profiles) != 1 || profiles[0] != "old-alias" {
+					t.Fatalf("refusal created preservation snapshots: %v, %v", profiles, err)
+				}
+				if _, _, _, err := v.ReadProfileCredential(fs, "old-alias"); err != nil {
+					t.Fatalf("receipt blocked passive recovery inspection: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestSelectedAPIKeyIgnoresConsumedUnusedRenewal(t *testing.T) {
+	for _, tool := range []string{"codex", "gemini"} {
+		t.Run(tool, func(t *testing.T) {
+			client := CodexOAuthClientID
+			files := map[string]string{"auth.json": `{"auth_mode":"apikey","OPENAI_API_KEY":"synthetic-selected-key","tokens":{"access_token":"synthetic-unused","refresh_token":"synthetic-consumed"}}`}
+			if tool == "gemini" {
+				client = "synthetic-client"
+				files = map[string]string{
+					"settings.json":    `{"selectedAuthType":"gemini-api-key"}`,
+					".env":             "GEMINI_API_KEY=synthetic-selected-key\n",
+					"oauth_creds.json": `{"access_token":"synthetic-unused","refresh_token":"synthetic-consumed","client_id":"synthetic-client","client_secret":"synthetic-secret"}`,
+				}
+			}
+			v, fs, _ := discoveryFixture(t, tool, nil)
+			writeSwitchProfile(t, v, tool, "selected", files)
+			writeConsumedRenewalFixture(t, v, tool, client, "synthetic-consumed")
+			if err := v.ValidateProfileForSelection(fs, "selected"); err != nil {
+				t.Fatalf("unused renewal blocked selection: %v", err)
+			}
+			if err := v.Restore(fs, "selected"); err != nil {
+				t.Fatalf("unused renewal blocked restore: %v", err)
+			}
+			current, err := CaptureLiveAuth(fs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := current.CheckRenewal(v); err != nil {
+				t.Fatalf("unused renewal blocked native key: %v", err)
+			}
+		})
+	}
+}
+
+func TestConsumedSavedRenewalKeepsOnlyAnUnconsumedNewerNativeGrant(t *testing.T) {
+	for _, operation := range []string{"restore", "switch"} {
+		t.Run(operation, func(t *testing.T) {
+			old := time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
+			newer := old.Add(time.Hour)
+			saved := codexAuthBytes(t, "synthetic@example.invalid", old, &old)
+			live := codexAuthBytes(t, "synthetic@example.invalid", newer, &newer)
+			vault, fileSet, livePath := setupCodexRestore(t, saved, live)
+			prior, err := ParseCodexCredential(saved)
+			if err != nil {
+				t.Fatal(err)
+			}
+			current, err := ParseCodexCredential(live)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeConsumedRenewalFixture(t, vault, "codex", CodexOAuthClientID, prior.RefreshToken)
+			activate := func() error {
+				if operation == "restore" {
+					return vault.Restore(fileSet, "acct")
+				}
+				result, err := vault.Switch(fileSet, "acct", SwitchOptions{})
+				if err == nil && !result.KeptLive {
+					t.Fatal("newer native grant was not retained")
+				}
+				return err
+			}
+			if err := activate(); err != nil {
+				t.Fatalf("spent saved predecessor blocked the usable native successor: %v", err)
+			}
+			if !bytes.Equal(readBytes(t, livePath), live) || !bytes.Equal(readBytes(t, vault.BackupPath("codex", "acct", "auth.json")), saved) {
+				t.Fatal("keep-newer-native activation changed either credential generation")
+			}
+			writeConsumedRenewalFixture(t, vault, "codex", CodexOAuthClientID, current.RefreshToken)
+			if err := activate(); !errors.Is(err, ErrConsumedRenewalToken) {
+				t.Fatalf("freshness overrode the native grant's own consumed receipt: %v", err)
+			}
+			if !bytes.Equal(readBytes(t, livePath), live) {
+				t.Fatal("refused native admission changed the current login")
+			}
+		})
+	}
+}
+
+func TestNativePublicationRechecksOnlyTheInstalledRenewal(t *testing.T) {
+	for _, tool := range []string{"codex", "gemini"} {
+		t.Run(tool, func(t *testing.T) {
+			filename, client := "auth.json", CodexOAuthClientID
+			incoming := `{"access_token":"synthetic-incoming","refresh_token":"synthetic-target-renewal"}`
+			live := `{"access_token":"synthetic-outgoing","refresh_token":"synthetic-prior-renewal"}`
+			if tool == "gemini" {
+				filename, client = "oauth_creds.json", "synthetic-client"
+				incoming = `{"access_token":"synthetic-incoming","refresh_token":"synthetic-target-renewal","client_id":"synthetic-client","client_secret":"synthetic-secret"}`
+				live = `{"access_token":"synthetic-outgoing","refresh_token":"synthetic-prior-renewal","client_id":"synthetic-client","client_secret":"synthetic-secret"}`
+			}
+			v, fs, _ := discoveryFixture(t, tool, map[string]string{filename: live})
+			writeSwitchProfile(t, v, tool, "target", map[string]string{filename: incoming})
+			writeSwitchProfile(t, v, tool, "outgoing", map[string]string{filename: live})
+			writeConsumedRenewalFixture(t, v, tool, client, "synthetic-prior-renewal")
+			// A consumed outgoing grant is still legitimate preservation evidence.
+			result, err := v.Switch(fs, "target", SwitchOptions{CaptureRecovery: true})
+			if err != nil || result.Recovery == nil {
+				t.Fatalf("outgoing receipt blocked a usable target: %v", err)
+			}
+			installed, err := CaptureLiveAuth(fs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := v.RecoverSwitch(fs, result.Recovery); !errors.Is(err, ErrConsumedRenewalToken) {
+				t.Fatalf("recovery reinstalled a consumed predecessor: %v", err)
+			}
+			if err := installed.CheckUnchanged(fs); err != nil {
+				t.Fatal("refused recovery changed the usable installed account")
+			}
+			// Receipt creation after capture must stop even a final guarded write.
+			// The target snapshot intentionally retains outgoing account metadata;
+			// admission must inspect its actual overlaid publication bytes.
+			later := switchState{files: map[string][]byte{filename: []byte(strings.ReplaceAll(incoming, "synthetic-target-renewal", "synthetic-later-renewal"))}}
+			later.identify(fs)
+			after, err := switchTargetSnapshot(fs, installed.state, later)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checks := 0
+			err = v.WithMutationLock(func() error {
+				return v.publishSelectedSwitch(fs, installed, after, func() error {
+					checks++
+					if checks == 3 {
+						writeConsumedRenewalFixture(t, v, tool, client, "synthetic-later-renewal")
+					}
+					return nil
+				})
+			})
+			if !errors.Is(err, ErrConsumedRenewalToken) || checks < 3 {
+				t.Fatalf("late receipt was ignored: checks=%d err=%v", checks, err)
+			}
+			if err := installed.CheckUnchanged(fs); err != nil {
+				t.Fatalf("late receipt refusal changed native files: %v", err)
+			}
+		})
 	}
 }
 
@@ -1124,9 +1939,9 @@ func switchRecoveryFixture(t *testing.T, tool string) (*Vault, AuthFileSet, stri
 			"oauth_creds.json": `{"access_token":"synthetic-original","refresh_token":"original-refresh","email":"original@example.com"}`,
 		}
 		target = map[string]string{
-			"settings.json":    `{"selectedAuthType":"oauth-personal","theme":"target"}`,
+			"settings.json":    `{"selectedAuthType":"oauth-personal","theme":"original","projectId":"target-project"}`,
 			"oauth_creds.json": `{"access_token":"synthetic-target","refresh_token":"target-refresh","email":"target@example.com"}`,
-			".env":            "GEMINI_API_KEY=synthetic-target-key\n",
+			".env":             "GEMINI_API_KEY=synthetic-target-key\n",
 		}
 	} else {
 		add("auth.json", true)
@@ -1139,14 +1954,44 @@ func switchRecoveryFixture(t *testing.T, tool string) (*Vault, AuthFileSet, stri
 	return v, fs, liveDir, prior, target
 }
 
+func TestCapturedAccountDoesNotFollowNativeLogin(t *testing.T) {
+	_, files, liveDir, prior, target := switchRecoveryFixture(t, "codex")
+	captured, err := CaptureLiveAuth(files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(liveDir, "auth.json")
+	writeFixtureFile(t, path, target["auth.json"])
+	transient, err := CaptureLiveIdentity(files)
+	if err != nil || transient == nil || captured.MatchesAccount(transient) {
+		t.Fatalf("a transient native login matched the captured account: %v", err)
+	}
+	writeFixtureFile(t, path, prior["auth.json"])
+	original, err := CaptureLiveIdentity(files)
+	if err != nil || !captured.MatchesAccount(original) || captured.MatchesAccount(transient) {
+		t.Fatalf("returning to the original account rebound the capture: %v", err)
+	}
+}
+
 func TestSwitchRecoveryRestoresExactNativeState(t *testing.T) {
+	var missing *SwitchRecovery
+	if missing.PreviousIdentity() != nil || (&SwitchRecovery{}).PreviousIdentity() != nil {
+		t.Fatal("empty recovery reported an account identity")
+	}
 	for _, tool := range []string{"codex", "gemini"} {
 		for _, mode := range []string{"smart", "always", "never"} {
 			t.Run(tool+"/"+mode, func(t *testing.T) {
 				v, fs, liveDir, prior, target := switchRecoveryFixture(t, tool)
+				previousIdentity, err := CaptureLiveIdentity(fs)
+				if err != nil || previousIdentity == nil {
+					t.Fatalf("capture outgoing identity: %v", err)
+				}
 				result, err := v.Switch(fs, "target", SwitchOptions{BackupMode: mode, CaptureRecovery: true})
 				if err != nil || result.Recovery == nil || !result.RestoreStarted {
 					t.Fatalf("switch did not prepare recovery: %v", err)
+				}
+				if !result.Recovery.PreviousIdentity().SameAccount(previousIdentity) || result.Recovery.PreviousIdentity().SameAccount(result.InstalledIdentity) {
+					t.Fatal("recovery identity followed the installed login instead of the captured predecessor")
 				}
 				for name, want := range target {
 					if got := readFixtureFile(t, filepath.Join(liveDir, name)); got != want {
@@ -1326,5 +2171,193 @@ func TestSwitchRecoveryRejectsDifferentSelection(t *testing.T) {
 	}
 	if got := readFixtureFile(t, filepath.Join(liveDir, "auth.json")); got != target["auth.json"] {
 		t.Fatal("refused recovery changed the selected native account")
+	}
+}
+
+func TestGeminiEnrollmentRecoveryRefusesChangedSources(t *testing.T) {
+	for _, change := range []string{"post-login files", "saved predecessor"} {
+		t.Run(change, func(t *testing.T) {
+			v, fs, liveDir, _, enrolled := switchRecoveryFixture(t, "gemini")
+			previous, err := CaptureLiveAuth(fs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for name, data := range enrolled {
+				writeFixtureFile(t, filepath.Join(liveDir, name), data)
+			}
+			observed, err := CaptureLiveAuth(fs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(liveDir, "oauth_creds.json")
+			if change == "saved predecessor" {
+				path = v.BackupPath("gemini", "original", "oauth_creds.json")
+			}
+			writeFixtureFile(t, path, `{"access_token":"synthetic-independent","refresh_token":"independent-refresh"}`)
+			changed, err := CaptureLiveAuth(fs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			backup, err := v.RecoverGeminiEnrollment(fs, previous, observed, "original")
+			if err == nil || backup != "" {
+				t.Fatalf("recovery accepted a changed source or made a backup: %q, %v", backup, err)
+			}
+			if err := changed.CheckUnchanged(fs); err != nil {
+				t.Fatalf("refusal changed native files: %v", err)
+			}
+		})
+	}
+}
+
+func TestGeminiActivationReplacesCredentialSelection(t *testing.T) {
+	keyProfile := map[string]string{
+		"settings.json": `{"security":{"auth":{"selectedType":"gemini-api-key"}}}`,
+		".env":          "GEMINI_API_KEY=synthetic-key-account\n",
+	}
+	oauthProfile := map[string]string{
+		"oauth_creds.json": `{"access_token":"synthetic-oauth-account","refresh_token":"synthetic-oauth-refresh"}`,
+	}
+	for _, operation := range []string{"restore", "activate", "handoff"} {
+		for _, direction := range []string{"key to OAuth", "OAuth to key"} {
+			t.Run(operation+"/"+direction, func(t *testing.T) {
+				home := t.TempDir()
+				t.Setenv("GEMINI_HOME", home)
+				fs := GeminiAuthFiles()
+				v := NewVault(t.TempDir())
+				outgoing, incoming := keyProfile, oauthProfile
+				if direction == "OAuth to key" {
+					outgoing, incoming = oauthProfile, keyProfile
+				}
+				for name, data := range outgoing {
+					writeFixtureFile(t, filepath.Join(home, name), data)
+				}
+				writeSwitchProfile(t, v, "gemini", "outgoing", outgoing)
+				writeSwitchProfile(t, v, "gemini", "incoming", incoming)
+				prior, err := CaptureLiveAuth(fs)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var result *SwitchResult
+				if operation == "restore" {
+					err = v.Restore(fs, "incoming")
+				} else {
+					result, err = v.Switch(fs, "incoming", SwitchOptions{CaptureRecovery: operation == "handoff"})
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, spec := range fs.Files {
+					if want, present := incoming[filepath.Base(spec.Path)]; present {
+						if got := readFixtureFile(t, spec.Path); got != want {
+							t.Fatalf("unexpected contents of %s", filepath.Base(spec.Path))
+						}
+					} else if _, err := os.Stat(spec.Path); !os.IsNotExist(err) {
+						t.Fatalf("outgoing %s survived activation", filepath.Base(spec.Path))
+					}
+				}
+				owner, err := v.CurrentProfile(fs)
+				if err != nil || owner != "incoming" {
+					t.Fatalf("native owner = %q: %v", owner, err)
+				}
+				if operation == "handoff" {
+					if err := v.RecoverSwitch(fs, result.Recovery); err != nil {
+						t.Fatal(err)
+					}
+					if err := prior.CheckUnchanged(fs); err != nil {
+						t.Fatalf("failed handoff did not recover outgoing account: %v", err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestGeminiActivationPreservesLocalPreferences(t *testing.T) {
+	const localPolicy = `{"theme":"operator","security":{"trust":true,"auth":{"selectedType":"gemini-api-key"}}}`
+	const localEnv = "# operator comment\nEDITOR=vim\nexport GEMINI_API_KEY='previous-key'\nGOOGLE_CLOUD_PROJECT=old-project\n"
+	const oauth = `{"access_token":"synthetic-access","refresh_token":"synthetic-refresh"}`
+	for _, operation := range []string{"restore", "activate", "handoff"} {
+		for _, savedPolicy := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/target-documents-%t", operation, savedPolicy), func(t *testing.T) {
+				home := t.TempDir()
+				t.Setenv("GEMINI_HOME", home)
+				fs, v := GeminiAuthFiles(), NewVault(t.TempDir())
+				settings, env := filepath.Join(home, "settings.json"), filepath.Join(home, ".env")
+				writeFixtureFile(t, settings, localPolicy)
+				writeFixtureFile(t, env, localEnv)
+				target := map[string]string{"oauth_creds.json": oauth}
+				wantEnv := "# operator comment\nEDITOR=vim\n"
+				if savedPolicy {
+					target["settings.json"] = `{"theme":"old snapshot","security":{"auth":{"selectedType":"oauth-personal"}}}`
+					target[".env"] = "EDITOR=nano\nexport GOOGLE_CLOUD_PROJECT='new-project'\n"
+					wantEnv += "export GOOGLE_CLOUD_PROJECT='new-project'\n"
+				}
+				writeSwitchProfile(t, v, "gemini", "target", target)
+				var result *SwitchResult
+				var err error
+				if operation == "restore" {
+					err = v.Restore(fs, "target")
+				} else {
+					result, err = v.Switch(fs, "target", SwitchOptions{CaptureRecovery: operation == "handoff"})
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw := readFixtureFile(t, settings)
+				var policy struct {
+					Theme    string
+					Security struct {
+						Trust bool
+						Auth  struct{ SelectedType string }
+					}
+				}
+				if err := json.Unmarshal([]byte(raw), &policy); err != nil || policy.Theme != "operator" || !policy.Security.Trust {
+					t.Fatalf("activation lost local settings: %v", err)
+				}
+				wantMode := ""
+				if savedPolicy {
+					wantMode = "oauth-personal"
+				}
+				if policy.Security.Auth.SelectedType != wantMode || readFixtureFile(t, env) != wantEnv {
+					t.Fatal("activation failed to isolate selection and retain unrelated dotenv lines")
+				}
+				if operation == "handoff" {
+					if err := v.RecoverSwitch(fs, result.Recovery); err != nil {
+						t.Fatal(err)
+					}
+					if readFixtureFile(t, settings) != localPolicy || readFixtureFile(t, env) != localEnv {
+						t.Fatal("handoff recovery did not restore the original mixed documents")
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestGeminiActivationChecksLocalAuthPolicy(t *testing.T) {
+	const keyOnly = `{"security":{"auth":{"enforcedType":"gemini-api-key"}}}`
+	const oauthOnly = `{"security":{"auth":{"enforcedType":"oauth-personal"}}}`
+	key := map[string][]byte{".env": []byte("GEMINI_API_KEY=synthetic-key\n")}
+	oauth := map[string][]byte{"oauth_creds.json": []byte(`{"access_token":"synthetic-token"}`)}
+	for _, tc := range []struct {
+		name, live string
+		target     map[string][]byte
+		wantError  bool
+	}{
+		{"enforced key blocks implicit OAuth", keyOnly, oauth, true},
+		{"enforced OAuth blocks implicit key", oauthOnly, key, true},
+		{"enforced key accepts implicit key", keyOnly, key, false},
+		{"enforced OAuth accepts implicit OAuth", oauthOnly, oauth, false},
+		{"null live settings", "null", oauth, true},
+		{"null saved settings", oauthOnly, map[string][]byte{"settings.json": []byte("null")}, true},
+		{"conflicting key assignments", keyOnly, map[string][]byte{".env": []byte("GEMINI_API_KEY=first\nGEMINI_API_KEY=second\n")}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			live := switchState{files: map[string][]byte{"settings.json": []byte(tc.live)}}
+			_, err := switchTargetSnapshot(AuthFileSet{Tool: "gemini"}, live, switchState{files: tc.target})
+			if (err != nil) != tc.wantError {
+				t.Fatalf("selection policy error = %v, want error = %v", err, tc.wantError)
+			}
+		})
 	}
 }

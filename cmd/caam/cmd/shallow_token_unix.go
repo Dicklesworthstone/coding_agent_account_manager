@@ -13,7 +13,6 @@ import (
 
 const (
 	shallowTokenFDSupported        = true
-	shallowClaudeOAuthTokenMaxSize = 16 * 1024
 	shallowClaudeOAuthTokenTimeout = 5 * time.Second
 )
 

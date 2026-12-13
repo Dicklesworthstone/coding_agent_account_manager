@@ -173,10 +173,9 @@ const agyTokenFile = "antigravity-oauth-token"
 
 // agyKeychainPath returns the Antigravity token path the macOS login keychain
 // should be bridged to, or "" when the bridge does not apply (issue #140).
-// Explicit GEMINI_HOME overrides (isolated or shallow profiles) stay file-backed
-// and never mirror or overwrite the host login keychain.
+// Explicit homes and forced file storage must never mirror the host item.
 func agyKeychainPath(fileSet AuthFileSet) string {
-	if fileSet.Tool != "agy" || os.Getenv("GEMINI_HOME") != "" || !keychain.Enabled() {
+	if fileSet.Tool != "agy" || !keychain.AgyEnabled() {
 		return ""
 	}
 	var tokenPath string

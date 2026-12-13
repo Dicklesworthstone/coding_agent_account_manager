@@ -68,6 +68,7 @@ test("connects to real-shaped API data, confirms activation, and refetches", asy
     switch (url.pathname) {
       case "/api/v1/status": body = { version: "e2e", timestamp: now, tools: [{ tool: "grok", logged_in: true, active_profile: active ? "fresh" : "" }] }; break;
       case "/api/v1/profiles": body = { count: 1, profiles: [{ tool: "grok", name: "fresh", active, system: false, identity: { email: "fresh@example.test" }, health: { status: "healthy" } }] }; break;
+      case "/api/v1/isolated-profiles": body = { available: true, supported_tools: ["claude", "codex", "gemini"], profiles: [], count: 0 }; break;
       case "/api/v1/usage": body = { period: url.searchParams.get("period"), since: now, until: now, available: true, usage: [{ tool: "grok", profile: "fresh", activations: active ? 4 : 3, error_count: 0, active_seconds: 120 }] }; break;
       case "/api/v1/activity": body = { available: true, events: [{ timestamp: now, type: "activate", tool: "grok", profile: "fresh" }], cooldowns: [] }; break;
       case "/api/v1/coordinators": body = { coordinators: [{ id: "build", endpoint: "http://127.0.0.1:7890 via ssh build", transport: "ssh", status: "unreachable", error: "SSH connection unavailable", last_checked: now }] }; break;
@@ -142,6 +143,7 @@ test("rejects a token and keeps a failed snapshot replacement visibly unsuccessf
     switch (url.pathname) {
       case "/api/v1/status": body = { version: "e2e", timestamp: now, tools: [{ tool: "grok", logged_in: true }] }; break;
       case "/api/v1/profiles": body = { count: 1, profiles: [{ tool: "grok", name: "existing", active: false, system: false }] }; break;
+      case "/api/v1/isolated-profiles": body = { available: true, supported_tools: ["claude", "codex", "gemini"], profiles: [], count: 0 }; break;
       case "/api/v1/usage": body = { period: url.searchParams.get("period"), since: now, until: now, available: false, usage: [] }; break;
       case "/api/v1/activity": body = { available: false, events: [], cooldowns: [] }; break;
       case "/api/v1/coordinators": body = { coordinators: [] }; break;

@@ -108,7 +108,7 @@ func TestE2E_NavigationWithTabKey(t *testing.T) {
 		t.Errorf("Expected provider 'gemini', got %q", m.currentProvider())
 	}
 
-	// Continue tabbing through grok, opencode, and cursor
+	// Continue tabbing through grok, opencode, cursor, and agy
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
 	m = updated.(Model)
 	if m.currentProvider() != "grok" {
@@ -125,6 +125,12 @@ func TestE2E_NavigationWithTabKey(t *testing.T) {
 	m = updated.(Model)
 	if m.currentProvider() != "cursor" {
 		t.Errorf("Expected provider 'cursor', got %q", m.currentProvider())
+	}
+
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m = updated.(Model)
+	if m.currentProvider() != "agy" {
+		t.Errorf("Expected provider 'agy', got %q", m.currentProvider())
 	}
 
 	// Tab should wrap around

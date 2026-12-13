@@ -95,7 +95,7 @@ func init() {
 	activateCmd.Flags().Bool("force", false, "activate even if the profile is in cooldown")
 	activateCmd.Flags().Bool("auto", false, "auto-select profile using rotation algorithm")
 	activateCmd.Flags().Bool("json", false, "output as JSON")
-	activateCmd.Flags().Bool("reload-daemon", false, "for codex: SIGTERM a running codex app-server/mcp-server daemon so the switched auth takes effect (it respawns on next use)")
+	activateCmd.Flags().Bool("reload-daemon", false, "for codex: send SIGTERM to daemons serving the switched Codex home (they respawn on next use)")
 }
 
 func runActivate(cmd *cobra.Command, args []string) error {
@@ -161,6 +161,9 @@ func runActivate(cmd *cobra.Command, args []string) error {
 	if needDB {
 		db, err = getDB()
 		if err != nil {
+			if spmCfg.Stealth.Cooldown.Enabled && !force {
+				return emitJSONError(fmt.Errorf("open database for cooldown enforcement: %w", err))
+			}
 			if !jsonOutput {
 				fmt.Printf("Warning: could not open database: %v\n", err)
 			}
@@ -193,7 +196,7 @@ func runActivate(cmd *cobra.Command, args []string) error {
 			} else if spmCfg.Stealth.Rotation.Enabled && db != nil && !force {
 				// If the resolved default is in cooldown, automatically pick another profile.
 				now := time.Now().UTC()
-				if ev, err := db.ActiveCooldown(tool, profileName, now); err == nil && ev != nil {
+				if ev, err := rotation.ActiveProfileCooldown(db, vault, tool, profileName, now); err == nil && ev != nil {
 					autoSelect = true
 					source = "rotation (default in cooldown)"
 				}
@@ -249,8 +252,11 @@ func runActivate(cmd *cobra.Command, args []string) error {
 			}
 		} else {
 			now := time.Now().UTC()
-			ev, err := db.ActiveCooldown(tool, profileName, now)
+			ev, err := rotation.ActiveProfileCooldown(db, vault, tool, profileName, now)
 			if err != nil {
+				if !force {
+					return emitJSONError(fmt.Errorf("read cooldown for %s/%s: %w", tool, profileName, err))
+				}
 				if !jsonOutput {
 					fmt.Printf("Warning: could not check cooldowns: %v\n", err)
 				}
@@ -366,7 +372,7 @@ func runActivate(cmd *cobra.Command, args []string) error {
 	// and warn (or, with --reload-daemon, restart it) so the switch isn't a
 	// silent no-op for daemon-backed sessions. See issue #21.
 	reloadDaemon, _ := cmd.Flags().GetBool("reload-daemon")
-	daemonWarn := checkCodexDaemon(tool, reloadDaemon)
+	daemonWarn := checkCodexDaemon(fileSet, reloadDaemon)
 	if daemonWarn.Detected {
 		dw := daemonWarn
 		output.CodexDaemon = &dw

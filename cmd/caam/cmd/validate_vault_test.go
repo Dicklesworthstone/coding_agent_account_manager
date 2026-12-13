@@ -42,6 +42,35 @@ func writeClaudeVaultProfile(t *testing.T, name string, expiresIn time.Duration,
 	}
 }
 
+func TestValidateSavedAgyGrantTracksCredentialReplacement(t *testing.T) {
+	setupDoctorValidationStores(t)
+	path := vault.BackupPath("agy", "work", "antigravity-oauth-token")
+	expiry := time.Now().Add(-24 * time.Hour).UTC().Truncate(time.Second)
+	for _, tc := range []struct {
+		name, body string
+		valid      bool
+		renewable  bool
+		deadline   time.Time
+	}{
+		{"expired access", fmt.Sprintf(`{"token":{"access_token":"synthetic-old","expiry":%q}}`, expiry.Format(time.RFC3339)), false, false, expiry},
+		{"expired token alias", fmt.Sprintf(`{"token":{"token":"synthetic-alias","expiry":%q}}`, expiry.Format(time.RFC3339)), false, false, expiry},
+		{"renewable", fmt.Sprintf(`{"token":{"access_token":"synthetic-new","refresh_token":"synthetic-refresh","expiry":%q}}`, expiry.Format(time.RFC3339)), true, true, expiry},
+		{"legacy opaque", "synthetic-legacy-token", true, false, time.Time{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeNativeTestCredential(t, path, tc.body)
+			stored, err := healthStore.GetProfile("agy", "work")
+			if err != nil || stored == nil || !stored.TokenExpiresAt.Equal(tc.deadline) || stored.CredentialRenewable() != tc.renewable {
+				t.Fatalf("rotation health = %+v, %v", stored, err)
+			}
+			results, err := runValidateJSON(t, "agy")
+			if (err == nil) != tc.valid || len(results) != 1 || results[0].Valid != tc.valid {
+				t.Fatalf("validate = %+v, %v", results, err)
+			}
+		})
+	}
+}
+
 func TestValidateCursorRejectsAuthlessCanonicalFiles(t *testing.T) {
 	for _, body := range []string{`{}`, `null`, `{"accessToken":" "}`, `{"refreshToken":"SYNTHETIC-ALIAS"}`} {
 		t.Run(body, func(t *testing.T) {

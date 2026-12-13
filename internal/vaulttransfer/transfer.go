@@ -1,14 +1,21 @@
 package vaulttransfer
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/claudesettings"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/codexconfig"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 )
 
@@ -18,6 +25,9 @@ type ClaudeIdentity struct {
 	Fingerprint string
 	Binding     *identity.ClaudeIdentityBinding
 	BindingFile string
+	// HasSelectedAuth records selected credential material or a helper/key
+	// route, not provider verification or proof that a helper will succeed.
+	HasSelectedAuth bool
 }
 
 // InspectClaude selects the same credential authority as the native runtime.
@@ -43,6 +53,7 @@ func InspectClaude(snapshot *Snapshot) (*ClaudeIdentity, error) {
 		if err := authfile.ValidateCredentialData("claude", ".credentials.json", credentials); err != nil {
 			return nil, fmt.Errorf("invalid primary Claude credentials")
 		}
+		result.HasSelectedAuth = true
 	} else {
 		for _, name := range []string{"auth.json", "settings.json", ".claude.json"} {
 			data, exists, err := readClaudeFile(snapshot, name)
@@ -61,6 +72,7 @@ func InspectClaude(snapshot *Snapshot) (*ClaudeIdentity, error) {
 					// Helpers, API keys and environment grants own this login,
 					// but do not supply a verifiable OAuth account/org pair.
 					// Never inherit ownership from ignored legacy credentials.
+					result.HasSelectedAuth = true
 					break
 				}
 				continue // Policy alone does not replace the legacy authority.
@@ -87,6 +99,11 @@ func InspectClaude(snapshot *Snapshot) (*ClaudeIdentity, error) {
 				legacy.RefreshToken = legacy.CamelRefresh
 			}
 			if strings.TrimSpace(legacy.AccessToken) == "" {
+				hasAuth, materialErr := authfile.ClaudeCredentialMaterial(data, name)
+				result.HasSelectedAuth = materialErr == nil && hasAuth
+				if result.HasSelectedAuth && name == "auth.json" {
+					result.HasSelectedAuth = authfile.ValidateCredentialData("claude", name, data) == nil
+				}
 				if name == "auth.json" {
 					break // A present selected primary never falls back to legacy.
 				}
@@ -98,6 +115,7 @@ func InspectClaude(snapshot *Snapshot) (*ClaudeIdentity, error) {
 			if err != nil {
 				return nil, fmt.Errorf("cannot inspect legacy Claude credentials")
 			}
+			result.HasSelectedAuth = name != "auth.json" || authfile.ValidateCredentialData("claude", name, data) == nil
 			break
 		}
 	}
@@ -162,6 +180,432 @@ func CheckClaudeReplacement(current, incoming *ClaudeIdentity) error {
 		return fmt.Errorf("transfer would discard verified Claude account and organization")
 	}
 	return nil
+}
+
+// GeminiIdentity describes only the authentication selected by a captured
+// profile. Private digests establish grant continuity without retaining keys
+// or tokens. An ID-token subject can reject a conflict, never authorize a new
+// refresh family; cached account labels are not ownership evidence.
+type GeminiIdentity struct {
+	Method    string
+	ExpiresAt time.Time
+
+	fingerprint string
+	refresh     string
+	clientScope string
+	subject     string
+}
+
+func (g *GeminiIdentity) String() string   { return "<Gemini transfer identity>" }
+func (g *GeminiIdentity) GoString() string { return g.String() }
+
+// InspectGemini resolves the native selector using only captured saved files.
+// A present native OAuth cache is authoritative even when malformed. Vertex
+// cannot be replicated as a credential because the saved files exclude ADC.
+func InspectGemini(snapshot *Snapshot) (*GeminiIdentity, error) {
+	for name := range snapshot.entries {
+		for _, canonical := range []string{"settings.json", ".env", "oauth_creds.json", "oauth_credentials.json"} {
+			if name != canonical && strings.EqualFold(name, canonical) {
+				return nil, fmt.Errorf("gemini account file has noncanonical filename casing")
+			}
+		}
+	}
+	settings, settingsPresent, err := readGeminiFile(snapshot, "settings.json")
+	if err != nil {
+		return nil, err
+	}
+	if settingsPresent && len(bytes.TrimSpace(settings)) == 0 {
+		return nil, fmt.Errorf("invalid saved Gemini authentication settings")
+	}
+	env, _, err := readGeminiFile(snapshot, ".env")
+	if err != nil {
+		return nil, err
+	}
+	method, err := authfile.ValidateGeminiCapturedAuth(settings, env)
+	if err != nil {
+		return nil, fmt.Errorf("invalid saved Gemini authentication selection")
+	}
+	switch method {
+	case "vertex-ai":
+		return nil, fmt.Errorf("selected Gemini Vertex credentials are outside the saved profile")
+	case "gemini-api-key":
+		key, err := authfile.GeminiSelectedAPIKey(env)
+		if err != nil {
+			return nil, fmt.Errorf("invalid selected Gemini API key")
+		}
+		return &GeminiIdentity{Method: "api-key", fingerprint: geminiDigest(key)}, nil
+	}
+
+	credentials, present, err := readGeminiFile(snapshot, "oauth_creds.json")
+	if err != nil {
+		return nil, err
+	}
+	if !present {
+		credentials, present, err = readGeminiFile(snapshot, "oauth_credentials.json")
+		if err != nil {
+			return nil, err
+		}
+	}
+	if !present {
+		// Native legacy settings store the grant at the document root. A
+		// policy-only document or a nested unselected cache is not a login.
+		credentials = settings
+	}
+	fields, err := geminiTransferOAuth(credentials)
+	if err != nil {
+		return nil, fmt.Errorf("invalid selected Gemini OAuth credentials")
+	}
+	access, _ := authfile.GeminiCredentialString(fields, "access_token", "accessToken")
+	refresh, _ := authfile.GeminiCredentialString(fields, "refresh_token", "refreshToken")
+	clientID, _ := authfile.GeminiCredentialString(fields, "client_id")
+	clientSecret, _ := authfile.GeminiCredentialString(fields, "client_secret")
+	idToken, err := authfile.GeminiCredentialString(fields, "id_token", "idToken")
+	if err != nil {
+		return nil, fmt.Errorf("conflicting selected Gemini identity tokens")
+	}
+	result := &GeminiIdentity{
+		Method: "oauth", fingerprint: geminiDigest(access, refresh),
+		clientScope: geminiDigest(clientID, clientSecret), subject: geminiSubject(idToken),
+	}
+	if refresh != "" {
+		result.refresh = geminiDigest(refresh)
+	}
+	for _, key := range authfile.GeminiExpiryKeys {
+		if raw, exists := fields[key]; exists {
+			expires, err := authfile.GeminiCredentialExpiry(key, raw)
+			if err != nil {
+				return nil, fmt.Errorf("invalid selected Gemini credential expiry")
+			}
+			if access != "" && result.ExpiresAt.IsZero() {
+				result.ExpiresAt = expires
+			}
+		}
+	}
+	return result, nil
+}
+
+func geminiTransferOAuth(credentials []byte) (map[string]json.RawMessage, error) {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(credentials, &fields) != nil || fields == nil {
+		return nil, fmt.Errorf("invalid Gemini OAuth object")
+	}
+	// Native saved selection permits empty optional refresh slots. Normalize
+	// comparison material only; publication retains the captured file bytes.
+	for _, key := range []string{"refresh_token", "refreshToken"} {
+		if raw, present := fields[key]; present {
+			var value string
+			if json.Unmarshal(raw, &value) == nil && strings.TrimSpace(value) == "" && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+				delete(fields, key)
+			}
+		}
+	}
+	normalized, _ := json.Marshal(fields)
+	if parsed, err := authfile.ParseGeminiOAuth(normalized); err == nil {
+		return parsed, nil
+	}
+	// A complete authorized-user grant can precede its first exchange. It
+	// is transferable to an absent destination, but has no access deadline
+	// with which to order replacement of an existing account.
+	if _, present := fields["access_token"]; present {
+		return nil, fmt.Errorf("invalid Gemini access token")
+	}
+	if _, present := fields["accessToken"]; present {
+		return nil, fmt.Errorf("invalid Gemini access token")
+	}
+	if err := authfile.ValidateCredentialData("gemini", "oauth_creds.json", normalized); err != nil {
+		return nil, fmt.Errorf("invalid Gemini refresh-only grant")
+	}
+	for _, key := range []string{"client_id", "client_secret", "refresh_token"} {
+		value, err := authfile.GeminiCredentialString(fields, key)
+		if err != nil || value == "" {
+			return nil, fmt.Errorf("incomplete Gemini refresh-only grant")
+		}
+	}
+	return fields, nil
+}
+
+func readGeminiFile(snapshot *Snapshot, name string) ([]byte, bool, error) {
+	if captured, exists := snapshot.entries[name]; exists && captured.info.Size() > authfile.MaxDiscoveryFileBytes {
+		return nil, true, fmt.Errorf("gemini account file exceeds its supported size: %s", name)
+	}
+	return snapshot.ReadFile(name)
+}
+
+func geminiDigest(parts ...string) string {
+	data, _ := json.Marshal(parts)
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func geminiSubject(token string) string {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return ""
+	}
+	data, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		data, err = base64.URLEncoding.DecodeString(parts[1])
+	}
+	var claims struct {
+		Subject string `json:"sub"`
+	}
+	if err != nil || json.Unmarshal(data, &claims) != nil || strings.TrimSpace(claims.Subject) == "" {
+		return ""
+	}
+	return geminiDigest(claims.Subject)
+}
+
+// CheckGeminiReplacement requires the same selected key or OAuth grant, or a
+// renewal carrying the same stable refresh token and client credentials. A
+// matching subject alone cannot authorize replacement of another refresh
+// family. Callers separately require strictly newer known OAuth expiry.
+func CheckGeminiReplacement(current, incoming *GeminiIdentity) error {
+	if current == nil || incoming == nil || current.Method != incoming.Method || current.clientScope != incoming.clientScope {
+		return fmt.Errorf("gemini authentication method or OAuth client differs")
+	}
+	if current.subject != "" && incoming.subject != "" && current.subject != incoming.subject {
+		return fmt.Errorf("gemini account subjects differ; use a separate profile name")
+	}
+	if current.fingerprint != "" && current.fingerprint == incoming.fingerprint {
+		return nil
+	}
+	if current.Method == "oauth" && current.refresh != "" && current.refresh == incoming.refresh {
+		return nil
+	}
+	return fmt.Errorf("gemini ownership is unverified for different credentials")
+}
+
+// CodexIdentity describes the credential selected by a captured auth.json.
+// Offline account and subject claims can reject a conflict, but cannot prove
+// ownership of a different refresh family. Private digests retain no tokens.
+type CodexIdentity struct {
+	Method    string
+	ExpiresAt time.Time
+
+	fingerprint string
+	refresh     string
+	workspace   string
+	subject     string
+}
+
+func (c *CodexIdentity) String() string   { return "<Codex transfer identity>" }
+func (c *CodexIdentity) GoString() string { return c.String() }
+
+// InspectCodex reads only the captured saved profile. A saved keychain, auto
+// or ephemeral store cannot lend its identity to an unused auth.json file;
+// missing config selects the native file-store default. Host config and
+// environment variables never participate in inspecting a peer's snapshot.
+func InspectCodex(snapshot *Snapshot) (*CodexIdentity, error) {
+	for name := range snapshot.entries {
+		for _, canonical := range []string{"auth.json", "config.toml"} {
+			if name != canonical && strings.EqualFold(name, canonical) {
+				return nil, fmt.Errorf("codex account file has noncanonical filename casing")
+			}
+		}
+	}
+	config, _, err := readCodexFile(snapshot, "config.toml")
+	if err != nil {
+		return nil, err
+	}
+	if err := codexconfig.CheckFileStoreData(config); err != nil {
+		return nil, fmt.Errorf("selected Codex credential store is not a captured file store")
+	}
+	data, present, err := readCodexFile(snapshot, "auth.json")
+	if err != nil {
+		return nil, err
+	}
+	if !present {
+		return nil, fmt.Errorf("selected Codex auth.json is missing")
+	}
+	credential, err := authfile.ParseCodexCredential(data)
+	if err != nil {
+		return nil, fmt.Errorf("invalid selected Codex credentials")
+	}
+	result := &CodexIdentity{Method: credential.Mode}
+	if credential.Mode == "api-key" {
+		result.fingerprint = codexDigest(credential.APIKey)
+		return result, nil
+	}
+	result.fingerprint = codexDigest(credential.AccessToken, credential.RefreshToken)
+	result.workspace = codexDigest(credential.AccountID)
+	result.ExpiresAt = credential.AccessExpiresAt
+	if credential.RefreshToken != "" {
+		result.refresh = codexDigest(credential.RefreshToken)
+	}
+	if credential.Subject != "" {
+		result.subject = codexDigest(credential.Subject)
+	}
+	return result, nil
+}
+
+func readCodexFile(snapshot *Snapshot, name string) ([]byte, bool, error) {
+	limit := authfile.MaxDiscoveryFileBytes
+	if name == "config.toml" {
+		limit = codexconfig.MaxConfigBytes
+	}
+	if captured, exists := snapshot.entries[name]; exists && captured.info.Size() > limit {
+		return nil, true, fmt.Errorf("codex account file exceeds its supported size: %s", name)
+	}
+	return snapshot.ReadFile(name)
+}
+
+func codexDigest(parts ...string) string {
+	data, _ := json.Marshal(parts)
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// CheckCodexReplacement requires the same selected key or OAuth grant, or an
+// unchanged refresh credential scoped to the same workspace. Unsigned JWT
+// claims and email labels cannot authorize a new refresh family. Callers must
+// separately require a strictly later, known selected access-token expiry.
+func CheckCodexReplacement(current, incoming *CodexIdentity) error {
+	if current == nil || incoming == nil || current.Method != incoming.Method {
+		return fmt.Errorf("codex authentication methods differ")
+	}
+	if current.workspace != incoming.workspace {
+		return fmt.Errorf("codex account or workspace differs; use a separate profile name")
+	}
+	if current.subject != "" && incoming.subject != "" && current.subject != incoming.subject {
+		return fmt.Errorf("codex account subjects differ; use a separate profile name")
+	}
+	if current.fingerprint != "" && current.fingerprint == incoming.fingerprint {
+		return nil
+	}
+	if current.Method == "oauth" && current.refresh != "" && current.refresh == incoming.refresh {
+		return nil
+	}
+	return fmt.Errorf("codex ownership is unverified for different credentials")
+}
+
+// CursorIdentity identifies the selected saved key or complete session grant.
+// Cursor session tokens do not establish a renewable family. Account labels,
+// unsigned JWT claims and a cached access token beside an API key cannot prove
+// ownership of a different selected credential.
+type CursorIdentity struct {
+	Method string
+
+	fingerprint string
+}
+
+func (c *CursorIdentity) String() string   { return "<Cursor transfer identity>" }
+func (c *CursorIdentity) GoString() string { return c.String() }
+
+// InspectCursor admits only the captured native auth.json credential. Native
+// keychain metadata and machine configuration cannot supply a transferable
+// login. A saved apiKey owns the selection even beside a cached accessToken.
+func InspectCursor(snapshot *Snapshot) (*CursorIdentity, error) {
+	if snapshot == nil {
+		return nil, fmt.Errorf("cursor credential snapshot is unavailable")
+	}
+	for name := range snapshot.entries {
+		for _, canonical := range []string{"auth.json", "cli-config.json", "settings.json", "meta.json"} {
+			if name != canonical && strings.EqualFold(name, canonical) {
+				return nil, fmt.Errorf("cursor account file has noncanonical filename casing")
+			}
+		}
+	}
+	if captured, exists := snapshot.entries["auth.json"]; exists && captured.info.Size() > authfile.MaxDiscoveryFileBytes {
+		return nil, fmt.Errorf("cursor auth.json exceeds its supported size")
+	}
+	data, present, err := snapshot.ReadFile("auth.json")
+	if err != nil {
+		return nil, err
+	}
+	if !present {
+		return nil, fmt.Errorf("selected Cursor auth.json is missing; native keychain metadata cannot be transferred")
+	}
+	fields, err := cursorTransferObject(data)
+	if err != nil || authfile.ValidateCredentialData("cursor", "auth.json", data) != nil {
+		return nil, fmt.Errorf("invalid selected Cursor credentials")
+	}
+	var credential struct {
+		Access  string
+		Refresh string
+		Key     string
+	}
+	// Native property selection is case sensitive. Decoding into a tagged
+	// struct would let an ignored APIKEY or AccessToken field choose an owner.
+	for name, selected := range map[string]*string{
+		"accessToken": &credential.Access, "refreshToken": &credential.Refresh, "apiKey": &credential.Key,
+	} {
+		raw, exists := fields[name]
+		if exists && json.Unmarshal(raw, selected) != nil {
+			return nil, fmt.Errorf("invalid selected Cursor credential fields")
+		}
+	}
+	for _, name := range []string{"api_key", "OPENAI_API_KEY"} {
+		raw, exists := fields[name]
+		if !exists || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			continue
+		}
+		var value string
+		if json.Unmarshal(raw, &value) != nil || value != "" && value != credential.Key {
+			return nil, fmt.Errorf("saved Cursor API key fields conflict with the selected native credential")
+		}
+	}
+	method, selected := "oauth", credential.Access
+	if credential.Key != "" {
+		method, selected = "api-key", credential.Key
+	}
+	if selected == "" || strings.ContainsAny(selected, " \t\r\n\x00") {
+		return nil, fmt.Errorf("selected Cursor credential is empty or contains invalid whitespace")
+	}
+	parts := []string{method, selected}
+	if method == "oauth" {
+		if strings.ContainsAny(credential.Refresh, " \t\r\n\x00") {
+			return nil, fmt.Errorf("saved Cursor session alias contains invalid whitespace")
+		}
+		parts = append(parts, credential.Refresh)
+	}
+	material, _ := json.Marshal(parts)
+	digest := sha256.Sum256(material)
+	return &CursorIdentity{Method: method, fingerprint: hex.EncodeToString(digest[:])}, nil
+}
+
+// Native JSON object keys have one selection meaning. Reject duplicate fields
+// before decoding rather than letting a different parser select another key.
+func cursorTransferObject(data []byte) (map[string]json.RawMessage, error) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	start, err := decoder.Token()
+	if err != nil || start != json.Delim('{') {
+		return nil, fmt.Errorf("invalid Cursor credential object")
+	}
+	fields := make(map[string]json.RawMessage)
+	for decoder.More() {
+		token, err := decoder.Token()
+		name, ok := token.(string)
+		if err != nil || !ok {
+			return nil, fmt.Errorf("invalid Cursor credential object")
+		}
+		if _, exists := fields[name]; exists {
+			return nil, fmt.Errorf("duplicate Cursor credential field")
+		}
+		var raw json.RawMessage
+		if decoder.Decode(&raw) != nil {
+			return nil, fmt.Errorf("invalid Cursor credential object")
+		}
+		fields[name] = raw
+	}
+	end, err := decoder.Token()
+	if err != nil || end != json.Delim('}') || decoder.Decode(&struct{}{}) != io.EOF {
+		return nil, fmt.Errorf("invalid Cursor credential object")
+	}
+	return fields, nil
+}
+
+// CheckCursorReplacement requires an exact selected key or session grant.
+// A new browser login is independent even if its labels or JWT subject match.
+// This check proves continuity only; it does not order otherwise equal keys or
+// grants by unrelated file timestamps, metadata or cached-session expiry.
+func CheckCursorReplacement(current, incoming *CursorIdentity) error {
+	if current == nil || incoming == nil || current.Method != incoming.Method {
+		return fmt.Errorf("cursor authentication methods differ")
+	}
+	if current.fingerprint != "" && current.fingerprint == incoming.fingerprint {
+		return nil
+	}
+	return fmt.Errorf("cursor selected credentials differ; use a separate profile name")
 }
 
 // Prepare copies a captured profile into an empty private directory and binds

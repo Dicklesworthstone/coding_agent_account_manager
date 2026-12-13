@@ -4,15 +4,21 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/coordinator"
 )
 
 // fastDelivery retries quickly so tests exercise several attempts.
@@ -37,15 +43,41 @@ func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
+// acceptTestClaim supplies claims in tests concerned with delivery outcomes.
+// Queue ownership and expiration are exercised against a real coordinator below.
+func acceptTestClaim(t *testing.T, w http.ResponseWriter, r *http.Request) bool {
+	t.Helper()
+	if r.URL.Path != "/auth/claim" {
+		return false
+	}
+	var claim struct {
+		RequestID string `json:"request_id"`
+		ClaimID   string `json:"claim_id"`
+		URL       string `json:"url"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&claim); err != nil || claim.RequestID == "" || claim.ClaimID == "" || claim.URL == "" {
+		t.Errorf("invalid auth claim: %v", err)
+		w.WriteHeader(http.StatusBadRequest)
+		return true
+	}
+	w.Header().Set("X-Caam-Auth-Claim", "1")
+	_ = json.NewEncoder(w).Encode(map[string]any{"request_id": claim.RequestID, "claim_id": claim.ClaimID, "valid_for_ms": 60000})
+	return true
+}
+
 func TestOrganizationSpecificRequestDoesNotSelectByEmail(t *testing.T) {
 	for _, mode := range []string{"single", "multiple coordinators"} {
 		t.Run(mode, func(t *testing.T) {
 			var response completion
 			var completed atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if acceptTestClaim(t, w, r) {
+					return
+				}
 				w.Header().Set("Content-Type", "application/json")
 				switch r.URL.Path {
-				case "/auth/pending":
+				case "/auth/queue":
+					w.Header().Set("X-Caam-Auth-Claim", "1")
 					_ = json.NewEncoder(w).Encode([]pendingRequest{{ID: "organization-request", URL: "https://claude.ai/oauth/authorize?state=synthetic", LimitedAccount: "shared@example.test", LimitedAccountID: "same-account", LimitedOrganizationID: "team", LimitReset: "in 1h"}})
 				case "/auth/complete":
 					if err := json.NewDecoder(r.Body).Decode(&response); err != nil {
@@ -80,7 +112,7 @@ func TestOrganizationSpecificRequestDoesNotSelectByEmail(t *testing.T) {
 					t.Fatal("organization limit became an email-wide cooldown")
 				}
 			}
-			if completed.Load() != 1 || oauth.calls.Load() != 0 || response.Code != "" || response.Account != "" ||
+			if completed.Load() != 1 || oauth.calls.Load() != 0 || response.Code != "" || response.Account != "" || response.ClaimID == "" ||
 				!strings.Contains(response.Error, "verified Claude organization") {
 				t.Fatalf("unsafe organization selection: calls=%d, response=%+v", oauth.calls.Load(), response)
 			}
@@ -175,6 +207,9 @@ func TestDeliverCompletionGivesUpAfterTimeout(t *testing.T) {
 
 func TestAgentReportsSuccessOnlyAfterAcknowledgement(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if acceptTestClaim(t, w, r) {
+			return
+		}
 		w.WriteHeader(http.StatusGone)
 		w.Write([]byte(`{"status":"error","error":"auth request is closed"}`))
 	}))
@@ -197,7 +232,7 @@ func TestAgentReportsSuccessOnlyAfterAcknowledgement(t *testing.T) {
 		failed.Add(1)
 	}
 
-	a.processAuthRequest(context.Background(), "r1", "https://claude.ai/oauth/authorize?x=1")
+	a.processAuthRequest(context.Background(), pendingRequest{ID: "r1", URL: "https://claude.ai/oauth/authorize?x=1"})
 	if completed.Load() != 0 || failed.Load() != 1 {
 		t.Fatalf("completed=%d failed=%d; an unacknowledged code is a failure", completed.Load(), failed.Load())
 	}
@@ -212,6 +247,9 @@ func TestAgentReportsSuccessOnlyAfterAcknowledgement(t *testing.T) {
 func TestAgentReportsOAuthFailureToCoordinator(t *testing.T) {
 	var got atomic.Value
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if acceptTestClaim(t, w, r) {
+			return
+		}
 		data, _ := io.ReadAll(r.Body)
 		got.Store(string(data))
 		w.Write([]byte(`{"status":"accepted"}`))
@@ -225,10 +263,357 @@ func TestAgentReportsOAuthFailureToCoordinator(t *testing.T) {
 	a.delivery = fastDelivery
 	a.oauth = &fakeOAuth{err: errors.New("consent page changed")}
 
-	a.processAuthRequest(context.Background(), "r1", "https://claude.ai/oauth/authorize?x=1")
+	a.processAuthRequest(context.Background(), pendingRequest{ID: "r1", URL: "https://claude.ai/oauth/authorize?x=1"})
 	body, _ := got.Load().(string)
 	if !strings.Contains(body, `"error":"consent page changed"`) || strings.Contains(body, `"code"`) {
 		t.Fatalf("reported body = %q", body)
+	}
+}
+
+type queuedPanes struct {
+	mu    sync.Mutex
+	codes map[int][]string
+}
+
+func (p *queuedPanes) ListPanes(context.Context) ([]coordinator.Pane, error) {
+	return []coordinator.Pane{{PaneID: 1}, {PaneID: 2}}, nil
+}
+
+func (p *queuedPanes) GetText(_ context.Context, id, _ int) (string, error) {
+	return "Browse to https://claude.ai/oauth/authorize?state=pane-" + strconv.Itoa(id) + "\nPaste code here if prompted >", nil
+}
+
+func (p *queuedPanes) SendText(_ context.Context, id int, text string, _ bool) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.codes[id] = append(p.codes[id], text)
+	return nil
+}
+
+func (p *queuedPanes) IsAvailable(context.Context) bool { return true }
+func (p *queuedPanes) Backend() string                  { return "queue-test" }
+
+func startQueuedCoordinator(t *testing.T, timeout time.Duration) (*coordinator.Coordinator, *queuedPanes, string) {
+	t.Helper()
+	panes := &queuedPanes{codes: make(map[int][]string)}
+	cfg := coordinator.DefaultConfig()
+	cfg.PaneClient, cfg.Logger = panes, discardLogger()
+	cfg.PollInterval, cfg.AuthTimeout = 5*time.Millisecond, timeout
+	coord := coordinator.New(cfg)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := coordinator.NewAPIServer(coord, "127.0.0.1", 0, discardLogger())
+	go api.Serve(listener)
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := coord.Start(ctx); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cancel()
+		coord.Stop()
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), time.Second)
+		defer stopCancel()
+		api.Shutdown(stopCtx)
+	})
+	for deadline := time.Now().Add(3 * time.Second); len(coord.GetQueuedRequests()) != 2; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("coordinator did not publish both native challenges")
+		}
+	}
+	return coord, panes, "http://" + listener.Addr().String()
+}
+
+type queueObserver struct {
+	base      http.RoundTripper
+	listed    chan struct{}
+	once      sync.Once
+	completed atomic.Int32
+}
+
+func (o *queueObserver) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Path == "/auth/complete" {
+		o.completed.Add(1)
+	}
+	resp, err := o.base.RoundTrip(r)
+	if r.URL.Path == "/auth/queue" && err == nil {
+		o.once.Do(func() { close(o.listed) })
+	}
+	return resp, err
+}
+
+type gatedQueueOAuth struct {
+	started chan struct{}
+	release chan struct{}
+	calls   atomic.Int32
+}
+
+func (o *gatedQueueOAuth) CompleteOAuth(ctx context.Context, authURL string, _ []string) (string, string, error) {
+	o.calls.Add(1)
+	if authURL == "manual-browser-flow" {
+		close(o.started)
+		select {
+		case <-ctx.Done():
+			return "", "", ctx.Err()
+		case <-o.release:
+		}
+	}
+	return "CODE-QUEUED", "queue@example.test", nil
+}
+
+// Both polling implementations share a browser with manual auth requests. A
+// batch waiting behind that browser must remain unclaimed past AuthTimeout.
+func TestQueuedBrowserWorkDoesNotExpireBeforeItsTurn(t *testing.T) {
+	for _, multi := range []bool{false, true} {
+		for _, cancelQueued := range []bool{false, true} {
+			t.Run(fmt.Sprintf("multi=%v/cancel=%v", multi, cancelQueued), func(t *testing.T) {
+				const authTimeout = 150 * time.Millisecond
+				coord, panes, baseURL := startQueuedCoordinator(t, authTimeout)
+				observer := &queueObserver{base: http.DefaultTransport, listed: make(chan struct{})}
+				client := &http.Client{Transport: observer, Timeout: time.Second}
+				oauth := &gatedQueueOAuth{started: make(chan struct{}), release: make(chan struct{})}
+				var dispatch func(context.Context)
+				var manual func(context.Context)
+				var failures atomic.Int32
+				if multi {
+					cfg := DefaultMultiConfig()
+					cfg.Logger = discardLogger()
+					a := NewMulti(cfg)
+					a.oauth, a.delivery, a.usagePath = oauth, fastDelivery, filepath.Join(t.TempDir(), "usage.json")
+					a.OnAuthFailed = func(_, _ string, err error) {
+						if !errors.Is(err, context.Canceled) {
+							failures.Add(1)
+						}
+					}
+					endpoint := &CoordinatorEndpoint{Name: "queue", URL: baseURL, client: client}
+					dispatch = func(ctx context.Context) { a.checkCoordinator(ctx, endpoint); a.inflight.Wait() }
+					manual = func(ctx context.Context) { a.runOAuth(ctx, "manual-browser-flow", "", nil) }
+				} else {
+					cfg := DefaultConfig()
+					cfg.CoordinatorURL, cfg.Logger = baseURL, discardLogger()
+					a := New(cfg)
+					a.client, a.oauth, a.delivery, a.usagePath = client, oauth, fastDelivery, filepath.Join(t.TempDir(), "usage.json")
+					a.OnAuthFailed = func(_ string, err error) {
+						if !errors.Is(err, context.Canceled) {
+							failures.Add(1)
+						}
+					}
+					dispatch = a.checkPendingRequests
+					manual = func(ctx context.Context) { a.runOAuth(ctx, "manual-browser-flow", "", nil) }
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				var workers sync.WaitGroup
+				defer func() {
+					cancel()
+					workers.Wait()
+				}()
+				manualDone := make(chan struct{})
+				workers.Add(1)
+				go func() { defer workers.Done(); defer close(manualDone); manual(ctx) }()
+				select {
+				case <-oauth.started:
+				case <-ctx.Done():
+					t.Fatal("manual browser did not start")
+				}
+				queuedCtx, cancelQueue := context.WithCancel(ctx)
+				defer cancelQueue()
+				done := make(chan struct{})
+				workers.Add(1)
+				go func() { defer workers.Done(); defer close(done); dispatch(queuedCtx) }()
+				select {
+				case <-observer.listed:
+				case <-ctx.Done():
+					t.Fatal("agent did not list queue")
+				}
+				time.Sleep(2 * authTimeout)
+				if queued := coord.GetQueuedRequests(); len(queued) != 2 {
+					t.Fatalf("waiting batch was claimed or expired: %d requests remain", len(queued))
+				}
+				if cancelQueued {
+					cancelQueue()
+					select {
+					case <-done:
+					case <-time.After(time.Second):
+						t.Fatal("canceled queue waited for the busy browser")
+					}
+					if oauth.calls.Load() != 1 || observer.completed.Load() != 0 {
+						t.Fatal("canceled queued work opened a browser or submitted a result")
+					}
+				}
+				close(oauth.release)
+				select {
+				case <-manualDone:
+				case <-ctx.Done():
+					t.Fatal("manual browser did not release its slot")
+				}
+				if cancelQueued {
+					done = make(chan struct{})
+					workers.Add(1)
+					go func() { defer workers.Done(); defer close(done); dispatch(ctx) }()
+				}
+				select {
+				case <-done:
+				case <-ctx.Done():
+					t.Fatal("queued recovery did not finish")
+				}
+				if failures.Load() != 0 || oauth.calls.Load() != 3 || observer.completed.Load() != 2 {
+					t.Fatalf("batch recovery: failures=%d browsers=%d completions=%d", failures.Load(), oauth.calls.Load(), observer.completed.Load())
+				}
+				for {
+					panes.mu.Lock()
+					first, second := len(panes.codes[1]), len(panes.codes[2])
+					panes.mu.Unlock()
+					if first == 1 && second == 1 {
+						break
+					}
+					select {
+					case <-ctx.Done():
+						t.Fatalf("code injections: pane1=%d pane2=%d", first, second)
+					case <-time.After(5 * time.Millisecond):
+					}
+				}
+			})
+		}
+	}
+}
+
+type deadlineQueueOAuth struct{ calls atomic.Int32 }
+
+func (o *deadlineQueueOAuth) CompleteOAuth(ctx context.Context, _ string, _ []string) (string, string, error) {
+	if o.calls.Add(1) == 1 {
+		<-ctx.Done()
+		// Even a completer returning a late code must never submit it.
+		return "CODE-EXPIRED", "queue@example.test", nil
+	}
+	return "CODE-FRESH", "queue@example.test", nil
+}
+
+func TestExpiredBrowserClaimDropsLateCodeAndReleasesSlot(t *testing.T) {
+	for _, multi := range []bool{false, true} {
+		t.Run(fmt.Sprintf("multi=%v", multi), func(t *testing.T) {
+			coord, panes, baseURL := startQueuedCoordinator(t, 150*time.Millisecond)
+			observer := &queueObserver{base: http.DefaultTransport, listed: make(chan struct{})}
+			client := &http.Client{Transport: observer, Timeout: time.Second}
+			oauth := &deadlineQueueOAuth{}
+			var process func(context.Context, pendingRequest)
+			var expired atomic.Int32
+			if multi {
+				cfg := DefaultMultiConfig()
+				cfg.Logger = discardLogger()
+				a := NewMulti(cfg)
+				a.oauth, a.delivery, a.usagePath = oauth, fastDelivery, filepath.Join(t.TempDir(), "usage.json")
+				a.OnAuthFailed = func(_, _ string, err error) {
+					if errors.Is(err, context.DeadlineExceeded) {
+						expired.Add(1)
+					}
+				}
+				endpoint := &CoordinatorEndpoint{Name: "queue", URL: baseURL, client: client}
+				process = func(ctx context.Context, p pendingRequest) { a.processAuthRequest(ctx, endpoint, p) }
+			} else {
+				cfg := DefaultConfig()
+				cfg.CoordinatorURL, cfg.Logger = baseURL, discardLogger()
+				a := New(cfg)
+				a.client, a.oauth, a.delivery, a.usagePath = client, oauth, fastDelivery, filepath.Join(t.TempDir(), "usage.json")
+				a.OnAuthFailed = func(_ string, err error) {
+					if errors.Is(err, context.DeadlineExceeded) {
+						expired.Add(1)
+					}
+				}
+				process = a.processAuthRequest
+			}
+			pending := coord.GetQueuedRequests()
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			process(ctx, pendingRequest{ID: pending[0].ID, URL: pending[0].URL})
+			if expired.Load() != 1 || observer.completed.Load() != 0 {
+				t.Fatalf("expired flow: failures=%d submissions=%d", expired.Load(), observer.completed.Load())
+			}
+			process(ctx, pendingRequest{ID: pending[1].ID, URL: pending[1].URL})
+			if oauth.calls.Load() != 2 || observer.completed.Load() != 1 {
+				t.Fatal("browser slot was not reusable after expiration")
+			}
+			for {
+				panes.mu.Lock()
+				late, fresh := len(panes.codes[pending[0].PaneID]), len(panes.codes[pending[1].PaneID])
+				panes.mu.Unlock()
+				if late != 0 {
+					t.Fatal("expired code reached its pane")
+				}
+				if fresh == 1 {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					t.Fatal("fresh claim never injected")
+				case <-time.After(5 * time.Millisecond):
+				}
+			}
+		})
+	}
+}
+
+func TestQueueNegotiationNeverClaimsLegacyWork(t *testing.T) {
+	for _, status := range []int{http.StatusNotFound, http.StatusOK} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			var mu sync.Mutex
+			var paths []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				paths = append(paths, r.URL.Path)
+				mu.Unlock()
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, `[]`)
+			}))
+			defer srv.Close()
+			if _, err := fetchPending(context.Background(), srv.Client(), srv.URL, ""); !errors.Is(err, errAuthClaimUnsupported) {
+				t.Fatalf("old coordinator did not require upgrade: %v", err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(paths) != 1 || paths[0] != "/auth/queue" {
+				t.Fatalf("capability negotiation reached a mutating legacy endpoint: %v", paths)
+			}
+		})
+	}
+}
+
+func TestTruncatedClaimAcknowledgementRetriesTheSameOwner(t *testing.T) {
+	var mu sync.Mutex
+	var owner string
+	var attempts atomic.Int32
+	var expires time.Time
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			RequestID string `json:"request_id"`
+			URL       string `json:"url"`
+			ClaimID   string `json:"claim_id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		if r.URL.Path != "/auth/claim" || r.Header.Get("Authorization") != "Bearer claim-token" {
+			t.Error("unexpected claim request")
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if attempts.Add(1) == 1 {
+			owner, expires = body.ClaimID, time.Now().Add(time.Second)
+			_, _ = io.WriteString(w, `{"request_id":`)
+			return
+		}
+		if body.ClaimID != owner {
+			t.Error("lost acknowledgement changed claim owner")
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"request_id": body.RequestID, "claim_id": owner, "valid_for_ms": time.Until(expires).Milliseconds()})
+	}))
+	defer srv.Close()
+	deadline, err := claimAuthRequest(context.Background(), srv.Client(), srv.URL, "claim-token", "queued-request", "https://claude.ai/oauth/authorize?state=synthetic", "stable-owner", fastDelivery)
+	mu.Lock()
+	defer mu.Unlock()
+	if err != nil || attempts.Load() != 2 || deadline.After(expires) {
+		t.Fatalf("claim acknowledgement retry: attempts=%d deadline=%s err=%v", attempts.Load(), deadline, err)
 	}
 }
 

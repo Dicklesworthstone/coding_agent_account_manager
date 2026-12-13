@@ -6,9 +6,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -55,6 +57,8 @@ func limitsSourceCredentialPath(t *testing.T, f *namespaceFixture, provider, sou
 		file := "auth.json"
 		if provider == "claude" {
 			file = ".credentials.json"
+		} else if provider == "agy" {
+			file = "antigravity-oauth-token"
 		}
 		path = filepath.Join(f.vaultDir, provider, name, file)
 	case credNamespaceIsolated:
@@ -65,6 +69,8 @@ func limitsSourceCredentialPath(t *testing.T, f *namespaceFixture, provider, sou
 		path = filepath.Join(p.CodexHomePath(), "auth.json")
 		if provider == "claude" {
 			path = filepath.Join(p.XDGConfigPath(), "claude-code", ".credentials.json")
+		} else if provider == "agy" {
+			path = filepath.Join(p.HomePath(), ".gemini", "antigravity-cli", "antigravity-oauth-token")
 		}
 	case credNamespaceShallow:
 		if _, err := f.shallow.Create(name, shallow.CreateOptions{Provider: provider}); err != nil {
@@ -82,6 +88,169 @@ func limitsSourceCredentialPath(t *testing.T, f *namespaceFixture, provider, sou
 		t.Fatal(err)
 	}
 	return path
+}
+
+func TestLimitsCodexExplicitNamespacePreservesWorkspace(t *testing.T) {
+	for _, source := range credNamespaces {
+		t.Run(source, func(t *testing.T) {
+			setupSubscriptionQuotaProfiles(t, "codex", nil)
+			f := limitsSourceFixture(t)
+			for _, namespace := range credNamespaces {
+				for _, name := range []string{"alpha", "beta"} {
+					path := limitsSourceCredentialPath(t, f, "codex", namespace, name)
+					writeQuotaSelectionFile(t, path, fmt.Sprintf(`{"tokens":{"accessToken":"SYNTHETIC-SHARED","accountId":%q}}`, namespace+"-"+name))
+				}
+			}
+			var requests, invalid atomic.Int32
+			http.DefaultTransport = quotaTestTransport(func(req *http.Request) (*http.Response, error) {
+				requests.Add(1)
+				percent := 10
+				switch req.Header.Get("ChatGPT-Account-Id") {
+				case source + "-alpha":
+				case source + "-beta":
+					percent = 65
+				default:
+					invalid.Add(1)
+				}
+				if req.Header.Get("Authorization") != "Bearer SYNTHETIC-SHARED" {
+					invalid.Add(1)
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(subscriptionQuotaResponse("codex", percent))), Request: req}, nil
+			})
+			for _, name := range []string{"", "alpha"} {
+				cmd := quotaAdviceCommand("", "", false)
+				_ = cmd.Flags().Set("source", source)
+				_ = cmd.Flags().Set("profile", name)
+				var output bytes.Buffer
+				cmd.SetOut(&output)
+				if err := runLimitsWithFetcher(cmd, []string{"codex"}, usage.NewMultiProfileFetcher()); err != nil {
+					t.Fatal(err)
+				}
+				var rows []usage.ProfileUsage
+				wantRows := 2
+				if name != "" {
+					wantRows = 1
+				}
+				if err := json.Unmarshal(output.Bytes(), &rows); err != nil || len(rows) != wantRows {
+					t.Fatalf("namespace quota output: rows=%d error=%v", len(rows), err)
+				}
+				for _, row := range rows {
+					percent := 10
+					if row.ProfileName == "beta" {
+						percent = 65
+					}
+					if row.Usage == nil || !row.Usage.NumericQuotaKnown() || row.Usage.AccountID != source+"-"+row.ProfileName || row.Usage.SecondaryWindow == nil || row.Usage.SecondaryWindow.UsedPercent != percent {
+						t.Fatalf("namespace selected another workspace: %+v", row.Usage)
+					}
+				}
+			}
+			if requests.Load() != 3 || invalid.Load() != 0 {
+				t.Fatalf("namespace requests=%d invalid=%d", requests.Load(), invalid.Load())
+			}
+		})
+	}
+}
+
+func TestLimitsCodexInvalidVaultDoesNotSelectAnotherNamespace(t *testing.T) {
+	for _, tc := range []struct {
+		name, credential string
+	}{
+		{"conflicting aliases", `{"tokens":{"access_token":"synthetic-first","accessToken":"synthetic-second","account_id":"saved-workspace"}}`},
+		{"malformed JSON", `{"access_token":"synthetic-invalid"`},
+		{"selected API key", `{"auth_mode":"apikey","OPENAI_API_KEY":"synthetic-key","tokens":{"access_token":"synthetic-unused-oauth"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupSubscriptionQuotaProfiles(t, "codex", nil)
+			f := limitsSourceFixture(t)
+			vaultPath := limitsSourceCredentialPath(t, f, "codex", credNamespaceVault, "work")
+			isolatedPath := limitsSourceCredentialPath(t, f, "codex", credNamespaceIsolated, "work")
+			writeQuotaSelectionFile(t, vaultPath, tc.credential)
+			writeQuotaSelectionFile(t, isolatedPath, `{"tokens":{"access_token":"synthetic-isolated","account_id":"isolated-workspace"}}`)
+			vaultBefore := captureQuotaSelectionTree(t, f.vaultDir)
+			isolatedBefore := captureQuotaSelectionTree(t, f.root)
+			var requests, invalid atomic.Int32
+			http.DefaultTransport = quotaTestTransport(func(req *http.Request) (*http.Response, error) {
+				requests.Add(1)
+				if req.Header.Get("Authorization") != "Bearer synthetic-isolated" || req.Header.Get("ChatGPT-Account-Id") != "isolated-workspace" {
+					invalid.Add(1)
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(subscriptionQuotaResponse("codex", 17))), Request: req}, nil
+			})
+			candidate := f.lookup.inspect(credNamespaceVault, "codex", "work")
+			if candidate.State != credStateInvalid || candidate.Err == nil || candidate.Found() || candidate.Token != "" || candidate.AccountID != "" {
+				t.Fatal("invalid saved credential was treated as absent or fetchable")
+			}
+			for _, source := range []string{"", credNamespaceVault} {
+				resolved, err := resolveProfileCredential(f.lookup, "codex", "work", source)
+				if err == nil || resolved != nil || !strings.Contains(err.Error(), "selected vault Codex credential") || strings.Contains(err.Error(), "synthetic") {
+					t.Fatalf("invalid saved source did not produce a safe refusal: %v", err)
+				}
+				for _, format := range []string{"json", "table"} {
+					cmd := quotaAdviceCommand("", "", false)
+					for flag, value := range map[string]string{"source": source, "profile": "work", "format": format} {
+						if err := cmd.Flags().Set(flag, value); err != nil {
+							t.Fatal(err)
+						}
+					}
+					var output bytes.Buffer
+					cmd.SetOut(&output)
+					if err := runLimitsWithFetcher(cmd, []string{"codex"}, usage.NewMultiProfileFetcher()); err != nil {
+						t.Fatal(err)
+					}
+					if format == "json" && strings.TrimSpace(output.String()) != "[]" ||
+						format == "table" && !strings.Contains(output.String(), "selected vault Codex credential") ||
+						requests.Load() != 0 || strings.Contains(output.String(), "synthetic") {
+						t.Fatalf("source=%q format=%s borrowed another login or exposed credentials: requests=%d output=%s", source, format, requests.Load(), output.String())
+					}
+				}
+			}
+			// An explicit alternate source remains independent of the invalid
+			// vault copy and must use that source's own token and workspace.
+			cmd := quotaAdviceCommand("", "", false)
+			if err := cmd.Flags().Set("source", credNamespaceIsolated); err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Flags().Set("profile", "work"); err != nil {
+				t.Fatal(err)
+			}
+			var output bytes.Buffer
+			cmd.SetOut(&output)
+			if err := runLimitsWithFetcher(cmd, []string{"codex"}, usage.NewMultiProfileFetcher()); err != nil {
+				t.Fatal(err)
+			}
+			var rows []usage.ProfileUsage
+			if err := json.Unmarshal(output.Bytes(), &rows); err != nil || len(rows) != 1 {
+				t.Fatalf("explicit isolated source lost its quota: rows=%d error=%v", len(rows), err)
+			}
+			row := rows[0]
+			if requests.Load() != 1 || invalid.Load() != 0 || row.CredentialSource == nil || row.CredentialSource.Namespace != credNamespaceIsolated || !row.CredentialSource.Explicit || row.Usage == nil || !row.Usage.NumericQuotaKnown() || row.Usage.AccountID != "isolated-workspace" || row.Usage.SecondaryWindow == nil || row.Usage.SecondaryWindow.UsedPercent != 17 {
+				t.Fatal("explicit alternate source did not preserve its independent credential and workspace")
+			}
+			if strings.Contains(output.String(), "synthetic") {
+				t.Fatal("explicit source output exposed a credential")
+			}
+			assertQuotaSelectionTree(t, f.vaultDir, vaultBefore)
+			assertQuotaSelectionTree(t, f.root, isolatedBefore)
+		})
+	}
+}
+
+func TestCodexCredentialSourceFallsThroughOnlyWhenAbsent(t *testing.T) {
+	f := newNamespaceFixture(t)
+	limitsSourceCredentialPath(t, f, "codex", credNamespaceVault, "work")
+	path := limitsSourceCredentialPath(t, f, "codex", credNamespaceIsolated, "work")
+	writeQuotaSelectionFile(t, path, `{"tokens":{"access_token":"synthetic-isolated","account_id":"isolated-workspace"}}`)
+	before := captureQuotaSelectionTree(t, f.root)
+	for _, source := range []string{"", credNamespaceIsolated} {
+		resolved, err := resolveProfileCredential(f.lookup, "codex", "work", source)
+		if err != nil || resolved == nil || resolved.Selected.Namespace != credNamespaceIsolated || resolved.Selected.Token != "synthetic-isolated" || resolved.Selected.AccountID != "isolated-workspace" || resolved.Explicit != (source != "") {
+			t.Fatalf("absent vault source blocked the isolated login: %v", err)
+		}
+	}
+	if resolved, err := resolveProfileCredential(f.lookup, "codex", "work", credNamespaceVault); err == nil || resolved != nil || !strings.Contains(err.Error(), "no vault credential") {
+		t.Fatalf("explicit missing source borrowed another login: %v", err)
+	}
+	assertQuotaSelectionTree(t, f.root, before)
 }
 
 // Issue #139: batching inside MultiProfileFetcher is ineffective when limits
@@ -194,13 +363,35 @@ func TestLimitsCachedNamespacesDoNotFetchOrScan(t *testing.T) {
 			if ns == "" {
 				ns = credNamespaceVault
 			}
+			fetchedAtMs := time.Now().Add(-time.Hour).UnixMilli()
+			captured := make(map[string]string)
 			for i := 0; i < 13; i++ {
 				name := fmt.Sprintf("seat-%02d", i)
 				limitsSourceCredentialPath(t, f, "claude", ns, name)
 				path := f.lookup.claudeJSONPath(ns, "claude", name)
-				cache := fmt.Sprintf(`{"cachedUsageUtilization":{"fetchedAtMs":%d,"accountUuid":%q,"utilization":%s}}`,
-					time.Now().UnixMilli(), name, subscriptionQuotaResponse("claude", i*5))
-				writeQuotaSelectionFile(t, path, cache)
+				var quota map[string]any
+				if err := json.Unmarshal([]byte(subscriptionQuotaResponse("claude", i*5)), &quota); err != nil {
+					t.Fatal(err)
+				}
+				quota["cedar_ember"] = map[string]any{
+					"eligible": true, "next_grant_id": "synthetic-redemption-handle",
+					"event_props": map[string]any{"private": "synthetic-event-data"},
+					"grants": []any{map[string]any{
+						"id": "synthetic-redemption-handle", "type": "full",
+						"resets_left": i + 1, "paused": false, "usable_now": true,
+						"gives_back_weekly": true, "starts_at": "2020-01-01T00:00:00Z",
+						"ends_at": "2099-01-01T00:00:00Z",
+						"clears":  []string{"five_hour", "seven_day_overage_included"},
+					}},
+				}
+				cache, err := json.Marshal(map[string]any{"cachedUsageUtilization": map[string]any{
+					"fetchedAtMs": fetchedAtMs, "accountUuid": name, "utilization": quota,
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeQuotaSelectionFile(t, path, string(cache))
+				captured[path] = string(cache)
 			}
 			var requests atomic.Int32
 			http.DefaultTransport = quotaTestTransport(func(req *http.Request) (*http.Response, error) {
@@ -227,6 +418,24 @@ func TestLimitsCachedNamespacesDoNotFetchOrScan(t *testing.T) {
 			for i, row := range rows {
 				if row.ProfileName != fmt.Sprintf("seat-%02d", i) || row.Usage == nil || row.Usage.Error != "" || row.Usage.Source != usage.SourceCache || row.Usage.SecondaryWindow == nil || row.Usage.SecondaryWindow.UsedPercent != i*5 || row.Usage.BurnRate != nil {
 					t.Fatalf("cached profile required credentials or lost its snapshot: %+v", row)
+				}
+				credits := row.Usage.ResetCredits
+				if credits == nil || !credits.Eligible || credits.AvailableCount != i+1 ||
+					credits.ByKind[usage.ResetCreditFable] != i+1 || len(credits.Grants) != 1 ||
+					credits.Grants[0].Kind != usage.ResetCreditFable ||
+					!row.Usage.FetchedAt.Equal(time.UnixMilli(fetchedAtMs)) {
+					t.Fatalf("cached reset inventory lost scope, count or original age: %+v", row.Usage)
+				}
+			}
+			for _, private := range []string{"synthetic-redemption-handle", "next_grant_id", "event_props", "synthetic-event-data"} {
+				if strings.Contains(output.String(), private) {
+					t.Fatalf("cached limits exposed private provider data %q", private)
+				}
+			}
+			for path, before := range captured {
+				after, err := os.ReadFile(path)
+				if err != nil || string(after) != before {
+					t.Fatalf("cached reset inspection changed source %s: %v", path, err)
 				}
 			}
 		})
@@ -531,8 +740,8 @@ func TestResolveLiveCredentialFailsClosed(t *testing.T) {
 		{"grok", "unsaved", "saved credential is missing"},
 		{"grok", "", "requires a saved account"},
 		{"grok", "_original", "requires a saved account"},
-		{"claude", "work", "grok and cursor only"},
-		{"codex", "work", "grok and cursor only"},
+		{"claude", "work", "grok, cursor and agy only"},
+		{"codex", "work", "grok, cursor and agy only"},
 	} {
 		t.Run(tc.provider+"/"+tc.name, func(t *testing.T) {
 			_, err := resolveProfileCredential(f.lookup, tc.provider, tc.name, credNamespaceLive)
@@ -543,6 +752,66 @@ func TestResolveLiveCredentialFailsClosed(t *testing.T) {
 	}
 	if _, err := namespaceProfileNames(f.lookup, credNamespaceLive, "grok"); err == nil {
 		t.Fatal("live source listed unnamed or unverified accounts")
+	}
+}
+
+func TestResolveAgyLiveCredentialFollowsNativeHomeAndRenewal(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("native quota probes require Linux file-backed credential isolation")
+	}
+	for _, custom := range []bool{false, true} {
+		t.Run(fmt.Sprintf("custom-home=%t", custom), func(t *testing.T) {
+			f := newNamespaceFixture(t)
+			f.lookup.LiveEnv = os.Getenv
+			t.Setenv("HOME", f.lookup.LiveHome)
+			t.Setenv("GEMINI_HOME", "")
+			nativeHome := filepath.Join(f.lookup.LiveHome, ".gemini")
+			if custom {
+				nativeHome = filepath.Join(f.root, "custom-gemini")
+				t.Setenv("GEMINI_HOME", nativeHome)
+				// Neither another native root nor the shared Google account
+				// cache may substitute for the selected Antigravity grant.
+				writeNativeTestCredential(t, filepath.Join(f.lookup.LiveHome, ".gemini", "antigravity-cli", "antigravity-oauth-token"), `{"access_token":"synthetic-other"}`)
+			}
+			livePath := filepath.Join(nativeHome, "antigravity-cli", "antigravity-oauth-token")
+			savedPath := filepath.Join(f.vaultDir, "agy", "work", "antigravity-oauth-token")
+			saved := `{"token":{"access_token":"synthetic-old","refresh_token":"synthetic-renewal","expiry":"2000-01-01T00:00:00Z"}}`
+			live := `{"token":{"access_token":"synthetic-fresh","refresh_token":"synthetic-renewal","expiry":"2099-01-01T00:00:00Z"}}`
+			writeNativeTestCredential(t, savedPath, saved)
+			writeNativeTestCredential(t, livePath, live)
+			writeNativeTestCredential(t, filepath.Join(nativeHome, "google_accounts.json"), `{"active":"unrelated@example.invalid"}`)
+			res, err := resolveProfileCredential(f.lookup, "agy", "work", credNamespaceLive)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Selected.Path != livePath || res.Selected.State != credStateHealthy || !res.Explicit || res.Selected.Namespace != credNamespaceLive {
+				t.Fatalf("live source resolution lost the selected renewed grant: %+v", res.report())
+			}
+			if len(res.Alternatives) != 1 || res.Alternatives[0].Namespace != credNamespaceVault || res.Alternatives[0].State != credStateExpired {
+				t.Fatalf("expired saved credential was not retained as separate source metadata: %+v", res.report())
+			}
+			defaultSource, err := resolveProfileCredential(f.lookup, "agy", "work", "")
+			if err != nil || defaultSource.Selected.Namespace != credNamespaceVault || defaultSource.Selected.State != credStateExpired {
+				t.Fatalf("live source changed default vault resolution: %+v %v", defaultSource, err)
+			}
+			for path, want := range map[string]string{savedPath: saved, livePath: live} {
+				data, err := os.ReadFile(path)
+				if err != nil || string(data) != want {
+					t.Fatal("source selection changed a native or saved credential")
+				}
+			}
+		})
+	}
+}
+
+func TestResolveAgyLiveCredentialRejectsUnqualifiedPlatformsBeforeReading(t *testing.T) {
+	f := newNamespaceFixture(t)
+	for _, goos := range []string{"darwin", "windows"} {
+		f.lookup.LiveOS = goos
+		_, err := resolveProfileCredential(f.lookup, "agy", "work", credNamespaceLive)
+		if err == nil || !strings.Contains(err.Error(), "requires Linux") {
+			t.Fatalf("%s attempted a missing credential or keychain read: %v", goos, err)
+		}
 	}
 }
 
@@ -997,6 +1266,110 @@ func TestRenderLimitsCachedTable(t *testing.T) {
 	}
 	if strings.Contains(b.String(), "AS OF") {
 		t.Errorf("live table grew an AS OF column:\n%s", b.String())
+	}
+}
+
+func TestRenderLimitsResetCredits(t *testing.T) {
+	usable, held := true, false
+	expiry := time.Date(2099, 12, 10, 15, 30, 0, 0, time.UTC)
+	credits := &usage.ResetCreditInfo{
+		Eligible: true, AvailableCount: 5,
+		ByKind: map[string]int{"full": 2, "fable": 2, "session": 1},
+		Grants: []usage.ResetCreditGrant{
+			{Kind: "full", ResetsLeft: 1, EndsAt: expiry.Add(24 * time.Hour), UsableNow: &held},
+			{Kind: "full", ResetsLeft: 1, EndsAt: expiry, UsableNow: &usable, GivesBackWeekly: &usable},
+			{Kind: "fable", ResetsLeft: 1, EndsAt: expiry.Add(48 * time.Hour), UsableNow: &usable},
+			{Kind: "fable", ResetsLeft: 1}, // The provider did not report readiness or expiry.
+			{Kind: "session", ResetsLeft: 1, UsableNow: &held},
+		},
+	}
+	for _, source := range []string{usage.SourceAPI, usage.SourceCache} {
+		t.Run(source, func(t *testing.T) {
+			rows := []usage.ProfileUsage{{Provider: "claude", ProfileName: "work", Usage: &usage.UsageInfo{
+				Provider: "claude", Source: source, FetchedAt: time.Now().Add(-time.Hour),
+				PrimaryWindow: &usage.UsageWindow{UsedPercent: 100, Utilization: 1},
+				ResetCredits:  credits,
+			}}}
+			var output strings.Builder
+			if err := renderLimits(&output, "table", rows, ""); err != nil {
+				t.Fatal(err)
+			}
+			readiness := "usable now"
+			if source == usage.SourceCache {
+				readiness = "usable at snapshot"
+			}
+			for _, want := range []string{
+				"Claude reset credits", "redemption is manual", "claude/work:",
+				"2 full (next expiry 2099-12-10 15:30 UTC; 1 " + readiness + ")",
+				"2 fable (next expiry 2099-12-12 15:30 UTC; at least 1 " + readiness + ")",
+				"1 session (0 " + readiness + ")", "100%",
+			} {
+				if !strings.Contains(output.String(), want) {
+					t.Errorf("table missing %q:\n%s", want, output.String())
+				}
+			}
+			if strings.Contains(output.String(), "AS OF") != (source == usage.SourceCache) {
+				t.Errorf("reset inventory changed cache provenance:\n%s", output.String())
+			}
+
+			output.Reset()
+			if err := renderLimits(&output, "json", rows, ""); err != nil {
+				t.Fatal(err)
+			}
+			var decoded []usage.ProfileUsage
+			if err := json.Unmarshal([]byte(output.String()), &decoded); err != nil {
+				t.Fatal(err)
+			}
+			if len(decoded) != 1 || decoded[0].Usage.ResetCredits == nil ||
+				decoded[0].Usage.ResetCredits.AvailableCount != 5 ||
+				decoded[0].Usage.ResetCredits.ByKind["fable"] != 2 ||
+				len(decoded[0].Usage.ResetCredits.Grants) != 5 {
+				t.Fatalf("JSON lost display-safe credit inventory: %s", output.String())
+			}
+			if decoded[0].Usage.ResetCredits.Grants[3].UsableNow != nil {
+				t.Fatalf("missing grant readiness became a boolean: %s", output.String())
+			}
+
+			// A stocked reset inventory does not make an exhausted account
+			// usable until a user actually redeems a reset at the provider.
+			output.Reset()
+			if err := renderBestProfile(&output, "json", rows, 0.8, ""); err != nil {
+				t.Fatal(err)
+			}
+			if strings.TrimSpace(output.String()) != "null" {
+				t.Fatalf("unredeemed reset credits became usable headroom: %s", output.String())
+			}
+			if got := toRotationUsageInfo("work", rows[0].Usage, ""); got.PrimaryPercent != 100 {
+				t.Fatalf("rotation adapter consumed reset credits: %+v", got)
+			}
+		})
+	}
+}
+
+func TestResetCreditNotesDistinguishMissingEmptyAndIneligible(t *testing.T) {
+	rows := []usage.ProfileUsage{
+		{Provider: "claude", ProfileName: "unknown", Usage: &usage.UsageInfo{}},
+		{Provider: "claude", ProfileName: "empty", Usage: &usage.UsageInfo{
+			ResetCredits: &usage.ResetCreditInfo{Eligible: true},
+		}},
+		{Provider: "claude", ProfileName: "declined", Usage: &usage.UsageInfo{
+			ResetCredits: &usage.ResetCreditInfo{IneligibleReason: "cli_version\n\x1b[2J"},
+		}},
+		{Provider: "codex", ProfileName: "unrelated", Usage: &usage.UsageInfo{
+			ResetCredits: &usage.ResetCreditInfo{Eligible: true},
+		}},
+	}
+	notes := claudeResetCreditNotes(rows)
+	if len(notes) != 2 || notes[0] != "claude/empty: none available" ||
+		notes[1] != `claude/declined: not eligible ("cli_version\n\x1b[2J")` {
+		t.Fatalf("optional inventory lost semantics or emitted terminal controls: %q", notes)
+	}
+	var output strings.Builder
+	if err := renderLimits(&output, "table", rows[:1], ""); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(output.String(), "reset credits") || strings.Contains(output.String(), "none available") {
+		t.Fatalf("missing inventory was presented as zero credits: %s", output.String())
 	}
 }
 

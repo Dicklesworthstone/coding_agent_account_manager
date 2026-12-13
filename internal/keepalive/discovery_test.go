@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"maps"
 	"os"
@@ -15,10 +16,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/keychain"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 	claudeprovider "github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/claude"
 	grokprovider "github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/grok"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/shallow"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/testutil"
 )
 
 func discoveryFixture(t *testing.T) DiscoverOptions {
@@ -67,6 +70,201 @@ func bindDiscoveryClaude(t *testing.T, home, account, organization, email string
 	writeSyncBinding(t, path, readSyncFile(t, path), AccountIdentity{
 		AccountID: account, OrganizationID: organization, Email: email,
 	}, true)
+}
+
+func keychainDiscoveryFixture(t *testing.T, expiry time.Time, bound bool) (DiscoverOptions, string, []byte) {
+	t.Helper()
+	opts := discoveryFixture(t)
+	opts.Provider = "claude"
+	items := testutil.FakeKeychain(t)
+	owner := AccountIdentity{AccountID: "keychain-account", OrganizationID: "keychain-organization", Email: "keychain@example.test"}
+	credential := syncCredentialJSON(t, "claude", "keychain-access", owner, expiry)
+	testutil.FakeKeychainStore(t, items, keychain.ClaudeService, keychain.LoginAccount(), string(credential))
+	writeSyncFile(t, filepath.Join(opts.Home, ".claude.json"), syncIdentityJSON(t, owner))
+	if bound {
+		writeSyncBinding(t, filepath.Join(opts.Home, ".claude", ".credentials.json"), credential, owner, true)
+	}
+	return opts, items, credential
+}
+
+func TestDiscoverClaudeKeychainAndDryRunNeverMaterializeCredentials(t *testing.T) {
+	for _, mirror := range []string{"", "stale", "malformed"} {
+		t.Run("mirror="+mirror, func(t *testing.T) {
+			now := time.Now().UTC().Truncate(time.Second)
+			opts, items, credential := keychainDiscoveryFixture(t, now.Add(time.Hour), false)
+			path := filepath.Join(opts.Home, ".claude", ".credentials.json")
+			if mirror != "" {
+				data := []byte(`{"claudeAiOauth":`)
+				if mirror == "stale" {
+					data = syncCredentialJSON(t, "claude", "stale-mirror-access", AccountIdentity{AccountID: "other-account"}, now.Add(8*time.Hour))
+				}
+				writeSyncFile(t, path, data)
+			}
+			before, keychainBefore := discoveryTree(t, filepath.Dir(opts.Home)), discoveryTree(t, items)
+			grants, err := Discover(context.Background(), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			grant := findDiscoveryGrant(t, grants, "host:claude")
+			if grant.BlockedReason != "" || grant.CredentialSource != "keychain" || grant.Identity.Verified {
+				t.Fatalf("keychain authority was not captured without inventing proof: %+v", grant)
+			}
+			observed, err := ReadCredential(grant)
+			if err != nil || string(observed.data) != string(credential) {
+				t.Fatalf("keychain capture selected an obsolete file: %v", err)
+			}
+			result := runEngine(t, grant, Options{DryRun: true, StateDir: filepath.Join(opts.Home, "uncreated-state"), Now: func() time.Time { return now },
+				AfterRenew: func(context.Context, Grant, CredentialSnapshot) ([]SyncResult, error) {
+					t.Fatal("dry run reached synchronization")
+					return nil, nil
+				}})
+			if result.Status != "dry_run" || result.Attempted || result.CredentialSource != "keychain" {
+				t.Fatalf("keychain dry run = %+v", result)
+			}
+			if !reflect.DeepEqual(before, discoveryTree(t, filepath.Dir(opts.Home))) || !reflect.DeepEqual(keychainBefore, discoveryTree(t, items)) {
+				t.Fatal("discovery or dry run wrote a keychain mirror, cache, lock, or state")
+			}
+		})
+	}
+}
+
+func TestReadClaudeKeychainNeverFallsBackToAnObsoleteMirror(t *testing.T) {
+	for _, failure := range []string{"missing", "denied", "malformed", "disabled"} {
+		t.Run(failure, func(t *testing.T) {
+			now := time.Now().UTC().Truncate(time.Second)
+			opts, items, _ := keychainDiscoveryFixture(t, now.Add(time.Hour), true)
+			path := filepath.Join(opts.Home, ".claude", ".credentials.json")
+			mirror := syncCredentialJSON(t, "claude", "obsolete-mirror", AccountIdentity{AccountID: "obsolete-account"}, now.Add(8*time.Hour))
+			writeSyncFile(t, path, mirror)
+			grants, err := Discover(context.Background(), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			grant := findDiscoveryGrant(t, grants, "host:claude")
+			switch failure {
+			case "missing":
+				if err := os.Rename(filepath.Join(items, "Claude_Code_credentials.secret"), filepath.Join(items, "retired.secret")); err != nil {
+					t.Fatal(err)
+				}
+			case "denied":
+				t.Setenv("CAAM_FAKE_KEYCHAIN_LOCKED", "1")
+			case "malformed":
+				testutil.FakeKeychainStore(t, items, keychain.ClaudeService, keychain.LoginAccount(), "private-malformed-credential")
+			case "disabled":
+				t.Setenv("CAAM_KEYCHAIN", "0")
+			}
+			if _, err := ReadCredential(grant); err == nil {
+				t.Fatal("unavailable keychain was replaced by the disk mirror")
+			}
+			grants, err = Discover(context.Background(), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			blocked := findDiscoveryGrant(t, grants, "host:claude")
+			if blocked.BlockedReason == "" || strings.Contains(blocked.BlockedReason, "private-malformed-credential") {
+				t.Fatal("unavailable keychain did not produce a safe blocked diagnostic")
+			}
+			if string(readSyncFile(t, path)) != string(mirror) {
+				t.Fatal("keychain failure changed the native mirror")
+			}
+		})
+	}
+}
+
+func TestClaudeKeychainGrantFreezesDefaultHostNamespace(t *testing.T) {
+	for _, change := range []string{"home", "config", "binary", "authority"} {
+		t.Run(change, func(t *testing.T) {
+			opts, _, _ := keychainDiscoveryFixture(t, time.Now().Add(time.Hour), true)
+			grants, err := Discover(context.Background(), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			grant := findDiscoveryGrant(t, grants, "host:claude")
+			switch change {
+			case "home":
+				t.Setenv("HOME", t.TempDir())
+			case "config":
+				t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(opts.Home, ".claude"))
+			case "binary":
+				t.Setenv("CAAM_KEYCHAIN_BIN", filepath.Join(t.TempDir(), "another-security"))
+			case "authority":
+				grant.CredentialSource = "file"
+			}
+			if _, err := ReadCredential(grant); err == nil {
+				t.Fatal("changed native authority was accepted")
+			}
+		})
+	}
+	t.Run("explicit config cannot borrow default item", func(t *testing.T) {
+		opts, _, _ := keychainDiscoveryFixture(t, time.Now().Add(time.Hour), true)
+		t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(opts.Home, ".claude"))
+		grants, err := Discover(context.Background(), opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if grant := findDiscoveryGrant(t, grants, "host:claude"); grant.BlockedReason == "" || grant.CredentialSource == "keychain" {
+			t.Fatalf("explicit namespace borrowed default keychain: %+v", grant)
+		}
+	})
+}
+
+func TestDiscoverClaudeKeychainResolvesCopiedLiveOwners(t *testing.T) {
+	for _, extra := range []bool{false, true} {
+		t.Run(fmt.Sprintf("second_shallow=%t", extra), func(t *testing.T) {
+			opts, _, credential := keychainDiscoveryFixture(t, time.Now().Add(time.Hour), true)
+			owner := AccountIdentity{AccountID: "keychain-account", OrganizationID: "keychain-organization", Email: "keychain@example.test"}
+			names := []string{"work"}
+			if extra {
+				names = append(names, "another-copy")
+			}
+			for _, name := range names {
+				home := filepath.Join(opts.ShallowBase, name)
+				writeDiscoveryFile(t, filepath.Join(home, shallow.ProfileMetaFilename), `{"provider":"claude","name":"`+name+`"}`)
+				writeSyncFile(t, filepath.Join(home, ".claude", ".credentials.json"), credential)
+				writeSyncFile(t, filepath.Join(home, ".claude.json"), syncIdentityJSON(t, owner))
+				writeSyncBinding(t, filepath.Join(home, ".claude", ".credentials.json"), credential, owner, true)
+			}
+			grants, err := Discover(context.Background(), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			host := findDiscoveryGrant(t, grants, "host:claude")
+			work := findDiscoveryGrant(t, grants, "shallow:claude/work")
+			if extra {
+				if host.Owner != "" || host.BlockedReason == "" || work.BlockedReason == "" {
+					t.Fatal("multiple copied grant owners were accepted")
+				}
+			} else if host.Owner != work.Ref() || host.BlockedReason == "" || work.BlockedReason != "" || work.CredentialSource != "file" {
+				t.Fatalf("keychain copy did not defer to its live shallow owner: host=%+v, work=%+v", host, work)
+			}
+		})
+	}
+}
+
+func TestDiscoverClaudeKeychainIsNotTheFileAtItsMirrorPath(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	opts, _, _ := keychainDiscoveryFixture(t, now.Add(time.Hour), true)
+	other := AccountIdentity{AccountID: "file-account", OrganizationID: "file-organization", Email: "file@example.test"}
+	path := filepath.Join(opts.Home, ".claude", ".credentials.json")
+	writeSyncFile(t, path, syncCredentialJSON(t, "claude", "file-only-access", other, now.Add(2*time.Hour)))
+	home := filepath.Join(opts.ShallowBase, "file-owner")
+	writeDiscoveryFile(t, filepath.Join(home, shallow.ProfileMetaFilename), `{"provider":"claude","name":"file-owner"}`)
+	writeSyncFile(t, filepath.Join(home, ".claude.json"), syncIdentityJSON(t, other))
+	if err := os.Symlink(filepath.Dir(path), filepath.Join(home, ".claude")); err != nil {
+		t.Fatal(err)
+	}
+	grants, err := Discover(context.Background(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := findDiscoveryGrant(t, grants, "host:claude")
+	file := findDiscoveryGrant(t, grants, "shallow:claude/file-owner")
+	if host.BlockedReason != "" || file.BlockedReason != "" || sameLiveAuthority(host, file) || grantKey(host) == grantKey(file) {
+		t.Fatalf("keychain authority was collapsed into an independent file: host=%+v, file=%+v", host, file)
+	}
+	if host.CredentialFingerprint == file.CredentialFingerprint || host.CredentialSource != "keychain" || file.CredentialSource != "file" {
+		t.Fatal("discovery did not distinguish the selected keychain from a stale mirror path")
+	}
 }
 
 func writeDiscoveryGrok(t *testing.T, configDir, id, email, refresh string) {

@@ -657,7 +657,7 @@ func TestE2ERateLimitToAuthComplete(t *testing.T) {
 	ctx := context.Background()
 
 	// Phase 1: Rate limit detected
-	client.output = "You've hit your limit on Claude usage today. This resets 2pm"
+	client.output = "You've hit your limit on Claude usage today. This resets 2pm\n" + resumeTestPrompt
 	coord.pollPanes(ctx)
 
 	if len(coord.trackers) != 1 {
@@ -668,14 +668,14 @@ func TestE2ERateLimitToAuthComplete(t *testing.T) {
 		t.Errorf("expected StateRateLimited, got %v", tracker.GetState())
 	}
 
-	// Check /login was typed into an emptied prompt line
+	// Check /login was typed only into the already empty native input.
 	sent := client.sentText()
-	if want := []string{KeyEndOfLine, KeyKillLine, "/login\n"}; !slices.Equal(sent, want) {
+	if want := []string{"/login\n"}; !slices.Equal(sent, want) {
 		t.Errorf("expected %q to be sent, got %q", want, sent)
 	}
 
 	// Phase 2: Method selection appears
-	client.output = "Select login method:\n1. Claude account with subscription\n2. API key"
+	client.output = "Select login method:\n1. Claude account with subscription\n2. Anthropic Console account"
 	time.Sleep(15 * time.Millisecond) // Wait for cooldown
 	coord.pollPanes(ctx)
 
@@ -743,7 +743,7 @@ func TestE2ERateLimitToAuthComplete(t *testing.T) {
 	}
 
 	// Phase 5: Login success
-	client.output = "Logged in as user@example.com"
+	client.output = "Logged in as user@example.com\n" + resumeTestPrompt
 	coord.pollPanes(ctx)
 
 	if tracker.GetState() != StateResuming {
@@ -763,7 +763,7 @@ func TestE2ERateLimitToAuthComplete(t *testing.T) {
 func TestE2ECooldownPreventsRapidInjection(t *testing.T) {
 	client := &fakePaneClient{
 		panes:  []Pane{{PaneID: 1}},
-		output: "You've hit your limit on Claude usage today. This resets 2pm",
+		output: "You've hit your limit on Claude usage today. This resets 2pm\n" + resumeTestPrompt,
 	}
 
 	cfg := DefaultConfig()
@@ -964,7 +964,7 @@ func TestUnclaimedRequestWaitsForAgent(t *testing.T) {
 func TestCompactionReminderInjection(t *testing.T) {
 	client := &fakePaneClient{
 		panes:  []Pane{{PaneID: 1, Title: "claude-code"}},
-		output: "Some output\nConversation compacted · ctrl+o for history\nMore output",
+		output: "Some output\nConversation compacted · ctrl+o for history\nMore output\n" + resumeTestPrompt,
 	}
 
 	cfg := DefaultConfig()
@@ -992,7 +992,7 @@ func TestCompactionReminderInjection(t *testing.T) {
 func TestCompactionReminderDisabled(t *testing.T) {
 	client := &fakePaneClient{
 		panes:  []Pane{{PaneID: 1, Title: "claude-code"}},
-		output: "Some output\nConversation compacted · ctrl+o for history\nMore output",
+		output: "Some output\nConversation compacted · ctrl+o for history\nMore output\n" + resumeTestPrompt,
 	}
 
 	cfg := DefaultConfig()
@@ -1015,7 +1015,7 @@ func TestCompactionReminderDisabled(t *testing.T) {
 func TestCompactionReminderCooldown(t *testing.T) {
 	client := &fakePaneClient{
 		panes:  []Pane{{PaneID: 1, Title: "claude-code"}},
-		output: "Conversation compacted · ctrl+o for history",
+		output: "Conversation compacted · ctrl+o for history\n" + resumeTestPrompt,
 	}
 
 	cfg := DefaultConfig()
@@ -1069,7 +1069,7 @@ func TestCompactionReminderAlreadyPresent(t *testing.T) {
 	client := &fakePaneClient{
 		panes: []Pane{{PaneID: 1, Title: "claude-code"}},
 		// Output already contains the reminder text
-		output: "Some output\nConversation compacted · ctrl+o for history\n" + reminderText + "\nMore output",
+		output: "Some output\nConversation compacted · ctrl+o for history\n" + reminderText + "\nMore output\n" + resumeTestPrompt,
 	}
 
 	cfg := DefaultConfig()
@@ -1094,7 +1094,7 @@ func TestCompactionReminderAlreadyPresent(t *testing.T) {
 func TestCompactionReminderNoCompaction(t *testing.T) {
 	client := &fakePaneClient{
 		panes:  []Pane{{PaneID: 1, Title: "claude-code"}},
-		output: "Normal terminal output without compaction banner",
+		output: "Normal terminal output without compaction banner\n" + resumeTestPrompt,
 	}
 
 	cfg := DefaultConfig()
@@ -1119,7 +1119,7 @@ func TestCompactionReminderWithANSI(t *testing.T) {
 	client := &fakePaneClient{
 		panes: []Pane{{PaneID: 1, Title: "claude-code"}},
 		// Output with ANSI color codes
-		output: "\x1b[36mConversation compacted\x1b[0m · ctrl+o for history",
+		output: "\x1b[36mConversation compacted\x1b[0m · ctrl+o for history\n" + resumeTestPrompt,
 	}
 
 	cfg := DefaultConfig()
@@ -1149,7 +1149,7 @@ func TestCompactionReminderNotInjectedWhenRateLimited(t *testing.T) {
 		panes: []Pane{{PaneID: 1, Title: "claude-code"}},
 		// Output with BOTH rate limit AND compaction banner
 		output: "You've hit your limit on Claude usage today. This resets 2pm\n" +
-			"Conversation compacted · ctrl+o for history",
+			"Conversation compacted · ctrl+o for history\n" + resumeTestPrompt,
 	}
 
 	cfg := DefaultConfig()
@@ -1165,7 +1165,7 @@ func TestCompactionReminderNotInjectedWhenRateLimited(t *testing.T) {
 	coord.pollPanes(ctx)
 
 	sent := client.sentText()
-	if want := []string{KeyEndOfLine, KeyKillLine, "/login\n"}; !slices.Equal(sent, want) {
+	if want := []string{"/login\n"}; !slices.Equal(sent, want) {
 		t.Fatalf("expected only the /login keys %q, got %q", want, sent)
 	}
 	// Verify no compaction reminder was sent
@@ -1180,7 +1180,7 @@ func TestCompactionReminderNotInjectedWhenRateLimited(t *testing.T) {
 func TestCompactionReminderCustomPattern(t *testing.T) {
 	client := &fakePaneClient{
 		panes:  []Pane{{PaneID: 1, Title: "claude-code"}},
-		output: "CUSTOM_COMPACTION_EVENT_12345",
+		output: "CUSTOM_COMPACTION_EVENT_12345\n" + resumeTestPrompt,
 	}
 
 	cfg := DefaultConfig()
@@ -1209,7 +1209,7 @@ func TestCompactionReminderCustomPattern(t *testing.T) {
 func TestCompactionReminderPromptNewline(t *testing.T) {
 	client := &fakePaneClient{
 		panes:  []Pane{{PaneID: 1, Title: "claude-code"}},
-		output: "Conversation compacted · ctrl+o for history",
+		output: "Conversation compacted · ctrl+o for history\n" + resumeTestPrompt,
 	}
 
 	cfg := DefaultConfig()
@@ -1256,6 +1256,145 @@ func newAwaitingCodeCoordinator(t *testing.T) (*Coordinator, *PaneTracker, *fake
 	coord.trackers[1] = tracker
 	coord.requests["req-1"] = &AuthRequest{ID: "req-1", PaneID: 1, URL: codePromptTestURL, Status: RequestPending, CreatedAt: time.Now()}
 	return coord, tracker, client
+}
+
+func TestQueuedAuthClaimsWaitForBrowserAndEnforceOwnership(t *testing.T) {
+	coord, tracker, client := newAwaitingCodeCoordinator(t)
+	coord.config.AuthTimeout = time.Second
+	coord.config.AuthToken = "claim-api-token"
+	// Time in the queue is not browser time, even after the old timeout.
+	tracker.StateEntered = time.Now().Add(-time.Hour)
+	coord.requests["req-1"].CreatedAt = tracker.StateEntered
+	coord.pollPanes(context.Background())
+	if tracker.GetState() != StateAuthPending || !coord.requests["req-1"].ClaimedAt.IsZero() {
+		t.Fatal("unclaimed browser work expired")
+	}
+	api := NewAPIServer(coord, "", 0, nil)
+	for _, endpoint := range []struct{ method, path string }{{"GET", "/auth/queue"}, {"POST", "/auth/claim"}} {
+		w := httptest.NewRecorder()
+		api.server.Handler.ServeHTTP(w, httptest.NewRequest(endpoint.method, endpoint.path, nil))
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated %s: status=%d", endpoint.path, w.Code)
+		}
+	}
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/auth/queue", nil)
+	req.Header.Set("Authorization", "Bearer claim-api-token")
+	api.server.Handler.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || w.Header().Get("X-Caam-Auth-Claim") != "1" || !coord.requests["req-1"].ClaimedAt.IsZero() {
+		t.Fatalf("queue mutated claim or omitted capability: status=%d", w.Code)
+	}
+
+	// Two agents have listed the same work. Exactly one may open its browser.
+	var wg sync.WaitGroup
+	results := make(chan string, 2)
+	for _, owner := range []string{"first-agent", "second-agent"} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			remaining, err := coord.ClaimAuthRequest(context.Background(), "req-1", codePromptTestURL, owner)
+			if err == nil {
+				if remaining <= 0 || remaining > coord.config.AuthTimeout {
+					t.Errorf("claim duration = %s", remaining)
+				}
+				results <- owner
+			} else if !errors.Is(err, ErrAuthClaimConflict) {
+				t.Errorf("competing claim: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	close(results)
+	var owners []string
+	for owner := range results {
+		owners = append(owners, owner)
+	}
+	if len(owners) != 1 {
+		t.Fatalf("claim owners = %v, want exactly one", owners)
+	}
+	owner := owners[0]
+	firstClaim := coord.requests["req-1"].ClaimedAt
+	if _, err := coord.ClaimAuthRequest(context.Background(), "req-1", codePromptTestURL, owner); err != nil ||
+		!coord.requests["req-1"].ClaimedAt.Equal(firstClaim) {
+		t.Fatalf("claim replay changed its deadline: %v", err)
+	}
+	if len(coord.GetQueuedRequests()) != 0 || len(coord.ClaimPendingRequests()) != 0 {
+		t.Fatal("leased work was offered to another new or legacy agent")
+	}
+	for _, wrongOwner := range []string{"", "unrelated-owner"} {
+		if err := coord.ReceiveAuthResponse(AuthResponse{RequestID: "req-1", Code: "CODE", ClaimID: wrongOwner}); !errors.Is(err, ErrAuthClaimConflict) {
+			t.Fatalf("completion without ownership: %v", err)
+		}
+	}
+	response := AuthResponse{RequestID: "req-1", Code: "CLAIMED-CODE", ClaimID: owner}
+	if err := coord.ReceiveAuthResponse(response); err != nil {
+		t.Fatal(err)
+	}
+	// A lost completion acknowledgement can still be replayed after expiry.
+	coord.requests["req-1"].ClaimedAt = time.Now().Add(-time.Hour)
+	if err := coord.ReceiveAuthResponse(response); err != nil {
+		t.Fatalf("accepted completion was not replayable: %v", err)
+	}
+	coord.pollPanes(context.Background())
+	coord.pollPanes(context.Background())
+	if got := client.sentText(); len(got) != 1 || got[0] != "CLAIMED-CODE\n" {
+		t.Fatalf("claimed code injection = %q, want exactly once", got)
+	}
+}
+
+func TestQueuedAuthClaimRejectsChangedChallengesAndExpiredAttempts(t *testing.T) {
+	for _, screen := range []string{
+		"Browse to https://claude.ai/oauth/authorize?state=replacement\nPaste code here if prompted >",
+		"Login cancelled\n❯ ",
+		"Browse to " + codePromptTestURL + "\nPaste code here if prompted >manual-input",
+	} {
+		t.Run(screen, func(t *testing.T) {
+			coord, _, client := newAwaitingCodeCoordinator(t)
+			if len(coord.GetQueuedRequests()) != 1 {
+				t.Fatal("request missing before native change")
+			}
+			client.output = screen // native screen changed before the monitor polled
+			if _, err := coord.ClaimAuthRequest(context.Background(), "req-1", codePromptTestURL, "claim-owner"); !errors.Is(err, ErrAuthRequestClosed) {
+				t.Fatalf("changed native screen was claimable: %v", err)
+			}
+			if !coord.requests["req-1"].ClaimedAt.IsZero() || len(client.sentText()) != 0 {
+				t.Fatal("rejected native challenge changed the pane or started a lease")
+			}
+		})
+	}
+	coord, tracker, _ := newAwaitingCodeCoordinator(t)
+	tracker.SetRequestID("replacement-episode")
+	if _, err := coord.ClaimAuthRequest(context.Background(), "req-1", codePromptTestURL, "owner"); !errors.Is(err, ErrAuthRequestClosed) {
+		t.Fatalf("superseded episode was claimable: %v", err)
+	}
+	tracker.SetRequestID("req-1")
+	if _, err := coord.ClaimAuthRequest(context.Background(), "req-1", codePromptTestURL, "owner"); err != nil {
+		t.Fatal(err)
+	}
+	coord.requests["req-1"].ClaimedAt = time.Now().Add(-coord.config.AuthTimeout - time.Second)
+	if _, err := coord.ClaimAuthRequest(context.Background(), "req-1", codePromptTestURL, "owner"); !errors.Is(err, ErrAuthRequestClosed) {
+		t.Fatalf("expired claim was renewed: %v", err)
+	}
+	if err := coord.ReceiveAuthResponse(AuthResponse{RequestID: "req-1", Code: "TOO-LATE", ClaimID: "owner"}); !errors.Is(err, ErrAuthRequestClosed) {
+		t.Fatalf("expired claim delivered before the next monitor poll: %v", err)
+	}
+	if tracker.GetReceivedCode() != "" {
+		t.Fatal("expired claim left a code for injection")
+	}
+}
+
+func TestLegacyPendingKeepsItsExistingClaimContract(t *testing.T) {
+	coord, _, _ := newAwaitingCodeCoordinator(t)
+	listed := coord.ClaimPendingRequests()
+	if len(listed) != 1 || listed[0].ClaimedAt.IsZero() || len(coord.GetQueuedRequests()) != 0 {
+		t.Fatal("legacy fetch must claim its work and remove it from the new queue")
+	}
+	if _, err := coord.ClaimAuthRequest(context.Background(), "req-1", codePromptTestURL, "new-agent"); !errors.Is(err, ErrAuthClaimConflict) {
+		t.Fatalf("new agent took legacy work: %v", err)
+	}
+	if err := coord.ReceiveAuthResponse(AuthResponse{RequestID: "req-1", Code: "LEGACY-CODE"}); err != nil {
+		t.Fatalf("legacy completion no longer accepted: %v", err)
+	}
 }
 
 func TestDelayedAuthCodeNeverTargetsChangedInput(t *testing.T) {
@@ -1418,12 +1557,12 @@ func TestInterruptedLoginAllowsLaterRateLimitEpisode(t *testing.T) {
 		t.Fatal("manual recovery must retire the request without touching the pane")
 	}
 
-	client.output = "You've hit your limit · resets 4pm"
+	client.output = "You've hit your limit · resets 4pm\n" + resumeTestPrompt
 	coord.pollPanes(ctx)
 	if tracker.GetState() != StateRateLimited || tracker.HasGivenUp() || tracker.GetRetryCount() != 0 {
 		t.Fatalf("later limit did not start a fresh episode: state=%v", tracker.GetState())
 	}
-	if want := []string{KeyEndOfLine, KeyKillLine, "/login\n"}; !slices.Equal(client.sentText(), want) {
+	if want := []string{"/login\n"}; !slices.Equal(client.sentText(), want) {
 		t.Fatalf("later episode sent %q, want %q", client.sentText(), want)
 	}
 
@@ -1504,7 +1643,7 @@ func TestReceiveAuthResponseReplayAfterCompletion(t *testing.T) {
 	}
 	coord.processPaneState(ctx, client.panes[0]) // -> CODE_RECEIVED
 	coord.processPaneState(ctx, client.panes[0]) // inject -> AWAITING_CONFIRM
-	client.output = "Logged in as a@example.com"
+	client.output = "Logged in as a@example.com\n" + resumeTestPrompt
 	coord.processPaneState(ctx, client.panes[0]) // -> RESUMING
 	coord.processPaneState(ctx, client.panes[0]) // resume -> IDLE
 	if tracker.GetState() != StateIdle {
@@ -1745,10 +1884,10 @@ func TestFileConfigApply(t *testing.T) {
 }
 
 func TestFailedLoginIsRetriedWithinBudget(t *testing.T) {
-	client := &fakePaneClient{panes: []Pane{{PaneID: 1}}, output: "Paste code here if prompted > abc\nInvalid code"}
+	client := &fakePaneClient{panes: []Pane{{PaneID: 1}}}
 	cfg := DefaultConfig()
 	cfg.PaneClient = client
-	cfg.StateTimeout = time.Millisecond
+	cfg.StateTimeout = time.Second
 	cfg.MaxLoginRetries = 2
 	coord := New(cfg)
 
@@ -1756,15 +1895,26 @@ func TestFailedLoginIsRetriedWithinBudget(t *testing.T) {
 	tracker.LastOutput = client.output
 	coord.trackers[1] = tracker
 	fail := func() {
+		client.output = "Browse to " + codePromptTestURL + "\nPaste code here if prompted > abc\nInvalid code"
+		tracker.SetOAuthURL(codePromptTestURL)
+		tracker.SetAuthResponse("abc", "account@example.com")
+		tracker.markCodeSubmitted("abc")
 		tracker.SetState(StateFailed)
 		tracker.mu.Lock()
-		tracker.StateEntered = time.Now().Add(-time.Second)
+		tracker.StateEntered = time.Now().Add(-2 * time.Second)
 		tracker.mu.Unlock()
+		tracker.ClearCooldown("login")
 		coord.processPaneState(context.Background(), client.panes[0])
 	}
 
 	for attempt := 1; attempt <= 2; attempt++ {
 		fail()
+		if tracker.GetState() != StatePreparingLogin || tracker.GetRetryCount() != attempt-1 {
+			t.Fatalf("attempt %d did not wait for the dismissed login: state=%v retries=%d", attempt, tracker.GetState(), tracker.GetRetryCount())
+		}
+		client.output = "Invalid code\n" + resumeTestPrompt
+		tracker.ClearCooldown("login_transition")
+		coord.processPaneState(context.Background(), client.panes[0])
 		if tracker.GetState() != StateRateLimited || tracker.GetRetryCount() != attempt {
 			t.Fatalf("attempt %d: state=%v retries=%d, want RATE_LIMITED/%d", attempt, tracker.GetState(), tracker.GetRetryCount(), attempt)
 		}
@@ -1783,7 +1933,7 @@ func TestFailedLoginIsRetriedWithinBudget(t *testing.T) {
 	}
 
 	// A fresh rate limit starts a new episode with a full budget.
-	client.output = "...\nYou've hit your limit · resets 9pm"
+	client.output = "...\nYou've hit your limit · resets 9pm\n" + resumeTestPrompt
 	coord.processPaneState(context.Background(), client.panes[0])
 	if tracker.GetState() != StateRateLimited || tracker.GetRetryCount() != 0 {
 		t.Fatalf("new episode: state=%v retries=%d", tracker.GetState(), tracker.GetRetryCount())
@@ -1882,7 +2032,7 @@ func TestResumeDismissesPostLoginScreenBeforePrompting(t *testing.T) {
 	// Text typed on this screen would be swallowed; it needs an Enter first.
 	client.output = "\x1b[32mLogin successful.\x1b[0m Press Enter to continue…"
 	coord.pollPanes(ctx)
-	coord.pollPanes(ctx) // settling: nothing more is typed
+	coord.pollPanes(ctx) // still on the confirmation screen: nothing more is typed
 	if got := client.sentText(); len(got) != 1 || got[0] != "\n" {
 		t.Fatalf("sent %q, want a single Enter to dismiss the screen", got)
 	}
@@ -1891,14 +2041,499 @@ func TestResumeDismissesPostLoginScreenBeforePrompting(t *testing.T) {
 	}
 
 	// Back at the prompt (the dismissed screen may linger in scrollback).
-	tracker.SetCooldown("continue", 0)
-	client.output = "Login successful. Press Enter to continue…\n\n> "
+	client.output = "Login successful. Press Enter to continue…\n\n" + resumeTestPrompt
 	coord.pollPanes(ctx)
-	if got, want := client.sentText(), []string{"\n", KeyEndOfLine, KeyKillLine, "proceed\n"}; !slices.Equal(got, want) {
-		t.Fatalf("sent %q, want Enter then the resume prompt in an emptied line %q", got, want)
+	if got, want := client.sentText(), []string{"\n", "proceed\n"}; !slices.Equal(got, want) {
+		t.Fatalf("sent %q, want Enter then one submitted prompt %q", got, want)
 	}
 	if tracker.GetState() != StateIdle {
 		t.Fatalf("state = %v, want idle after resuming", tracker.GetState())
+	}
+}
+
+type resumeGuardPane struct {
+	*fakePaneClient
+	read      func() (string, error)
+	sendErr   error
+	attempts  []string
+	readCount int
+}
+
+func (p *resumeGuardPane) GetText(_ context.Context, _ int, _ int) (string, error) {
+	p.readCount++
+	return p.read()
+}
+
+func (p *resumeGuardPane) SendText(ctx context.Context, paneID int, text string, noPaste bool) error {
+	p.attempts = append(p.attempts, text)
+	if p.sendErr != nil {
+		return p.sendErr
+	}
+	return p.fakePaneClient.SendText(ctx, paneID, text, noPaste)
+}
+
+func TestAutomaticRecoveryUsesCurrentEventAfterConversationHistory(t *testing.T) {
+	for _, history := range []string{
+		"❯ fix the bug\n⏺ Tried the requested change.\n",
+		"❯ fix the bug\n✻ Thinking… (3s · esc to interrupt)\n",
+		"Select login method:\n❯ 1. Claude account with subscription\nLogged in as account@example.com\n❯ fix the bug\n⏺ Tried the requested change.\n",
+	} {
+		for _, action := range []string{"login", "compaction"} {
+			t.Run(action+"/"+history, func(t *testing.T) {
+				banner, want := "You've hit your limit · resets 3pm\n", "/login\n"
+				if action == "compaction" {
+					banner, want = "Conversation compacted · ctrl+o for history\n", "Remember the repository instructions.\n"
+				}
+				client := &fakePaneClient{panes: []Pane{{PaneID: 1}}, output: history + banner + resumeTestPrompt}
+				cfg := DefaultConfig()
+				cfg.PaneClient = client
+				cfg.CompactionReminderEnabled = true
+				cfg.CompactionReminderPrompt = "Remember the repository instructions."
+				coord := New(cfg)
+				coord.pollPanes(context.Background())
+				if sent := client.sentText(); !slices.Equal(sent, []string{want}) {
+					t.Fatalf("completed history blocked %s: sent=%q state=%v", action, sent, coord.trackers[1].GetState())
+				}
+			})
+		}
+	}
+}
+
+func TestAutomaticLoginRechecksCurrentInputWithoutClearingDrafts(t *testing.T) {
+	const banner = "You've hit your limit · resets 3pm\n"
+	for _, screen := range []string{
+		banner + "user@host:~$ ",
+		banner + "────\n❯ keep my unfinished instructions\n────\n? for shortcuts\n",
+		banner + "────\n❯ continue\n────\n? for shortcuts\n",
+		banner + "────\n❯ multiline draft\n────\n> \n────\n? for shortcuts\n",
+		"────\n❯ preserve this multiline draft\n" + banner + resumeTestPrompt,
+		"────\n❯ preserve this long draft\n" + strings.Repeat("draft continuation\n", 20) + banner + resumeTestPrompt,
+		banner + "Thinking (esc to interrupt)\n" + resumeTestPrompt,
+		usageLimitMenu + "\nuser@host:~$ ",
+		"Login successful. Press Enter to continue…\n" + resumeTestPrompt,
+	} {
+		t.Run(screen, func(t *testing.T) {
+			base := &fakePaneClient{panes: []Pane{{PaneID: 1}}}
+			client := &resumeGuardPane{fakePaneClient: base, read: func() (string, error) { return screen, nil }}
+			cfg := DefaultConfig()
+			cfg.PaneClient = client
+			coord := New(cfg)
+			tracker := NewPaneTracker(1)
+			coord.trackers[1] = tracker
+			failures := 0
+			coord.OnAuthFailed = func(int, error) { failures++ }
+			// The polling observation was safe; input changed before the write.
+			coord.handleIdleState(context.Background(), base.panes[0], tracker, banner+resumeTestPrompt)
+			if len(client.attempts) != 0 || tracker.GetState() != StateIdle || !tracker.HasGivenUp() || failures != 1 {
+				t.Fatalf("changed input: attempted=%q state=%v gaveUp=%v failures=%d", client.attempts, tracker.GetState(), tracker.HasGivenUp(), failures)
+			}
+		})
+	}
+}
+
+func TestAutomaticLoginWaitsForRedrawAndPreservesDraftAfterEscape(t *testing.T) {
+	ctx := context.Background()
+	client := &fakePaneClient{panes: []Pane{{PaneID: 1}}, output: usageLimitMenu}
+	cfg := DefaultConfig()
+	cfg.PaneClient = client
+	coord := New(cfg)
+	coord.pollPanes(ctx)
+	tracker := coord.trackers[1]
+	if !slices.Equal(client.sentText(), []string{KeyEscape}) || tracker.GetState() != StatePreparingLogin {
+		t.Fatalf("initial limit menu: sent=%q state=%v", client.sentText(), tracker.GetState())
+	}
+	tracker.ClearCooldown("login_transition")
+	client.output = "\x1b[2J\x1b[H\n"
+	coord.pollPanes(ctx)
+	if !slices.Equal(client.sentText(), []string{KeyEscape}) || tracker.GetState() != StatePreparingLogin {
+		t.Fatal("blank redraw authorized more input")
+	}
+	client.output = "You've hit your limit · resets 3pm\n────\n❯ continue\n────\n? for shortcuts\n"
+	coord.pollPanes(ctx)
+	if !slices.Equal(client.sentText(), []string{KeyEscape}) || !tracker.HasGivenUp() {
+		t.Fatalf("draft after Escape was modified: sent=%q gaveUp=%v", client.sentText(), tracker.HasGivenUp())
+	}
+
+	// A redraw that never completes gets a bounded wait, not an assumed prompt.
+	client.output = "You've hit your limit · resets 4pm\n"
+	coord.pollPanes(ctx)
+	if tracker.GetState() != StatePreparingLogin {
+		t.Fatalf("partial frame state = %v", tracker.GetState())
+	}
+	tracker.mu.Lock()
+	tracker.StateEntered = time.Now().Add(-2 * cfg.StateTimeout)
+	tracker.mu.Unlock()
+	coord.pollPanes(ctx)
+	if !slices.Equal(client.sentText(), []string{KeyEscape}) || tracker.GetState() != StateIdle || !tracker.HasGivenUp() {
+		t.Fatal("timed-out redraw did not stop safely")
+	}
+}
+
+func TestAutomaticRecoveryRefusesChangedOwnedChallenge(t *testing.T) {
+	oldPrompt := "Browse to " + codePromptTestURL + "\nPaste code here if prompted >"
+	for _, screen := range []string{
+		oldPrompt + "new human code",
+		oldPrompt + "\nuser@host:~$ ",
+		"Browse to https://claude.ai/oauth/authorize?code=true&state=replacement\nPaste code here if prompted >",
+		"────\n❯ preserve this draft\n────\n? for shortcuts\n",
+	} {
+		for _, action := range []string{"retry", "stand_down"} {
+			t.Run(action+"/"+screen, func(t *testing.T) {
+				base := &fakePaneClient{panes: []Pane{{PaneID: 1}}}
+				client := &resumeGuardPane{fakePaneClient: base, read: func() (string, error) { return screen, nil }}
+				cfg := DefaultConfig()
+				cfg.PaneClient = client
+				coord := New(cfg)
+				tracker := NewPaneTracker(1)
+				tracker.SetState(StateFailed)
+				tracker.SetOAuthURL(codePromptTestURL)
+				tracker.SetAuthResponse("previously-submitted-code", "account@example.com")
+				until := time.Now().Add(time.Hour)
+				tracker.SetHoldUntil(until)
+				coord.trackers[1] = tracker
+				if action == "retry" {
+					coord.retryOrGiveUp(context.Background(), tracker, oldPrompt)
+				} else {
+					coord.standDown(context.Background(), tracker, until)
+				}
+				if len(client.attempts) != 0 || tracker.GetState() != StateIdle || !tracker.HasGivenUp() || tracker.GetRetryCount() != 0 || !tracker.GetHoldUntil().Equal(until) {
+					t.Fatalf("changed owned challenge: attempted=%q state=%v retries=%d", client.attempts, tracker.GetState(), tracker.GetRetryCount())
+				}
+			})
+		}
+	}
+}
+
+func TestAutomaticRecoveryWriteFailuresDoNotAdvanceState(t *testing.T) {
+	ctx := context.Background()
+	for _, action := range []string{"login", "method", "stand_down"} {
+		t.Run(action, func(t *testing.T) {
+			screen := "You've hit your limit · resets 3pm\n" + resumeTestPrompt
+			if action == "method" {
+				screen = "Select login method:\n❯ 1. Claude account with subscription\n2. Anthropic Console account\nEsc to cancel"
+			} else if action == "stand_down" {
+				screen = "Browse to " + codePromptTestURL + "\nPaste code here if prompted >"
+			}
+			base := &fakePaneClient{panes: []Pane{{PaneID: 1}}}
+			client := &resumeGuardPane{fakePaneClient: base, read: func() (string, error) { return screen, nil }, sendErr: errors.New("native write failed")}
+			cfg := DefaultConfig()
+			cfg.PaneClient = client
+			coord := New(cfg)
+			tracker := NewPaneTracker(1)
+			tracker.SetOAuthURL(codePromptTestURL)
+			coord.trackers[1] = tracker
+			switch action {
+			case "login":
+				coord.handleIdleState(ctx, base.panes[0], tracker, screen)
+				if tracker.GetState() != StatePreparingLogin || tracker.IsOnCooldown("login") {
+					t.Fatal("failed /login advanced the attempt")
+				}
+			case "method":
+				tracker.SetState(StateAwaitingMethodSelect)
+				coord.sendMethodSelect(ctx, tracker, screen)
+				if tracker.GetSelectSends() != 0 || tracker.IsOnCooldown("method_select") {
+					t.Fatal("failed selection consumed a retry")
+				}
+			case "stand_down":
+				tracker.SetState(StateFailed)
+				coord.standDown(ctx, tracker, time.Now().Add(time.Hour))
+				if tracker.GetState() != StateFailed || tracker.GetOAuthURL() != codePromptTestURL {
+					t.Fatal("failed Escape was reported as a completed cancellation")
+				}
+			}
+			if len(client.attempts) != 1 || len(base.sentText()) != 0 {
+				t.Fatalf("attempted=%q sent=%q", client.attempts, base.sentText())
+			}
+		})
+	}
+}
+
+func TestAutomaticRetryRequiresSuccessfulNativeCodeSubmission(t *testing.T) {
+	for _, sent := range []bool{false, true} {
+		t.Run(fmt.Sprintf("code_write_succeeded=%v", sent), func(t *testing.T) {
+			coord, tracker, base := newAwaitingCodeCoordinator(t)
+			ctx := context.Background()
+			const code = "CODE-owned-submission"
+			if err := coord.ReceiveAuthResponse(AuthResponse{RequestID: "req-1", Code: code, Account: "account@example.com"}); err != nil {
+				t.Fatal(err)
+			}
+			coord.pollPanes(ctx) // The code was received, but not yet typed.
+			client := &resumeGuardPane{fakePaneClient: base, read: func() (string, error) { return base.output, nil }}
+			if !sent {
+				client.sendErr = errors.New("code write failed")
+			}
+			coord.paneClient = client
+			coord.pollPanes(ctx)
+			if tracker.CodeSubmitted != sent {
+				t.Fatalf("submission evidence=%v, want %v", tracker.CodeSubmitted, sent)
+			}
+			if sent {
+				tracker.SetState(StateFailed) // Native code rejection after delivery.
+			}
+			client.sendErr = nil
+			base.output = "Browse to " + codePromptTestURL + "\nPaste code here if prompted > " + code + "\nInvalid code"
+			coord.retryOrGiveUp(ctx, tracker, base.output)
+			want := []string{code + "\n"}
+			if sent {
+				want = append(want, KeyEscape)
+				if tracker.GetState() != StatePreparingLogin {
+					t.Fatalf("owned failed submission did not prepare a retry: %v", tracker.GetState())
+				}
+			} else if !tracker.HasGivenUp() || tracker.GetState() != StateIdle {
+				t.Fatal("matching input was treated as ours after a failed code write")
+			}
+			if !slices.Equal(client.attempts, want) {
+				t.Fatalf("native attempts=%q, want %q", client.attempts, want)
+			}
+			tracker.Reset()
+			if tracker.submittedCode() != "" {
+				t.Fatal("reset retained submitted-code ownership")
+			}
+		})
+	}
+}
+
+func TestSubscriptionSelectionRechecksAndUsesCurrentNativeChoice(t *testing.T) {
+	const menu = "Select login method:\n❯ 1. Anthropic Console account\n2. Claude account with subscription\nEsc to cancel"
+	for _, screen := range []string{menu + "\nuser@host:~$ ", menu + "\n❯ my draft", usageLimitMenu, "Select login method:\n1. Buy usage credits"} {
+		t.Run(screen, func(t *testing.T) {
+			base := &fakePaneClient{panes: []Pane{{PaneID: 1}}}
+			client := &resumeGuardPane{fakePaneClient: base, read: func() (string, error) { return screen, nil }}
+			cfg := DefaultConfig()
+			cfg.PaneClient = client
+			coord := New(cfg)
+			tracker := NewPaneTracker(1)
+			tracker.SetState(StateAwaitingMethodSelect)
+			coord.trackers[1] = tracker
+			coord.sendMethodSelect(context.Background(), tracker, menu)
+			if len(client.attempts) != 0 || !tracker.HasGivenUp() {
+				t.Fatalf("changed menu received input: %q", client.attempts)
+			}
+		})
+	}
+	client := &fakePaneClient{panes: []Pane{{PaneID: 1}}, output: menu}
+	cfg := DefaultConfig()
+	cfg.PaneClient = client
+	coord := New(cfg)
+	tracker := NewPaneTracker(1)
+	tracker.SetState(StateAwaitingMethodSelect)
+	coord.sendMethodSelect(context.Background(), tracker, menu)
+	client.output = "Select login method:\n1. Anthropic Console account\n❯ 2. Claude account with subscription\nEsc to cancel"
+	coord.sendMethodSelect(context.Background(), tracker, menu)
+	if want := []string{"2", "\n"}; !slices.Equal(client.sentText(), want) || tracker.GetSelectSends() != 2 {
+		t.Fatalf("subscription choice: sent=%q count=%d", client.sentText(), tracker.GetSelectSends())
+	}
+}
+
+func TestCompactionReminderRechecksCurrentNativeInput(t *testing.T) {
+	const banner = "Conversation compacted · ctrl+o for history\n"
+	for _, screen := range []string{
+		banner + "user@host:~$ ",
+		banner + "────\n❯ retain this draft\n────\n? for shortcuts\n",
+		"────\n❯ preserve this multiline draft\n" + banner + resumeTestPrompt,
+		"────\n❯ preserve this long draft\n" + strings.Repeat("draft continuation\n", 20) + banner + resumeTestPrompt,
+		banner + "Thinking (esc to interrupt)\n" + resumeTestPrompt,
+		banner + resumeTestPrompt + "-- NORMAL --\n",
+		banner + usageLimitMenu,
+		resumeTestPrompt, // The compaction event itself disappeared on re-read.
+	} {
+		t.Run(screen, func(t *testing.T) {
+			base := &fakePaneClient{panes: []Pane{{PaneID: 1}}}
+			client := &resumeGuardPane{fakePaneClient: base, read: func() (string, error) { return screen, nil }}
+			cfg := DefaultConfig()
+			cfg.PaneClient = client
+			cfg.CompactionReminderEnabled = true
+			coord := New(cfg)
+			tracker := NewPaneTracker(1)
+			coord.handleCompactionReminder(context.Background(), tracker, banner+resumeTestPrompt)
+			if len(client.attempts) != 0 || tracker.IsOnCooldown("compaction") {
+				t.Fatalf("changed compaction input received a reminder: %q", client.attempts)
+			}
+		})
+	}
+}
+
+func TestAutomaticRecoveryCancellationAfterScreenReadSendsNothing(t *testing.T) {
+	for _, action := range []string{"login", "method", "stand_down", "compaction"} {
+		t.Run(action, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			screen := "You've hit your limit · resets 3pm\n" + resumeTestPrompt
+			if action == "method" {
+				screen = "Select login method:\n1. Claude account with subscription"
+			} else if action == "stand_down" {
+				screen = "Browse to " + codePromptTestURL + "\nPaste code here if prompted >"
+			} else if action == "compaction" {
+				screen = "Conversation compacted · ctrl+o for history\n" + resumeTestPrompt
+			}
+			base := &fakePaneClient{panes: []Pane{{PaneID: 1}}}
+			client := &resumeGuardPane{fakePaneClient: base, read: func() (string, error) { cancel(); return screen, nil }}
+			cfg := DefaultConfig()
+			cfg.PaneClient = client
+			cfg.CompactionReminderEnabled = true
+			coord := New(cfg)
+			tracker := NewPaneTracker(1)
+			tracker.SetOAuthURL(codePromptTestURL)
+			switch action {
+			case "login":
+				coord.handleIdleState(ctx, base.panes[0], tracker, screen)
+			case "method":
+				coord.sendMethodSelect(ctx, tracker, screen)
+			case "stand_down":
+				coord.standDown(ctx, tracker, time.Now().Add(time.Hour))
+			case "compaction":
+				coord.handleCompactionReminder(ctx, tracker, screen)
+			}
+			if len(client.attempts) != 0 {
+				t.Fatalf("cancelled action wrote to the pane: %q", client.attempts)
+			}
+		})
+	}
+}
+
+func TestResumeGuardRechecksBeforeWritingAndRetiresChangedInput(t *testing.T) {
+	for _, screen := range []string{
+		"Welcome back\nuser@host:~$ ",
+		"Claude Code\nLogged in as account@example.com\nuser@host:~$ ",
+		"Login successful. Press Enter to continue…\nuser@host:~$ ",
+		"────\n❯ preserve my draft\n────\n",
+		"────\n❯ continue\n────\n",
+		"────\n❯ │\n────\n",
+		"────\n❯ ┃\n────\n",
+		"────\n❯ ║\n────\n",
+		"────\n❯ preserve this draft\n────\n> \n────\n? for shortcuts\n",
+		"Logged in as account@example.com\nThinking (esc to interrupt)\n" + resumeTestPrompt,
+		"Select login method:\n❯ 1. Claude account with subscription",
+	} {
+		t.Run(screen, func(t *testing.T) {
+			coord, tracker, base := newAwaitingCodeCoordinator(t)
+			accepted := AuthResponse{RequestID: "req-1", Code: "CODE", Account: "account@example.com"}
+			if err := coord.ReceiveAuthResponse(accepted); err != nil {
+				t.Fatal(err)
+			}
+			tracker.SetState(StateResuming)
+			client := &resumeGuardPane{fakePaneClient: base, read: func() (string, error) { return screen, nil }}
+			coord.paneClient = client
+			completed := false
+			coord.OnAuthComplete = func(int, string) { completed = true }
+
+			// The monitor saw a ready frame, but the live reread sees a
+			// different owner or a user's draft before any write.
+			coord.handleResumingState(context.Background(), tracker, resumeTestPrompt)
+			if client.readCount != 1 || len(client.attempts) != 0 || completed {
+				t.Fatalf("read=%d writes=%q completed=%v", client.readCount, client.attempts, completed)
+			}
+			if !tracker.HasGivenUp() || tracker.GetState() != StateIdle || coord.closed["req-1"].Status != RequestExpired {
+				t.Fatalf("changed input did not retire the attempt: state=%v gave_up=%v", tracker.GetState(), tracker.HasGivenUp())
+			}
+			if err := coord.ReceiveAuthResponse(accepted); err != nil {
+				t.Fatalf("accepted response replay: %v", err)
+			}
+			coord.pollPanes(context.Background())
+			coord.pollPanes(context.Background())
+			if len(client.attempts) != 0 || !tracker.HasGivenUp() || completed {
+				t.Fatal("retired attempt was revived or injected a retry into changed input")
+			}
+		})
+	}
+}
+
+func TestResumeGuardWaitsForRedrawAndBoundsMissingPrompt(t *testing.T) {
+	for _, screen := range []string{"", "Logged in as account@example.com", "────\n❯ "} {
+		t.Run(screen, func(t *testing.T) {
+			coord, tracker, base := newAwaitingCodeCoordinator(t)
+			tracker.SetState(StateResuming)
+			client := &resumeGuardPane{fakePaneClient: base, read: func() (string, error) { return screen, nil }}
+			coord.paneClient = client
+			coord.handleResumingState(context.Background(), tracker, screen)
+			if tracker.GetState() != StateResuming || tracker.HasGivenUp() || len(client.attempts) != 0 {
+				t.Fatal("incomplete redraw must wait without typing")
+			}
+			tracker.StateEntered = time.Now().Add(-coord.config.StateTimeout - time.Second)
+			coord.handleResumingState(context.Background(), tracker, screen)
+			if !tracker.HasGivenUp() || tracker.GetState() != StateIdle || len(client.attempts) != 0 || coord.closed["req-1"].Status != RequestExpired {
+				t.Fatal("missing prompt must expire without login retries or keystrokes")
+			}
+		})
+	}
+}
+
+func TestResumeGuardRetriesFailedContinueButDoesNotRepeatSuccessfulEnter(t *testing.T) {
+	base := &fakePaneClient{panes: []Pane{{PaneID: 1}}, output: "Login successful.\nPress Enter to continue…"}
+	client := &resumeGuardPane{fakePaneClient: base, read: func() (string, error) { return base.output, nil }, sendErr: errors.New("native send failed")}
+	coord := New(DefaultConfig())
+	coord.paneClient = client
+	tracker := NewPaneTracker(1)
+	tracker.SetState(StateResuming)
+	ctx := context.Background()
+
+	coord.handleResumingState(ctx, tracker, base.output)
+	if tracker.HasSentContinue() || tracker.GetState() != StateResuming || len(base.sentText()) != 0 {
+		t.Fatal("failed Enter was marked successful")
+	}
+	client.sendErr = nil
+	coord.handleResumingState(ctx, tracker, base.output)
+	coord.handleResumingState(ctx, tracker, base.output)
+	if !tracker.HasSentContinue() || !slices.Equal(base.sentText(), []string{"\n"}) {
+		t.Fatalf("continue sends = %q, want one successful Enter", base.sentText())
+	}
+	base.output = "Login successful. Press Enter to continue…\n" + resumeTestPrompt
+	coord.handleResumingState(ctx, tracker, base.output)
+	if got, want := base.sentText(), []string{"\n", coord.config.ResumePrompt}; !slices.Equal(got, want) || tracker.GetState() != StateIdle {
+		t.Fatalf("resume writes = %q state=%v, want %q and IDLE", got, tracker.GetState(), want)
+	}
+}
+
+func TestResumeGuardSubmissionAndWriteFailure(t *testing.T) {
+	for _, tc := range []struct{ prompt, want string }{
+		{"proceed", "proceed\n"},
+		{"first line\nsecond line", "first line\nsecond line\n"},
+		{"proceed\n", "proceed\n"},
+		{"proceed\r", "proceed\r"},
+		{"proceed\r\n", "proceed\r\n"},
+		{"proceed\n\n", "proceed\n\n"},
+	} {
+		t.Run(fmt.Sprintf("%q", tc.prompt), func(t *testing.T) {
+			coord, tracker, base := newAwaitingCodeCoordinator(t)
+			coord.config.ResumePrompt = tc.prompt
+			tracker.SetState(StateResuming)
+			client := &resumeGuardPane{fakePaneClient: base, read: func() (string, error) { return resumeTestPrompt, nil }, sendErr: errors.New("native send failed")}
+			coord.paneClient = client
+			completed := 0
+			coord.OnAuthComplete = func(int, string) { completed++ }
+			coord.handleResumingState(context.Background(), tracker, resumeTestPrompt)
+			if completed != 0 || tracker.GetState() != StateResuming || coord.requests["req-1"] == nil || len(base.sentText()) != 0 {
+				t.Fatal("write failure completed the request")
+			}
+			client.sendErr = nil
+			coord.handleResumingState(context.Background(), tracker, resumeTestPrompt)
+			if got := base.sentText(); !slices.Equal(got, []string{tc.want}) || completed != 1 || coord.closed["req-1"].Status != RequestCompleted {
+				t.Fatalf("writes=%q completed=%d, want one submitted %q", got, completed, tc.want)
+			}
+		})
+	}
+}
+
+func TestResumeGuardReadErrorAndCancellationSendNothing(t *testing.T) {
+	for _, cancelRead := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cancel=%v", cancelRead), func(t *testing.T) {
+			coord, tracker, base := newAwaitingCodeCoordinator(t)
+			tracker.SetState(StateResuming)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			client := &resumeGuardPane{fakePaneClient: base, read: func() (string, error) {
+				if cancelRead {
+					cancel()
+					return resumeTestPrompt, nil
+				}
+				return "", errors.New("pane read failed")
+			}}
+			coord.paneClient = client
+			coord.handleResumingState(ctx, tracker, resumeTestPrompt)
+			if len(client.attempts) != 0 || tracker.GetState() != StateResuming || coord.requests["req-1"] == nil {
+				t.Fatal("failed/canceled verification wrote to the pane or completed the request")
+			}
+		})
 	}
 }
 
@@ -2014,7 +2649,7 @@ func TestIdleDoesNotAdoptPaneLeftForManualRecovery(t *testing.T) {
 	}
 
 	// The next rate-limit episode starts fresh.
-	client.output = "You've hit your limit · resets 5pm"
+	client.output = "You've hit your limit · resets 5pm\n" + resumeTestPrompt
 	coord.pollPanes(context.Background())
 	if tracker.HasGivenUp() || tracker.GetState() != StateRateLimited {
 		t.Fatalf("new episode: gaveUp=%v state=%v", tracker.HasGivenUp(), tracker.GetState())
@@ -2126,12 +2761,24 @@ func TestUsageLimitMenuIsClosedNotAnswered(t *testing.T) {
 
 	coord.pollPanes(context.Background())
 
-	want := []string{KeyEscape, KeyEndOfLine, KeyKillLine, "/login\n"}
+	want := []string{KeyEscape}
 	if sent := client.sentText(); !slices.Equal(sent, want) {
 		t.Fatalf("sent %q, want %q", sent, want)
 	}
-	if got := coord.trackers[1].GetState(); got != StateRateLimited {
-		t.Fatalf("state = %v, want RATE_LIMITED", got)
+	tracker := coord.trackers[1]
+	if got := tracker.GetState(); got != StatePreparingLogin {
+		t.Fatalf("state = %v, want PREPARING_LOGIN", got)
+	}
+	// Esc is not proof that the composer returned. Only its subsequent
+	// rendered empty frame allows /login; no Ctrl+U ever erases a draft.
+	client.output = "You've hit your limit · resets 3pm\n" + resumeTestPrompt
+	tracker.ClearCooldown("login_transition")
+	coord.pollPanes(context.Background())
+	if want := []string{KeyEscape, "/login\n"}; !slices.Equal(client.sentText(), want) {
+		t.Fatalf("after menu dismissal: sent %q, want %q", client.sentText(), want)
+	}
+	if tracker.GetState() != StateRateLimited {
+		t.Fatalf("state = %v, want RATE_LIMITED", tracker.GetState())
 	}
 }
 

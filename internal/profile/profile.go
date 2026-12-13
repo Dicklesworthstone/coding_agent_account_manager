@@ -16,11 +16,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/claudesettings"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/codexconfig"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/passthrough"
 )
@@ -442,13 +445,20 @@ func (p *Profile) lockWithMutation(cleanStale bool) error {
 // lockFile is used when the caller already owns the store mutation lock, or
 // when locking a private staging directory outside the registered layout.
 func (p *Profile) lockFile() error {
+	_, err := p.createLockFile(true)
+	return err
+}
+
+// Registered-account operations must not recreate a deleted profile directory.
+// Return the opened lock's identity so cleanup cannot remove a replacement.
+func (p *Profile) createLockFile(createParent bool) (os.FileInfo, error) {
 	lockPath := p.LockPath()
 
 	// Ensure the parent directory exists (for transient profiles that may not
 	// have been formally created via Profile.Save())
-	if p.BasePath != "" {
+	if createParent && p.BasePath != "" {
 		if err := os.MkdirAll(p.BasePath, 0700); err != nil {
-			return fmt.Errorf("create profile dir for lock: %w", err)
+			return nil, fmt.Errorf("create profile dir for lock: %w", err)
 		}
 	}
 
@@ -456,27 +466,31 @@ func (p *Profile) lockFile() error {
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		if os.IsExist(err) {
-			return fmt.Errorf("profile %s is already locked", p.Name)
+			return nil, fmt.Errorf("profile %s is already locked", p.Name)
 		}
-		return fmt.Errorf("create lock file: %w", err)
+		return nil, fmt.Errorf("create lock file: %w", err)
 	}
 	defer f.Close()
+	owned, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("inspect created lock: %w", err)
+	}
 
 	// Write lock file with PID
 	content := fmt.Sprintf(`{"pid": %d, "locked_at": %q}`, os.Getpid(), time.Now().Format(time.RFC3339))
 	if _, err := f.WriteString(content); err != nil {
 		// Clean up on failure
-		os.Remove(lockPath)
-		return fmt.Errorf("write lock file: %w", err)
+		unlockImportedProfile(p, owned)
+		return nil, fmt.Errorf("write lock file: %w", err)
 	}
 
 	// Sync to disk to ensure durability before releasing file
 	if err := f.Sync(); err != nil {
-		os.Remove(lockPath)
-		return fmt.Errorf("sync lock file: %w", err)
+		unlockImportedProfile(p, owned)
+		return nil, fmt.Errorf("sync lock file: %w", err)
 	}
 
-	return nil
+	return owned, nil
 }
 
 // Unlock removes the lock file.
@@ -690,6 +704,11 @@ type Store struct {
 // NewStore creates a new profile store.
 func NewStore(basePath string) *Store {
 	return &Store{basePath: basePath}
+}
+
+// BasePath returns the configured registration root without initializing it.
+func (s *Store) BasePath() string {
+	return s.basePath
 }
 
 // DefaultStorePath returns the default profiles directory.
@@ -984,42 +1003,149 @@ func (s *Store) Import(ctx context.Context, provider, name, authMode string, for
 
 // Load retrieves a profile from disk.
 func (s *Store) Load(provider, name string) (*Profile, error) {
+	p, check, err := s.LoadRegistration(provider, name)
+	if err != nil {
+		return nil, err
+	}
+	p.LoadIdentity()
+	if err := check(); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// LoadRegistration checks the requested account before any provider credential
+// is inspected. Call the returned check after an operation whose result depends
+// on this particular registration, such as a remote credential probe.
+func (s *Store) LoadRegistration(provider, name string) (*Profile, func() error, error) {
 	if s == nil || strings.TrimSpace(s.basePath) == "" {
-		return nil, fmt.Errorf("profile store base path is empty")
+		return nil, nil, fmt.Errorf("profile store base path is empty")
 	}
 	var err error
 	provider, err = validateStoreSegment("provider", provider)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	name, err = validateStoreSegment("name", name)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	profilePath := s.ProfilePath(provider, name)
-	metaPath := filepath.Join(profilePath, "profile.json")
-
-	data, err := os.ReadFile(metaPath)
+	data, check, err := authfile.CaptureIsolatedRegistration(profilePath)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, fmt.Errorf("profile %s/%s %w", provider, name, ErrNotFound)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil, fmt.Errorf("profile %s/%s %w", provider, name, ErrNotFound)
 		}
-		return nil, fmt.Errorf("read profile: %w", err)
+		return nil, nil, fmt.Errorf("read profile: %w", err)
 	}
 
 	var profile Profile
 	if err := json.Unmarshal(data, &profile); err != nil {
-		return nil, fmt.Errorf("parse profile: %w", err)
+		return nil, nil, fmt.Errorf("parse profile: %w", err)
+	}
+	if profile.Provider != provider || profile.Name != name {
+		return nil, nil, fmt.Errorf("profile metadata does not identify the requested %s/%s account", provider, name)
+	}
+	if !authfile.MatchesIsolatedRegistrationPath(profilePath, profile.BasePath) {
+		return nil, nil, fmt.Errorf("profile metadata points outside the store location for %s/%s", provider, name)
+	}
+	profile.BasePath = profilePath
+	return &profile, check, nil
+}
+
+// WithLockedProfile owns a registered account for an operation that can change
+// its credentials, such as native login. Both the session lock and the named
+// mutation lock remain held until use returns; use must join any native child
+// before returning and must not call another Store mutation for this account.
+func (s *Store) WithLockedProfile(ctx context.Context, provider, name string, use func(*Profile) error) error {
+	return s.withLockedProfile(ctx, provider, name, true, func(p *Profile, _ func() error) error {
+		return use(p)
+	})
+}
+
+// WithStoppedProfile reserves a registered account for a credential operation
+// only when no session or login owns it. It never removes an existing lock,
+// including a stale-looking one. The callback's guard checks the captured
+// registration and owned lock again before publishing a remote result.
+func (s *Store) WithStoppedProfile(ctx context.Context, provider, name string, use func(*Profile, func() error) error) error {
+	return s.withLockedProfile(ctx, provider, name, false, use)
+}
+
+func (s *Store) withLockedProfile(ctx context.Context, provider, name string, cleanStale bool, use func(*Profile, func() error) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
-	// Ensure BasePath is set (for backwards compatibility)
-	if profile.BasePath == "" {
-		profile.BasePath = profilePath
+	// Reject missing or invalid registrations before creating any lock paths.
+	selected, _, err := s.LoadRegistration(provider, name)
+	if err != nil {
+		return err
+	}
+	provider, name = selected.Provider, selected.Name
+	unlock, err := s.lockMutation(provider, name)
+	if err != nil {
+		return fmt.Errorf("hold profile for login: %w", err)
+	}
+	defer unlock()
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
-	profile.LoadIdentity()
-	return &profile, nil
+	// A replacement may have completed between preflight and acquisition.
+	// Load the registration again while all Store mutations are excluded.
+	selected, checkRegistration, err := s.LoadRegistration(provider, name)
+	if err != nil {
+		return err
+	}
+	if cleanStale {
+		if _, err := selected.CleanStaleLock(); err != nil {
+			return fmt.Errorf("check profile lock: %w", err)
+		}
+	}
+	if err := checkRegistration(); err != nil {
+		return err
+	}
+	owned, err := selected.createLockFile(false)
+	if err != nil {
+		return fmt.Errorf("lock profile: %w", err)
+	}
+	defer unlockImportedProfile(selected, owned)
+	if err := checkRegistration(); err != nil {
+		return err
+	}
+
+	// Pass the current, store-bound registration to the caller, never the
+	// unchecked metadata or identity loaded before ownership was acquired.
+	locked, checkLocked, err := s.LoadRegistration(provider, name)
+	if err != nil {
+		return err
+	}
+	currentLock, err := os.Lstat(selected.LockPath())
+	if err != nil || !os.SameFile(owned, currentLock) {
+		return fmt.Errorf("profile lock changed before login")
+	}
+	locked.LoadIdentity()
+	if err := checkLocked(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	checkOwnership := func() error {
+		if err := checkLocked(); err != nil {
+			return err
+		}
+		current, err := os.Lstat(locked.LockPath())
+		if err != nil || !current.Mode().IsRegular() || !os.SameFile(owned, current) {
+			return fmt.Errorf("profile lock changed during credential operation")
+		}
+		// Cancellation stops new work, but does not revoke a held lease.
+		// A completed token exchange may need to publish its successor even
+		// after the request context was cancelled.
+		return nil
+	}
+	return errors.Join(use(locked, checkOwnership), ctx.Err())
 }
 
 // ErrNotFound is returned (wrapped) by Store.Load when no isolated profile
@@ -1170,7 +1296,7 @@ func (s *Store) Clone(provider, sourceName, targetName string, opts CloneOptions
 	defer unlock()
 
 	// Load source profile
-	source, err := s.Load(provider, sourceName)
+	source, checkRegistration, err := s.LoadRegistration(provider, sourceName)
 	if err != nil {
 		return nil, fmt.Errorf("load source profile: %w", err)
 	}
@@ -1200,6 +1326,7 @@ func (s *Store) Clone(provider, sourceName, targetName string, opts CloneOptions
 	}
 
 	result, err := s.Import(context.Background(), provider, targetName, source.AuthMode, opts.Force, func(target *Profile) error {
+		target.GuardImportSource(checkRegistration)
 		target.BrowserCommand = source.BrowserCommand
 		target.BrowserProfileDir = source.BrowserProfileDir
 		target.BrowserProfileName = source.BrowserProfileName
@@ -1215,6 +1342,15 @@ func (s *Store) Clone(provider, sourceName, targetName string, opts CloneOptions
 				return fmt.Errorf("copy auth files: %w", err)
 			}
 		}
+		if provider == "claude" {
+			destination, err := filepath.Abs(s.ProfilePath(provider, targetName))
+			if err != nil {
+				return err
+			}
+			if err := cloneClaudeConfiguration(source, target, destination, opts.WithAuth); err != nil {
+				return fmt.Errorf("copy Claude configuration: %w", err)
+			}
+		}
 		current, err := os.Lstat(sourcePath)
 		if err != nil || !os.SameFile(sourceInfo, current) {
 			return fmt.Errorf("source profile changed during clone; retry")
@@ -1225,6 +1361,176 @@ func (s *Store) Clone(provider, sourceName, targetName string, opts CloneOptions
 		return nil, err
 	}
 	return result.Profile, nil
+}
+
+// Clone policy is an explicit template choice, independent of automatic shared
+// policy refresh. The existing merge classification still excludes credentials,
+// private env and profile_keys. A credential-free target uses the default XDG
+// store, even when the source's selected store was the legacy directory.
+func cloneClaudeConfiguration(source, target *Profile, destination string, withAuth bool) error {
+	if withAuth {
+		return cloneClaudeHelpers(source, target, destination)
+	}
+	policy, err := claudesettings.LoadPolicy()
+	if err != nil {
+		return err
+	}
+	policyPath := claudesettings.CAAMConfigPath()
+	capturedPolicy, err := json.Marshal(policy)
+	if err != nil {
+		return err
+	}
+	target.GuardImportSource(func() error {
+		current, err := claudesettings.LoadPolicy()
+		if err != nil {
+			return err
+		}
+		data, err := json.Marshal(current)
+		if err != nil || claudesettings.CAAMConfigPath() != policyPath || !bytes.Equal(data, capturedPolicy) {
+			return fmt.Errorf("Claude clone settings policy changed; retry")
+		}
+		return nil
+	})
+	configDir, statePath, err := claudeCloneSourcePaths(source)
+	if err != nil {
+		return err
+	}
+	target.GuardImportSource(func() error {
+		currentDir, currentState, err := claudeCloneSourcePaths(source)
+		if err != nil {
+			return err
+		}
+		if currentDir != configDir || currentState != statePath {
+			return fmt.Errorf("Claude clone source selection changed; retry")
+		}
+		return nil
+	})
+	policy.Mode = "shared"
+	targetDir := filepath.Join(target.XDGConfigPath(), "claude-code")
+	for _, document := range []struct {
+		source string
+		name   string
+		merge  func([]byte, []byte, claudesettings.Policy) ([]byte, error)
+	}{
+		{filepath.Join(configDir, "settings.json"), "settings.json", claudesettings.Merge},
+		{statePath, ".claude.json", claudesettings.MergeLegacy},
+	} {
+		data, check, err := authfile.CaptureIsolatedFile(document.source, authfile.MaxSettingsDocumentBytes)
+		if err != nil {
+			return err
+		}
+		target.GuardImportSource(check)
+		after, err := document.merge(data, nil, policy)
+		if err != nil {
+			return fmt.Errorf("prepare %s: %w", document.name, err)
+		}
+		if after == nil {
+			continue
+		}
+		if err := os.MkdirAll(targetDir, 0700); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(targetDir, document.name), after, 0600); err != nil {
+			return err
+		}
+	}
+	if target.AuthMode == "api-key" {
+		// This is a new account, so its generated helper must select its own
+		// keychain name. No secret or source-account helper is copied.
+		helper := claudesettings.APIKeyHelperScript(target.Name)
+		if err := os.WriteFile(filepath.Join(target.BasePath, "api_key_helper.sh"), helper, 0700); err != nil {
+			return err
+		}
+		update, err := claudesettings.PrepareAPIKeyHelper(filepath.Join(targetDir, "settings.json"), filepath.Join(destination, "api_key_helper.sh"))
+		if err != nil {
+			return err
+		}
+		if err := update.Apply(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func claudeCloneSourcePaths(source *Profile) (string, string, error) {
+	dir, err := source.ClaudeConfigDir()
+	if err != nil {
+		return "", "", err
+	}
+	state := filepath.Join(dir, ".claude.json")
+	if dir == filepath.Join(source.HomePath(), ".claude") {
+		if _, err := os.Lstat(state); os.IsNotExist(err) {
+			state = filepath.Join(source.HomePath(), ".claude.json")
+		} else if err != nil {
+			return "", "", err
+		}
+	}
+	return dir, state, nil
+}
+
+// --with-auth intentionally duplicates the same account. Rebase only a direct
+// reference to the source profile's managed helper. Copying that helper's bytes
+// retains its explicit external keychain account; deleting a profile directory
+// does not delete the keychain item. Custom external commands remain external.
+func cloneClaudeHelpers(source, target *Profile, destination string) error {
+	sourceHelper := filepath.Join(source.BasePath, "api_key_helper.sh")
+	helperCopied := false
+	for _, relative := range []string{
+		filepath.Join("home", ".claude", "settings.json"),
+		filepath.Join("xdg_config", "claude-code", "settings.json"),
+		filepath.Join("home", ".claude.json"),
+		filepath.Join("home", ".claude", ".claude.json"),
+		filepath.Join("xdg_config", "claude-code", ".claude.json"),
+	} {
+		data, check, err := authfile.CaptureIsolatedFile(filepath.Join(source.BasePath, relative), authfile.MaxSettingsDocumentBytes)
+		if err != nil {
+			return err
+		}
+		target.GuardImportSource(check)
+		if data == nil {
+			continue
+		}
+		var document map[string]json.RawMessage
+		if json.Unmarshal(data, &document) != nil || document == nil {
+			return fmt.Errorf("Claude clone settings must contain a JSON object: %s", relative)
+		}
+		var helper string
+		if raw, exists := document["apiKeyHelper"]; exists {
+			if err := json.Unmarshal(raw, &helper); err != nil {
+				return fmt.Errorf("Claude clone apiKeyHelper must be a string: %s", relative)
+			}
+		}
+		if helper != sourceHelper {
+			continue
+		}
+		path := filepath.Join(target.BasePath, relative)
+		copied, err := claudesettings.Read(path)
+		if err != nil || !bytes.Equal(copied, data) {
+			return fmt.Errorf("Claude clone settings changed while copying: %s", relative)
+		}
+		if !helperCopied {
+			helperData, checkHelper, err := authfile.CaptureIsolatedFile(sourceHelper, authfile.MaxDiscoveryFileBytes)
+			if err != nil {
+				return err
+			}
+			if len(helperData) == 0 {
+				return fmt.Errorf("Claude clone references a missing or empty managed API key helper")
+			}
+			target.GuardImportSource(checkHelper)
+			if err := os.WriteFile(filepath.Join(target.BasePath, "api_key_helper.sh"), helperData, 0700); err != nil {
+				return err
+			}
+			helperCopied = true
+		}
+		update, err := claudesettings.PrepareAPIKeyHelper(path, filepath.Join(destination, "api_key_helper.sh"))
+		if err != nil {
+			return err
+		}
+		if err := update.Apply(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // copyAuthFiles copies auth files from source to target profile.
@@ -1285,7 +1591,7 @@ func copyDir(src, dst, root string) error {
 		return err
 	}
 
-	return filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
+	return filepath.WalkDir(src, func(path string, entry os.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -1299,8 +1605,21 @@ func copyDir(src, dst, root string) error {
 		if rel == "." {
 			return nil
 		}
+		// An adopted home may be serving live sessions during a clone. Leave
+		// their endpoints and process state entirely in the source home.
+		if root == "codex_home" && (codexconfig.IsSQLiteStateFile(rel) || codexconfig.IsSQLiteMigrationDir(rel) ||
+			slices.Contains(codexconfig.RuntimeDirs(), strings.ToLower(rel))) {
+			if entry.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 
 		targetPath := filepath.Join(dst, rel)
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			// Provider preparation recreates these ambient tooling links. Never
 			// copy shared SSH/cloud trees or preserve a provider credential link.
@@ -1324,7 +1643,25 @@ func copyDir(src, dst, root string) error {
 		}
 
 		// Copy file
-		data, err := os.ReadFile(path)
+		var data []byte
+		if root == "codex_home" && strings.EqualFold(rel, "config.toml") {
+			// A clone must not reopen its source's SQLite home via a copied
+			// config override. Capture the same bounded file that Codex reads.
+			resolved, err := filepath.EvalSymlinks(path)
+			if err != nil {
+				return err
+			}
+			raw, _, err := codexconfig.ReadRegularFile(resolved, codexconfig.MaxConfigBytes)
+			if err != nil {
+				return err
+			}
+			data, err = codexconfig.WithoutSQLiteHome(raw)
+			if err != nil {
+				return fmt.Errorf("prepare cloned Codex config: %w", err)
+			}
+		} else {
+			data, err = os.ReadFile(path)
+		}
 		if err != nil {
 			return fmt.Errorf("read %s: %w", path, err)
 		}

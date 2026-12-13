@@ -91,7 +91,8 @@ Usage is read from:
           otherwise ~/.claude/projects and ~/.config/claude/projects
   codex   Codex session rollouts: $CODEX_HOME/sessions and
           $CODEX_HOME/archived_sessions (CODEX_HOME defaults to ~/.codex)
-  gemini  $GEMINI_HOME/logs (GEMINI_HOME defaults to ~/.gemini)
+  gemini  $GEMINI_HOME/logs, otherwise $GEMINI_CLI_HOME/.gemini/logs
+          or ~/.gemini/logs when neither override is set
 
 Examples:
   caam cost tokens                    # Show costs for providers with log scanners (claude, codex, gemini)

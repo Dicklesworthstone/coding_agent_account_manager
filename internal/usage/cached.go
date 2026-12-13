@@ -106,7 +106,7 @@ func ParseCachedClaudeUsage(data []byte, now time.Time) (*UsageInfo, error) {
 	}
 	quota := file.Cached.Utilization
 	if len(quota.Limits) == 0 && quota.FiveHour == nil && quota.SevenDay == nil &&
-		quota.Opus == nil && quota.SevenDayOpus == nil {
+		quota.Opus == nil && quota.SevenDayOpus == nil && parseClaudeResetCredits(quota.ResetCredits, now) == nil {
 		return nil, ErrNoCachedUsage
 	}
 
@@ -128,12 +128,17 @@ func ParseCachedClaudeUsage(data []byte, now time.Time) (*UsageInfo, error) {
 	var account struct {
 		AccountUUID string `json:"accountUuid"`
 	}
-	if quotaErr == nil && json.Unmarshal(file.OAuthAccount, &account) == nil {
+	if json.Unmarshal(file.OAuthAccount, &account) == nil {
 		cachedID, currentID := strings.TrimSpace(info.AccountID), strings.TrimSpace(account.AccountUUID)
 		if cachedID != "" && currentID != "" && cachedID != currentID {
-			quotaErr = errCachedAccountMismatch
-			info.QuotaStatus = QuotaDegraded
-			info.Error, info.QuotaNote = quotaErr.Error(), quotaErr.Error()
+			// Reset inventory is account-specific even when quota was already
+			// degraded. Never attribute another account's grants to this login.
+			info.ResetCredits = nil
+			if quotaErr == nil {
+				quotaErr = errCachedAccountMismatch
+				info.QuotaStatus = QuotaDegraded
+				info.Error, info.QuotaNote = quotaErr.Error(), quotaErr.Error()
+			}
 		}
 	}
 

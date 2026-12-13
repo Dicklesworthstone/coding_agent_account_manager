@@ -42,6 +42,15 @@ robot/API callers, the TUI, wrap and workspace switches. Shared workflow fields
 in `.claude.json`, including user/project MCP configuration and trust decisions,
 are also preserved without copying the outgoing account's identity/session state.
 
+Machine-level LSP recommendation preferences in `.claude.json` also follow the
+live file: `lspRecommendationDisabled`, `lspRecommendationNeverPlugins` and
+`lspRecommendationIgnoredCount`. Switching to a snapshot saved before those
+preferences existed does not reset them and bring back dismissed plugin prompts.
+Explicit `false`, `0`, an empty list, and removal of a key are preserved as well,
+so re-enabling recommendations is not undone by a stale snapshot. The ordinary
+`profile_keys` exceptions and `per-profile` mode still apply. In `settings.json`,
+`skipDangerousModePermissionPrompt` follows the same shared-policy rules.
+
 ### Switching authentication sources
 
 An account that authenticates through a helper or settings environment must not
@@ -181,6 +190,35 @@ configured private. It does not adopt the host's workflow policy as the new
 account's private policy. An explicitly selected `.claude.json` snapshot remains
 an account-owned source, not an implicit host seed.
 
+### Cloning an isolated profile
+
+`caam profile clone claude source new-account` copies safe workflow preferences
+from the source profile's selected native store into the new profile's default
+XDG store. Legacy-only sources are supported. This explicit template operation
+copies preferences in both shared and `per-profile` modes; later launches still
+apply the configured sharing policy. Known authentication fields, private
+environment variables, configured `profile_keys`, legacy account caches and
+session history are excluded. Only approved `shared_env_keys` are copied from
+`settings.json`; `.claude.json` uses the existing workflow and project-policy
+allowlists. Explicit false, zero and empty-list preferences are retained.
+
+A new API-key profile receives a helper for its own account name. With
+`--with-auth`, a direct reference to the source profile's managed
+`api_key_helper.sh` is rebased to a private copy in the new profile. The script
+bytes remain unchanged: this same-account clone intentionally uses the original
+external keychain entry (macOS service `anthropic-api-key`, account
+`caam-claude-<source>`; Linux service `caam-claude`, account `<source>`). Removing
+the source profile directory does not remove that keychain entry. No keychain
+secret is read or copied while cloning. Custom external helper commands remain
+unchanged and retain their external dependencies.
+
+Cloning prepares the new directory before replacing a registered target.
+Malformed policy or a missing managed helper leaves an existing `--force`
+target intact. Captured settings, helper files and source registration are
+rechecked before publication; this is not a filesystem-wide transaction or a
+lock on native clients. Successful forced replacement retains the previous
+profile through the existing import recovery mechanism.
+
 ## Isolated and shallow launches
 
 Isolated and shallow Claude sessions prepare shared settings before native
@@ -274,6 +312,31 @@ the live file, keep credential-bearing fields out of that reconciliation, and
 retain backups. Subsequent vault switches preserve that live policy. Do not copy
 one entire account's settings over every vault snapshot: that can duplicate
 `apiKeyHelper` or environment-based authentication across accounts.
+
+To update an existing vault profile's shared preferences without activating it:
+
+```bash
+caam claude refresh-settings work                  # preview changed field names
+caam claude refresh-settings work --apply           # save the shared preferences
+caam claude refresh-settings work --dry-run --json  # machine-readable preview
+```
+
+The command merges the live machine's shared policy into that profile's
+`settings.json` and `.claude.json`, including LSP recommendation preferences.
+It preserves the saved account's authentication, private environment variables,
+session caches and configured `profile_keys` exceptions. Raw credential files,
+profile metadata and the live login remain unchanged. Preview is read-only,
+and output lists changed field names without exposing their values.
+
+The normal `claude_settings` policy applies: existing live documents are
+authoritative, including explicit resets and deleted keys; missing live
+documents retain the saved policy. `per-profile` mode keeps the saved settings
+unchanged. Repeated refreshes with no semantic changes leave the files untouched.
+The destination must be an existing user profile with private settings files.
+Symlinks or hard links to another file cannot supply the saved account's
+authentication, including links introduced while the refresh is being prepared.
+Both documents are validated before publication, and detected changes abort
+the update. System recovery snapshots cannot be refreshed.
 
 New private-key exceptions cannot establish the provenance of fields already
 copied into an older profile. Review those profile-owned values against that

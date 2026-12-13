@@ -35,9 +35,15 @@ type Config struct {
 	// Provider is the AI CLI provider (claude, codex, gemini).
 	Provider string
 
-	// InitialProfile keeps the caller's current account for the first attempt.
+	// InitialProfile names the caller-selected account for the first attempt.
+	// Its saved credential is activated unless UseCurrentProfile is set.
 	// An empty value selects an initial account using Selector or Algorithm.
 	InitialProfile string
+
+	// UseCurrentProfile keeps the already active native login for the first
+	// attempt. Its ownership and live eligibility are checked before launch;
+	// InitialProfile alone continues to select a saved vault credential.
+	UseCurrentProfile bool
 
 	// Selector carries the caller's rotation policy and usage information.
 	Selector *rotation.Selector
@@ -281,7 +287,14 @@ func (w *Wrapper) Run(ctx context.Context) *Result {
 
 	currentProfile := w.config.InitialProfile
 	var selection *rotation.Result
-	if currentProfile != "" {
+	var initialNative *rotation.NativeSelection
+	if w.config.UseCurrentProfile {
+		initialNative, err = selector.SelectNative(ctx, fileSet, currentProfile)
+		if err != nil {
+			result.Err = fmt.Errorf("select current profile: %w", err)
+			return result
+		}
+	} else if currentProfile != "" {
 		// A caller-selected account may be hidden. It still needs the same
 		// credential, quota, and cooldown checks as automatic candidates.
 		if err := selector.CheckExplicit(w.config.Provider, currentProfile); err != nil {
@@ -316,6 +329,7 @@ func (w *Wrapper) Run(ctx context.Context) *Result {
 	}
 	defer input.Close()
 	exhausted := make(map[string]bool)
+	excluded := append([]*authfile.AccountIdentity(nil), switchOptions.ExcludedIdentities...)
 	for {
 		if err := ctx.Err(); err != nil {
 			result.Err = err
@@ -323,24 +337,41 @@ func (w *Wrapper) Run(ctx context.Context) *Result {
 		}
 		// RetryCount is still zero until the second child starts. RateLimitHit
 		// identifies recovery even before its first retry has been launched.
-		if result.RateLimitHit && w.config.BeforeSelection != nil {
-			if err := w.config.BeforeSelection(ctx, []string{currentProfile}); err != nil {
-				result.Err = fmt.Errorf("refresh retry profile eligibility: %w", err)
-				return result
-			}
-		}
 		// A token or quota can change while waiting; eligibility is checked again
 		// immediately before Switch, which validates the actual file bytes.
 		var eligibilityErr error
-		if w.config.InitialProfile != "" && !result.RateLimitHit {
-			eligibilityErr = selector.CheckExplicit(w.config.Provider, currentProfile)
+		var native *rotation.NativeSelection
+		if result.RateLimitHit {
+			selection, eligibilityErr = selector.SelectBackup(ctx, w.vault, w.config.Provider, exhausted, excluded, currentProfile, w.config.BeforeSelection)
+			if eligibilityErr == nil && selection == nil {
+				return result // The remaining accounts disappeared during backoff.
+			}
+		} else if initialNative != nil {
+			// Input preparation can take time. Keep the exact originally
+			// selected login, while rechecking its current health and holds.
+			eligibilityErr = initialNative.CheckUnchanged(fileSet)
+			if eligibilityErr == nil {
+				native, eligibilityErr = selector.SelectNative(ctx, fileSet, currentProfile)
+			}
+			if eligibilityErr == nil {
+				selection = &rotation.Result{Selected: native.Profile}
+			}
+		} else if w.config.InitialProfile != "" {
+			selection, eligibilityErr = selector.SelectExplicit(w.config.Provider, currentProfile)
 		} else {
-			_, eligibilityErr = selector.Select(w.config.Provider, []string{currentProfile}, "")
+			selection, eligibilityErr = selector.Select(w.config.Provider, []string{currentProfile}, "")
 		}
 		if eligibilityErr != nil {
 			result.Err = fmt.Errorf("profile is no longer launchable: %w", eligibilityErr)
 			return result
 		}
+		if selection == nil || selection.Selected == "" {
+			result.Err = fmt.Errorf("no launchable profile selected for %s", w.config.Provider)
+			return result
+		}
+		currentProfile = selection.Selected
+		switchOptions.ExpectedIncoming = selection.QuotaIdentity
+		switchOptions.QuotaValidUntil = selection.QuotaValidUntil
 		if err := input.Rewind(); err != nil {
 			result.Err = fmt.Errorf("rewind stdin: %w", err)
 			return result
@@ -348,7 +379,8 @@ func (w *Wrapper) Run(ctx context.Context) *Result {
 		if w.config.NotifyOnSwitch {
 			fmt.Fprintf(w.config.Stderr, "Using profile '%s'...\n", currentProfile)
 		}
-		attempt := w.runOnce(ctx, currentProfile, input.reader, fileSet, switchOptions, detector)
+		switchOptions.ExcludedIdentities = excluded
+		attempt := w.runOnce(ctx, currentProfile, input.reader, fileSet, switchOptions, detector, native)
 		if attempt.started {
 			if len(result.ProfilesUsed) > 0 {
 				result.RetryCount++
@@ -365,9 +397,14 @@ func (w *Wrapper) Run(ctx context.Context) *Result {
 		}
 		result.RateLimitHit = true
 		exhausted[currentProfile] = true
-		if w.db != nil && w.config.CooldownDuration > 0 {
-			cooldown := ratelimit.RetryDelay(w.config.CooldownDuration, attempt.retryAfter, time.Now())
-			if _, err := w.db.SetCooldown(w.config.Provider, currentProfile, time.Now(), cooldown, "auto-detected via caam run"); err != nil {
+		if attempt.identity != nil {
+			excluded = append(excluded, attempt.identity)
+		}
+		hitAt := time.Now()
+		cooldown := ratelimit.RetryDelay(w.config.CooldownDuration, attempt.retryAfter, hitAt)
+		cooldown = ratelimit.RetryDelay(cooldown, attempt.quotaReset, hitAt)
+		if w.db != nil && cooldown > 0 {
+			if _, err := w.db.SetAccountCooldown(w.config.Provider, currentProfile, hitAt, cooldown, "auto-detected via caam run", attempt.identity); err != nil {
 				fmt.Fprintf(w.config.Stderr, "Warning: failed to record cooldown: %v\n", err)
 			}
 		}
@@ -378,38 +415,17 @@ func (w *Wrapper) Run(ctx context.Context) *Result {
 			result.Err = fmt.Errorf("cannot safely retry consumed or untracked stdin; redirect input from a file (< file) to enable replay")
 			return result
 		}
-		profiles, err = w.vault.ListCandidates(w.config.Provider)
-		if err != nil {
-			result.Err = fmt.Errorf("list backup profiles: %w", err)
-			return result
-		}
-		candidates := make([]string, 0, len(profiles))
-		for _, name := range profiles {
-			if !exhausted[name] && authfile.IsAutoSelectableProfile(name) {
-				candidates = append(candidates, name)
-			}
-		}
-		if len(candidates) == 0 {
-			return result // Preserve the last child status after exhausting accounts.
-		}
-		if w.config.BeforeSelection != nil {
-			if err := w.config.BeforeSelection(ctx, candidates); err != nil {
-				result.Err = fmt.Errorf("refresh backup profile eligibility: %w", err)
-				return result
-			}
-		}
-		selection, err = selector.Select(w.config.Provider, candidates, currentProfile)
+		backup, err := selector.SelectBackup(ctx, w.vault, w.config.Provider, exhausted, excluded, "", w.config.BeforeSelection)
 		if err != nil {
 			result.Err = fmt.Errorf("select unused backup profile: %w", err)
 			return result
 		}
-		if selection == nil || selection.Selected == "" || exhausted[selection.Selected] {
-			result.Err = fmt.Errorf("no unused backup profile selected for %s", w.config.Provider)
-			return result
+		if backup == nil {
+			return result // Preserve the last child status after exhausting accounts.
 		}
 		delay := ratelimit.RetryDelay(w.config.NextDelay(result.RetryCount), attempt.retryAfter, time.Now())
 		if w.config.NotifyOnSwitch {
-			fmt.Fprintf(w.config.Stderr, "Rate limit reached; waiting %v before retry with '%s'...\n", delay.Round(time.Millisecond), selection.Selected)
+			fmt.Fprintf(w.config.Stderr, "Rate limit reached; waiting %v before retry with '%s'...\n", delay.Round(time.Millisecond), backup.Selected)
 		}
 		timer := time.NewTimer(delay)
 		select {
@@ -419,7 +435,7 @@ func (w *Wrapper) Run(ctx context.Context) *Result {
 			return result
 		case <-timer.C:
 		}
-		currentProfile = selection.Selected
+		currentProfile = backup.Selected
 	}
 }
 
@@ -428,22 +444,51 @@ type attemptResult struct {
 	started      bool
 	rateLimitHit bool
 	retryAfter   time.Time
+	quotaReset   time.Time
+	identity     *authfile.AccountIdentity
 	err          error
 }
 
-func (w *Wrapper) runOnce(ctx context.Context, profile string, stdin io.Reader, fileSet authfile.AuthFileSet, options authfile.SwitchOptions, detector *ratelimit.Detector) attemptResult {
+func (w *Wrapper) runOnce(ctx context.Context, profile string, stdin io.Reader, fileSet authfile.AuthFileSet, options authfile.SwitchOptions, detector *ratelimit.Detector, native *rotation.NativeSelection) attemptResult {
 	attempt := attemptResult{exitCode: 1}
 	if err := ctx.Err(); err != nil {
 		attempt.err = err
 		return attempt
 	}
-	result, err := w.vault.Switch(fileSet, profile, options)
-	if err != nil {
-		attempt.err = fmt.Errorf("activate profile %s: %w", profile, err)
-		return attempt
+	if native != nil {
+		if native.Snapshot == nil {
+			attempt.err = fmt.Errorf("native current account has no captured authentication source")
+			return attempt
+		}
+		if err := native.CheckUnchanged(fileSet); err != nil {
+			attempt.err = fmt.Errorf("native current account changed before launch: %w", err)
+			return attempt
+		}
+		attempt.identity = native.Identity
+	} else {
+		result, err := w.vault.Switch(fileSet, profile, options)
+		if err != nil {
+			attempt.err = fmt.Errorf("activate profile %s: %w", profile, err)
+			return attempt
+		}
+		attempt.identity = result.InstalledIdentity
+		for _, warning := range result.Warnings {
+			fmt.Fprintf(w.config.Stderr, "Warning: %s\n", warning)
+		}
 	}
-	for _, warning := range result.Warnings {
-		fmt.Fprintf(w.config.Stderr, "Warning: %s\n", warning)
+	var installed *authfile.LiveAuthSnapshot
+	if native == nil && (fileSet.Tool == "codex" || fileSet.Tool == "gemini") {
+		var err error
+		installed, err = authfile.CaptureLiveAuth(fileSet)
+		if err != nil {
+			attempt.err = fmt.Errorf("capture installed native renewal source: %w", err)
+			return attempt
+		}
+	}
+	nativePlan, err := provider.NativeEnvironment(ctx, w.config.Provider, w.config.WorkDir, attempt.identity, nil)
+	if err != nil {
+		attempt.err = err
+		return attempt
 	}
 
 	detector.Reset()
@@ -459,7 +504,7 @@ func (w *Wrapper) runOnce(ctx context.Context, profile string, stdin io.Reader, 
 	// Vault activation selects credentials in the native home. Ambient API
 	// keys must not override that account on any attempt. Retain unrelated
 	// caller environment, including explicit command environment additions.
-	cmd.Env = provider.MergeEnvironment(cmd.Environ(), provider.CredentialEnvironment(w.config.Provider, provider.AuthModeOAuth, nil), nil)
+	cmd.Env = provider.MergeEnvironment(cmd.Environ(), nativePlan.Environment, nil)
 
 	cmd.Stdin = stdin
 	// Bound cleanup when a child leaves inherited pipes open after exiting
@@ -481,6 +526,29 @@ func (w *Wrapper) runOnce(ctx context.Context, profile string, stdin io.Reader, 
 	cmd.Stdout = stdoutTee
 	cmd.Stderr = stderrTee
 
+	if err := nativePlan.CheckUnchanged(ctx); err != nil {
+		attempt.err = err
+		return attempt
+	}
+	if native != nil {
+		if err := native.CheckUnchanged(fileSet); err != nil {
+			attempt.err = fmt.Errorf("native current account changed before launch: %w", err)
+			return attempt
+		}
+	} else if installed != nil {
+		if err := installed.CheckUnchanged(fileSet); err != nil {
+			attempt.err = fmt.Errorf("installed native account changed before launch: %w", err)
+			return attempt
+		}
+		if err := installed.CheckRenewal(w.vault); err != nil {
+			attempt.err = fmt.Errorf("installed native renewal cannot launch: %w", err)
+			return attempt
+		}
+	}
+	if err := options.CheckQuotaDeadline(); err != nil {
+		attempt.err = err
+		return attempt
+	}
 	if err := cmd.Start(); err != nil {
 		attempt.err = fmt.Errorf("start %s: %w", bin, err)
 		return attempt
@@ -515,6 +583,7 @@ func (w *Wrapper) runOnce(ctx context.Context, profile string, stdin io.Reader, 
 	}
 	attempt.rateLimitHit = detector.Detected()
 	attempt.retryAfter = detector.RetryAfter()
+	attempt.quotaReset = detector.QuotaReset()
 	return attempt
 }
 

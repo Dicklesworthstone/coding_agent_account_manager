@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -35,6 +36,819 @@ func isolatedClaudeFixture(t *testing.T) (string, *Vault, map[string]string) {
 		putIsolatedTestFile(t, filepath.Join(root, "xdg_config", "claude-code", name), data)
 	}
 	return root, NewVault(filepath.Join(t.TempDir(), "vault")), files
+}
+
+func isolatedCodexFixture(t *testing.T, mode, auth string) (string, *Vault) {
+	t.Helper()
+	root := filepath.Join(t.TempDir(), "profiles", "codex", "isolated")
+	meta, err := json.Marshal(map[string]string{"name": "isolated", "provider": "codex", "auth_mode": mode, "base_path": root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	putIsolatedTestFile(t, filepath.Join(root, "profile.json"), string(meta))
+	putIsolatedTestFile(t, filepath.Join(root, "codex_home", "auth.json"), auth)
+	return root, NewVault(filepath.Join(t.TempDir(), "vault"))
+}
+
+func isolatedAgyFixture(t *testing.T, token string) (string, *Vault) {
+	t.Helper()
+	root := filepath.Join(t.TempDir(), "profiles", "agy", "isolated")
+	metadata, err := json.Marshal(map[string]string{"name": "isolated", "provider": "agy", "auth_mode": "oauth", "base_path": root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	putIsolatedTestFile(t, filepath.Join(root, "profile.json"), string(metadata))
+	putIsolatedTestFile(t, filepath.Join(root, "home", ".gemini", "antigravity-cli", agyTokenFile), token)
+	return root, NewVault(filepath.Join(t.TempDir(), "vault"))
+}
+
+func isolatedGrokFixture(t *testing.T, auth string) (string, *Vault) {
+	t.Helper()
+	root := filepath.Join(t.TempDir(), "profiles", "grok", "isolated")
+	metadata, err := json.Marshal(map[string]string{"name": "isolated", "provider": "grok", "auth_mode": "oauth", "base_path": root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	putIsolatedTestFile(t, filepath.Join(root, "profile.json"), string(metadata))
+	putIsolatedTestFile(t, filepath.Join(root, "home", ".grok", "auth.json"), auth)
+	return root, NewVault(filepath.Join(t.TempDir(), "vault"))
+}
+
+func isolatedCursorFixture(t *testing.T, mode, auth string) (string, *Vault, string) {
+	t.Helper()
+	root := filepath.Join(t.TempDir(), "profiles", "cursor", "isolated")
+	metadata, err := json.Marshal(map[string]string{"name": "isolated", "provider": "cursor", "auth_mode": mode, "base_path": root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	putIsolatedTestFile(t, filepath.Join(root, "profile.json"), string(metadata))
+	path := filepath.Join(root, "home", ".config", "cursor", "auth.json")
+	switch runtime.GOOS {
+	case "darwin":
+		path = filepath.Join(root, "home", ".cursor", "auth.json")
+	case "windows":
+		path = filepath.Join(root, "home", "AppData", "Roaming", "Cursor", "auth.json")
+	}
+	putIsolatedTestFile(t, path, auth)
+	return root, NewVault(filepath.Join(t.TempDir(), "vault")), path
+}
+
+func TestIsolatedCursorVaultHandoff(t *testing.T) {
+	for _, tc := range []struct{ name, mode, auth string }{
+		{"session", "oauth", "{\n  \"accessToken\":\"synthetic-selected-session\", \"refreshToken\":\"synthetic-session-alias\", \"email\":\"isolated@example.test\"\n}\n"},
+		{"expired-session", "oauth", `{"accessToken":"synthetic-expired-session","expiresAt":"2020-01-01T00:00:00Z","apiKey":null}`},
+		{"stored-key", "api-key", `{"apiKey":"synthetic-selected-key","accessToken":null}`},
+		{"key-with-cache", "api-key", `{"apiKey":"synthetic-selected-key","accessToken":"synthetic-ignored-session","refreshToken":"synthetic-session-alias"}`},
+	} {
+		for _, legacy := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/legacy=%t", tc.name, legacy), func(t *testing.T) {
+				root, vault, path := isolatedCursorFixture(t, tc.mode, tc.auth)
+				legacyPath := filepath.Join(root, "home", ".cursor", "auth.json")
+				if legacy && path != legacyPath {
+					if err := os.Rename(path, path+".previous"); err != nil {
+						t.Fatal(err)
+					}
+					putIsolatedTestFile(t, legacyPath, tc.auth)
+					path = legacyPath
+				} else if path != legacyPath {
+					putIsolatedTestFile(t, legacyPath, `{"accessToken":"synthetic-unselected-legacy-session"}`)
+				}
+				config := filepath.Join(root, "home", ".cursor", "cli-config.json")
+				settings := filepath.Join(root, "home", ".cursor", "settings.json")
+				putIsolatedTestFile(t, config, `{"authInfo":{"email":"unrelated-keychain@example.test"},"model":"machine-model","permissions":{"allow":["Shell"]}}`)
+				putIsolatedTestFile(t, settings, `{"theme":"machine-specific"}`)
+				before := make(map[string][]byte)
+				for _, file := range []string{path, legacyPath, config, settings, filepath.Join(root, "profile.json")} {
+					data, err := os.ReadFile(file)
+					if err != nil {
+						t.Fatal(err)
+					}
+					before[file] = data
+				}
+				liveDir := t.TempDir()
+				t.Setenv("HOME", liveDir)
+				t.Setenv("USERPROFILE", liveDir)
+				t.Setenv("XDG_CONFIG_HOME", filepath.Join(liveDir, "native-xdg"))
+				t.Setenv("CURSOR_CONFIG_DIR", filepath.Join(liveDir, "native-config"))
+				t.Setenv("APPDATA", filepath.Join(liveDir, "AppData", "Roaming"))
+				t.Setenv("CURSOR_API_KEY", "synthetic-ambient-key")
+				t.Setenv("CURSOR_AUTH_TOKEN", "synthetic-ambient-session")
+				livePaths := ResolveCursorPaths(liveDir, runtime.GOOS, os.Getenv)
+				liveAuth := livePaths.AuthFile
+				putIsolatedTestFile(t, liveAuth, `{"accessToken":"synthetic-native-session"}`)
+				nativeSettings := map[string]string{
+					filepath.Join(livePaths.ConfigDir, "cli-config.json"): `{"authInfo":{"email":"native@example.test"},"model":"native-model"}`,
+					filepath.Join(liveDir, ".cursor", "settings.json"):    `{"theme":"native-theme"}`,
+				}
+				for file, data := range nativeSettings {
+					putIsolatedTestFile(t, file, data)
+				}
+				if err := vault.BackupIsolatedCursor(root, "saved"); err != nil {
+					t.Fatal(err)
+				}
+				for file, data := range before {
+					if got, err := os.ReadFile(file); err != nil || !bytes.Equal(got, data) {
+						t.Fatalf("snapshot changed the isolated Cursor account: %v", err)
+					}
+				}
+				if got, err := os.ReadFile(vault.BackupPath("cursor", "saved", "auth.json")); err != nil || string(got) != tc.auth {
+					t.Fatalf("snapshot did not retain selected Cursor bytes: %v", err)
+				}
+				for _, name := range []string{"cli-config.json", "settings.json"} {
+					if _, err := os.Lstat(vault.BackupPath("cursor", "saved", name)); !os.IsNotExist(err) {
+						t.Fatalf("snapshot included unselected machine document %s: %v", name, err)
+					}
+				}
+				if got, err := os.ReadFile(liveAuth); err != nil || string(got) != `{"accessToken":"synthetic-native-session"}` {
+					t.Fatalf("snapshot changed native Cursor authentication: %v", err)
+				}
+				metadata, err := os.ReadFile(vault.BackupPath("cursor", "saved", "meta.json"))
+				var provenance struct {
+					Type  string   `json:"source_type"`
+					Paths []string `json:"original_paths"`
+				}
+				if err != nil || json.Unmarshal(metadata, &provenance) != nil || provenance.Type != "isolated-profile" || !reflect.DeepEqual(provenance.Paths, []string{path}) {
+					t.Fatalf("snapshot lost Cursor source provenance: %v", err)
+				}
+				if bytes.Contains(metadata, []byte("synthetic-")) {
+					t.Fatal("snapshot metadata disclosed a Cursor credential")
+				}
+				if err := vault.BackupIsolatedCursor(root, "saved"); !errors.Is(err, os.ErrExist) {
+					t.Fatalf("existing Cursor snapshot was not protected: %v", err)
+				}
+				set := CursorAuthFiles()
+				if err := vault.Restore(set, "saved"); err != nil {
+					t.Fatal(err)
+				}
+				if got, err := os.ReadFile(liveAuth); err != nil || string(got) != tc.auth {
+					t.Fatalf("Cursor snapshot could not activate its selected credential: %v", err)
+				}
+				if active, err := vault.ActiveProfile(set); err != nil || active != "saved" {
+					t.Fatalf("activated Cursor snapshot did not identify its account: %q, %v", active, err)
+				}
+				for file, data := range nativeSettings {
+					if got, err := os.ReadFile(file); err != nil || string(got) != data {
+						t.Fatalf("Cursor activation replaced native machine settings: %v", err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestIsolatedCursorSourcePlatformLayouts(t *testing.T) {
+	for _, platform := range []struct{ name, relative string }{
+		{"linux", filepath.Join(".config", "cursor", "auth.json")},
+		{"darwin", filepath.Join(".cursor", "auth.json")},
+		{"windows", filepath.Join("AppData", "Roaming", "Cursor", "auth.json")},
+	} {
+		t.Run(platform.name, func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), "profiles", "cursor", "isolated")
+			putIsolatedTestFile(t, filepath.Join(root, "profile.json"), `{"name":"isolated","provider":"cursor","auth_mode":"oauth"}`)
+			path := filepath.Join(root, "home", platform.relative)
+			putIsolatedTestFile(t, path, `{"accessToken":"synthetic-platform-session"}`)
+			legacy := filepath.Join(root, "home", ".cursor", "auth.json")
+			if path != legacy {
+				putIsolatedTestFile(t, legacy, `{"apiKey":"synthetic-unselected-legacy-key"}`)
+			}
+			source, err := captureIsolatedCursorForOS(root, platform.name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(source.files) != 1 || source.files[0].source != path || string(source.files[0].data) != `{"accessToken":"synthetic-platform-session"}` {
+				t.Fatal("platform capture selected another credential")
+			}
+			if err := os.Rename(filepath.Dir(path), filepath.Dir(path)+".previous"); err != nil {
+				t.Fatal(err)
+			}
+			putIsolatedTestFile(t, path, `{"accessToken":"synthetic-platform-session"}`)
+			if err := source.unchanged(); err == nil {
+				t.Fatal("platform capture accepted replacement of its credential directory")
+			}
+		})
+	}
+}
+
+func TestIsolatedCursorVaultRejectsInvalidOrChangingSources(t *testing.T) {
+	const auth = `{"accessToken":"synthetic-selected-session","refreshToken":"synthetic-session-alias"}`
+	for _, fault := range []string{"missing-auth", "invalid-auth", "duplicate-key", "key-selected-as-oauth", "key-profile-with-session", "alias-key", "conflicting-key", "conflicting-access", "conflicting-refresh", "refresh-only", "wrong-mode", "wrong-registration", "external-registration", "locked", "linked-auth", "linked-directory", "nonregular-auth", "oversized-auth", "credential-whitespace", "vault-in-source", "auth-changed", "registration-changed", "directory-replaced", "session-started", "destination-created", "canonical-appeared", "canonical-directory-appeared"} {
+		t.Run(fault, func(t *testing.T) {
+			root, vault, path := isolatedCursorFixture(t, "oauth", auth)
+			dir := filepath.Dir(path)
+			metadata := filepath.Join(root, "profile.json")
+			legacy := filepath.Join(root, "home", ".cursor", "auth.json")
+			switch fault {
+			case "missing-auth":
+				if err := os.Rename(path, path+".previous"); err != nil {
+					t.Fatal(err)
+				}
+				putIsolatedTestFile(t, filepath.Join(root, "home", ".cursor", "cli-config.json"), `{"authInfo":{"email":"keychain-only@example.test"}}`)
+				putIsolatedTestFile(t, filepath.Join(root, "xdg_config", "cursor", "auth.json"), auth)
+				t.Setenv("CURSOR_API_KEY", "synthetic-ambient-key")
+				t.Setenv("CURSOR_AUTH_TOKEN", "synthetic-ambient-token")
+			case "invalid-auth":
+				putIsolatedTestFile(t, path, `{}`)
+				if path != legacy {
+					putIsolatedTestFile(t, legacy, auth)
+				}
+			case "duplicate-key":
+				putIsolatedTestFile(t, path, `{"accessToken":"synthetic-first","accessToken":"synthetic-second"}`)
+			case "key-selected-as-oauth":
+				putIsolatedTestFile(t, path, `{"apiKey":"synthetic-selected-key","accessToken":"synthetic-cached-session"}`)
+			case "key-profile-with-session":
+				putIsolatedTestFile(t, metadata, `{"name":"isolated","provider":"cursor","auth_mode":"api-key"}`)
+			case "alias-key":
+				putIsolatedTestFile(t, path, `{"accessToken":"synthetic-session","api_key":"synthetic-other-key"}`)
+			case "conflicting-key":
+				putIsolatedTestFile(t, metadata, `{"name":"isolated","provider":"cursor","auth_mode":"api-key"}`)
+				putIsolatedTestFile(t, path, `{"apiKey":"synthetic-selected-key","accessToken":"synthetic-cached-session","OPENAI_API_KEY":"synthetic-other-key"}`)
+			case "conflicting-access":
+				putIsolatedTestFile(t, path, `{"accessToken":"synthetic-session","access_token":"synthetic-other-session"}`)
+			case "conflicting-refresh":
+				putIsolatedTestFile(t, path, `{"accessToken":"synthetic-session","refreshToken":"synthetic-alias","refresh_token":"synthetic-other-alias"}`)
+			case "refresh-only":
+				putIsolatedTestFile(t, path, `{"refreshToken":"synthetic-session-alias"}`)
+			case "wrong-mode":
+				putIsolatedTestFile(t, metadata, `{"name":"isolated","provider":"cursor","auth_mode":"keychain"}`)
+			case "wrong-registration":
+				putIsolatedTestFile(t, metadata, `{"name":"another","provider":"cursor","auth_mode":"oauth"}`)
+			case "external-registration":
+				putIsolatedTestFile(t, metadata, `{"name":"isolated","provider":"cursor","auth_mode":"oauth","base_path":"/another/account"}`)
+			case "locked":
+				putIsolatedTestFile(t, filepath.Join(root, ".lock"), `{}`)
+			case "linked-auth", "linked-directory":
+				linked := path
+				if fault == "linked-directory" {
+					linked = dir
+				}
+				if err := os.Rename(linked, linked+".previous"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(linked+".previous", linked); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+			case "nonregular-auth":
+				if err := os.Rename(path, path+".previous"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(path, 0700); err != nil {
+					t.Fatal(err)
+				}
+			case "oversized-auth":
+				if err := os.Truncate(path, MaxDiscoveryFileBytes+1); err != nil {
+					t.Fatal(err)
+				}
+			case "credential-whitespace":
+				putIsolatedTestFile(t, path, `{"accessToken":"synthetic-session with-space"}`)
+			case "vault-in-source":
+				vault = NewVault(filepath.Join(dir, "vault"))
+			case "canonical-appeared", "canonical-directory-appeared":
+				if path == legacy {
+					t.Skip("canonical and legacy Cursor paths coincide on this platform")
+				}
+				if fault == "canonical-directory-appeared" {
+					if err := os.Rename(dir, dir+".previous"); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := os.Rename(path, path+".previous"); err != nil {
+					t.Fatal(err)
+				}
+				putIsolatedTestFile(t, legacy, auth)
+			}
+			err := vault.backupIsolated("cursor", root, "saved", func(staged *Vault, files AuthFileSet, name string) error {
+				if err := staged.BackupWithOptions(files, name, BackupOptions{}); err != nil {
+					return err
+				}
+				switch fault {
+				case "auth-changed", "canonical-appeared":
+					putIsolatedTestFile(t, path, `{"accessToken":"synthetic-independent-login"}`)
+				case "registration-changed":
+					putIsolatedTestFile(t, metadata, `{"name":"isolated","provider":"cursor","auth_mode":"api-key"}`)
+				case "directory-replaced":
+					if err := os.Rename(dir, dir+".previous"); err != nil {
+						t.Fatal(err)
+					}
+					putIsolatedTestFile(t, path, auth)
+				case "canonical-directory-appeared":
+					if err := os.MkdirAll(dir, 0700); err != nil {
+						t.Fatal(err)
+					}
+				case "session-started":
+					putIsolatedTestFile(t, filepath.Join(root, ".lock"), `{}`)
+				case "destination-created":
+					putIsolatedTestFile(t, vault.BackupPath("cursor", name, "auth.json"), "independent-destination")
+				default:
+					t.Fatalf("invalid Cursor source reached preparation: %s", fault)
+				}
+				return nil
+			})
+			if err == nil {
+				t.Fatal("invalid or changed Cursor source was published")
+			}
+			if strings.Contains(err.Error(), "synthetic-") {
+				t.Fatal("Cursor snapshot diagnostic disclosed a credential")
+			}
+			if fault == "destination-created" {
+				if got, err := os.ReadFile(vault.BackupPath("cursor", "saved", "auth.json")); err != nil || string(got) != "independent-destination" {
+					t.Fatalf("independent destination was overwritten: %v", err)
+				}
+			} else if _, err := os.Lstat(vault.ProfilePath("cursor", "saved")); !os.IsNotExist(err) {
+				t.Fatalf("failed Cursor snapshot published a destination: %v", err)
+			}
+			if fault == "auth-changed" || fault == "canonical-appeared" {
+				if got, err := os.ReadFile(path); err != nil || string(got) != `{"accessToken":"synthetic-independent-login"}` {
+					t.Fatalf("snapshot rolled back an independent Cursor login: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestIsolatedGrokVaultHandoff(t *testing.T) {
+	for _, tc := range []struct{ name, auth string }{
+		{"native-sso", "{\n  \"https://auth.x.ai::isolated\": {\"key\":\"synthetic-isolated-key\",\"auth_mode\":\"sso\",\"email\":\"isolated@example.test\",\"user_id\":\"isolated-user\"}\n}\n"},
+		{"flat-access", `{"access_token":"synthetic-isolated-access","email":"isolated@example.test"}`},
+		{"expired-renewable", `{"auth_mode":"oauth","accessToken":"synthetic-expired-access","refreshToken":"synthetic-isolated-refresh","expires_at":"2020-01-01T00:00:00Z"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, vault := isolatedGrokFixture(t, tc.auth)
+			dir := filepath.Join(root, "home", ".grok")
+			unselected := map[string]string{
+				"config.toml":        "model = 'machine-specific'\n",
+				"grok.db":            "community CLI data is not a Grok Build credential",
+				"user-settings.json": `{"api_key":"synthetic-community-key"}`,
+			}
+			for name, data := range unselected {
+				putIsolatedTestFile(t, filepath.Join(dir, name), data)
+			}
+			decoy := filepath.Join(root, "xdg_config", "grok", "auth.json")
+			putIsolatedTestFile(t, decoy, `{"key":"synthetic-decoy-key"}`)
+			liveDir := t.TempDir()
+			t.Setenv("GROK_HOME", liveDir)
+			t.Setenv("GROK_DEPLOYMENT_KEY", "synthetic-ambient-deployment-key")
+			live := filepath.Join(liveDir, "auth.json")
+			putIsolatedTestFile(t, live, `{"key":"synthetic-native-key"}`)
+			putIsolatedTestFile(t, filepath.Join(liveDir, "config.toml"), "native config must not be read or changed")
+			if err := vault.BackupIsolatedGrok(root, "saved"); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "auth.json")
+			for _, source := range []string{path, vault.BackupPath("grok", "saved", "auth.json")} {
+				if got, err := os.ReadFile(source); err != nil || string(got) != tc.auth {
+					t.Fatalf("selected Grok credential was not preserved exactly: %v", err)
+				}
+			}
+			for name, data := range unselected {
+				if got, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(got) != data {
+					t.Fatalf("unselected source %s was changed: %v", name, err)
+				}
+				if _, err := os.Lstat(vault.BackupPath("grok", "saved", name)); !os.IsNotExist(err) {
+					t.Fatalf("unselected source %s was copied: %v", name, err)
+				}
+			}
+			if got, err := os.ReadFile(live); err != nil || string(got) != `{"key":"synthetic-native-key"}` {
+				t.Fatalf("snapshot changed native Grok login: %v", err)
+			}
+			if got, err := os.ReadFile(decoy); err != nil || string(got) != `{"key":"synthetic-decoy-key"}` {
+				t.Fatalf("snapshot changed the unselected Grok store: %v", err)
+			}
+			metadata, err := os.ReadFile(vault.BackupPath("grok", "saved", "meta.json"))
+			var provenance struct {
+				Type  string   `json:"source_type"`
+				Paths []string `json:"original_paths"`
+			}
+			if err != nil || json.Unmarshal(metadata, &provenance) != nil || provenance.Type != "isolated-profile" || !reflect.DeepEqual(provenance.Paths, []string{path}) {
+				t.Fatalf("snapshot lost isolated Grok source provenance: %v", err)
+			}
+			if bytes.Contains(metadata, []byte("synthetic-")) {
+				t.Fatal("snapshot metadata disclosed a Grok credential")
+			}
+			if err := vault.BackupIsolatedGrok(root, "saved"); !errors.Is(err, os.ErrExist) {
+				t.Fatalf("existing Grok snapshot was not protected: %v", err)
+			}
+			if err := vault.Restore(GrokAuthFiles(), "saved"); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := os.ReadFile(live); err != nil || string(got) != tc.auth {
+				t.Fatalf("Grok snapshot could not activate its selected grant: %v", err)
+			}
+		})
+	}
+}
+
+func TestIsolatedGrokVaultRejectsInvalidOrChangingSources(t *testing.T) {
+	const auth = `{"https://auth.x.ai::isolated":{"key":"synthetic-isolated-key","auth_mode":"sso"}}`
+	for _, fault := range []string{"missing-auth", "invalid-auth", "api-key", "mixed-api-key", "deployment-key", "wrong-native-mode", "multiple-grants", "mixed-grants", "conflicting-aliases", "duplicate-key", "duplicate-nested-key", "wrong-mode", "wrong-registration", "locked", "linked-auth", "linked-directory", "oversized-auth", "vault-in-source", "auth-changed", "registration-changed", "directory-replaced", "session-started", "destination-created"} {
+		t.Run(fault, func(t *testing.T) {
+			root, vault := isolatedGrokFixture(t, auth)
+			dir := filepath.Join(root, "home", ".grok")
+			path := filepath.Join(dir, "auth.json")
+			metadata := filepath.Join(root, "profile.json")
+			switch fault {
+			case "missing-auth":
+				if err := os.Rename(path, path+".previous"); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("GROK_HOME", t.TempDir())
+				t.Setenv("GROK_DEPLOYMENT_KEY", "synthetic-ambient-key")
+				putIsolatedTestFile(t, filepath.Join(os.Getenv("GROK_HOME"), "auth.json"), auth)
+				putIsolatedTestFile(t, filepath.Join(root, "xdg_config", "grok", "auth.json"), auth)
+				putIsolatedTestFile(t, filepath.Join(dir, "user-settings.json"), `{"api_key":"synthetic-community-key"}`)
+			case "invalid-auth":
+				putIsolatedTestFile(t, path, `{}`)
+			case "api-key":
+				putIsolatedTestFile(t, path, `{"api_key":"synthetic-api-key"}`)
+			case "mixed-api-key":
+				putIsolatedTestFile(t, path, `{"key":"synthetic-native-key","apiKey":"synthetic-api-key"}`)
+			case "deployment-key":
+				putIsolatedTestFile(t, path, `{"key":"synthetic-native-key","deployment_key":"synthetic-deployment-key"}`)
+			case "wrong-native-mode":
+				putIsolatedTestFile(t, path, `{"key":"synthetic-native-key","auth_mode":"api-key"}`)
+			case "multiple-grants":
+				putIsolatedTestFile(t, path, `{"https://auth.x.ai::one":{"key":"synthetic-one"},"https://auth.x.ai::two":{"key":"synthetic-two"}}`)
+			case "mixed-grants":
+				putIsolatedTestFile(t, path, `{"key":"synthetic-native-key","https://auth.x.ai::other":{"key":"synthetic-other"}}`)
+			case "conflicting-aliases":
+				putIsolatedTestFile(t, path, `{"key":"synthetic-one","access_token":"synthetic-two"}`)
+			case "duplicate-key":
+				putIsolatedTestFile(t, path, `{"key":"synthetic-one","key":"synthetic-two"}`)
+			case "duplicate-nested-key":
+				putIsolatedTestFile(t, path, `{"https://auth.x.ai::isolated":{"key":"synthetic-one","key":"synthetic-two"}}`)
+			case "wrong-mode":
+				putIsolatedTestFile(t, metadata, `{"name":"isolated","provider":"grok","auth_mode":"api-key"}`)
+			case "wrong-registration":
+				putIsolatedTestFile(t, metadata, `{"name":"other","provider":"grok","auth_mode":"oauth"}`)
+			case "locked":
+				putIsolatedTestFile(t, filepath.Join(root, ".lock"), `{}`)
+			case "linked-auth", "linked-directory":
+				linked := path
+				if fault == "linked-directory" {
+					linked = dir
+				}
+				if err := os.Rename(linked, linked+".previous"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(linked+".previous", linked); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+			case "oversized-auth":
+				if err := os.Truncate(path, MaxDiscoveryFileBytes+1); err != nil {
+					t.Fatal(err)
+				}
+			case "vault-in-source":
+				vault = NewVault(filepath.Join(dir, "vault"))
+			}
+			err := vault.backupIsolated("grok", root, "saved", func(staged *Vault, files AuthFileSet, name string) error {
+				if err := staged.BackupWithOptions(files, name, BackupOptions{}); err != nil {
+					return err
+				}
+				switch fault {
+				case "auth-changed":
+					putIsolatedTestFile(t, path, `{"key":"synthetic-independent-renewal"}`)
+				case "registration-changed":
+					putIsolatedTestFile(t, metadata, `{"name":"isolated","provider":"grok","auth_mode":"api-key"}`)
+				case "directory-replaced":
+					if err := os.Rename(dir, dir+".previous"); err != nil {
+						t.Fatal(err)
+					}
+					putIsolatedTestFile(t, path, auth)
+				case "session-started":
+					putIsolatedTestFile(t, filepath.Join(root, ".lock"), `{}`)
+				case "destination-created":
+					putIsolatedTestFile(t, vault.BackupPath("grok", name, "auth.json"), "independent-destination")
+				default:
+					t.Fatalf("invalid Grok source reached preparation: %s", fault)
+				}
+				return nil
+			})
+			if err == nil {
+				t.Fatal("invalid or changed Grok source was published")
+			}
+			if strings.Contains(err.Error(), "synthetic-") {
+				t.Fatal("invalid-source diagnostic disclosed a Grok credential")
+			}
+			if fault == "destination-created" {
+				if got, err := os.ReadFile(vault.BackupPath("grok", "saved", "auth.json")); err != nil || string(got) != "independent-destination" {
+					t.Fatalf("independent destination was overwritten: %v", err)
+				}
+			} else if _, err := os.Lstat(vault.ProfilePath("grok", "saved")); !os.IsNotExist(err) {
+				t.Fatalf("failed snapshot published a destination: %v", err)
+			}
+			if fault == "auth-changed" {
+				if got, err := os.ReadFile(path); err != nil || string(got) != `{"key":"synthetic-independent-renewal"}` {
+					t.Fatalf("snapshot rolled back an independent renewal: %v", err)
+				}
+			}
+			if fault == "vault-in-source" {
+				if _, err := os.Lstat(vault.BasePath()); !os.IsNotExist(err) {
+					t.Fatalf("snapshot wrote inside its source: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestIsolatedAgyVaultHandoff(t *testing.T) {
+	for _, token := range []string{
+		`{"auth_method":"oauth","id_token_email":"isolated@example.test","token":{"access_token":"isolated-access","refresh_token":"isolated-refresh","expiry":"2020-01-01T00:00:00Z"}}`,
+		`{"auth_method":"oauth-personal","id_token_email":"isolated@example.test","token":{"access_token":"isolated-access","refresh_token":"isolated-refresh"}}`,
+		`{"auth_method":"oauth","token":"isolated-legacy-access"}`,
+		"isolated-opaque-access",
+	} {
+		t.Run(fmt.Sprintf("format-%d", len(token)), func(t *testing.T) {
+			root, vault := isolatedAgyFixture(t, token)
+			geminiHome := filepath.Join(root, "home", ".gemini")
+			unselected := map[string]string{
+				"google_accounts.json":          `{"active":"different-gemini@example.test"}`,
+				"oauth_creds.json":              "unrelated Gemini cache need not be readable as JSON",
+				"antigravity-cli/settings.json": `{"permissions":{"allow":["command(ls)"]},"model":"local-model"}`,
+			}
+			for path, data := range unselected {
+				putIsolatedTestFile(t, filepath.Join(geminiHome, path), data)
+			}
+			live := t.TempDir()
+			t.Setenv("GEMINI_HOME", live)
+			liveToken := filepath.Join(live, "antigravity-cli", agyTokenFile)
+			putIsolatedTestFile(t, liveToken, "native-login")
+			marker := filepath.Join(t.TempDir(), "keychain-called")
+			if runtime.GOOS != "windows" {
+				bin := filepath.Join(t.TempDir(), "security")
+				putIsolatedTestFile(t, bin, "#!/bin/sh\nprintf called > \"$CAAM_AGY_SNAPSHOT_MARKER\"\nexit 36\n")
+				if err := os.Chmod(bin, 0700); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("CAAM_KEYCHAIN", "1")
+				t.Setenv("CAAM_KEYCHAIN_BIN", bin)
+				t.Setenv("CAAM_AGY_SNAPSHOT_MARKER", marker)
+			}
+			if err := vault.BackupIsolatedAgy(root, "saved"); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(geminiHome, "antigravity-cli", agyTokenFile)
+			for _, source := range []string{path, vault.BackupPath("agy", "saved", agyTokenFile)} {
+				if got, err := os.ReadFile(source); err != nil || string(got) != token {
+					t.Fatalf("selected token was not preserved: %v", err)
+				}
+			}
+			for name, data := range unselected {
+				if got, err := os.ReadFile(filepath.Join(geminiHome, name)); err != nil || string(got) != data {
+					t.Fatalf("unselected source %s was modified: %v", name, err)
+				}
+				if _, err := os.Lstat(vault.BackupPath("agy", "saved", filepath.Base(name))); !os.IsNotExist(err) {
+					t.Fatalf("unselected source %s was copied: %v", name, err)
+				}
+			}
+			if got, err := os.ReadFile(liveToken); err != nil || string(got) != "native-login" {
+				t.Fatalf("snapshot changed native login: %v", err)
+			}
+			if _, err := os.Lstat(marker); !os.IsNotExist(err) {
+				t.Fatalf("snapshot consulted native keychain: %v", err)
+			}
+			metadata, err := os.ReadFile(vault.BackupPath("agy", "saved", "meta.json"))
+			var provenance struct {
+				Type  string   `json:"source_type"`
+				Paths []string `json:"original_paths"`
+			}
+			if err != nil || json.Unmarshal(metadata, &provenance) != nil || provenance.Type != "isolated-profile" || !reflect.DeepEqual(provenance.Paths, []string{path}) {
+				t.Fatalf("snapshot lost isolated source provenance: %v", err)
+			}
+			if bytes.Contains(metadata, []byte("different-gemini")) {
+				t.Fatal("shared Gemini account relabelled the Antigravity grant")
+			}
+			if err := vault.BackupIsolatedAgy(root, "saved"); !errors.Is(err, os.ErrExist) {
+				t.Fatalf("existing snapshot was not protected: %v", err)
+			}
+			if err := vault.Restore(AntigravityAuthFiles(), "saved"); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := os.ReadFile(liveToken); err != nil || string(got) != token {
+				t.Fatalf("snapshot could not activate its selected token: %v", err)
+			}
+		})
+	}
+}
+
+func TestIsolatedAgyRejectsAmbiguousPortableGrants(t *testing.T) {
+	for _, token := range []string{
+		`{"token":"first","token":"second"}`,
+		`{"token":{"access_token":"first","access_token":"second"}}`,
+		`{"refreshToken":"first","token":{"access_token":"access","refresh_token":"second"}}`,
+		`{"idToken":"first","token":{"access_token":"access"}}`,
+		`{"auth_method":"api-key","token":"ignored"}`,
+		`{"api_key":"selected","token":"ignored"}`,
+		`{"token":{"apiKey":"selected","access_token":"ignored"}}`,
+		"multiple opaque tokens",
+	} {
+		root, vault := isolatedAgyFixture(t, token)
+		if err := vault.BackupIsolatedAgy(root, "saved"); !errors.Is(err, ErrInvalidCredentials) {
+			t.Fatalf("ambiguous login was not rejected before publication: %v", err)
+		}
+		if _, err := os.Lstat(vault.ProfilePath("agy", "saved")); !os.IsNotExist(err) {
+			t.Fatalf("ambiguous login published a vault entry: %v", err)
+		}
+	}
+}
+
+func TestIsolatedAgyVaultRejectsInvalidOrChangingSources(t *testing.T) {
+	const token = `{"auth_method":"oauth","token":{"access_token":"isolated-access","refresh_token":"isolated-refresh"}}`
+	for _, fault := range []string{"missing-token", "invalid-token", "conflicting-aliases", "wrong-mode", "wrong-registration", "locked", "linked-token", "linked-directory", "oversized-token", "vault-in-source", "token-changed", "registration-changed", "directory-replaced", "session-started", "destination-created"} {
+		t.Run(fault, func(t *testing.T) {
+			root, vault := isolatedAgyFixture(t, token)
+			dir := filepath.Join(root, "home", ".gemini", "antigravity-cli")
+			path := filepath.Join(dir, agyTokenFile)
+			metadata := filepath.Join(root, "profile.json")
+			switch fault {
+			case "missing-token":
+				if err := os.Rename(path, path+".previous"); err != nil {
+					t.Fatal(err)
+				}
+				putIsolatedTestFile(t, filepath.Join(root, "home", ".gemini", "oauth_creds.json"), `{"access_token":"not-the-agy-login"}`)
+			case "invalid-token":
+				putIsolatedTestFile(t, path, `{}`)
+			case "conflicting-aliases":
+				putIsolatedTestFile(t, path, `{"token":{"access_token":"one","accessToken":"two"}}`)
+			case "wrong-mode":
+				putIsolatedTestFile(t, metadata, `{"name":"isolated","provider":"agy","auth_mode":"api-key"}`)
+			case "wrong-registration":
+				putIsolatedTestFile(t, metadata, `{"name":"other","provider":"agy","auth_mode":"oauth"}`)
+			case "locked":
+				putIsolatedTestFile(t, filepath.Join(root, ".lock"), `{}`)
+			case "linked-token", "linked-directory":
+				linked := path
+				if fault == "linked-directory" {
+					linked = dir
+				}
+				if err := os.Rename(linked, linked+".previous"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(linked+".previous", linked); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+			case "oversized-token":
+				if err := os.Truncate(path, MaxDiscoveryFileBytes+1); err != nil {
+					t.Fatal(err)
+				}
+			case "vault-in-source":
+				vault = NewVault(filepath.Join(dir, "vault"))
+			}
+			err := vault.backupIsolated("agy", root, "saved", func(staged *Vault, files AuthFileSet, name string) error {
+				if err := staged.BackupWithOptions(files, name, BackupOptions{}); err != nil {
+					return err
+				}
+				switch fault {
+				case "token-changed":
+					putIsolatedTestFile(t, path, "independently-renewed-token")
+				case "registration-changed":
+					putIsolatedTestFile(t, metadata, `{"name":"isolated","provider":"agy","auth_mode":"api-key"}`)
+				case "directory-replaced":
+					if err := os.Rename(dir, dir+".previous"); err != nil {
+						t.Fatal(err)
+					}
+					putIsolatedTestFile(t, path, token)
+				case "session-started":
+					putIsolatedTestFile(t, filepath.Join(root, ".lock"), `{}`)
+				case "destination-created":
+					putIsolatedTestFile(t, vault.BackupPath("agy", name, agyTokenFile), "independent-destination")
+				default:
+					t.Fatalf("invalid source reached preparation: %s", fault)
+				}
+				return nil
+			})
+			if err == nil {
+				t.Fatal("invalid or changed source was published")
+			}
+			if fault == "destination-created" {
+				if got, err := os.ReadFile(vault.BackupPath("agy", "saved", agyTokenFile)); err != nil || string(got) != "independent-destination" {
+					t.Fatalf("independent destination was overwritten: %v", err)
+				}
+			} else if _, err := os.Lstat(vault.ProfilePath("agy", "saved")); !os.IsNotExist(err) {
+				t.Fatalf("failed snapshot published a destination: %v", err)
+			}
+			if fault == "vault-in-source" {
+				if _, err := os.Lstat(vault.BasePath()); !os.IsNotExist(err) {
+					t.Fatalf("snapshot wrote inside its source: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestIsolatedCodexVaultHandoff(t *testing.T) {
+	const oauth = `{"auth_mode":"chatgpt","tokens":{"access_token":"isolated-access","refresh_token":"isolated-refresh","account_id":"isolated-team"}}`
+	const key = `{"auth_mode":"apikey","OPENAI_API_KEY":"isolated-key"}`
+	for _, tc := range []struct{ name, mode, credential string }{
+		{"oauth", "oauth", oauth},
+		{"device-code", "device-code", oauth},
+		{"api-key", "api-key", key},
+		{"native-oauth-after-api-key-login", "api-key", oauth},
+		{"expired-renewable", "oauth", `{"tokens":{"access_token":"expired","refresh_token":"renewable","expires_at":1600000000}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, vault := isolatedCodexFixture(t, tc.mode, tc.credential)
+			t.Setenv("CODEX_HOME", t.TempDir())
+			live := filepath.Join(os.Getenv("CODEX_HOME"), "auth.json")
+			putIsolatedTestFile(t, live, `{"OPENAI_API_KEY":"live-account"}`)
+			before, err := readIsolatedSourceFile(live, true, MaxDiscoveryFileBytes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			native := filepath.Join(root, "codex_home", "auth.json")
+			source, err := readIsolatedSourceFile(native, true, MaxDiscoveryFileBytes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := vault.BackupIsolatedCodex(root, "work"); err != nil {
+				t.Fatal(err)
+			}
+			if err := before.unchanged(); err != nil {
+				t.Fatal("handoff changed the active native login", err)
+			}
+			if err := source.unchanged(); err != nil {
+				t.Fatal("handoff changed the isolated account", err)
+			}
+			path := vault.BackupPath("codex", "work", "auth.json")
+			saved, err := os.ReadFile(path)
+			if err != nil || string(saved) != tc.credential {
+				t.Fatalf("incorrect saved account: %v", err)
+			}
+			if err := vault.BackupIsolatedCodex(root, "work"); !errors.Is(err, os.ErrExist) {
+				t.Fatalf("second handoff did not refuse existing name: %v", err)
+			}
+			if err := vault.Restore(CodexAuthFiles(), "work"); err != nil {
+				t.Fatal(err)
+			}
+			activated, err := os.ReadFile(live)
+			if err != nil || string(activated) != tc.credential {
+				t.Fatalf("cannot activate saved account: %v", err)
+			}
+		})
+	}
+}
+
+func TestIsolatedCodexVaultRejectsWrongAuthorityAndConcurrentChanges(t *testing.T) {
+	const key = `{"OPENAI_API_KEY":"saved-key"}`
+	for _, fault := range []string{"keyring", "wrong-registration", "locked", "invalid", "expired", "linked-auth", "linked-config", "vault-in-source", "grant-changed", "store-changed", "registration-changed"} {
+		t.Run(fault, func(t *testing.T) {
+			root, vault := isolatedCodexFixture(t, "api-key", key)
+			home := filepath.Join(root, "codex_home")
+			config := filepath.Join(home, "config.toml")
+			auth := filepath.Join(home, "auth.json")
+			switch fault {
+			case "keyring":
+				putIsolatedTestFile(t, config, "cli_auth_credentials_store = 'keyring'\n")
+			case "wrong-registration":
+				putIsolatedTestFile(t, filepath.Join(root, "profile.json"), `{"provider":"codex","name":"different-account","auth_mode":"api-key"}`)
+			case "locked":
+				putIsolatedTestFile(t, filepath.Join(root, ".lock"), "{}")
+			case "invalid":
+				putIsolatedTestFile(t, auth, "{}")
+			case "expired":
+				putIsolatedTestFile(t, auth, `{"tokens":{"access_token":"expired","expires_at":1600000000}}`)
+			case "linked-auth", "linked-config":
+				path, data := config, "cli_auth_credentials_store = 'file'\n"
+				if fault == "linked-auth" {
+					path, data = auth, key
+					if err := os.Rename(auth, auth+".previous"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				other := filepath.Join(t.TempDir(), "external")
+				putIsolatedTestFile(t, other, data)
+				if err := os.Symlink(other, path); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+			case "vault-in-source":
+				vault = NewVault(filepath.Join(home, "vault"))
+			}
+			err := vault.backupIsolated("codex", root, "work", func(staging *Vault, files AuthFileSet, name string) error {
+				if err := staging.BackupWithOptions(files, name, BackupOptions{}); err != nil {
+					return err
+				}
+				switch fault {
+				case "grant-changed":
+					putIsolatedTestFile(t, auth, `{"OPENAI_API_KEY":"new-generation"}`)
+				case "store-changed":
+					putIsolatedTestFile(t, config, "cli_auth_credentials_store = 'auto'\n")
+				case "registration-changed":
+					putIsolatedTestFile(t, filepath.Join(root, "profile.json"), `{"provider":"codex","name":"other"}`)
+				default:
+					t.Fatalf("invalid source reached preparation: %s", fault)
+				}
+				return nil
+			})
+			if err == nil {
+				t.Fatal("accepted an invalid or changing source")
+			}
+			if _, err := os.Lstat(vault.ProfilePath("codex", "work")); !os.IsNotExist(err) {
+				t.Fatalf("failed handoff published a snapshot: %v", err)
+			}
+			if fault == "vault-in-source" {
+				if _, err := os.Lstat(vault.BasePath()); !os.IsNotExist(err) {
+					t.Fatalf("handoff modified source directory: %v", err)
+				}
+			}
+		})
+	}
 }
 
 func assertIsolatedUnchanged(t *testing.T, root string, files map[string]string) {
@@ -352,18 +1166,241 @@ func TestBackupIsolatedClaudeUsesCallerVerifierForFreshSource(t *testing.T) {
 	}
 }
 
+func TestBackupIsolatedClaudeNeedsNoLegacyAccountLabel(t *testing.T) {
+	for _, legacy := range []string{"absent", "empty", "preferences"} {
+		for _, verified := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/verified=%t", legacy, verified), func(t *testing.T) {
+				root, vault, files := isolatedClaudeFixture(t)
+				config := filepath.Join(root, "xdg_config", "claude-code")
+				state := filepath.Join(config, ".claude.json")
+				switch legacy {
+				case "absent":
+					if err := os.Rename(state, state+".previous"); err != nil {
+						t.Fatal(err)
+					}
+					delete(files, ".claude.json")
+				case "empty":
+					files[".claude.json"] = `{}`
+				case "preferences":
+					files[".claude.json"] = `{"hasCompletedOnboarding":true,"numStartups":7}`
+				}
+				if legacy != "absent" {
+					putIsolatedTestFile(t, state, files[".claude.json"])
+				}
+				var binding *identity.ClaudeIdentityBinding
+				if verified {
+					files[".credentials.json"] = fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"unlabelled-access","refreshToken":"unlabelled-refresh","expiresAt":%d}}`, time.Now().Add(time.Hour).UnixMilli())
+					putIsolatedTestFile(t, filepath.Join(config, ".credentials.json"), files[".credentials.json"])
+					binding = isolatedClaudeTeamBinding(t, files[".credentials.json"])
+				}
+				verifications := 0
+				vault.ClaudeIdentityVerifier = func(_ context.Context, data []byte) (*identity.ClaudeIdentityBinding, error) {
+					verifications++
+					if string(data) != files[".credentials.json"] {
+						t.Fatal("verification did not use the selected unlabelled grant")
+					}
+					if !verified {
+						// The injected strategy models the default verifier's local
+						// expired-token result; no provider request can supply proof.
+						return nil, identity.ErrClaudeTokenExpired
+					}
+					return binding, nil
+				}
+				before, err := readIsolatedSourceFile(state, false, MaxSettingsDocumentBytes)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := vault.BackupIsolatedClaude(root, "saved"); err != nil {
+					t.Fatalf("valid modern login required an unrelated account label: %v", err)
+				}
+				if err := before.unchanged(); err != nil {
+					t.Fatalf("snapshot created or rewrote source legacy state: %v", err)
+				}
+				assertIsolatedUnchanged(t, root, files)
+				if verified {
+					if verifications != 1 {
+						t.Fatalf("wanted one captured-grant verification, got %d", verifications)
+					}
+					assertIsolatedSavedBinding(t, vault, "saved", binding)
+				} else {
+					if verifications != 1 {
+						t.Fatalf("unverified grant bypassed the shared verification strategy: %d calls", verifications)
+					}
+					data, err := os.ReadFile(vault.BackupPath("claude", "saved", "meta.json"))
+					if err != nil {
+						t.Fatal(err)
+					}
+					var metadata map[string]json.RawMessage
+					if err := json.Unmarshal(data, &metadata); err != nil {
+						t.Fatal(err)
+					}
+					for _, field := range []string{"identity", "identity_keys", "claude_identity"} {
+						if _, present := metadata[field]; present {
+							t.Fatalf("unverified grant acquired %s", field)
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestBackupIsolatedClaudeStoredKeySelection(t *testing.T) {
+	for _, layout := range []string{"xdg", "legacy"} {
+		for _, document := range []string{"auth.json", "settings.json", ".claude.json"} {
+			t.Run(layout+"/"+document, func(t *testing.T) {
+				root := filepath.Join(t.TempDir(), "profiles", "claude", "source")
+				putIsolatedTestFile(t, filepath.Join(root, "profile.json"), `{"provider":"claude","name":"source","auth_mode":"api-key"}`)
+				config := filepath.Join(root, "xdg_config", "claude-code")
+				if layout == "legacy" {
+					config = filepath.Join(root, "home", ".claude")
+				}
+				key := `{"api_key":"synthetic-stored-key"}`
+				if document == "settings.json" {
+					key = `{"env":{"ANTHROPIC_API_KEY":"synthetic-stored-key"},"model":"opus"}`
+				} else if document == ".claude.json" {
+					key = `{"primaryApiKey":"synthetic-stored-key","numStartups":3}`
+				}
+				path := filepath.Join(config, document)
+				if layout == "legacy" && document == ".claude.json" {
+					path = filepath.Join(root, "home", ".claude.json")
+				}
+				putIsolatedTestFile(t, path, key)
+				source, err := readIsolatedSourceFile(path, true, MaxSettingsDocumentBytes)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("ANTHROPIC_API_KEY", "unrelated-ambient-key")
+				vault := NewVault(filepath.Join(t.TempDir(), "vault"))
+				vault.ClaudeIdentityVerifier = func(context.Context, []byte) (*identity.ClaudeIdentityBinding, error) {
+					t.Fatal("API-key snapshot invoked OAuth identity verification")
+					return nil, nil
+				}
+				if err := vault.BackupIsolatedClaude(root, "saved"); err != nil {
+					t.Fatalf("stored key cannot enter the vault: %v", err)
+				}
+				if err := source.unchanged(); err != nil {
+					t.Fatal(err)
+				}
+				data, err := os.ReadFile(vault.BackupPath("claude", "saved", document))
+				if err != nil {
+					t.Fatal(err)
+				}
+				selected, helper, err := ClaudeStoredAPIKey(map[string][]byte{document: data})
+				if err != nil || helper || selected != "synthetic-stored-key" {
+					t.Fatalf("snapshot did not preserve the selected stored key: helper=%t, error=%v", helper, err)
+				}
+			})
+		}
+	}
+}
+
+func TestBackupIsolatedClaudeStoredKeyRefusesUncapturedSelections(t *testing.T) {
+	for _, fault := range []string{"helper", "helper-input", "ambient-only", "oauth-cache", "malformed-oauth-cache", "mixed-auth", "empty-primary", "conflicting-key", "route", "workspace", "lowercase-key", "credential-link"} {
+		t.Run(fault, func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), "profiles", "claude", "source")
+			putIsolatedTestFile(t, filepath.Join(root, "profile.json"), `{"provider":"claude","name":"source","auth_mode":"api-key"}`)
+			config := filepath.Join(root, "xdg_config", "claude-code")
+			settings := `{"env":{"ANTHROPIC_API_KEY":"synthetic-selected-key"}}`
+			switch fault {
+			case "helper":
+				settings = `{"apiKeyHelper":"never-execute-synthetic-secret"}`
+			case "helper-input":
+				settings = `{"apiKeyHelper":"never-execute-synthetic-secret","env":{"ANTHROPIC_API_KEY":"synthetic-selected-key"}}`
+			case "ambient-only":
+				settings = `{}`
+				t.Setenv("ANTHROPIC_API_KEY", "never-capture-synthetic-secret")
+			case "oauth-cache":
+				putIsolatedTestFile(t, filepath.Join(config, ".credentials.json"), `{"claudeAiOauth":{"accessToken":"unused-access","refreshToken":"unused-refresh"}}`)
+			case "malformed-oauth-cache":
+				putIsolatedTestFile(t, filepath.Join(config, ".credentials.json"), `{broken`)
+			case "mixed-auth":
+				putIsolatedTestFile(t, filepath.Join(config, "auth.json"), `{"accessToken":"unused-access","apiKey":"synthetic-selected-key"}`)
+			case "empty-primary":
+				putIsolatedTestFile(t, filepath.Join(config, "auth.json"), `{}`)
+			case "conflicting-key":
+				putIsolatedTestFile(t, filepath.Join(config, "auth.json"), `{"apiKey":"never-capture-synthetic-secret"}`)
+			case "route":
+				settings = `{"env":{"ANTHROPIC_API_KEY":"synthetic-selected-key","ANTHROPIC_BASE_URL":"https://unselected.example.invalid"}}`
+			case "workspace":
+				settings = `{"env":{"ANTHROPIC_API_KEY":"synthetic-selected-key","ANTHROPIC_WORKSPACE_ID":"other"}}`
+			case "lowercase-key":
+				settings = `{"env":{"anthropic_api_key":"never-capture-synthetic-secret"}}`
+			}
+			path := filepath.Join(config, "settings.json")
+			putIsolatedTestFile(t, path, settings)
+			if fault == "credential-link" {
+				if err := os.Rename(path, path+".previous"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(path+".previous", path); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+			}
+			vault := NewVault(filepath.Join(t.TempDir(), "vault"))
+			err := vault.BackupIsolatedClaude(root, "saved")
+			if err == nil {
+				t.Fatal("snapshot accepted an unsupported or ambiguous account")
+			}
+			if strings.Contains(err.Error(), "synthetic-secret") || strings.Contains(err.Error(), "synthetic-selected-key") {
+				t.Fatal("snapshot failure exposed saved or ambient credentials")
+			}
+			if _, err := os.Lstat(vault.ProfilePath("claude", "saved")); !os.IsNotExist(err) {
+				t.Fatalf("rejected source published a vault account: %v", err)
+			}
+		})
+	}
+}
+
+func TestBackupIsolatedClaudeStoredKeyGuardsPublication(t *testing.T) {
+	for _, change := range []string{"key", "oauth-created", "legacy-state-created", "registration", "layout-replaced", "locked"} {
+		t.Run(change, func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), "profiles", "claude", "source")
+			putIsolatedTestFile(t, filepath.Join(root, "profile.json"), `{"provider":"claude","name":"source","auth_mode":"api-key"}`)
+			config := filepath.Join(root, "xdg_config", "claude-code")
+			putIsolatedTestFile(t, filepath.Join(config, "settings.json"), `{"env":{"ANTHROPIC_API_KEY":"selected-key"}}`)
+			vault := NewVault(filepath.Join(t.TempDir(), "vault"))
+			err := vault.backupIsolated("claude", root, "saved", func(prepared *Vault, files AuthFileSet, name string) error {
+				if err := prepared.BackupWithOptions(files, name, BackupOptions{}); err != nil {
+					return err
+				}
+				switch change {
+				case "key":
+					putIsolatedTestFile(t, filepath.Join(config, "settings.json"), `{"env":{"ANTHROPIC_API_KEY":"changed-key"}}`)
+				case "oauth-created":
+					putIsolatedTestFile(t, filepath.Join(config, ".credentials.json"), `{"claudeAiOauth":{"accessToken":"new-access","refreshToken":"new-refresh"}}`)
+				case "legacy-state-created":
+					putIsolatedTestFile(t, filepath.Join(config, ".claude.json"), `{"primaryApiKey":"different-key"}`)
+				case "registration":
+					putIsolatedTestFile(t, filepath.Join(root, "profile.json"), `{"provider":"claude","name":"source","auth_mode":"oauth"}`)
+				case "layout-replaced":
+					if err := os.Rename(config, config+".previous"); err != nil {
+						return err
+					}
+					putIsolatedTestFile(t, filepath.Join(config, "settings.json"), `{"env":{"ANTHROPIC_API_KEY":"selected-key"}}`)
+				case "locked":
+					putIsolatedTestFile(t, filepath.Join(root, ".lock"), `{"pid":1}`)
+				}
+				return nil
+			})
+			if err == nil {
+				t.Fatal("changed API-key source was published")
+			}
+			if _, err := os.Lstat(vault.ProfilePath("claude", "saved")); !os.IsNotExist(err) {
+				t.Fatalf("source conflict left a published snapshot: %v", err)
+			}
+		})
+	}
+}
+
 func TestBackupIsolatedClaudeRejectsInvalidSources(t *testing.T) {
-	for _, fault := range []string{"missing-credentials", "missing-identity", "malformed-credentials", "malformed-settings", "null-settings", "no-refresh", "no-identity", "locked", "metadata-redirect", "metadata-malformed", "credential-link", "identity-link", "directory-link"} {
+	for _, fault := range []string{"missing-credentials", "malformed-credentials", "malformed-settings", "null-settings", "no-refresh", "locked", "metadata-redirect", "metadata-malformed", "credential-link", "identity-link", "directory-link"} {
 		t.Run(fault, func(t *testing.T) {
 			root, vault, _ := isolatedClaudeFixture(t)
 			config := filepath.Join(root, "xdg_config", "claude-code")
 			switch fault {
-			case "missing-credentials", "missing-identity":
-				name := ".credentials.json"
-				if fault == "missing-identity" {
-					name = ".claude.json"
-				}
-				if err := os.Rename(filepath.Join(config, name), filepath.Join(config, name+".old")); err != nil {
+			case "missing-credentials":
+				if err := os.Rename(filepath.Join(config, ".credentials.json"), filepath.Join(config, ".credentials.json.old")); err != nil {
 					t.Fatal(err)
 				}
 			case "malformed-credentials":
@@ -374,8 +1411,6 @@ func TestBackupIsolatedClaudeRejectsInvalidSources(t *testing.T) {
 				putIsolatedTestFile(t, filepath.Join(config, "settings.json"), "null")
 			case "no-refresh":
 				putIsolatedTestFile(t, filepath.Join(config, ".credentials.json"), `{"claudeAiOauth":{"accessToken":"access"}}`)
-			case "no-identity":
-				putIsolatedTestFile(t, filepath.Join(config, ".claude.json"), `{}`)
 			case "locked":
 				putIsolatedTestFile(t, filepath.Join(root, ".lock"), `{"pid":1}`)
 			case "metadata-redirect":
@@ -439,7 +1474,7 @@ func TestBackupIsolatedClaudePublicationRaces(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			err := vault.backupIsolatedClaude(root, "saved", func(prepared *Vault, files AuthFileSet, name string) error {
+			err := vault.backupIsolated("claude", root, "saved", func(prepared *Vault, files AuthFileSet, name string) error {
 				if err := prepared.BackupWithOptions(files, name, BackupOptions{}); err != nil {
 					return err
 				}

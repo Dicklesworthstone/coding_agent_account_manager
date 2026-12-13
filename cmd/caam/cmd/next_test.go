@@ -113,6 +113,43 @@ func TestNext_RotatesToNextProfile(t *testing.T) {
 	}
 }
 
+func TestNextHonorsConfiguredCooldownWhenDatabaseUnavailable(t *testing.T) {
+	_, cleanup := setupNextTestEnv(t)
+	defer cleanup()
+	createTestProfiles(t, map[string]string{"a": "a", "b": "b"})
+	authPath := filepath.Join(os.Getenv("CODEX_HOME"), "auth.json")
+	current := `{"access_token":"a"}`
+	if err := os.WriteFile(authPath, []byte(current), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(config.SPMConfigPath(), []byte("version: 1\nstealth:\n  cooldown:\n    enabled: true\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(caamdb.DefaultPath(), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	c := &cobra.Command{}
+	c.Flags().Bool("force", false, "")
+	c.Flags().Bool("quiet", true, "")
+	c.Flags().String("algorithm", "round_robin", "")
+	if err := runNext(c, []string{"codex"}); err == nil || !strings.Contains(err.Error(), "cooldown enforcement") {
+		t.Fatalf("unavailable database: got %v", err)
+	}
+	if got, err := os.ReadFile(authPath); err != nil || string(got) != current {
+		t.Fatalf("changed active profile despite unknown cooldown: %q, %v", got, err)
+	}
+	if err := c.Flags().Set("force", "true"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runNext(c, []string{"codex"}); err != nil {
+		t.Fatalf("explicit cooldown override: %v", err)
+	}
+	if got, err := os.ReadFile(authPath); err != nil || string(got) != `{"access_token":"b"}` {
+		t.Fatalf("override did not activate the eligible backup: %q, %v", got, err)
+	}
+}
+
 func TestNext_SkipsCooldownProfile(t *testing.T) {
 	_, cleanup := setupNextTestEnv(t)
 	defer cleanup()
@@ -340,10 +377,19 @@ func TestNext_SoleUserEligibilityAndPreservation(t *testing.T) {
 }
 
 func TestNextSelectionForcePreservesQuotaEligibility(t *testing.T) {
+	_, cleanup := setupNextTestEnv(t)
+	t.Cleanup(cleanup)
 	oldHealth := healthStore
 	healthStore = nil
 	t.Cleanup(func() { healthStore = oldHealth })
-	for _, provider := range []string{"claude", "codex", "grok", "cursor"} {
+	for _, fixture := range []struct{ provider, file, data string }{
+		{"claude", ".credentials.json", `{"claudeAiOauth":{"accessToken":"synthetic-access"}}`},
+		{"codex", "auth.json", `{"tokens":{"access_token":"synthetic-access"}}`},
+		{"grok", "auth.json", `{"key":"synthetic-key"}`},
+		{"cursor", "auth.json", `{"apiKey":"synthetic-key"}`},
+	} {
+		provider := fixture.provider
+		writeNativeTestCredential(t, vault.BackupPath(provider, "only", fixture.file), fixture.data)
 		for _, force := range []bool{false, true} {
 			for _, tc := range []struct {
 				name  string
@@ -364,7 +410,7 @@ func TestNextSelectionForcePreservesQuotaEligibility(t *testing.T) {
 						if err != nil || selected == nil || selected.Selected != "only" {
 							t.Errorf("%s/%s/%s force=%v rejected measured zero: %+v, %v", provider, policy, tc.name, force, selected, err)
 						}
-					} else if err == nil || selected != nil {
+					} else if err == nil || !strings.Contains(err.Error(), "measured available quota") || selected != nil {
 						t.Errorf("%s/%s/%s force=%v bypassed quota eligibility: %+v, %v", provider, policy, tc.name, force, selected, err)
 					}
 				}
@@ -409,12 +455,14 @@ func setupSubscriptionQuotaProfiles(t *testing.T, provider string, responses map
 		}
 	}
 	http.DefaultTransport = quotaTestTransport(func(req *http.Request) (*http.Response, error) {
-		wantURL := usage.ClaudeUsageURL
+		// These fixtures accept the reset-inventory opt-in. Query rejection
+		// and ordinary-usage fallback are exercised by the usage package.
+		wantURL := usage.ClaudeUsageURL + "?cedar_ember=1"
 		if provider == "codex" {
 			wantURL = usage.CodexDefaultBaseURL + usage.CodexUsagePath
 		}
-		if req.URL.String() != wantURL {
-			return nil, fmt.Errorf("unexpected quota URL %s", req.URL)
+		if req.Method != http.MethodGet || req.URL.String() != wantURL {
+			return nil, fmt.Errorf("unexpected quota request %s %s", req.Method, req.URL)
 		}
 		name := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
 		body, ok := responses[name]
@@ -525,13 +573,17 @@ func TestNextUsageAwareMissingCredentialsRefusesWithoutMutation(t *testing.T) {
 			original := `{"access_token":"synthetic-live-account"}`
 			writeNativeTestCredential(t, live, original)
 			data := fetchUsageDataForProfiles(provider, []string{"only"})
-			if data == nil || len(data) != 0 {
-				t.Fatalf("failed quota read became an opt-out: %+v", data)
+			if len(data) != 1 || data["only"] == nil || data["only"].Error == "" || data["only"].AvailScore != 0 {
+				t.Fatalf("failed quota read lost its unavailable measurement: %+v", data)
 			}
-			if err := runNext(quotaAwareNextCommand(), []string{provider}); err == nil || !strings.Contains(err.Error(), "measured available quota") {
-				t.Fatalf("unmeasured account was not refused: %v", err)
+			if _, err := rotation.QuotaCandidates(provider, []string{"only"}, data); err == nil {
+				t.Fatal("failed quota read established account eligibility")
+			}
+			if err := runNext(quotaAwareNextCommand(), []string{provider}); err == nil || !strings.Contains(err.Error(), "saved credentials unavailable for only") {
+				t.Fatalf("missing native credential was not refused: %v", err)
 			}
 			requireSwitchCredential(t, live, original)
+			requireSwitchCredential(t, vault.BackupPath(provider, "only", credentialFile), `{}`)
 			if names, err := vault.List(provider); err != nil || !reflect.DeepEqual(names, []string{"only"}) {
 				t.Fatalf("refused activation changed the vault: %v, %v", names, err)
 			}

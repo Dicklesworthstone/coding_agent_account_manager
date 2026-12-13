@@ -243,7 +243,11 @@ func TestAddEnrollmentHelperProcess(t *testing.T) {
 	}
 	if policyPath := os.Getenv("CAAM_ADD_TEST_POLICY_PATH"); policyPath != "" {
 		data, err := os.ReadFile(policyPath)
-		if err != nil || !addTestJSONEqual(data, []byte(os.Getenv("CAAM_ADD_TEST_POLICY"))) {
+		if want := os.Getenv("CAAM_ADD_TEST_POLICY"); want == "" {
+			if !os.IsNotExist(err) {
+				os.Exit(22)
+			}
+		} else if err != nil || !addTestJSONEqual(data, []byte(want)) {
 			os.Exit(22)
 		}
 	}
@@ -1038,4 +1042,128 @@ func TestAddRecoveryRefusesAnInterveningCredential(t *testing.T) {
 	profiles, err := vault.List("codex")
 	require.NoError(t, err)
 	require.Equal(t, []string{"prior"}, profiles)
+}
+
+func TestRunToolLoginAgyUsesSelectedStorage(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		disable      bool
+		explicitHome bool
+		force        string
+		want         string
+	}{
+		{name: "disabled bridge", disable: true, want: "present:1"},
+		{name: "explicit home", explicitHome: true, want: "present:1"},
+		{name: "forced file", force: "1", want: "present:1"},
+		{name: "normalized forced file", force: " YES ", want: "present:1"},
+		{name: "default keychain", want: ":"},
+	} {
+		for _, hasLogin := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/existing=%v", tc.name, hasLogin), func(t *testing.T) {
+				root := t.TempDir()
+				t.Setenv("HOME", root)
+				t.Setenv("GEMINI_HOME", "")
+				t.Setenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", tc.force)
+				if tc.force == "" {
+					require.NoError(t, os.Unsetenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"))
+				}
+				items := testutil.FakeKeychain(t)
+				if tc.disable {
+					t.Setenv("CAAM_KEYCHAIN", "0")
+				}
+				if tc.explicitHome {
+					t.Setenv("GEMINI_HOME", filepath.Join(root, ".gemini"))
+				}
+				// Login preparation must work without an existing credential,
+				// and must not read or mirror a locked desktop login either.
+				t.Setenv("CAAM_FAKE_KEYCHAIN_LOCKED", "1")
+				const native = `{"token":"synthetic-existing-file-login"}`
+				const desktop = `{"token":"synthetic-existing-desktop-login"}`
+				path := authfile.AntigravityAuthFiles().Files[0].Path
+				if hasLogin {
+					require.NoError(t, os.MkdirAll(filepath.Dir(path), 0700))
+					require.NoError(t, os.WriteFile(path, []byte(native), 0600))
+					testutil.FakeKeychainStore(t, items, keychain.AgyService, keychain.AgyAccount, desktop)
+				}
+				reportPath := filepath.Join(root, "login-storage.txt")
+				oldExec := execCommand
+				t.Cleanup(func() { execCommand = oldExec })
+				execCommand = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+					require.Equal(t, "agy", name)
+					require.Empty(t, args)
+					return exec.CommandContext(ctx, "sh", "-c", `printf '%s:%s' "${AGY_CLI_FORCE_FILE_TOKEN_STORAGE+present}" "${AGY_CLI_FORCE_FILE_TOKEN_STORAGE-}" > "$1"`, "agy-login-test", reportPath)
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				require.NoError(t, runToolLogin(ctx, "agy", false))
+				got, err := os.ReadFile(reportPath)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, string(got), "native login chose a different credential store")
+				value, present := os.LookupEnv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+				require.Equal(t, tc.force, value, "login changed the parent storage selector")
+				require.Equal(t, tc.force != "", present, "login changed whether the parent selector was present")
+				stored, found := testutil.FakeKeychainRead(t, items, keychain.AgyService)
+				if hasLogin {
+					got, err := os.ReadFile(path)
+					require.NoError(t, err)
+					require.Equal(t, native, string(got), "login preparation changed the native token")
+					require.True(t, found)
+					require.Equal(t, desktop, stored, "login preparation changed the desktop token")
+				} else {
+					require.NoFileExists(t, path, "login preparation created a token before authentication")
+					require.False(t, found)
+				}
+			})
+		}
+	}
+}
+
+func TestAddGeminiRestoresOriginalAuthenticationMethod(t *testing.T) {
+	const oauth = `{"access_token":"synthetic-original-access","refresh_token":"synthetic-original-refresh"}`
+	const apiKey = "GEMINI_API_KEY=synthetic-enrolled-key\n"
+	const keySettings = `{"security":{"auth":{"selectedType":"gemini-api-key"}}}`
+	for _, mode := range []string{"success", "fail"} {
+		t.Run(mode, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("GEMINI_HOME", home)
+			t.Setenv("CAAM_KEYCHAIN", "0")
+			oauthPath := filepath.Join(home, "oauth_creds.json")
+			keyPath := filepath.Join(home, ".env")
+			settingsPath := filepath.Join(home, "settings.json")
+			require.NoError(t, os.WriteFile(oauthPath, []byte(oauth), 0600))
+			oldVault, oldExec := vault, execCommand
+			t.Cleanup(func() { vault, execCommand = oldVault, oldExec })
+			vault = authfile.NewVault(t.TempDir())
+			fs := authfile.GeminiAuthFiles()
+			require.NoError(t, vault.BackupWithOptions(fs, "oauth-account", authfile.BackupOptions{}))
+			execCommand = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+				child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAddEnrollmentHelperProcess$")
+				child.Env = append(os.Environ(), "GO_WANT_HELPER_PROCESS=1",
+					"CAAM_ADD_TEST_MODE="+mode, "CAAM_ADD_TEST_AUTH_PATH="+keyPath,
+					"CAAM_ADD_TEST_AUTH="+apiKey, "CAAM_ADD_TEST_EXPECT_LOGGED_OUT=1",
+					"CAAM_ADD_TEST_POLICY_PATH="+settingsPath, "CAAM_ADD_TEST_POLICY=",
+					"CAAM_ADD_TEST_POLICY_AFTER="+keySettings)
+				return child
+			}
+			cmd, _ := addEnrollmentCommand(t, context.Background(), mode == "success", 5*time.Second)
+			err := runAdd(cmd, []string{"gemini", "key-account"})
+			if mode == "success" {
+				require.NoError(t, err)
+				saved, err := os.ReadFile(vault.BackupPath("gemini", "key-account", ".env"))
+				require.NoError(t, err)
+				require.Equal(t, apiKey, string(saved))
+			} else {
+				require.ErrorContains(t, err, "login process failed")
+				require.NoDirExists(t, vault.ProfilePath("gemini", "key-account"))
+			}
+			require.NoFileExists(t, keyPath)
+			require.NoFileExists(t, settingsPath, "a stale selector would pick the new API key over the restored OAuth account")
+			got, err := os.ReadFile(oauthPath)
+			require.NoError(t, err)
+			require.Equal(t, oauth, string(got))
+			active, err := vault.CurrentProfile(fs)
+			require.NoError(t, err)
+			require.Equal(t, "oauth-account", active)
+		})
+	}
 }

@@ -1,6 +1,7 @@
 package codexd
 
 import (
+	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -18,11 +19,17 @@ func TestClassifyCodexDaemon(t *testing.T) {
 		{"app-server abs path", "/usr/local/bin/codex app-server", "app-server", true},
 		{"app-server NUL argv", "codex\x00app-server\x00", "app-server", true},
 		{"app-server with global flag before sub", "codex --cd /work app-server", "app-server", true},
+		{"path and config containing spaces", "/opt/Codex CLI/codex\x00-c\x00name = 'app-server'\x00app-server\x00--listen\x00unix:///my home/socket\x00", "app-server", true},
+		{"attached global option values", "codex -C/work --profile=work -cmodel=local app-server", "app-server", true},
+		{"managed server process", "codex app-server --managed-daemon --listen=unix:// --analytics-default-enabled", "app-server", true},
+		{"global setting after command", "codex app-server --enable remote-control --stdio", "app-server", true},
 		{"app-server underscore variant", "codex app_server", "app-server", true},
 		{"app-server with trailing flags", "codex app-server --port 1234", "app-server", true},
 		{"mcp-server hyphen", "codex mcp-server", "mcp-server", true},
 		{"mcp serve two-word", "codex mcp serve", "mcp-server", true},
 		{"mcp server two-word", "codex mcp server", "mcp-server", true},
+		{"mcp global option", "codex mcp --disable feature serve", "mcp-server", true},
+		{"legacy mcp spelling", "codex mcp_server", "mcp-server", true},
 		{"proto stream", "codex proto", "proto", true},
 		{"windows exe basename", `C:\tools\codex.exe app-server`, "app-server", true},
 
@@ -30,6 +37,35 @@ func TestClassifyCodexDaemon(t *testing.T) {
 		{"interactive codex tui", "codex", "", false},
 		{"codex resume session", "codex resume 1234", "", false},
 		{"codex exec one-shot", "codex exec 'do a thing'", "", false},
+		{"exec prompt named app-server", "codex --cd /work exec app-server", "", false},
+		{"resume named proto", "codex resume proto", "", false},
+		{"config value named app-server", "codex --config app-server", "", false},
+		{"feature value named proto", "codex --enable proto", "", false},
+		{"unknown global option", "codex --unknown app-server", "", false},
+		{"variadic image option", "codex --image /image app-server", "", false},
+		{"option terminator", "codex -- app-server", "", false},
+		{"global version", "codex -V app-server", "", false},
+		{"daemon management", "codex app-server daemon restart", "", false},
+		{"daemon management after options", "codex app-server --listen unix:// daemon pid-update-loop", "", false},
+		{"client proxy", "codex app-server proxy", "", false},
+		{"generator", "codex app-server generate-ts --out /tmp", "", false},
+		{"startup config probe", "codex app-server --print-startup-config", "", false},
+		{"startup OAuth client", "codex app-server --startup-oauth", "", false},
+		{"interactive worktree", "codex --worktree app-server", "", false},
+		{"interactive remote", "codex --remote unix:// app-server", "", false},
+		{"app-server help", "codex app-server --help", "", false},
+		{"mcp client named serve", "codex mcp add serve", "", false},
+		{"mcp feature named serve", "codex mcp --disable serve", "", false},
+		{"mcp help", "codex mcp serve -h", "", false},
+		{"proto version", "codex proto --version", "", false},
+		{"unknown server option", "codex app-server --unknown", "", false},
+		{"missing flag value", "codex app-server --listen", "", false},
+		{"missing value before help", "codex app-server --listen --help", "", false},
+		{"executable with trailing space", "codex \x00app-server\x00", "", false},
+		{"command with embedded space", "codex\x00app-server proxy\x00", "", false},
+		{"prompt with leading space", "codex\x00 app-server\x00", "", false},
+		{"empty positional before command", "codex\x00\x00app-server\x00", "", false},
+		{"empty positional after command", "codex\x00app-server\x00\x00", "", false},
 		{"not codex at all", "node app-server.js", "", false},
 		{"codex-ish other binary", "codexd app-server", "", false},
 		{"empty", "", "", false},
@@ -108,17 +144,29 @@ func TestDetect_DeduplicatesAndClassifies(t *testing.T) {
 // shallow-spawn reload (issue #47), including the HOME/.codex fallback and the
 // fail-safe "unknown environment" case.
 func TestEffectiveCodexHome(t *testing.T) {
+	root := t.TempDir()
+	codexHome := filepath.Join(root, ".codex")
+	if err := os.Mkdir(codexHome, 0700); err != nil {
+		t.Fatal(err)
+	}
+	canonical, err := filepath.EvalSymlinks(codexHome)
+	if err != nil {
+		t.Fatal(err)
+	}
 	cases := []struct {
 		name    string
 		proc    Process
 		wantDir string
 		wantOK  bool
 	}{
-		{"explicit codex_home", Process{EnvKnown: true, CodexHome: "/orch/cod-a/.codex"}, "/orch/cod-a/.codex", true},
-		{"home fallback", Process{EnvKnown: true, Home: "/orch/cod-b"}, filepath.Clean("/orch/cod-b/.codex"), true},
-		{"codex_home wins over home", Process{EnvKnown: true, CodexHome: "/x/.codex", Home: "/y"}, "/x/.codex", true},
-		{"uncleaned path is cleaned", Process{EnvKnown: true, CodexHome: "/x/./sub/../.codex"}, filepath.Clean("/x/.codex"), true},
-		{"env unknown fails closed", Process{EnvKnown: false, CodexHome: "/x/.codex"}, "", false},
+		{"explicit codex_home", Process{EnvKnown: true, CodexHome: codexHome}, canonical, true},
+		{"home fallback", Process{EnvKnown: true, Home: root}, canonical, true},
+		{"codex_home wins over home", Process{EnvKnown: true, CodexHome: codexHome, Home: t.TempDir()}, canonical, true},
+		{"relative override", Process{EnvKnown: true, CodexHome: ".codex", Home: root}, "", false},
+		{"whitespace override", Process{EnvKnown: true, CodexHome: " ", Home: root}, "", false},
+		{"relative home", Process{EnvKnown: true, Home: "."}, "", false},
+		{"missing override", Process{EnvKnown: true, CodexHome: filepath.Join(root, "absent"), Home: root}, "", false},
+		{"env unknown", Process{CodexHome: codexHome}, "", false},
 		{"env known but empty", Process{EnvKnown: true}, "", false},
 	}
 	for _, tc := range cases {
@@ -135,14 +183,17 @@ func TestEffectiveCodexHome(t *testing.T) {
 // profile must NOT match the daemons of a concurrent profile, and daemons whose
 // environment cannot be inspected are left alone (fail-safe).
 func TestFilterByCodexHome(t *testing.T) {
-	codA := "/orch/cod-a/.codex"
-	codB := "/orch/cod-b/.codex"
+	codA := filepath.Join(t.TempDir(), ".codex")
+	codB := t.TempDir()
+	if err := os.Mkdir(codA, 0700); err != nil {
+		t.Fatal(err)
+	}
 	procs := []Process{
-		{PID: 10, Subcommand: "app-server", EnvKnown: true, CodexHome: codA, ShallowProfile: "cod-a"},
-		{PID: 20, Subcommand: "mcp-server", EnvKnown: true, CodexHome: codB, ShallowProfile: "cod-b"},
-		{PID: 30, Subcommand: "app-server", EnvKnown: true, Home: "/orch/cod-a"},       // HOME/.codex fallback -> cod-a
-		{PID: 40, Subcommand: "proto", EnvKnown: false, CodexHome: codA},               // unknown env -> excluded even though it looks like cod-a
-		{PID: 50, Subcommand: "app-server", EnvKnown: true, CodexHome: "/real/.codex"}, // unrelated global daemon
+		{PID: 10, EnvKnown: true, CodexHome: codA},
+		{PID: 20, EnvKnown: true, CodexHome: codB},
+		{PID: 30, EnvKnown: true, Home: filepath.Dir(codA)},
+		{PID: 40, EnvKnown: false, CodexHome: codA},
+		{PID: 50, EnvKnown: true, CodexHome: t.TempDir()},
 	}
 
 	gotA := FilterByCodexHome(procs, codA)
@@ -155,9 +206,35 @@ func TestFilterByCodexHome(t *testing.T) {
 		t.Fatalf("cod-b reload matched pids %v, want [20]", pids)
 	}
 
-	// Empty scope == host-wide (activate/next): everything passes through.
-	if got := FilterByCodexHome(procs, ""); len(got) != len(procs) {
-		t.Fatalf("empty scope must be host-wide: got %d, want %d", len(got), len(procs))
+	for _, scope := range []string{"", "relative", filepath.Join(t.TempDir(), "missing")} {
+		if got := FilterByCodexHome(procs, scope); len(got) != 0 {
+			t.Fatalf("scope %q selected PIDs %v", scope, pidsOf(got))
+		}
+	}
+}
+
+func TestFilterByCodexHomeResolvesDirectoryAliases(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "target")
+	nested := filepath.Join(target, "nested")
+	if err := os.MkdirAll(nested, 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "alias")
+	if err := os.Symlink(nested, link); err != nil {
+		t.Skipf("directory symlink unavailable: %v", err)
+	}
+	// Following the symlink before ".." reaches target, not root.
+	viaLink := link + string(filepath.Separator) + ".."
+	procs := []Process{
+		{PID: 1, EnvKnown: true, CodexHome: viaLink},
+		{PID: 2, EnvKnown: true, CodexHome: root},
+	}
+	if got := pidsOf(FilterByCodexHome(procs, target)); !reflect.DeepEqual(got, []int{1}) {
+		t.Fatalf("target matched %v, want [1]", got)
+	}
+	if got := pidsOf(FilterByCodexHome(procs, root)); !reflect.DeepEqual(got, []int{2}) {
+		t.Fatalf("parent matched %v, want [2]", got)
 	}
 }
 
@@ -213,6 +290,8 @@ func TestDetect_EnvironOnlyForDaemons(t *testing.T) {
 			{pid: 1, cmdline: "codex app-server"}, // daemon -> inspected
 			{pid: 2, cmdline: "codex"},            // interactive -> ignored
 			{pid: 3, cmdline: "vim notes.txt"},    // unrelated -> ignored
+			{pid: 4, cmdline: "codex\x00exec\x00app-server\x00"},
+			{pid: 5, cmdline: "codex\x00app-server\x00daemon\x00restart\x00"},
 		}, true
 	}
 	var inspected []int

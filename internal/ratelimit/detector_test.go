@@ -261,6 +261,129 @@ func TestDetector_CommonProviders(t *testing.T) {
 	}
 }
 
+func TestDetector_QuotaAndCapacityDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		provider Provider
+		text     string
+		want     bool
+	}{
+		{"claude buffer sizing", ProviderClaude, "Increased buffer capacity to 1024", false},
+		{"claude remaining capacity", ProviderClaude, "Capacity remaining: 90%", false},
+		{"claude task failure", ProviderClaude, "Error: unable to load the capacity fixture", false},
+		{"claude colored task", ProviderClaude, "Updated \x1b[36mbuffer capa\x1b[0mcity\nThe request completed successfully\n", false},
+		{"gemini quota reporting", ProviderGemini, "Added quota reporting to the dashboard", false},
+		{"gemini quota configuration", ProviderGemini, "The quota configuration was saved", false},
+		{"gemini task failure", ProviderGemini, "Error: unable to load quota fixture", false},
+		{"gemini remaining quota", ProviderGemini, "Quota: 10000 tokens remaining", false},
+		{"gemini negative quota statement", ProviderGemini, "Your quota has not been exceeded", false},
+		{"gemini negative exhaustion statement", ProviderGemini, "You have not exhausted your daily quota", false},
+		{"gemini colored task", ProviderGemini, "Added \x1b[33mquo\x1b[0mta reporting to the dashboard\r\n", false},
+		{"gemini resource identifier", ProviderGemini, "RESOURCE_EXHAUSTED_TEST_FIXTURE was loaded", false},
+		{"claude capacity denial", ProviderClaude, "Over capacity, please try again", true},
+		{"claude capacity unavailable", ProviderClaude, "API Error: service capacity unavailable", true},
+		{"claude capacity exhausted", ProviderClaude, "API Error: capacity exhausted", true},
+		{"claude colored denial", ProviderClaude, "\x1b[31mOver capa\x1b[0mcity, please try again\r\n", true},
+		{"gemini quota exceeded", ProviderGemini, "Quota exceeded for project", true},
+		{"gemini quota exhausted", ProviderGemini, "Your quota has been exhausted", true},
+		{"gemini quota code", ProviderGemini, `{"reason":"QUOTA_EXHAUSTED"}`, true},
+		{"gemini quota exceeded code", ProviderGemini, `{"reason":"QUOTA_EXCEEDED"}`, true},
+		{"gemini daily quota", ProviderGemini, "[API Error: You have exhausted your daily quota on this model.]", true},
+		{"gemini current quota", ProviderGemini, "You exceeded your current quota, please check your plan", true},
+		{"gemini model capacity", ProviderGemini, "You have exhausted your capacity on this model. Your quota will reset after 8h44m7s.", true},
+		{"gemini model capacity code", ProviderGemini, `{"reason":"MODEL_CAPACITY_EXHAUSTED"}`, true},
+		{"gemini model capacity exceeded code", ProviderGemini, `{"reason":"MODEL_CAPACITY_EXCEEDED"}`, true},
+		{"gemini colored denial", ProviderGemini, "\x1b[31mQuota ex\x1b[1mceeded\x1b[0m for project\n", true},
+		{"gemini http status", ProviderGemini, "HTTP 429 Too Many Requests", true},
+		{"gemini structured status", ProviderGemini, `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, err := NewDetector(tc.provider, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := d.Check(tc.text); got != tc.want {
+				t.Fatalf("Check(%q) = %t, want %t (reason %q)", tc.text, got, tc.want, d.Reason())
+			}
+
+			// Native output arrives in arbitrary packets, including inside ANSI
+			// escapes and the diagnostic itself. Ordinary task prose must remain
+			// harmless at every packet boundary, including a final record at EOF.
+			for split := 0; split <= len(tc.text); split++ {
+				d.Reset()
+				w := NewObservingWriter(d, nil)
+				for _, chunk := range []string{tc.text[:split], tc.text[split:]} {
+					if n, err := w.Write([]byte(chunk)); err != nil || n != len(chunk) {
+						t.Fatalf("split %d: Write = %d, %v", split, n, err)
+					}
+					if !tc.want && d.Detected() {
+						t.Fatalf("split %d: ordinary output triggered detection before EOF (reason %q)", split, d.Reason())
+					}
+				}
+				w.Flush()
+				if got := d.Detected(); got != tc.want {
+					t.Fatalf("split %d: detected = %t, want %t (reason %q)", split, got, tc.want, d.Reason())
+				}
+				if !tc.want && d.Reason() != "" {
+					t.Fatalf("split %d: ordinary output retained a rate-limit reason %q", split, d.Reason())
+				}
+			}
+		})
+	}
+}
+
+func TestDetector_CustomQuotaAndCapacityPatterns(t *testing.T) {
+	for _, tc := range []struct {
+		provider Provider
+		pattern  string
+		text     string
+	}{
+		{ProviderClaude, `(?i)capacity`, "Increased buffer capacity to 1024"},
+		{ProviderGemini, `(?i)quota`, "Added quota reporting to the dashboard"},
+	} {
+		t.Run(string(tc.provider), func(t *testing.T) {
+			d, err := NewDetector(tc.provider, []string{tc.pattern})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !d.Check(tc.text) {
+				t.Fatal("custom patterns must retain their explicit matching semantics")
+			}
+		})
+	}
+}
+
+func TestDetector_QuotaTopicsDoNotTurnRetryHeadersIntoDenials(t *testing.T) {
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		provider Provider
+		topic    string
+		denial   string
+	}{
+		{ProviderClaude, "Capacity remaining: 90%", "Over capacity, please try again"},
+		{ProviderGemini, "Quota: 10000 tokens remaining", "Quota exceeded for project"},
+	} {
+		t.Run(string(tc.provider), func(t *testing.T) {
+			d, err := NewDetector(tc.provider, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if d.check(tc.topic+"\nRetry-After: 90\n", now, true) {
+				t.Fatal("a quota topic and a retry header do not prove rate limiting")
+			}
+			if !d.RetryAfter().Equal(now.Add(90 * time.Second)) {
+				t.Fatal("the server retry deadline was discarded")
+			}
+			if !d.check(tc.denial, now.Add(time.Second), true) {
+				t.Fatal("a later explicit denial was not detected")
+			}
+			if !d.RetryAfter().Equal(now.Add(90*time.Second)) || !d.QuotaReset().IsZero() {
+				t.Fatal("denial matching changed server deadlines or invented an account reset")
+			}
+		})
+	}
+}
+
 func TestParseRetryAfterHeaders(t *testing.T) {
 	now := time.Date(2026, 10, 7, 12, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {
@@ -469,5 +592,127 @@ func TestDefaultPatterns(t *testing.T) {
 	}
 	if len(patterns[ProviderGemini]) == 0 {
 		t.Error("No default patterns for Gemini")
+	}
+}
+
+func TestAGYQuotaReset(t *testing.T) {
+	now := time.Date(2026, time.December, 4, 1, 2, 3, 0, time.UTC)
+	const prefix = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in "
+	for _, tc := range []struct {
+		name string
+		text string
+		want time.Duration
+	}{
+		{"reported multi-day limit", prefix + "104h54m45s.", 104*time.Hour + 54*time.Minute + 45*time.Second},
+		{"hours", prefix + "104h", 104 * time.Hour},
+		{"minutes", prefix + "90m15s.", 90*time.Minute + 15*time.Second},
+		{"seconds", prefix + "45s.", 45 * time.Second},
+		{"colored output", "\x1b[33m⚠ Individual quota \x1b[1mreached.\x1b[0m Resets in \x1b[33m104h54m45s.\x1b[0m", 104*time.Hour + 54*time.Minute + 45*time.Second},
+		{"unrelated reset", "Subscription renews in 104h54m45s. Resets in 104h54m45s.", 0},
+		{"header is not account quota", "Retry-After: 104", 0},
+		{"missing reset", "Individual quota reached. Please upgrade your subscription.", 0},
+		{"negative", prefix + "-3h.", 0},
+		{"signed", prefix + "+3h.", 0},
+		{"fractional", prefix + "1.5h.", 0},
+		{"overflow", prefix + "999999999999999999999h.", 0},
+		{"unrecognized unit", prefix + "104days.", 0},
+		{"malformed suffix", prefix + "104hours.", 0},
+		{"missing unit", prefix + "104h54m45.", 0},
+		{"out-of-order units", prefix + "45s104h.", 0},
+		{"zero", prefix + "0s.", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, err := NewDetector(ProviderAGY, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d.check(tc.text, now, true)
+			want := time.Time{}
+			if tc.want > 0 {
+				want = now.Add(tc.want)
+			}
+			if got := d.QuotaReset(); !got.Equal(want) {
+				t.Fatalf("quota reset = %v, want %v", got, want)
+			}
+			if tc.want > 0 && (!d.Detected() || !d.RetryAfter().IsZero()) {
+				t.Fatal("account quota must be detected without a cross-account retry delay")
+			}
+		})
+	}
+	for _, provider := range []Provider{ProviderClaude, ProviderCodex, ProviderGemini, ProviderGrok, ProviderCursor, ProviderOpenCode} {
+		d, err := NewDetector(provider, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.check(prefix+"104h54m45s.", now, true)
+		if !d.QuotaReset().IsZero() {
+			t.Fatalf("AGY banner assigned an account reset to %s", provider)
+		}
+	}
+}
+
+func TestAGYQuotaResetDoesNotRestartOnRedraw(t *testing.T) {
+	d, err := NewDetector(ProviderAGY, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, time.December, 4, 1, 2, 3, 0, time.UTC)
+	const banner = "Individual quota reached. Resets in 104h54m45s."
+	want := now.Add(104*time.Hour + 54*time.Minute + 45*time.Second)
+	d.check(banner, now, false)
+	d.check(banner, now.Add(time.Minute), true)
+	if !d.QuotaReset().Equal(want) {
+		t.Fatalf("redraw restarted the countdown: %v, want %v", d.QuotaReset(), want)
+	}
+	d.check("Retry-After: 180", now, true)
+	if !d.QuotaReset().Equal(want) || !d.RetryAfter().Equal(now.Add(3*time.Minute)) {
+		t.Fatal("account and retry deadlines were not retained independently")
+	}
+	d.Reset()
+	if d.Detected() || !d.QuotaReset().IsZero() || !d.RetryAfter().IsZero() {
+		t.Fatal("reset retained a previous attempt's rate limit")
+	}
+	d.check(banner, now.Add(time.Hour), true)
+	if !d.QuotaReset().Equal(want.Add(time.Hour)) {
+		t.Fatal("a new attempt reused the previous reset countdown")
+	}
+}
+
+func TestAGYObservingWriterDetectsFragmentedNativeWarning(t *testing.T) {
+	const banner = "\x1b[33m⚠ Individual quota \x1b[1mreached.\x1b[0m Please upgrade your subscription to increase your limits. Resets in 104h54m45s."
+	const duration = 104*time.Hour + 54*time.Minute + 45*time.Second
+	// Every byte boundary includes splits inside ANSI escapes, UTF-8 and the
+	// duration. TUI output need not end with a newline or close its PTY.
+	for split := 0; split <= len(banner); split++ {
+		d, err := NewDetector(ProviderAGY, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := NewObservingWriter(d, nil)
+		start := time.Now()
+		_, _ = w.Write([]byte(banner[:split]))
+		_, _ = w.Write([]byte(banner[split:]))
+		end := time.Now()
+		reset := d.QuotaReset()
+		if !d.Detected() || reset.Before(start.Add(duration)) || reset.After(end.Add(duration)) || !d.RetryAfter().IsZero() {
+			t.Fatalf("split %d lost the warning or duration: detected=%t quota=%v retry=%v", split, d.Detected(), reset, d.RetryAfter())
+		}
+		w.Flush()
+		if !d.QuotaReset().Equal(reset) {
+			t.Fatalf("split %d: EOF restarted the quota clock", split)
+		}
+	}
+	d, err := NewDetector(ProviderAGY, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := NewObservingWriter(d, nil)
+	_, _ = w.Write([]byte("Individual quota reached. Resets in 104h"))
+	if !d.Detected() || !d.QuotaReset().IsZero() {
+		t.Fatal("incomplete duration was accepted as a reset")
+	}
+	_, _ = w.Write([]byte("54m45s."))
+	if d.QuotaReset().IsZero() {
+		t.Fatal("completed duration was not observed before newline")
 	}
 }

@@ -9,9 +9,9 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/usage"
 )
 
-type claudeAuthorityFetchFunc func(context.Context, string, map[string]string) []usage.ProfileUsage
+type claudeAuthorityFetchFunc func(context.Context, string, map[string]usage.ProfileCredential) []usage.ProfileUsage
 
-func (f claudeAuthorityFetchFunc) FetchAllProfiles(ctx context.Context, provider string, profiles map[string]string) []usage.ProfileUsage {
+func (f claudeAuthorityFetchFunc) FetchAllProfiles(ctx context.Context, provider string, profiles map[string]usage.ProfileCredential) []usage.ProfileUsage {
 	return f(ctx, provider, profiles)
 }
 
@@ -27,10 +27,10 @@ func TestClaudeMonitorRefreshUsesOnlySelectedCredentials(t *testing.T) {
 		}
 	}
 	seen := make(map[string]string)
-	fetcher := claudeAuthorityFetchFunc(func(_ context.Context, provider string, profiles map[string]string) []usage.ProfileUsage {
+	fetcher := claudeAuthorityFetchFunc(func(_ context.Context, provider string, profiles map[string]usage.ProfileCredential) []usage.ProfileUsage {
 		rows := make([]usage.ProfileUsage, 0, len(profiles))
-		for name, token := range profiles {
-			seen[name] = token
+		for name, credential := range profiles {
+			seen[name] = credential.AccessToken
 			rows = append(rows, usage.ProfileUsage{
 				Provider: provider, ProfileName: name,
 				Usage: &usage.UsageInfo{

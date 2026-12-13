@@ -38,6 +38,101 @@ func readFile(t *testing.T, path string) string {
 	return string(data)
 }
 
+func TestCodexLegacyMCPStorage(t *testing.T) {
+	for _, kind := range []string{"host link", "dangling", "mixed case", "hard link", "custom link", "directory"} {
+		t.Run(kind, func(t *testing.T) {
+			mgr, home, host := codexFixture(t, "")
+			name := codexMCPCredentialsFile
+			if kind == "mixed case" {
+				name = ".Credentials.JSON"
+			}
+			path := filepath.Join(home, ".codex", name)
+			target := filepath.Join(host, ".codex", name)
+			writeFile(t, target, "host-grant")
+			var err error
+			switch kind {
+			case "hard link":
+				err = os.Link(target, path)
+			case "custom link":
+				err = os.Symlink(filepath.Join(home, "custom"), path)
+			case "directory":
+				err = os.Mkdir(path, 0700)
+			default:
+				err = os.Symlink(target, path)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if kind == "dangling" {
+				if err := os.Remove(target); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, err := os.Lstat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := mgr.PrepareCodexLaunch("cx", true); err == nil {
+				t.Fatal("export accepted shared or invalid credentials")
+			}
+			after, err := os.Lstat(path)
+			if err != nil || !os.SameFile(before, after) {
+				t.Fatal("export modified the credential file")
+			}
+			err = mgr.PrepareCodexLaunch("cx", false)
+			switch kind {
+			case "hard link", "custom link", "directory":
+				if err == nil {
+					t.Fatal("launch accepted unsafe credentials")
+				}
+				after, err := os.Lstat(path)
+				if err != nil || !os.SameFile(before, after) {
+					t.Fatal("launch modified an unrecognized credential entry")
+				}
+			default:
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Lstat(path); !os.IsNotExist(err) {
+					t.Fatalf("legacy link still present: %v", err)
+				}
+			}
+			if kind != "dangling" && readFile(t, target) != "host-grant" {
+				t.Fatal("host credential changed")
+			}
+		})
+	}
+}
+
+func TestRetiringInheritedAuthPreservesConcurrentLogin(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	name := codexMCPCredentialsFile
+	if err := root.Symlink("old-host-store", name); err != nil {
+		t.Fatal(err)
+	}
+	observed, err := root.Lstat(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := root.WriteFile("login", []byte("private-grant"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Rename("login", name); err != nil {
+		t.Fatal(err)
+	}
+	if err := retireInheritedAuth(root, name, observed, nil); err == nil {
+		t.Fatal("expected a retry when the credential changed")
+	}
+	data, err := root.ReadFile(name)
+	if err != nil || string(data) != "private-grant" {
+		t.Fatal("lost the private login during migration")
+	}
+}
+
 // codexFixture builds a manager over a temp real HOME and shallow base, plus a
 // codex shallow profile called "cx".
 func codexFixture(t *testing.T, realConfig string) (*Manager, string, string) {
@@ -217,7 +312,7 @@ hide_rate_limit_model_nudge = true
 func TestSyncCodexStoreWithoutHostPolicyAndWithQuotedHostKey(t *testing.T) {
 	mgr, home, realHome := codexFixture(t, "")
 	config := filepath.Join(home, ".codex", "config.toml")
-	original := "'cli_auth_credentials_store' = 'keyring' # local store\n[projects.work]\ntrust_level = 'trusted'\n"
+	original := "'cli_auth_credentials_store' = 'keyring' # local store\nmcp_oauth_credentials_store = 'file'\n[projects.work]\ntrust_level = 'trusted'\n"
 	writeFile(t, config, original)
 	changed, err := mgr.SyncCodexConfig("cx")
 	if err != nil || !containsString(changed, codexCredentialStoreKey) {
@@ -236,11 +331,77 @@ func TestSyncCodexStoreWithoutHostPolicyAndWithQuotedHostKey(t *testing.T) {
 	if !strings.Contains(got, "model = 'shared'") || strings.Contains(got, "keyring") || !strings.Contains(got, "trust_level = 'trusted'") {
 		t.Fatalf("shared policy selected host storage or replaced local trust: %q", got)
 	}
-	if err := mgr.PrepareCodexStore("cx", true); err != nil {
+	if err := mgr.PrepareCodexLaunch("cx", true); err != nil {
 		t.Fatalf("merged config has ambiguous root credential selection: %v", err)
 	}
 	if changed, err := mgr.SyncCodexConfig("cx"); err != nil || len(changed) != 0 {
 		t.Fatalf("second reconciliation: changed=%v err=%v", changed, err)
+	}
+}
+
+func TestSyncCodexMCPStorePolicy(t *testing.T) {
+	const mcpKey = "mcp_oauth_credentials_store"
+	const localKey = `"mcp_oauth_credentials_stor\u0065"`
+	const shared = "\n[mcp_servers.tools]\nurl = 'https://mcp.example'\n"
+	const nested = "\n[projects.local]\nmcp_oauth_credentials_store = 'unrelated'\n"
+	for _, tc := range []struct {
+		name, local, host, want string
+	}{
+		{"host keyring", "'auto'", "'keyring'", `"file"`},
+		{"host disabled", "'file'", `"dis\u0061bled"`, `"disabled"`},
+		{"profile disabled", `"dis\u0061bled"`, "'auto'", `"dis\u0061bled"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr, profile, host := codexFixture(t, "")
+			path := filepath.Join(profile, ".codex", "config.toml")
+			local := codexCredentialStoreLine + "\n" + localKey + " = " + tc.local + " # keep" + nested
+			real := "'" + mcpKey + "' = " + tc.host + shared
+			writeFile(t, path, local)
+			hostPath := filepath.Join(host, ".codex", "config.toml")
+			writeFile(t, hostPath, real)
+			changed, err := mgr.SyncCodexConfig("cx")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if containsString(changed, mcpKey) != (tc.local != tc.want) {
+				t.Fatalf("unexpected changes: %v", changed)
+			}
+			got := readFile(t, path)
+			if !strings.Contains(got, localKey+" = "+tc.want+" # keep") ||
+				!strings.Contains(got, nested) || !strings.Contains(got, shared) || readFile(t, hostPath) != real {
+				t.Fatalf("sync lost credential policy, config formatting, or MCP server: %q", got)
+			}
+			if changes, err := mgr.SyncCodexConfig("cx"); err != nil || len(changes) != 0 {
+				t.Fatalf("repeat sync: changed=%v, err=%v", changes, err)
+			}
+		})
+	}
+}
+
+func TestPrepareCodexMCPStoreBeforeConfigSync(t *testing.T) {
+	mgr, profile, _ := codexFixture(t, "")
+	path := filepath.Join(profile, ".codex", "config.toml")
+	const mcp = `mcp_oauth_credentials_store = "file"`
+	for _, selection := range []string{"", `mcp_oauth_credentials_store = 'keyring'`} {
+		legacy := codexCredentialStoreLine + "\n" + selection + "\n"
+		writeFile(t, path, legacy)
+		if err := mgr.PrepareCodexLaunch("cx", true); err == nil || readFile(t, path) != legacy {
+			t.Fatal("read-only export accepted or rewrote a shared MCP store")
+		}
+		if err := mgr.PrepareCodexLaunch("cx", false); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(readFile(t, path), mcp) {
+			t.Fatal("normal preparation did not pin the MCP store")
+		}
+		if err := mgr.PrepareCodexLaunch("cx", true); err != nil {
+			t.Fatalf("repaired profile cannot be exported: %v", err)
+		}
+	}
+	ambiguous := codexCredentialStoreLine + "\n" + mcp + "\n'mcp_oauth_credentials_store' = 'disabled'\n"
+	writeFile(t, path, ambiguous)
+	if err := mgr.PrepareCodexLaunch("cx", false); err == nil || readFile(t, path) != ambiguous {
+		t.Fatal("launch preparation accepted or rewrote duplicate MCP store settings")
 	}
 }
 
@@ -451,5 +612,39 @@ func TestSyncCodexConfigHandlesMissingTrailingNewlines(t *testing.T) {
 	// Idempotent.
 	if changed, err := mgr.SyncCodexConfig("cx"); err != nil || len(changed) != 0 {
 		t.Errorf("second sync: changed=%v err=%v, want a no-op", changed, err)
+	}
+}
+
+func TestShallowCodexSQLiteHomeUsesProfileDefault(t *testing.T) {
+	const hostSetting = "\"sqlite_ho\\u006de\" = '''\n/shared/host''' # operator note\n"
+	const otherSettings = "model = 'shared'\n[profiles.demo]\nsqlite_home = '/named-profile'\n"
+	const hostContents = hostSetting + otherSettings
+	mgr, home, realHome := codexFixture(t, hostContents)
+	path := filepath.Join(home, ".codex", "config.toml")
+	clean := readFile(t, path)
+	if strings.Contains(clean, "/shared/host") || !strings.Contains(clean, "# operator note\n") || !strings.Contains(clean, otherSettings) {
+		t.Fatalf("wrong seeded config: %q", clean)
+	}
+	const drift = "'sqlite_home' = '/external'\n"
+	legacy := drift + clean
+	writeFile(t, path, legacy)
+	if err := mgr.PrepareCodexLaunch("cx", true); err == nil || readFile(t, path) != legacy {
+		t.Fatalf("expected a read-only migration refusal: %v", err)
+	}
+	if err := mgr.PrepareCodexLaunch("cx", false); err != nil || readFile(t, path) != clean {
+		t.Fatalf("no-sync launch left inherited storage: %v", err)
+	}
+	writeFile(t, path, legacy)
+	if changed, err := mgr.SyncCodexConfig("cx"); err != nil || !containsString(changed, "sqlite_home") || readFile(t, path) != clean {
+		t.Fatalf("sync failed to restore the private default: %v, %v", changed, err)
+	}
+	if changed, err := mgr.SyncCodexConfig("cx"); err != nil || len(changed) != 0 {
+		t.Fatalf("sync rewrote a clean config: %v, %v", changed, err)
+	}
+	if err := mgr.PrepareCodexLaunch("cx", true); err != nil {
+		t.Fatalf("cannot export the cleaned profile: %v", err)
+	}
+	if got := readFile(t, filepath.Join(realHome, ".codex", "config.toml")); got != hostContents {
+		t.Fatal("host config changed")
 	}
 }

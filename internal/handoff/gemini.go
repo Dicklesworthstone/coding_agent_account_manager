@@ -16,6 +16,9 @@ func (h *GeminiLoginHandler) Provider() string {
 	return "gemini"
 }
 
+// PreflightLogin confirms Gemini exposes an in-session authentication command.
+func (h *GeminiLoginHandler) PreflightLogin() error { return nil }
+
 // LoginCommand returns the command to trigger login.
 func (h *GeminiLoginHandler) LoginCommand() string {
 	return "/auth"

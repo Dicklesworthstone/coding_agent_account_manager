@@ -66,7 +66,7 @@ authentication flow, and provides interactive controls for batch recovery.
 State Machine (per pane):
   IDLE            - normal output, no action needed
   RATE_LIMITED    - rate limit detected → can inject /login
-  AWAITING_SELECT - login prompt shown → can select subscription (1)
+  AWAITING_SELECT - login prompt shown → can select subscription account
   AWAITING_URL    - OAuth URL detected → waiting for code
   CODE_READY      - code available → can inject code
   RESUMING        - login success → can inject resume prompt
@@ -75,7 +75,7 @@ State Machine (per pane):
 Interactive Controls:
   r  - refresh pane states
   l  - inject /login to rate-limited panes
-  s  - select subscription (1) on awaiting panes
+  s  - select subscription account on awaiting panes
   c  - inject codes to code-ready panes
   p  - inject resume prompt to resuming panes
   a  - auto-advance all panes one step
@@ -830,36 +830,168 @@ type RecoverPaneState struct {
 	Error       string
 	LastAction  time.Time
 	Cooldown    time.Duration
-	// PressEnter is set when a resuming pane shows Claude Code's "Press
-	// Enter to continue" after login; text typed there is dropped.
-	PressEnter bool
-	// LoginKeys start /login in a rate-limited pane, as its screen requires
-	// (see coordinator.LoginKeys).
-	LoginKeys []string
+	// ContinueSent records a successful Enter on the current post-login screen.
+	ContinueSent  bool
+	matchedClaude bool
 }
 
-// loginKeys returns the keys that start /login in the pane.
-func (r *RecoverPaneState) loginKeys() []string {
-	if len(r.LoginKeys) == 0 {
-		return coordinator.LoginKeys("")
+var (
+	recoverScreenTimeout = 10 * time.Second
+	recoverScreenPoll    = 100 * time.Millisecond
+)
+
+func readRecoverScreen(ctx context.Context, paneID int) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
-	return r.LoginKeys
+	screen, err := weztermLoginScreen(ctx, paneID)
+	if err != nil {
+		return "", err
+	}
+	return screen, ctx.Err()
 }
 
-// recoverContinueSettle is the pause after dismissing the post-login screen
-// before the resume prompt is typed.
-var recoverContinueSettle = 1500 * time.Millisecond
+func recoverPromptMatches(s *RecoverPaneState, screen string) bool {
+	return matchLoginTarget("claude", screen, nil).Matched ||
+		(s.matchedClaude && coordinator.EmptyClaudePromptWithFooter(screen))
+}
 
-// sendResumePrompt types the resume prompt into a resuming pane, first
-// dismissing the post-login screen when one is showing.
-func sendResumePrompt(s *RecoverPaneState, prompt string) error {
-	if s.PressEnter {
-		if err := weztermSendTextFunc(s.Pane.ID, "\n"); err != nil {
+// sendResumePrompt rechecks the current input surface before each write. A
+// successful login in scrollback or a timed delay cannot authorize keystrokes.
+func sendResumePrompt(parent context.Context, s *RecoverPaneState, prompt string) error {
+	ctx, cancel := context.WithTimeout(parent, recoverScreenTimeout)
+	defer cancel()
+	for {
+		screen, err := readRecoverScreen(ctx, s.Pane.ID)
+		if err != nil {
 			return err
 		}
-		time.Sleep(recoverContinueSettle)
+		switch coordinator.InspectResumeScreen(screen) {
+		case coordinator.ResumeScreenReady:
+			if !recoverPromptMatches(s, screen) {
+				return errors.New("current pane no longer matches Claude; resume manually")
+			}
+			if !strings.HasSuffix(prompt, "\n") && !strings.HasSuffix(prompt, "\r") {
+				prompt += "\n"
+			}
+			return weztermLoginSend(ctx, s.Pane.ID, prompt)
+		case coordinator.ResumeScreenContinue:
+			if !matchLoginTarget("claude", screen, nil).Matched {
+				return errors.New("current pane no longer matches Claude; resume manually")
+			}
+			if !s.ContinueSent {
+				if err := weztermLoginSend(ctx, s.Pane.ID, "\n"); err != nil {
+					return err
+				}
+				s.ContinueSent = true
+			}
+		case coordinator.ResumeScreenChanged:
+			return errors.New("native input changed or contains a draft; resume manually")
+		}
+		if err := waitLoginScreen(ctx, recoverScreenPoll); err != nil {
+			return fmt.Errorf("wait for empty native prompt: %w", err)
+		}
 	}
-	return sendWeztermKeys(s.Pane.ID, coordinator.PromptKeys(prompt))
+}
+
+// recoverUsageMenuOpen requires the current menu at the terminal tail. A
+// historical usage banner or menu followed by a shell cannot authorize Escape.
+func recoverUsageMenuOpen(screen string) bool {
+	lines := strings.Split(cleanWeztermText(screen), "\n")
+	var tail []string
+	for _, line := range lines {
+		if line = strings.TrimSpace(line); line != "" {
+			tail = append(tail, line)
+		}
+	}
+	if len(tail) == 0 || !strings.EqualFold(tail[len(tail)-1], "Esc to cancel") {
+		return false
+	}
+	stop := false
+	continuation := ""
+	for i := len(tail) - 2; i >= 0; i-- {
+		if tail[i] == "What do you want to do?" {
+			return stop && continuation == ""
+		}
+		option := loginOption.FindStringSubmatch(tail[i])
+		if option == nil {
+			if len(tail[i])+len(continuation) > 100 {
+				return false
+			}
+			continuation = strings.TrimSpace(tail[i] + " " + continuation)
+			continue
+		}
+		label := strings.TrimSpace(option[2] + " " + continuation)
+		continuation = ""
+		switch label {
+		case "Stop", "Stop and wait for limit to reset":
+			stop = true
+		case "Switch to usage credits", "Add funds to continue with usage credits", "Upgrade your plan":
+		default:
+			if !strings.HasPrefix(label, "Wait here, then continue automatically at ") {
+				return false
+			}
+		}
+	}
+	return false
+}
+
+func sendRecoverLogin(parent context.Context, s *RecoverPaneState) error {
+	ctx, cancel := context.WithTimeout(parent, recoverScreenTimeout)
+	defer cancel()
+	escaped := false
+	for {
+		screen, err := readRecoverScreen(ctx, s.Pane.ID)
+		if err != nil {
+			return err
+		}
+		state, _, _ := detectRecoverState(screen)
+		if escaped && strings.TrimSpace(coordinator.StripANSI(screen)) == "" {
+			if err := waitLoginScreen(ctx, recoverScreenPoll); err != nil {
+				return fmt.Errorf("wait for empty native prompt: %w", err)
+			}
+			continue
+		}
+		menuOpen := recoverUsageMenuOpen(screen)
+		if !recoverPromptMatches(s, screen) || (!menuOpen && state != RecoverRateLimited && !(escaped && state == RecoverIdle)) {
+			return errors.New("pane no longer shows the Claude rate-limit screen")
+		}
+		if menuOpen {
+			if !escaped {
+				if err := weztermLoginSend(ctx, s.Pane.ID, coordinator.KeyEscape); err != nil {
+					return err
+				}
+				escaped = true
+			}
+		} else {
+			switch coordinator.InspectResumeScreen(screen) {
+			case coordinator.ResumeScreenReady:
+				return weztermLoginSend(ctx, s.Pane.ID, "/login\n")
+			case coordinator.ResumeScreenChanged, coordinator.ResumeScreenContinue:
+				return errors.New("native input changed or contains a draft; start login manually")
+			}
+		}
+		if err := waitLoginScreen(ctx, recoverScreenPoll); err != nil {
+			return fmt.Errorf("wait for empty native prompt: %w", err)
+		}
+	}
+}
+
+func sendRecoverSelection(parent context.Context, s *RecoverPaneState) error {
+	ctx, cancel := context.WithTimeout(parent, recoverScreenTimeout)
+	defer cancel()
+	screen, err := readRecoverScreen(ctx, s.Pane.ID)
+	if err != nil {
+		return err
+	}
+	if !matchLoginTarget("claude", screen, nil).Matched {
+		return errors.New("current pane no longer matches Claude")
+	}
+	digit := subscriptionMenuDigit(cleanWeztermText(screen))
+	if digit == "" {
+		return errors.New("cannot confirm the current Claude subscription menu")
+	}
+	return weztermLoginSend(ctx, s.Pane.ID, digit)
 }
 
 // IsOnCooldown returns true if the pane is still on cooldown from last action.
@@ -966,25 +1098,20 @@ func scanRecoverStates(logger *slog.Logger) ([]*RecoverPaneState, error) {
 		state, reason, url := detectRecoverState(text)
 
 		// Also check for tool markers to confirm it's a Claude session
-		match := matchWeztermPane("claude", text, nil)
-		if !match.Matched && state == RecoverIdle {
-			// Skip non-Claude panes in idle state
+		match := matchLoginTarget("claude", text, nil)
+		if !match.Matched {
+			// Generic success, error, or rate-limit text does not identify a
+			// native Claude pane, regardless of its detected state.
 			continue
 		}
 
 		ps := &RecoverPaneState{
-			Pane:        pane,
-			State:       state,
-			MatchReason: reason,
-			OAuthURL:    url,
+			Pane:          pane,
+			State:         state,
+			MatchReason:   reason,
+			OAuthURL:      url,
+			matchedClaude: true,
 		}
-		switch state {
-		case RecoverResuming:
-			ps.PressEnter = coordinator.Patterns.PressEnter.MatchString(normalizeWeztermText(text))
-		case RecoverRateLimited:
-			ps.LoginKeys = coordinator.LoginKeys(cleanWeztermText(text))
-		}
-
 		if match.Matched && ps.MatchReason == "" {
 			ps.MatchReason = match.Reason
 		}
@@ -1089,6 +1216,10 @@ func runWatchMode(cmd *cobra.Command, interval time.Duration, logger *slog.Logge
 }
 
 func runAutoRecover(cmd *cobra.Command, states []*RecoverPaneState, yes bool, resumePrompt string, logger *slog.Logger) error {
+	ctx := cmd.Context()
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	// Count actionable panes
 	var actionable []*RecoverPaneState
 	for _, s := range states {
@@ -1112,7 +1243,7 @@ func runAutoRecover(cmd *cobra.Command, states []*RecoverPaneState, yes bool, re
 		case RecoverRateLimited:
 			action = "inject /login"
 		case RecoverAwaitingSelect:
-			action = "select subscription (1)"
+			action = "select subscription account"
 		case RecoverResuming:
 			action = "inject resume prompt"
 		}
@@ -1138,20 +1269,17 @@ func runAutoRecover(cmd *cobra.Command, states []*RecoverPaneState, yes bool, re
 		var err error
 		switch s.State {
 		case RecoverRateLimited:
-			err = sendWeztermKeys(s.Pane.ID, s.loginKeys())
+			err = sendRecoverLogin(ctx, s)
 			if err == nil && logger != nil {
 				logger.Debug("injected /login", "pane_id", s.Pane.ID)
 			}
 		case RecoverAwaitingSelect:
-			time.Sleep(200 * time.Millisecond)
-			// The digit alone: Claude Code's menu acts on it at once.
-			err = weztermSendTextFunc(s.Pane.ID, "1")
+			err = sendRecoverSelection(ctx, s)
 			if err == nil && logger != nil {
 				logger.Debug("injected subscription select", "pane_id", s.Pane.ID)
 			}
 		case RecoverResuming:
-			time.Sleep(500 * time.Millisecond)
-			err = sendResumePrompt(s, resumePrompt)
+			err = sendResumePrompt(ctx, s, resumePrompt)
 			if err == nil && logger != nil {
 				logger.Debug("injected resume prompt", "pane_id", s.Pane.ID)
 			}
@@ -1166,6 +1294,12 @@ func runAutoRecover(cmd *cobra.Command, states []*RecoverPaneState, yes bool, re
 	}
 
 	fmt.Fprintf(cmd.OutOrStdout(), "\nDone: %d succeeded, %d failed.\n", success, fail)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if fail > 0 {
+		return fmt.Errorf("recovery failed for %d pane(s)", fail)
+	}
 	return nil
 }
 
@@ -1249,6 +1383,10 @@ func runInteractiveRecover(cmd *cobra.Command, states []*RecoverPaneState, resum
 }
 
 func injectToState(cmd *cobra.Command, states []*RecoverPaneState, targetState RecoverState, text string, logger *slog.Logger) {
+	ctx := cmd.Context()
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	count := 0
 	for _, s := range states {
 		if s.State != targetState {
@@ -1257,9 +1395,11 @@ func injectToState(cmd *cobra.Command, states []*RecoverPaneState, targetState R
 		send := func() error { return weztermSendTextFunc(s.Pane.ID, text) }
 		switch targetState {
 		case RecoverRateLimited:
-			send = func() error { return sendWeztermKeys(s.Pane.ID, s.loginKeys()) }
+			send = func() error { return sendRecoverLogin(ctx, s) }
+		case RecoverAwaitingSelect:
+			send = func() error { return sendRecoverSelection(ctx, s) }
 		case RecoverResuming:
-			send = func() error { return sendResumePrompt(s, text) }
+			send = func() error { return sendResumePrompt(ctx, s, text) }
 		}
 		if err := send(); err != nil {
 			fmt.Fprintf(cmd.ErrOrStderr(), "  pane %d: FAILED - %v\n", s.Pane.ID, err)

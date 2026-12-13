@@ -626,3 +626,92 @@ func TestClaudeConfigImportProtectsEverySelectedSourceBeforeBatchWrites(t *testi
 		}
 	}
 }
+
+// Exercise discovery through Cobra so preview, publication, and repeat imports
+// all use the same source selection and destination guards as explicit paths.
+func TestClaudeConfigImportDiscoversAndImportsHomeDirectories(t *testing.T) {
+	home := claudeConfigImportFixture(t)
+	for _, name := range []string{".claude-zulu", ".claude-alpha", ".claude-broken", ".claude", "unrelated", filepath.Join("nested", ".claude-deep")} {
+		data := configDirImportGrant
+		if name == ".claude-broken" {
+			data = "{}"
+		}
+		writeClaudeConfigImportFile(t, filepath.Join(home, name, ".credentials.json"), data)
+	}
+	writeClaudeConfigImportFile(t, filepath.Join(home, ".claude-note"), "not a directory")
+	if err := os.Symlink(filepath.Join(home, "unrelated"), filepath.Join(home, ".claude-linked")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(home, "absent"), filepath.Join(home, ".claude-dangling")); err != nil {
+		t.Fatal(err)
+	}
+	// The migration convention is relative to the user's home even when the
+	// current shell selects a different native credential directory.
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, "unrelated"))
+	snapshot := snapshotClaudeConfigImportTree(t, home)
+	for _, phase := range []struct {
+		name              string
+		flags             []string
+		status            string
+		imported, skipped int
+	}{
+		{name: "preview", status: "would_import"},
+		{name: "apply", flags: []string{"--apply"}, status: "imported", imported: 2},
+		{name: "repeat", flags: []string{"--apply"}, status: "already_imported", skipped: 2},
+	} {
+		t.Run(phase.name, func(t *testing.T) {
+			report, output, err := executeClaudeConfigImport(t, append([]string{"--discover"}, phase.flags...)...)
+			if err == nil || report.Failed != 1 || report.Imported != phase.imported || report.Skipped != phase.skipped ||
+				report.DryRun != (phase.name == "preview") || len(report.Results) != 3 {
+				t.Fatalf("unexpected discovery report: %+v, %v", report, err)
+			}
+			for i, want := range []string{"alpha", "broken", "zulu"} {
+				result := report.Results[i]
+				status := phase.status
+				if want == "broken" {
+					status = "failed"
+				}
+				if result.Profile != want || result.Directory != filepath.Join(home, ".claude-"+want) || result.Status != status {
+					t.Fatalf("unexpected discovered entry %d: %+v", i, result)
+				}
+			}
+			if strings.Contains(output, "synthetic-config-dir") {
+				t.Fatal("discovery report exposed credential contents")
+			}
+			if phase.name == "preview" {
+				requireClaudeConfigImportTreeUnchanged(t, home, snapshot)
+			}
+		})
+	}
+}
+
+func TestClaudeConfigImportDiscoveryEmptyAndInvalidSelections(t *testing.T) {
+	home := claudeConfigImportFixture(t)
+	writeClaudeConfigImportFile(t, filepath.Join(home, ".claude", ".credentials.json"), configDirImportGrant)
+	before := snapshotClaudeConfigImportTree(t, home)
+	for _, flags := range [][]string{{"--discover"}, {"--discover", "--apply"}} {
+		report, _, err := executeClaudeConfigImport(t, flags...)
+		if err != nil || report.Results == nil || len(report.Results) != 0 || report.Imported != 0 || report.Failed != 0 {
+			t.Fatalf("empty discovery returned %+v, %v", report, err)
+		}
+	}
+	for _, args := range [][]string{nil, {"--apply"}, {"--discover", filepath.Join(home, ".claude"), "--apply"}, {"--discover", "--name", "work", "--apply"}} {
+		if _, _, err := executeClaudeConfigImport(t, args...); err == nil {
+			t.Fatalf("ambiguous or missing source selection succeeded: %v", args)
+		}
+	}
+	requireClaudeConfigImportTreeUnchanged(t, home, before)
+}
+
+func TestClaudeConfigImportDiscoveryProtectsLaterMalformedSource(t *testing.T) {
+	home := claudeConfigImportFixture(t)
+	writeClaudeConfigImportFile(t, filepath.Join(home, ".claude-alpha", ".credentials.json"), configDirImportGrant)
+	writeClaudeConfigImportFile(t, filepath.Join(home, ".claude-zulu", ".credentials.json"), "{}")
+	t.Setenv("CAAM_HOME", filepath.Join(home, ".claude-zulu", "nested-store"))
+	before := snapshotClaudeConfigImportTree(t, home)
+	report, _, err := executeClaudeConfigImport(t, "--discover", "--apply")
+	if err == nil || report.Failed != 2 || report.Imported != 0 {
+		t.Fatalf("discovery permitted storage inside another selected source: %+v, %v", report, err)
+	}
+	requireClaudeConfigImportTreeUnchanged(t, home, before)
+}

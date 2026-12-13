@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -60,6 +62,7 @@ type SmartRunner struct {
 	// cooldown without restarting its configured duration on every output packet.
 	cooldownMu       sync.Mutex
 	limitedProfile   string
+	limitedIdentity  *authfile.AccountIdentity
 	limitedAt        time.Time
 	cooldownUntil    time.Time
 	cooldownWatching bool
@@ -72,6 +75,10 @@ type SmartRunner struct {
 	handoffAttempts int
 	rateLimitHit    bool
 	triedProfiles   map[string]bool
+	currentIdentity *authfile.AccountIdentity
+	triedIdentities []*authfile.AccountIdentity
+	identityError   error
+	geminiLaunch    *authfile.GeminiLaunchPlan
 	state           HandoffState
 	loginGeneration uint64
 
@@ -146,6 +153,18 @@ func NewSmartRunner(runner *Runner, opts SmartRunnerOptions) *SmartRunner {
 
 // Run executes the command with smart handoff capabilities.
 func (r *SmartRunner) Run(ctx context.Context, opts RunOptions) (err error) {
+	if opts.Vault == nil {
+		opts.Vault = r.vault
+	}
+	if err := checkNativeSelection(opts); err != nil {
+		return err
+	}
+	// AGY's observation-only handler records cooldowns in the native vault
+	// namespace. An isolated profile can name a different account, so retain
+	// its ordinary runner path instead of attributing that quota to the vault.
+	if opts.Provider.ID() == "agy" && !opts.UseGlobalEnv {
+		return r.Runner.Run(ctx, opts)
+	}
 	// Claude Code is a full TUI application that manages its own terminal.
 	// The nested PTY wrapper conflicts with its terminal handling, causing hangs.
 	// Bypass SmartRunner entirely but still log the session for analytics.
@@ -207,6 +226,14 @@ func (r *SmartRunner) Run(ctx context.Context, opts RunOptions) (err error) {
 	r.handoffAttempts = 0
 	r.rateLimitHit = false
 	r.triedProfiles = make(map[string]bool)
+	r.currentIdentity = nil
+	r.triedIdentities = nil
+	r.identityError = nil
+	r.geminiLaunch = nil
+	if opts.UseGlobalEnv && (opts.Provider.ID() == "gemini" && provider.GeminiExplicitAuthOverride(opts.Env) ||
+		opts.Provider.ID() == "agy" && provider.AgyExplicitAuthOverride(opts.Env)) {
+		r.currentProfile = "" // The explicit caller input no longer identifies this vault account.
+	}
 	r.state = Running
 	r.mu.Unlock()
 
@@ -253,8 +280,8 @@ func (r *SmartRunner) Run(ctx context.Context, opts RunOptions) (err error) {
 		}
 	}()
 
-	// Lock profile
-	if !opts.NoLock {
+	// Vault account names do not identify isolated profiles or their locks.
+	if !opts.UseGlobalEnv && !opts.NoLock {
 		if err := opts.Profile.LockWithCleanup(); err != nil {
 			return fmt.Errorf("lock profile: %w", err)
 		}
@@ -268,8 +295,19 @@ func (r *SmartRunner) Run(ctx context.Context, opts RunOptions) (err error) {
 	// vault-based runs (`caam run`) swap auth files inside the REAL home, so
 	// injecting the provider's isolated-profile env (HOME, CODEX_HOME, ...)
 	// would point the tool at a profile directory that is not logged in.
-	environment := provider.CredentialEnvironment(opts.Provider.ID(), provider.AuthModeOAuth, nil)
-	if !opts.UseGlobalEnv {
+	var environment provider.EnvironmentChanges
+	var nativePlan *provider.NativeLaunchPlan
+	if opts.UseGlobalEnv {
+		var expected *authfile.AccountIdentity
+		if opts.NativeSelection != nil {
+			expected = opts.NativeSelection.Identity
+		}
+		nativePlan, err = provider.NativeEnvironment(ctx, opts.Provider.ID(), opts.WorkDir, expected, opts.Env)
+		if err != nil {
+			return err
+		}
+		environment = nativePlan.Environment
+	} else {
 		if preparer, ok := opts.Provider.(provider.ProfileRunPreparer); ok {
 			if err := preparer.PrepareRun(ctx, opts.Profile); err != nil {
 				return fmt.Errorf("prepare %s launch: %w", opts.Provider.ID(), err)
@@ -281,11 +319,31 @@ func (r *SmartRunner) Run(ctx context.Context, opts RunOptions) (err error) {
 		}
 	}
 
+	// Freeze the account that this child will use before it can refresh native
+	// credentials or another command replaces the saved profile of that name.
+	// An isolated launch remains usable, but cannot hand off through the native
+	// vault: the two namespaces need not refer to the same account.
+	if nativePlan != nil && nativePlan.Gemini != nil {
+		r.geminiLaunch = nativePlan.Gemini
+		r.currentIdentity, r.identityError = nativePlan.Identity, nil
+		if nativePlan.Gemini.AuthType() != "oauth-personal" {
+			r.identityError = fmt.Errorf("automatic Gemini handoff cannot replace an API key in an already-running process; restart with the selected account")
+		}
+	} else {
+		r.currentIdentity, r.identityError = captureHandoffIdentity(opts)
+	}
+
+	childEnv := provider.MergeEnvironment(os.Environ(), environment, opts.Env)
+	checkIsolatedRenewal, err := captureIsolatedRenewal(opts, childEnv)
+	if err != nil {
+		return fmt.Errorf("isolated credential cannot launch: %w", err)
+	}
+
 	// Build command
 	bin := opts.Provider.DefaultBin()
 	cmd := ExecCommand(ctx, bin, opts.Args...)
 
-	cmd.Env = provider.MergeEnvironment(os.Environ(), environment, opts.Env)
+	cmd.Env = childEnv
 	if opts.WorkDir != "" {
 		cmd.Dir = opts.WorkDir
 	}
@@ -312,6 +370,18 @@ func (r *SmartRunner) Run(ctx context.Context, opts RunOptions) (err error) {
 	defer ctrl.Close()
 
 	// Start the PTY (this executes the command)
+	if err := nativePlan.CheckUnchanged(ctx); err != nil {
+		return fmt.Errorf("native authentication changed before starting the command: %w", err)
+	}
+	if err := checkNativeSelection(opts); err != nil {
+		return err
+	}
+	if err := checkIsolatedRenewal(); err != nil {
+		return fmt.Errorf("isolated credential changed before launch: %w", err)
+	}
+	if err := environment.CheckUnchanged(ctx); err != nil {
+		return fmt.Errorf("profile environment changed before launch: %w", err)
+	}
 	if err := ctrl.Start(); err != nil {
 		return fmt.Errorf("start pty: %w", err)
 	}
@@ -365,17 +435,19 @@ func (r *SmartRunner) Run(ctx context.Context, opts RunOptions) (err error) {
 	// before any further (cooked-mode) output such as warnings below.
 	restoreTerminal()
 
-	// Update profile metadata
-	now := time.Now()
-	opts.Profile.LastUsedAt = now
-	if capture != nil {
-		if sessionID := capture.ID(); sessionID != "" {
-			opts.Profile.LastSessionID = sessionID
-			opts.Profile.LastSessionTS = now.UTC()
+	// Only isolated launches own this profile's saved session metadata.
+	if !opts.UseGlobalEnv {
+		now := time.Now()
+		opts.Profile.LastUsedAt = now
+		if capture != nil {
+			if sessionID := capture.ID(); sessionID != "" {
+				opts.Profile.LastSessionID = sessionID
+				opts.Profile.LastSessionTS = now.UTC()
+			}
 		}
-	}
-	if saveErr := opts.Profile.Save(); saveErr != nil {
-		fmt.Fprintf(os.Stderr, "Warning: failed to save profile metadata: %v\n", saveErr)
+		if saveErr := opts.Profile.Save(); saveErr != nil {
+			fmt.Fprintf(os.Stderr, "Warning: failed to save profile metadata: %v\n", saveErr)
+		}
 	}
 
 	if waitErr != nil {
@@ -388,6 +460,55 @@ func (r *SmartRunner) Run(ctx context.Context, opts RunOptions) (err error) {
 	return nil
 }
 
+func captureHandoffIdentity(opts RunOptions) (*authfile.AccountIdentity, error) {
+	if !opts.UseGlobalEnv {
+		return nil, fmt.Errorf("automatic vault handoff requires a native account launch; isolated profiles use separate credentials")
+	}
+	if opts.Provider.ID() == "gemini" && provider.GeminiExplicitAuthOverride(opts.Env) {
+		return nil, fmt.Errorf("automatic vault handoff is unavailable with an explicit Gemini authentication override")
+	}
+	if opts.Provider.ID() == "agy" && provider.AgyExplicitAuthOverride(opts.Env) {
+		return nil, fmt.Errorf("automatic vault handoff is unavailable with an explicit Antigravity authentication override")
+	}
+	// Explicit caller overrides are honored at launch. A different home or
+	// credential would make both our native observation and vault swap apply
+	// to a different account from the child, so only handoff is disabled.
+	credentialKeys := provider.CredentialEnvironment(opts.Provider.ID(), provider.AuthModeOAuth, nil).Unset
+	pathKeys := []string{"HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "XDG_CONFIG_HOME"}
+	switch opts.Provider.ID() {
+	case "claude":
+		pathKeys = append(pathKeys, "CLAUDE_CONFIG_DIR")
+	case "codex":
+		pathKeys = append(pathKeys, "CODEX_HOME")
+	case "gemini", "agy":
+		pathKeys = append(pathKeys, "GEMINI_HOME", "GEMINI_CLI_HOME")
+	}
+	equalKey := func(a, b string) bool {
+		return a == b || runtime.GOOS == "windows" && strings.EqualFold(a, b)
+	}
+	for key, value := range opts.Env {
+		for _, credentialKey := range credentialKeys {
+			if equalKey(key, credentialKey) && value != "" {
+				return nil, fmt.Errorf("automatic vault handoff is unavailable with an explicit credential override (%s)", credentialKey)
+			}
+		}
+		for _, pathKey := range pathKeys {
+			if equalKey(key, pathKey) && value != os.Getenv(pathKey) {
+				return nil, fmt.Errorf("automatic vault handoff is unavailable with an explicit authentication path override (%s)", pathKey)
+			}
+		}
+	}
+	fileSet, ok := authfile.GetAuthFileSet(opts.Provider.ID())
+	if !ok {
+		return nil, fmt.Errorf("unknown provider file set")
+	}
+	identity, err := authfile.CaptureLiveIdentity(fileSet)
+	if err != nil {
+		return nil, fmt.Errorf("cannot observe the native account for automatic handoff: %w", err)
+	}
+	return identity, nil
+}
+
 // handleRateLimit handles the rate limit detection and handoff flow.
 func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 	r.mu.Lock()
@@ -397,12 +518,17 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 	}
 	r.state = RateLimited
 	currentProfile := r.currentProfile
+	currentIdentity := r.currentIdentity
+	identityError := r.identityError
 	r.rateLimitHit = true
 	r.triedProfiles[currentProfile] = true
+	if currentIdentity != nil {
+		r.triedIdentities = append(r.triedIdentities, currentIdentity)
+	}
 	attempt := r.handoffAttempts
 	// Bind later headers before the monitor can observe RateLimited. A
 	// previous episode may have belonged to a different account.
-	r.startRateLimitCooldown(currentProfile)
+	r.startRateLimitCooldown(currentProfile, currentIdentity)
 	r.mu.Unlock()
 
 	if r.db != nil {
@@ -425,6 +551,17 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 	}
 	if err := ctx.Err(); err != nil {
 		r.failWithManual("context cancelled before handoff: %v", err)
+		return
+	}
+	// A shell login command is not a native in-session transition. Refuse
+	// unsupported providers before selecting a backup, spending a retry, or
+	// changing any credential. The observed account still keeps its cooldown.
+	if err := r.loginHandler.PreflightLogin(); err != nil {
+		r.failWithManual("%v", err)
+		return
+	}
+	if identityError != nil {
+		r.failWithManual("%v", identityError)
 		return
 	}
 	if r.vault == nil || r.rotation == nil {
@@ -457,39 +594,22 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 	// Select and validate a target before preserving or changing live auth.
 	r.setState(SelectingBackup)
 
-	// Get all profiles
-	profiles, err := r.vault.ListCandidates(r.loginHandler.Provider())
-	if err != nil {
-		r.failWithManual("failed to list profiles: %v", err)
-		return
-	}
 	r.mu.Lock()
-	available := make([]string, 0, len(profiles))
-	for _, name := range profiles {
-		if !r.triedProfiles[name] {
-			available = append(available, name)
-		}
-	}
+	tried := maps.Clone(r.triedProfiles)
+	excluded := append([]*authfile.AccountIdentity(nil), r.triedIdentities...)
 	r.mu.Unlock()
+	switchOptions.ExcludedIdentities = excluded
 
-	// Select best
-	if r.beforeSelection != nil {
-		if err := r.beforeSelection(ctx, available); err != nil {
-			r.failWithManual("refresh backup profile eligibility: %v", err)
-			return
-		}
-	}
-	selection, err := r.rotation.Select(r.loginHandler.Provider(), available, currentProfile)
+	selection, err := r.selectHandoffBackup(ctx, fileSet, tried, excluded, "")
 	if err != nil {
 		r.failWithManual("no backup available: %v", err)
 		return
 	}
-	nextProfile := selection.Selected
-
-	if nextProfile == currentProfile {
+	if selection == nil {
 		r.failWithManual("no other profiles available")
 		return
 	}
+	nextProfile := selection.Selected
 
 	backoff := r.retryConfig.NextDelay(attempt)
 	delay := ratelimit.RetryDelay(backoff, r.retryAfter(), time.Now())
@@ -501,15 +621,28 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 	}
 	// Expiry, quota, provider verdicts, and cooldowns can change during the wait.
 	// Recheck the chosen target before consuming a retry or changing live auth.
-	if r.beforeSelection != nil {
-		if err := r.beforeSelection(ctx, []string{nextProfile}); err != nil {
-			r.failWithManual("refresh selected profile eligibility: %v", err)
-			return
-		}
-	}
-	if _, err := r.rotation.Select(r.loginHandler.Provider(), []string{nextProfile}, ""); err != nil {
+	selection, err = r.selectHandoffBackup(ctx, fileSet, tried, excluded, nextProfile)
+	if err != nil {
 		r.failWithManual("selected profile is no longer launchable: %v", err)
 		return
+	}
+	if selection == nil {
+		r.failWithManual("no other profiles available after backoff")
+		return
+	}
+	nextProfile = selection.Selected
+	switchOptions.ExpectedIncoming = selection.QuotaIdentity
+	switchOptions.QuotaValidUntil = selection.QuotaValidUntil
+	if err := ctx.Err(); err != nil {
+		r.failWithManual("context cancelled before handoff: %v", err)
+		return
+	}
+	if r.geminiLaunch != nil {
+		switchOptions.GeminiHandoff, err = r.geminiLaunch.PrepareHandoff(r.vault, fileSet, nextProfile)
+		if err != nil {
+			r.failWithManual("selected account cannot be used by the running Gemini process: %v", err)
+			return
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		r.failWithManual("context cancelled before handoff: %v", err)
@@ -539,18 +672,64 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 		}
 	}
 	defer func() {
-		if r.getState() == HandoffFailed && switchResult != nil && switchResult.RestoreStarted {
-			r.rollback(fileSet, switchResult)
+		if r.getState() != HandoffFailed || switchResult == nil {
+			return
+		}
+		if switchResult.RestoreStarted {
+			r.rollback(fileSet, switchResult, currentIdentity)
+		} else if switchResult.KeptLive {
+			// A native login may have installed the selected account during
+			// backoff. Keeping its files does not establish which account the
+			// running process uses when the in-session transition fails.
+			r.mu.Lock()
+			r.currentProfile = ""
+			r.currentIdentity = nil
+			r.mu.Unlock()
 		}
 	}()
 	if err != nil {
 		r.failWithManual("auth swap failed: %v", err)
 		return
 	}
+	var installedRenewal *authfile.LiveAuthSnapshot
+	if fileSet.Tool == "gemini" {
+		installedRenewal, err = authfile.CaptureLiveAuth(fileSet)
+		if err != nil {
+			r.failWithManual("capture installed Gemini authentication: %v", err)
+			return
+		}
+	}
+	r.mu.Lock()
 	r.currentProfile = nextProfile
+	r.currentIdentity = switchResult.InstalledIdentity
+	if r.currentIdentity != nil {
+		// Failed login attempts must also exclude aliases after rollback.
+		r.triedIdentities = append(r.triedIdentities, r.currentIdentity)
+	}
+	r.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		r.failWithManual("context cancelled before login: %v", err)
+		return
+	}
+	if switchOptions.GeminiHandoff != nil {
+		if err := switchOptions.GeminiHandoff.CheckInstalled(fileSet, switchResult.InstalledIdentity); err != nil {
+			r.failWithManual("Gemini authentication changed before login: %v", err)
+			return
+		}
+	}
 
 	// 5. Start a fresh login observation before injecting the command.
 	r.setState(LoggingIn)
+	if installedRenewal != nil {
+		if err := installedRenewal.CheckUnchanged(fileSet); err != nil {
+			r.failWithManual("installed Gemini authentication changed before login: %v", err)
+			return
+		}
+		if err := installedRenewal.CheckRenewal(r.vault); err != nil {
+			r.failWithManual("installed Gemini renewal cannot login: %v", err)
+			return
+		}
+	}
 	if err := r.loginHandler.TriggerLogin(r.ptyController); err != nil {
 		r.failWithManual("login trigger failed: %v", err)
 		return
@@ -578,11 +757,39 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 		r.failWithManual("context cancelled during login")
 		return
 	}
+	// Success and cancellation can become ready together. Cancellation must
+	// still recover the outgoing login instead of completing another handoff.
+	if err := ctx.Err(); err != nil {
+		r.failWithManual("context cancelled during login: %v", err)
+		return
+	}
+	// Login output cannot establish which account the native login selected.
+	// Confirm its current credential against the immutable installed account
+	// before recording success or attributing another limit to that account.
+	completedIdentity, err := r.vault.ConfirmLiveAccount(ctx, fileSet, switchResult.InstalledIdentity)
+	if err == nil && switchOptions.GeminiHandoff != nil {
+		err = switchOptions.GeminiHandoff.CheckInstalled(fileSet, completedIdentity)
+	}
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		r.mu.Lock()
+		r.currentProfile = ""
+		r.currentIdentity = nil
+		r.mu.Unlock()
+		r.failWithManual("login account could not be confirmed: %v", err)
+		return
+	}
 
 	// 7. Success!
 	r.setState(LoginComplete)
+	r.mu.Lock()
 	r.currentProfile = nextProfile
+	r.currentIdentity = completedIdentity
+	r.triedIdentities = append(r.triedIdentities, completedIdentity)
 	r.handoffCount++
+	r.mu.Unlock()
 
 	if r.db != nil {
 		_ = r.db.Log(caamdb.Event{
@@ -605,6 +812,68 @@ func (r *SmartRunner) handleRateLimit(ctx context.Context) {
 	r.setState(Running)
 }
 
+// selectHandoffBackup removes saved Gemini accounts that the existing child
+// cannot use before ranking or quota requests. Changes during refresh cause
+// another selection pass, not a consumed retry or a forced manual failure
+// while a compatible OAuth backup is still available.
+func (r *SmartRunner) selectHandoffBackup(ctx context.Context, fileSet authfile.AuthFileSet, tried map[string]bool, excluded []*authfile.AccountIdentity, preferred string) (*rotation.Result, error) {
+	if r.geminiLaunch == nil {
+		return r.rotation.SelectBackup(ctx, r.vault, fileSet.Tool, tried, excluded, preferred, r.beforeSelection)
+	}
+	candidates, err := r.vault.ListCandidates(fileSet.Tool)
+	if err != nil {
+		return nil, err
+	}
+	var incompatible error
+	excludeIncompatible := func(names []string) bool {
+		changed := false
+		for _, name := range names {
+			if tried[name] {
+				continue
+			}
+			if _, err := r.geminiLaunch.PrepareHandoff(r.vault, fileSet, name); err != nil {
+				tried[name] = true
+				changed = true
+				incompatible = err
+			}
+		}
+		return changed
+	}
+	excludeIncompatible(candidates)
+	reselect := errors.New("gemini backup environment changed during eligibility refresh")
+	refresh := func(ctx context.Context, names []string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if excludeIncompatible(names) {
+			return reselect
+		}
+		if r.beforeSelection != nil {
+			if err := r.beforeSelection(ctx, names); err != nil {
+				return err
+			}
+		}
+		if excludeIncompatible(names) {
+			return reselect
+		}
+		return ctx.Err()
+	}
+	for {
+		before := len(tried)
+		selection, err := r.rotation.SelectBackup(ctx, r.vault, fileSet.Tool, tried, excluded, preferred, refresh)
+		if !errors.Is(err, reselect) {
+			if selection == nil && err == nil && incompatible != nil {
+				return nil, fmt.Errorf("no backup matches the running Gemini authentication environment: %w", incompatible)
+			}
+			return selection, err
+		}
+		if len(tried) <= before {
+			return nil, err // A repeated pass must exclude at least one candidate.
+		}
+		preferred = ""
+	}
+}
+
 func (r *SmartRunner) retryAfter() time.Time {
 	if r.detector == nil {
 		return time.Time{}
@@ -612,10 +881,11 @@ func (r *SmartRunner) retryAfter() time.Time {
 	return r.detector.RetryAfter()
 }
 
-func (r *SmartRunner) startRateLimitCooldown(profile string) {
+func (r *SmartRunner) startRateLimitCooldown(profile string, account *authfile.AccountIdentity) {
 	r.cooldownMu.Lock()
 	defer r.cooldownMu.Unlock()
 	r.limitedProfile = profile
+	r.limitedIdentity = account
 	r.limitedAt = time.Now()
 	r.cooldownUntil = time.Time{}
 	r.cooldownWatching = true
@@ -645,20 +915,28 @@ func (r *SmartRunner) recordRateLimitCooldownLocked() {
 	if retryAfter := r.retryAfter(); retryAfter.After(until) {
 		until = retryAfter
 	}
+	if r.detector != nil {
+		if quotaReset := r.detector.QuotaReset(); quotaReset.After(until) {
+			until = quotaReset
+		}
+	}
 	if !until.After(now) || !until.After(r.cooldownUntil) {
 		return
 	}
 	providerID := r.loginHandler.Provider()
 	if r.authPool != nil {
-		if previous := r.authPool.GetProfile(providerID, r.limitedProfile); previous != nil && previous.CooldownUntil.After(until) {
-			until = previous.CooldownUntil
+		// The pool is indexed by a mutable name. Preserve its old deadline
+		// without attributing another account's restriction to this attempt.
+		poolUntil := until
+		if previous := r.authPool.GetProfile(providerID, r.limitedProfile); previous != nil && previous.CooldownUntil.After(poolUntil) {
+			poolUntil = previous.CooldownUntil
 		}
-		r.authPool.SetCooldown(providerID, r.limitedProfile, until.Sub(now))
+		r.authPool.SetCooldown(providerID, r.limitedProfile, poolUntil.Sub(now))
 	}
 	if r.db != nil {
-		// SetCooldown retains history; ActiveCooldown selects the longest
-		// active deadline, including one recorded by another CAAM process.
-		if _, err := r.db.SetCooldown(providerID, r.limitedProfile, r.limitedAt, until.Sub(r.limitedAt), "auto-detected via SmartRunner"); err != nil {
+		// Account lookup retains the longest matching history, including
+		// restrictions recorded by another CAAM process.
+		if _, err := r.db.SetAccountCooldown(providerID, r.limitedProfile, r.limitedAt, until.Sub(r.limitedAt), "auto-detected via SmartRunner", r.limitedIdentity); err != nil {
 			fmt.Fprintf(os.Stderr, "Warning: failed to record rate limit cooldown: %v\n", err)
 		}
 	}
@@ -688,11 +966,14 @@ func (r *SmartRunner) waitBeforeHandoff(ctx context.Context, backoff time.Durati
 	}
 }
 
-func (r *SmartRunner) rollback(fileSet authfile.AuthFileSet, switched *authfile.SwitchResult) {
+func (r *SmartRunner) rollback(fileSet authfile.AuthFileSet, switched *authfile.SwitchResult, previousIdentity *authfile.AccountIdentity) {
 	// The saved profile name is only a recovery reference. It can have changed
 	// during login, and rereading native auth now could adopt another user's
 	// login as our own. Use the immutable recovery captured by the switch.
+	r.mu.Lock()
 	r.currentProfile = ""
+	r.currentIdentity = nil
+	r.mu.Unlock()
 	if switched == nil || switched.Recovery == nil {
 		r.failWithManual("guarded rollback is unavailable; inspect the preserved outgoing login before recovering manually")
 		return
@@ -700,6 +981,13 @@ func (r *SmartRunner) rollback(fileSet authfile.AuthFileSet, switched *authfile.
 	fmt.Fprintln(os.Stderr, "Restoring the captured outgoing login...")
 	if err := r.vault.RecoverSwitch(fileSet, switched.Recovery); err != nil {
 		r.failWithManual("rollback stopped to preserve changed authentication: %v", err)
+		return
+	}
+	// An independent native login may have replaced the process's account
+	// before handoff began. Preserve that outgoing generation, but do not
+	// attribute the still-running process or its next cooldown to its owner.
+	if !previousIdentity.SameAccount(switched.Recovery.PreviousIdentity()) {
+		r.failWithManual("outgoing native authentication was restored, but its account could not be matched to the running session; continue manually")
 		return
 	}
 	// Recovery directories are never routable account identities. Resolve the
@@ -710,7 +998,10 @@ func (r *SmartRunner) rollback(fileSet authfile.AuthFileSet, switched *authfile.
 		r.failWithManual("outgoing native authentication was restored, but its named owner is unknown; continue manually")
 		return
 	}
+	r.mu.Lock()
 	r.currentProfile = owner
+	r.currentIdentity = previousIdentity
+	r.mu.Unlock()
 	r.detector.Reset()
 	r.setState(Running)
 }
@@ -718,12 +1009,18 @@ func (r *SmartRunner) rollback(fileSet authfile.AuthFileSet, switched *authfile.
 func (r *SmartRunner) failWithManual(format string, args ...interface{}) {
 	r.setState(HandoffFailed)
 	msg := fmt.Sprintf(format, args...)
+	action := "Run 'caam ls' to see available profiles, then 'caam activate <provider> <profile>'"
+	if r.loginHandler != nil && r.loginHandler.Provider() == "codex" {
+		action = "Exit Codex, run 'caam activate codex <profile>' in your shell, then use 'codex resume' to choose this session"
+	} else if r.loginHandler != nil && r.loginHandler.Provider() == "agy" {
+		action = "Exit agy, run 'caam next agy --dry-run' to find an available profile, activate it with 'caam activate agy <profile>', then restart agy"
+	}
 
 	r.notifier.Notify(&notify.Alert{
 		Level:   notify.Warning,
 		Title:   "Auto-handoff failed",
 		Message: msg,
-		Action:  "Run 'caam ls' to see available profiles, then 'caam activate <profile>'",
+		Action:  action,
 	})
 
 	fmt.Fprintf(os.Stderr, "\n[caam] Auto-handoff failed: %s\n", msg)

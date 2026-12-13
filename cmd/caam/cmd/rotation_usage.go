@@ -23,9 +23,11 @@ func toRotationUsageInfo(name string, u *usage.UsageInfo, model string) *rotatio
 	}
 
 	info := &rotation.UsageInfo{
-		ProfileName: name,
-		AvailScore:  u.AvailabilityScoreForModel(model),
-		Error:       u.Error,
+		ProfileName:        name,
+		AvailScore:         u.AvailabilityScoreForModel(model),
+		Error:              u.Error,
+		CredentialIdentity: u.CredentialIdentity,
+		QuotaValidUntil:    u.QuotaValidUntil(model),
 	}
 
 	// Mark incomplete measurements before converting their zero-valued fields.
@@ -39,6 +41,11 @@ func toRotationUsageInfo(name string, u *usage.UsageInfo, model string) *rotatio
 				info.Error = "numeric quota unavailable"
 			}
 		}
+		info.AvailScore = 0
+		return info
+	}
+	if u.Provider == "agy" && model != "" && u.ScopedLimit(model) == nil {
+		info.Error = "quota for the requested Antigravity model group is unavailable"
 		info.AvailScore = 0
 		return info
 	}

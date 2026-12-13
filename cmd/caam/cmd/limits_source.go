@@ -109,6 +109,7 @@ type credentialCandidate struct {
 	// where Claude Code caches usage. Empty for non-claude providers.
 	ClaudeJSON string
 	Token      string
+	AccountID  string
 	State      string
 	ExpiresAt  time.Time
 	// Err makes a present but unusable source different from an absent one.
@@ -156,6 +157,12 @@ func (l credentialLookup) candidatePaths(namespace, provider, name string) []str
 			getenv = os.Getenv
 		}
 		switch provider {
+		case "agy":
+			home := getenv("GEMINI_HOME")
+			if home == "" {
+				home = filepath.Join(l.LiveHome, ".gemini")
+			}
+			return []string{filepath.Join(home, "antigravity-cli", "antigravity-oauth-token")}
 		case "grok":
 			home := getenv("GROK_HOME")
 			if home == "" {
@@ -185,6 +192,8 @@ func (l credentialLookup) candidatePaths(namespace, provider, name string) []str
 			return []string{filepath.Join(dir, "auth.json")}
 		case "cursor":
 			return []string{filepath.Join(dir, "auth.json")}
+		case "agy":
+			return []string{filepath.Join(dir, "antigravity-oauth-token")}
 		}
 	case credNamespaceIsolated:
 		if l.Profiles == nil {
@@ -205,6 +214,8 @@ func (l credentialLookup) candidatePaths(namespace, provider, name string) []str
 			return []string{filepath.Join(prof.CodexHomePath(), "auth.json")}
 		case "grok":
 			return []string{filepath.Join(prof.HomePath(), ".grok", "auth.json")}
+		case "agy":
+			return []string{filepath.Join(prof.HomePath(), ".gemini", "antigravity-cli", "antigravity-oauth-token")}
 		case "cursor":
 			// The provider pins environment roots to this HOME's defaults.
 			// Use the same platform resolver, never the caller's environment
@@ -298,14 +309,27 @@ func (l credentialLookup) inspect(namespace, provider, name string) credentialCa
 	out.ClaudeJSON = l.claudeJSONPath(namespace, provider, name)
 
 	for _, path := range paths {
-		var token string
+		var token, accountID string
 		var err error
 		switch provider {
 		case "claude":
-			token, _, err = usage.ReadClaudeCredentials(path)
+			token, accountID, err = usage.ReadClaudeCredentials(path)
 		case "codex":
-			token, _, err = usage.ReadCodexCredentials(path)
-		case "grok", "cursor":
+			// A present selected login remains authoritative when parsing
+			// rejects it. Only absence permits another namespace to win.
+			_, statErr := os.Lstat(path)
+			if errors.Is(statErr, os.ErrNotExist) {
+				continue
+			}
+			if statErr == nil {
+				token, accountID, err = usage.ReadCodexCredentials(path)
+			}
+			if statErr != nil || err != nil || token == "" {
+				out.Path, out.State = path, credStateInvalid
+				out.Err = fmt.Errorf("selected %s Codex credential is invalid or unreadable; no other login was used", namespace)
+				return out
+			}
+		case "grok", "cursor", "agy":
 			token, err = usage.NativeCredentialLocator(provider, path)
 		default:
 			return out
@@ -315,6 +339,7 @@ func (l credentialLookup) inspect(namespace, provider, name string) credentialCa
 		}
 		out.Path = path
 		out.Token = token
+		out.AccountID = accountID
 		out.State, out.ExpiresAt = l.credentialState(provider, path)
 		return out
 	}
@@ -340,6 +365,7 @@ func (l credentialLookup) inspectVaultClaude(name string) credentialCandidate {
 		return out
 	}
 	out.Token = selected.AccessToken
+	out.AccountID = selected.AccountID
 	out.State, out.ExpiresAt = l.credentialExpiryState(selected.ExpiresAt, selected.Renewable)
 	return out
 }
@@ -386,7 +412,7 @@ func (l credentialLookup) inspectIsolatedClaude(name string) credentialCandidate
 	}
 	out.Path, out.ClaudeJSON, err = isolatedClaudeQuotaPaths(prof)
 	if err == nil {
-		out.Token, _, err = usage.ReadClaudeCredentials(out.Path)
+		out.Token, out.AccountID, err = usage.ReadClaudeCredentials(out.Path)
 		if errors.Is(err, os.ErrNotExist) {
 			return out // No supported quota credential in the selected layout.
 		}
@@ -423,11 +449,13 @@ func (l credentialLookup) credentialState(provider, path string) (string, time.T
 		info, err = health.ParseGrokExpiry(path)
 	case "cursor":
 		info, err = health.ParseCursorExpiry(path)
+	case "agy":
+		info, err = health.ParseAgyExpiry(path)
 	}
 	if err != nil || info == nil || info.ExpiresAt.IsZero() {
 		return credStateUnknown, time.Time{}
 	}
-	renewable := info.Renewable && provider != "grok" && provider != "cursor"
+	renewable := info.Renewable && provider != "grok" && provider != "cursor" && provider != "agy"
 	return l.credentialExpiryState(info.ExpiresAt, renewable)
 }
 
@@ -517,17 +545,29 @@ func resolveProfileCredential(l credentialLookup, provider, name, source string)
 // explicit saved profile by account identity, never by the active marker or
 // a filename; native CLIs can rotate credentials or switch logins themselves.
 func resolveLiveCredential(l credentialLookup, provider, name string) (*resolvedCredential, error) {
-	if provider != "grok" && provider != "cursor" {
-		return nil, fmt.Errorf("--source live supports grok and cursor only")
+	if provider != "grok" && provider != "cursor" && provider != "agy" {
+		return nil, fmt.Errorf("--source live supports grok, cursor and agy only")
 	}
 	if name == "" || authfile.IsSystemProfile(name) {
 		return nil, fmt.Errorf("--source live requires a saved account selected with --profile")
+	}
+	if provider == "agy" {
+		goos := l.LiveOS
+		if goos == "" {
+			goos = runtime.GOOS
+		}
+		if goos != "linux" {
+			return nil, fmt.Errorf("agy live quota inspection requires Linux file-backed credentials; use /usage inside the selected agy account")
+		}
 	}
 	paths := l.candidatePaths(credNamespaceLive, provider, name)
 	if len(paths) == 0 {
 		return nil, fmt.Errorf("cannot resolve live %s credential path", provider)
 	}
 	vaultPath := filepath.Join(l.VaultDir, provider, name, "auth.json")
+	if provider == "agy" {
+		vaultPath = filepath.Join(l.VaultDir, provider, name, "antigravity-oauth-token")
+	}
 	locator, err := usage.NativeLiveCredentialLocator(provider, paths[0], vaultPath)
 	if err != nil {
 		return nil, fmt.Errorf("%s/%s: --source live (%s): %w", provider, name, paths[0], err)

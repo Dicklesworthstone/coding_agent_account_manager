@@ -13,9 +13,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -39,6 +39,8 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/gemini"
 	grokprovider "github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/grok"
 	opencodeprovider "github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/opencode"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/rotation"
+	caamsync "github.com/Dicklesworthstone/coding_agent_account_manager/internal/sync"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/tui"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/version"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/warnings"
@@ -147,11 +149,30 @@ Run 'caam' without arguments to launch the interactive TUI.`,
 		return tui.Run()
 	},
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
-		// Inspection and environment exports must not migrate a legacy store.
-		if !isEnvironmentExport(cmd) && !isReadOnlyDiscovery(cmd) {
-			if _, err := config.MigrateDataToCAAMHome(); err != nil {
-				fmt.Fprintf(os.Stderr, "Warning: data migration skipped: %v\n", err)
+		var environmentOrigin *environmentContext
+		if cmd.Name() == "env" {
+			// Leaving a tracked environment must remain possible even when
+			// its profile or manager configuration is no longer readable.
+			if unset, _ := cmd.Flags().GetBool("unset"); unset {
+				return nil
 			}
+			var err error
+			environmentOrigin, err = readEnvironmentContext()
+			if err != nil {
+				emitEvalFailure(cmd)
+				return err
+			}
+			restore, err := enterEnvironmentOrigin(environmentOrigin)
+			if err != nil {
+				emitEvalFailure(cmd)
+				return err
+			}
+			defer restore()
+		}
+		// The first-run wizard migrates only after validating the requested
+		// profile, providers and configuration. Inspection never migrates.
+		if !isFirstRunWizard(cmd) && !isEnvironmentExport(cmd) && !isReadOnlyDiscovery(cmd) {
+			migrateLegacyData(cmd)
 		}
 
 		// Initialize vault
@@ -159,6 +180,9 @@ Run 'caam' without arguments to launch the interactive TUI.`,
 
 		// Initialize profile store
 		profileStore = profile.NewStore(profile.DefaultStorePath())
+		if environmentOrigin != nil {
+			profileStore = profile.NewStore(environmentOrigin.Store)
+		}
 
 		// Initialize project store (project-profile associations).
 		projectStore = project.NewStore(project.DefaultPath())
@@ -203,6 +227,16 @@ Run 'caam' without arguments to launch the interactive TUI.`,
 	},
 }
 
+func isFirstRunWizard(cmd *cobra.Command) bool {
+	return cmd.Parent() == cmd.Root() && (cmd.Name() == "init" || cmd.Name() == "setup")
+}
+
+func migrateLegacyData(cmd *cobra.Command) {
+	if _, err := config.MigrateDataToCAAMHome(); err != nil {
+		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: data migration skipped: %v\n", err)
+	}
+}
+
 // Execute runs the root command.
 func Execute() error {
 	return rootCmd.Execute()
@@ -235,6 +269,7 @@ func shouldShowWarnings(cmd *cobra.Command) bool {
 	// Skip for commands that don't benefit from warnings
 	skipCommands := map[string]bool{
 		"init":       true, // The wizard checks only the user's selected providers
+		"setup":      true,
 		"version":    true, // Quick info command
 		"paths":      true, // Quick info command
 		"validate":   true, // Already doing token validation
@@ -265,6 +300,9 @@ func shouldShowWarnings(cmd *cobra.Command) bool {
 // Both "detect" commands inspect native credentials. Init also has a preview
 // mode that must leave a previously unused CAAM_HOME untouched.
 func isReadOnlyDiscovery(cmd *cobra.Command) bool {
+	if cmd.Name() == "status" && cmd.Parent() == cmd.Root() {
+		return true // Inspecting native authentication must not migrate stores.
+	}
 	// Profile shells consume the same read-only environment as `caam env`.
 	// Starting one must not migrate the store or refresh unrelated logins.
 	if isProfileShell(cmd) {
@@ -273,7 +311,7 @@ func isReadOnlyDiscovery(cmd *cobra.Command) bool {
 	if cmd.Name() == "detect" {
 		return true
 	}
-	if cmd.Name() != "init" {
+	if cmd.Name() != "init" && cmd.Name() != "setup" {
 		return false
 	}
 	dryRun, _ := cmd.Flags().GetBool("dry-run")
@@ -318,12 +356,16 @@ func isTerminal() bool {
 	return term.IsTerminal(int(os.Stdout.Fd()))
 }
 
-// getProfileHealth returns health info for a profile by parsing auth files and checking metadata.
+// getProfileHealth returns health info for a saved vault profile by parsing
+// its auth files and checking metadata.
 func getProfileHealth(tool, profileName string) *health.ProfileHealth {
 	ph, _ := getProfileHealthWithIdentity(tool, profileName)
 	return ph
 }
 
+// buildProfileHealth reads the credential that activation will restore. A
+// registered isolated profile is a separate account namespace, even when it
+// has the same name. Active-session callers can applyLiveExpiry separately.
 func buildProfileHealth(tool, profileName string) *health.ProfileHealth {
 	// Start with stored health data (for error counts, penalties, and fallback expiry)
 	ph := &health.ProfileHealth{}
@@ -367,18 +409,7 @@ func buildProfileHealth(tool, profileName string) *health.ProfileHealth {
 		expInfo, err = health.ParseCursorExpiry(filepath.Join(vaultPath, "auth.json"))
 	}
 
-	// Prefer the profile's own live credential over the vault snapshot.
-	// Vault copies are frozen at backup/activate time while tools refresh
-	// the live file in place, so a snapshot expiry can be days stale and
-	// report "Token expired" for a token that is actually valid (PR #82).
-	// Adopted profiles symlink their auth dir to the live location, so this
-	// reads the real, current token; it also keeps TokenExpiresAt from
-	// staying zero, which capped the verdict at 🟡 Warning forever (issue
-	// #60).
-	if liveExp := parseLiveProfileExpiry(tool, profileName); liveExp != nil {
-		applyExpiryInfo(ph, liveExp)
-	} else if err == nil && expInfo != nil {
-		// Fallback: the vault snapshot is the best information we have.
+	if err == nil && expInfo != nil {
 		// API keys can have no expiry; still copy their credential semantics
 		// and clear any deadline left by a previous session login.
 		applyExpiryInfo(ph, expInfo)
@@ -479,75 +510,9 @@ func applyActiveCooldown(tool, profileName string, ph *health.ProfileHealth) {
 		return
 	}
 	now := time.Now()
-	if ev, err := db.ActiveCooldown(tool, profileName, now); err == nil && ev != nil && ev.CooldownUntil.After(now) {
+	if ev, err := rotation.ActiveProfileCooldown(db, vault, tool, profileName, now); err == nil && ev != nil && ev.CooldownUntil.After(now) {
 		ph.RateLimitedUntil = ev.CooldownUntil
 	}
-}
-
-// parseLiveProfileExpiry reads the token expiry from a profile's own auth
-// directory (following adoption symlinks). Present but unreadable credentials
-// return unknown expiry, so an older vault login cannot
-// supply a false deadline. Missing credentials allow a vault fallback.
-func parseLiveProfileExpiry(tool, profileName string) *health.ExpiryInfo {
-	if profileStore == nil {
-		return nil
-	}
-	prof, err := profileStore.Load(tool, profileName)
-	if err != nil {
-		return nil
-	}
-	var info *health.ExpiryInfo
-	switch tool {
-	case "codex":
-		info, err = health.ParseCodexExpiry(filepath.Join(prof.CodexHomePath(), "auth.json"))
-		if err != nil && !errors.Is(err, health.ErrNoAuthFile) {
-			return &health.ExpiryInfo{}
-		}
-	case "claude":
-		p := claude.New()
-		env, envErr := p.Env(context.Background(), prof)
-		if envErr != nil {
-			return &health.ExpiryInfo{}
-		}
-		configDir := env["CLAUDE_CONFIG_DIR"]
-		info, err = health.ParseClaudeExpiry(configDir)
-		if errors.Is(err, health.ErrNoAuthFile) && configDir == filepath.Join(prof.HomePath(), ".claude") {
-			// Old legacy-only profiles keep their session state beside .claude
-			// until the required native preflight places it in the selected dir.
-			info, err = health.ParseClaudeExpiry(prof.HomePath())
-		}
-		if err != nil {
-			if !errors.Is(err, health.ErrNoAuthFile) {
-				return &health.ExpiryInfo{Source: configDir}
-			}
-			status, statusErr := p.Status(context.Background(), prof)
-			if statusErr != nil || (status != nil && (status.LoggedIn || status.Error != "")) {
-				return &health.ExpiryInfo{Source: configDir}
-			}
-		}
-	case "gemini":
-		info, err = health.ParseGeminiExpiry(filepath.Join(prof.HomePath(), ".gemini"))
-		if err != nil && !errors.Is(err, health.ErrNoAuthFile) {
-			return &health.ExpiryInfo{}
-		}
-	case "grok":
-		info, err = health.ParseGrokExpiry(filepath.Join(prof.HomePath(), ".grok", "auth.json"))
-	case "cursor":
-		// The provider pins Cursor's environment to the defaults under its
-		// isolated HOME. Do not inherit the caller's XDG or APPDATA paths,
-		// or use the separate profile XDG tree which Cursor does not use.
-		paths := authfile.ResolveCursorPaths(prof.HomePath(), runtime.GOOS, func(string) string { return "" })
-		info, err = health.ParseCursorExpiry(paths.AuthFile)
-		if err != nil && !errors.Is(err, health.ErrNoAuthFile) {
-			return &health.ExpiryInfo{Source: paths.AuthFile}
-		}
-	default:
-		return nil
-	}
-	if err != nil {
-		return nil
-	}
-	return info
 }
 
 func getProfileHealthWithIdentity(tool, profileName string) (*health.ProfileHealth, *identity.Identity) {
@@ -742,7 +707,7 @@ func getCooldownString(provider, profile string, opts health.FormatOptions) stri
 	}
 
 	now := time.Now()
-	cooldown, err := db.ActiveCooldown(provider, profile, now)
+	cooldown, err := rotation.ActiveProfileCooldown(db, vault, provider, profile, now)
 	if err != nil || cooldown == nil {
 		return ""
 	}
@@ -805,7 +770,7 @@ func checkAllProfilesCooldown(tool string) (bool, time.Duration, string) {
 	var bestProfile string
 
 	for _, profile := range profiles {
-		cooldown, err := db.ActiveCooldown(tool, profile, now)
+		cooldown, err := rotation.ActiveProfileCooldown(db, vault, tool, profile, now)
 		if err != nil || cooldown == nil {
 			// This profile is NOT in cooldown
 			return false, 0, ""
@@ -1011,6 +976,9 @@ func runBackup(cmd *cobra.Command, args []string) error {
 	if tool == "claude" {
 		output.Warnings = claudeBackupIdentityWarnings(output.Path)
 	}
+	if err := caamsync.QueuePublishedProfile(cmd.Context(), vault.BasePath(), tool, profileName, "backup"); err != nil {
+		output.Warnings = append(output.Warnings, "Backup saved, but automatic sync could not be queued: "+err.Error())
+	}
 
 	if jsonOutput {
 		enc := json.NewEncoder(cmd.OutOrStdout())
@@ -1034,9 +1002,12 @@ type statusOutput struct {
 }
 
 type statusTool struct {
-	Tool          string `json:"tool"`
-	LoggedIn      bool   `json:"logged_in"`
-	ActiveProfile string `json:"active_profile,omitempty"`
+	Tool             string                     `json:"tool"`
+	LoggedIn         bool                       `json:"logged_in"`
+	ActiveProfile    string                     `json:"active_profile,omitempty"`
+	MatchBasis       string                     `json:"match_basis,omitempty"`
+	MatchingProfiles []string                   `json:"matching_profiles,omitempty"`
+	Activation       *authfile.ActivationStatus `json:"activation,omitempty"`
 	// SavedProfiles is the number of vault profiles saved for this tool. It is
 	// populated when the tool is logged in but the live auth matches no saved
 	// profile, so JSON consumers can reconcile `status` with `ls` (issue #20).
@@ -1105,7 +1076,7 @@ func runStatus(cmd *cobra.Command, args []string) error {
 	jsonOutput, _ := cmd.Flags().GetBool("json")
 	formatOpts := health.FormatOptions{NoColor: noColor || !isTerminal()}
 
-	toolsToCheck := []string{"codex", "claude", "gemini", "cursor"}
+	toolsToCheck := []string{"codex", "claude", "gemini", "cursor", "agy"}
 	if len(args) > 0 {
 		tool := strings.ToLower(args[0])
 		if _, ok := tools[tool]; !ok {
@@ -1130,6 +1101,17 @@ func runStatus(cmd *cobra.Command, args []string) error {
 			continue
 		}
 		fileSet := getFileSet()
+		if tool == "agy" {
+			st, accountWarnings, accountRecommendations := observeAgyStatus(fileSet)
+			warnings = append(warnings, accountWarnings...)
+			recommendations = append(recommendations, accountRecommendations...)
+			if jsonOutput {
+				output.Tools = append(output.Tools, st)
+			} else {
+				printAgyStatus(cmd.OutOrStdout(), st)
+			}
+			continue
+		}
 		hasAuth := authfile.HasAuthFiles(fileSet)
 
 		if !hasAuth {
@@ -1287,6 +1269,114 @@ func runStatus(cmd *cobra.Command, args []string) error {
 	}
 
 	return nil
+}
+
+func observeAgyStatus(fileSet authfile.AuthFileSet) (statusTool, []string, []string) {
+	st := statusTool{Tool: "agy"}
+	var warnings, recommendations []string
+	observed, err := vault.ObserveAgyAuth(fileSet)
+	st.LoggedIn, st.ActiveProfile = observed.LoggedIn, observed.ActiveProfile
+	st.MatchBasis, st.MatchingProfiles = observed.MatchBasis, observed.MatchingProfiles
+	st.Identity, st.Activation = observed.Identity, observed.Activation
+	if observed.ActivationError != "" {
+		warnings = append(warnings, "agy: cannot read the last activated account: "+observed.ActivationError)
+	}
+	if err != nil {
+		st.Error = err.Error()
+		return st, warnings, recommendations
+	}
+	if st.Activation != nil {
+		switch st.Activation.State {
+		case "drifted":
+			warnings = append(warnings, fmt.Sprintf("agy: live authentication differs from the account last activated as %q; a running CLI may retain another login", st.Activation.Profile))
+			recommendations = append(recommendations, "Select the intended account with caam activate agy, then restart agy and check its account.")
+		case "missing":
+			warnings = append(warnings, fmt.Sprintf("agy: no live credential remains for the account last activated as %q", st.Activation.Profile))
+		case "unknown":
+			warnings = append(warnings, fmt.Sprintf("agy: last activated %q; changed credential bytes have no comparable account identity, so activation cannot be confirmed", st.Activation.Profile))
+		}
+	}
+	if !st.LoggedIn {
+		return st, warnings, recommendations
+	}
+	if st.ActiveProfile == "" {
+		profiles, _ := vault.List("agy")
+		st.SavedProfiles = len(profiles)
+	}
+	if len(st.MatchingProfiles) > 0 {
+		warnings = append(warnings, "agy: live authentication matches multiple saved labels: "+strings.Join(st.MatchingProfiles, ", "))
+	}
+	ph := &health.ProfileHealth{}
+	if st.ActiveProfile != "" && healthStore != nil {
+		if stored, err := healthStore.GetProfile("agy", st.ActiveProfile); err == nil && stored != nil {
+			ph = stored
+		}
+	}
+	// Status uses exactly the native generation used for attribution, including
+	// a keychain-only credential. It neither mirrors it nor reads an unrelated
+	// same-named isolated profile to obtain an expiry.
+	applyExpiryInfo(ph, &health.ExpiryInfo{})
+	if expiry, err := health.ParseAgyToken(observed.Credential()); err == nil && expiry != nil {
+		applyExpiryInfo(ph, expiry)
+	}
+	if st.ActiveProfile != "" {
+		database, err := caamdb.OpenReadOnlyAt(caamdb.DefaultPath())
+		if err == nil {
+			defer database.Close()
+			if cooldown, err := rotation.ActiveProfileCooldown(database, vault, "agy", st.ActiveProfile, time.Now()); err != nil {
+				warnings = append(warnings, "agy: cannot read account cooldown: "+err.Error())
+			} else if cooldown != nil {
+				ph.RateLimitedUntil = cooldown.CooldownUntil
+			}
+		} else if !os.IsNotExist(err) {
+			warnings = append(warnings, "agy: cannot read account cooldown: "+err.Error())
+		}
+	}
+	st.Health = buildStatusHealth(ph)
+	if remaining := time.Until(ph.RateLimitedUntil); remaining > 0 {
+		st.Health.CooldownRemaining = formatDurationShort(remaining)
+	}
+	if status := health.CalculateStatus(ph); status == health.StatusWarning || status == health.StatusCritical {
+		warnings = append(warnings, "agy: "+health.FormatStatusWithReason(status, ph, health.FormatOptions{NoColor: true}))
+	}
+	if rec := health.FormatRecommendation("agy", st.ActiveProfile, ph); rec != "" {
+		recommendations = append(recommendations, rec)
+	}
+	return st, warnings, recommendations
+}
+
+func printAgyStatus(w io.Writer, st statusTool) {
+	if st.Error != "" {
+		fmt.Fprintf(w, "%-10s  (error: %s)\n", st.Tool, st.Error)
+	} else if !st.LoggedIn {
+		fmt.Fprintf(w, "%-10s  (not logged in)\n", st.Tool)
+	} else {
+		name := st.ActiveProfile
+		if name == "" {
+			name = "(unmatched live auth)"
+			if len(st.MatchingProfiles) > 0 {
+				name = "(ambiguous profile)"
+			}
+		}
+		email, plan := formatIdentityDisplay(st.Identity)
+		status := st.Health.Status
+		if st.Health.Reason != "" {
+			status += ": " + st.Health.Reason
+		}
+		if st.Health.CooldownRemaining != "" {
+			status += " (cooldown: " + st.Health.CooldownRemaining + " remaining)"
+		}
+		fmt.Fprintf(w, "%-10s  %-20s  %-24s  %-10s  %s\n", st.Tool, name, email, plan, status)
+		if st.MatchBasis == "identity" {
+			fmt.Fprintln(w, "  Matched by the account identity in the native credential.")
+		}
+		if st.ActiveProfile == "" {
+			fmt.Fprintf(w, "  %d saved profiles available; inspect them with caam ls agy.\n", st.SavedProfiles)
+		}
+	}
+	if st.Activation != nil {
+		fmt.Fprintf(w, "  Last activated: %s (%s); observed native authentication only.\n", st.Activation.Profile, st.Activation.State)
+	}
 }
 
 // lsOutput is the JSON output structure for ls command.
@@ -1926,7 +2016,7 @@ func toolKeychainPathStatus(tool string) (status, label, desc string) {
 				"Keychain access denied; unlock login keychain or set CAAM_KEYCHAIN=0"
 		}
 	case "agy":
-		if os.Getenv("GEMINI_HOME") != "" {
+		if !keychain.AgyEnabled() {
 			return "", "", ""
 		}
 		_, err := keychain.ReadAgy()
@@ -1936,7 +2026,7 @@ func toolKeychainPathStatus(tool string) (status, label, desc string) {
 				"Antigravity CLI OAuth token (authoritative on macOS desktop; mirrored to antigravity-oauth-token)"
 		case errors.Is(err, keychain.ErrDenied):
 			return "denied", fmt.Sprintf("macOS login keychain (service %q, account %q)", keychain.AgyService, keychain.AgyAccount),
-				"Keychain access denied; unlock login keychain or set CAAM_KEYCHAIN=0"
+				"Unlock the macOS login keychain for this session. For an existing file-backed login, set AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 for both agy and caam."
 		}
 	}
 	return "", "", ""
@@ -2531,58 +2621,64 @@ Examples:
 			return fmt.Errorf("unknown provider: %s", tool)
 		}
 
-		prof, err := profileStore.Load(tool, name)
-		if err != nil {
-			// A missing profile is not a syntax error; the usage block
-			// would bury the explanation.
-			cmd.SilenceUsage = true
-			return isolatedProfileLoadError(tool, name, err)
+		ctx := cmd.Context()
+		if ctx == nil {
+			ctx = context.Background()
 		}
-
-		// Repair a profile registered without its provider home before handing
-		// off to the tool: otherwise the tool aborts on the missing directory
-		// ("CODEX_HOME points to ..., but that path does not exist") and
-		// `caam profile add` refuses the name, leaving no way forward
-		// (issue #104). This only creates empty directories; existing
-		// credentials are never touched.
-		if err := prof.EnsureLayout(); err != nil {
-			return fmt.Errorf("prepare profile layout: %w", err)
-		}
-
-		ctx := context.Background()
-
-		// Remember the generation this login is about to replace so the
-		// post-login check can point at every caam layer still holding it
-		// (issue #76): a fresh login typically rotates the refresh token,
-		// which revokes the copies the vault and shallow runtimes still serve.
-		profileAuthPath, trackLayers := loginProfileAuthPath(tool, prof)
-		var prevAuth []byte
-		if trackLayers {
-			prevAuth, _ = os.ReadFile(profileAuthPath)
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 
 		deviceCode, _ := cmd.Flags().GetBool("device-code")
+		var deviceCodeProv provider.DeviceCodeProvider
 		if deviceCode {
-			deviceCodeProv, ok := prov.(provider.DeviceCodeProvider)
+			deviceCodeProv, ok = prov.(provider.DeviceCodeProvider)
 			if !ok || !deviceCodeProv.SupportsDeviceCode() {
 				return fmt.Errorf("%s does not support --device-code", tool)
 			}
-			if err := deviceCodeProv.LoginWithDeviceCode(ctx, prof); err != nil {
-				return fmt.Errorf("device-code login failed: %w", err)
-			}
-		} else {
-			if err := prov.Login(ctx, prof); err != nil {
-				return fmt.Errorf("login failed: %w", err)
-			}
 		}
 
-		fmt.Printf("\nLogin complete for %s/%s\n", tool, name)
-
-		if trackLayers {
-			if freshAuth, err := os.ReadFile(profileAuthPath); err == nil {
-				stale := findStaleLoginLayers(prevAuth, freshAuth, collectLoginLayerCandidates(tool, name, vault, nil))
-				printStaleLoginLayers(cmd.ErrOrStderr(), tool, name, prof, profileAuthPath, stale)
+		err := profileStore.WithLockedProfile(ctx, tool, name, func(prof *profile.Profile) error {
+			// Repair a registered profile's missing home only after ownership
+			// is secured, before handing it to the native login command.
+			if err := prof.EnsureLayout(); err != nil {
+				return fmt.Errorf("prepare profile layout: %w", err)
 			}
+
+			// A fresh login can rotate the refresh token; remember the
+			// replaced generation to identify stale vault and shallow copies.
+			profileAuthPath, trackLayers := loginProfileAuthPath(tool, prof)
+			var prevAuth []byte
+			if trackLayers {
+				prevAuth, _ = os.ReadFile(profileAuthPath)
+			}
+
+			// Native providers join their CommandContext child before returning,
+			// so cancellation cannot release either lock while it is still alive.
+			if deviceCode {
+				if err := deviceCodeProv.LoginWithDeviceCode(ctx, prof); err != nil {
+					return fmt.Errorf("device-code login failed: %w", err)
+				}
+			} else if err := prov.Login(ctx, prof); err != nil {
+				return fmt.Errorf("login failed: %w", err)
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+
+			fmt.Fprintf(cmd.OutOrStdout(), "\nLogin complete for %s/%s\n", tool, name)
+
+			if trackLayers {
+				if freshAuth, err := os.ReadFile(profileAuthPath); err == nil {
+					stale := findStaleLoginLayers(prevAuth, freshAuth, collectLoginLayerCandidates(tool, name, vault, nil))
+					printStaleLoginLayers(cmd.ErrOrStderr(), tool, name, prof, profileAuthPath, stale)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			cmd.SilenceUsage = true
+			return isolatedProfileLoadError(tool, name, err)
 		}
 		return nil
 	},
@@ -2637,6 +2733,7 @@ Examples:
 			Provider: prov,
 			Args:     toolArgs,
 			NoLock:   noLock,
+			Vault:    vault,
 		})
 
 		// A non-zero exit from the wrapped tool is a runtime failure of that

@@ -32,6 +32,33 @@ const (
 )
 
 var errPeerUnavailable = errors.New("safe sync requires a peer with sync protocol 1; update caam on both machines")
+var errPeerFreshness = errors.New("incoming selected credential is not provably newer; existing profile preserved")
+
+func guardedCredentialProvider(provider string) bool {
+	return provider == "claude" || provider == "gemini" || provider == "codex" || seedOnlyProvider(provider)
+}
+
+// These providers have no cross-machine proof that a different selected
+// credential may replace an existing one. Only missing or logical profiles
+// can receive a login, even when the user requests a forced transfer.
+func seedOnlyProvider(provider string) bool {
+	return provider == "cursor" || nativeGrantFile(provider) != ""
+}
+
+// These native profiles can also contain machine-specific configuration
+// (Grok) or a different account's Gemini credentials (Antigravity). Exchange
+// only the selected login and its metadata, while retaining generation checks
+// on the entire original profile.
+func nativeGrantFile(provider string) string {
+	switch provider {
+	case "grok":
+		return "auth.json"
+	case "agy":
+		return "antigravity-oauth-token"
+	default:
+		return ""
+	}
+}
 
 // Credentials travel only within bounded SSH frames, never arguments or errors.
 type peerStream struct{ connection io.ReadWriteCloser }
@@ -109,7 +136,9 @@ func (p *peerStream) receive() (peerMessage, error) {
 func closePeerOnCancellation(ctx context.Context, connection io.Closer) func() {
 	bounded, cancel := context.WithTimeout(ctx, peerSessionTimeout)
 	stopped := make(chan struct{})
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		select {
 		case <-bounded.Done():
 			select {
@@ -126,7 +155,7 @@ func closePeerOnCancellation(ctx context.Context, connection io.Closer) func() {
 		}
 	}()
 	var once sync.Once
-	return func() { once.Do(func() { close(stopped); cancel() }) }
+	return func() { once.Do(func() { close(stopped); cancel(); <-done }) }
 }
 
 type sshPeerConnection struct {
@@ -218,7 +247,7 @@ func ServePeer(ctx context.Context, connection io.ReadWriteCloser) error {
 		return errors.New("invalid safe sync request")
 	}
 	ref := ProfileRef{Provider: request.Provider, Profile: request.Profile}
-	if request.Kind != "open" || vaulttransfer.ValidateProfileRef(ref.Provider, ref.Profile) != nil || (ref.Provider != "claude" && !request.MetadataOnly) {
+	if request.Kind != "open" || vaulttransfer.ValidateProfileRef(ref.Provider, ref.Profile) != nil || (!guardedCredentialProvider(ref.Provider) && !request.MetadataOnly) {
 		return errors.New("invalid safe sync request")
 	}
 	vault, err := resolvePeerVault(request.Vault)
@@ -268,6 +297,11 @@ func ServePeer(ctx context.Context, connection io.ReadWriteCloser) error {
 		}
 		switch decision.Kind {
 		case "pull":
+			if !request.MetadataOnly {
+				if err := inspectPeerCredentials(ref.Provider, captured); err != nil {
+					return reject("invalid_snapshot")
+				}
+			}
 			if err := stream.send(peerMessage{Kind: "ready", OK: true}); err != nil {
 				return err
 			}
@@ -292,7 +326,7 @@ func ServePeer(ctx context.Context, connection io.ReadWriteCloser) error {
 				return reject("destination_exists")
 			}
 			if decision.Snapshot == nil || !decision.Snapshot.Exists || len(decision.Snapshot.Entries) == 0 ||
-				validatePeerSnapshot(decision.Snapshot, request.MetadataOnly) != nil {
+				validatePeerSnapshot(decision.Snapshot, ref.Provider, request.MetadataOnly) != nil {
 				return reject("invalid_snapshot")
 			}
 			if err := stream.send(peerMessage{Kind: "ready", OK: true}); err != nil {
@@ -306,8 +340,13 @@ func ServePeer(ctx context.Context, connection io.ReadWriteCloser) error {
 			if incoming == nil {
 				return reject("invalid_snapshot")
 			}
-			if !request.MetadataOnly && checkClaudeTransferOwner(incoming, captured) != nil {
-				return reject("ownership_conflict")
+			if !request.MetadataOnly {
+				if err := checkGuardedTransfer(ref, incoming, captured); err != nil {
+					if errors.Is(err, errPeerFreshness) {
+						return reject("freshness_conflict")
+					}
+					return reject("ownership_conflict")
+				}
 			}
 			provider := ref.Provider
 			if request.MetadataOnly {
@@ -357,13 +396,14 @@ func snapshotForPeer(snapshot *vaulttransfer.Snapshot, ref ProfileRef, metadataO
 	wire := &peerSnapshot{Exists: snapshot.Exists(), Digest: snapshot.Digest(), source: snapshot}
 	var total int64
 	entries := snapshot.Entries()
+	grantFile := nativeGrantFile(ref.Provider)
 	if !metadataOnly && len(entries) > peerMaxFiles+1 {
 		return nil, errors.New("sync profile has too many entries")
 	}
 	// Bound transferred files before parsers allocate their contents. Excluded
 	// host-local payloads remain part of generation checks, never wire limits.
 	for _, entry := range entries {
-		if entry.Dir || metadataOnly && entry.Name != "meta.json" {
+		if entry.Dir || entry.Name != "meta.json" && (metadataOnly || grantFile != "" && entry.Name != grantFile) {
 			continue
 		}
 		if entry.Size < 0 || entry.Size > peerFileLimit(filepath.ToSlash(entry.Name)) || total > peerMaxTotalBytes-entry.Size {
@@ -389,11 +429,20 @@ func snapshotForPeer(snapshot *vaulttransfer.Snapshot, ref ProfileRef, metadataO
 		sum := sha256.Sum256(wire.metadata)
 		wire.Entries = []peerEntry{{Name: "meta.json", Size: int64(len(wire.metadata)), Checksum: hex.EncodeToString(sum[:])}}
 	} else {
-		if _, err := vaulttransfer.InspectClaude(snapshot); err != nil {
-			return nil, errors.New("invalid sync claude identity")
+		seed, err := isLogicalProfileSeed(snapshot, ref)
+		if err != nil {
+			return nil, err
+		}
+		if !seed {
+			if err := inspectPeerCredentials(ref.Provider, snapshot); err != nil {
+				return nil, err
+			}
 		}
 		for _, entry := range entries {
 			if entry.Name == "." {
+				continue
+			}
+			if grantFile != "" && entry.Name != grantFile && entry.Name != "meta.json" {
 				continue
 			}
 			next := peerEntry{Name: filepath.ToSlash(entry.Name), Dir: entry.Dir}
@@ -404,7 +453,7 @@ func snapshotForPeer(snapshot *vaulttransfer.Snapshot, ref ProfileRef, metadataO
 			wire.Entries = append(wire.Entries, next)
 		}
 	}
-	if err := validatePeerSnapshot(wire, metadataOnly); err != nil {
+	if err := validatePeerSnapshot(wire, ref.Provider, metadataOnly); err != nil {
 		return nil, err
 	}
 	return wire, nil
@@ -429,7 +478,94 @@ func sanitizePeerMetadata(data []byte, ref ProfileRef) ([]byte, error) {
 	}
 	return json.Marshal(value)
 }
-func validatePeerSnapshot(wire *peerSnapshot, metadataOnly bool) error {
+
+// isLogicalProfileSeed recognizes only the complete metadata-only layout the
+// host-local writer creates. It is a destination with no saved authentication,
+// never an authentication source. Extra artifacts, ownership records, unknown
+// metadata, duplicate fields and incomplete files cannot acquire this status.
+func isLogicalProfileSeed(snapshot *vaulttransfer.Snapshot, ref ProfileRef) (bool, error) {
+	if snapshot == nil || !snapshot.Exists() {
+		return false, nil
+	}
+	entries := snapshot.Entries()
+	if len(entries) != 2 || entries[0].Name != "." || !entries[0].Dir ||
+		entries[1].Name != "meta.json" || !entries[1].Mode.IsRegular() || entries[1].Size > peerFileLimit("meta.json") {
+		return false, nil
+	}
+	if err := snapshot.Check(); err != nil {
+		return false, errors.New("logical sync profile changed")
+	}
+	data, exists, err := snapshot.ReadFile("meta.json")
+	if err != nil || !exists {
+		return false, errors.New("cannot read logical sync metadata")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	start, err := decoder.Token()
+	if err != nil || start != json.Delim('{') {
+		return false, nil
+	}
+	seen := map[string]bool{}
+	for decoder.More() {
+		token, err := decoder.Token()
+		key, ok := token.(string)
+		if err != nil || !ok || seen[key] {
+			return false, nil
+		}
+		seen[key] = true
+		var raw json.RawMessage
+		if decoder.Decode(&raw) != nil {
+			return false, nil
+		}
+		if key == "tags" {
+			var tags []json.RawMessage
+			if json.Unmarshal(raw, &tags) != nil || len(tags) == 0 {
+				return false, nil
+			}
+			for _, tag := range tags {
+				var value string
+				if len(tag) == 0 || tag[0] != '"' || json.Unmarshal(tag, &value) != nil {
+					return false, nil
+				}
+			}
+			continue
+		}
+		var value string
+		if len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &value) != nil {
+			return false, nil
+		}
+		switch key {
+		case "tool":
+			if value != ref.Provider {
+				return false, nil
+			}
+		case "profile":
+			if value != ref.Profile {
+				return false, nil
+			}
+		case "type":
+			if value != "user" {
+				return false, nil
+			}
+		case "description":
+			if value == "" {
+				return false, nil
+			}
+		default:
+			return false, nil
+		}
+	}
+	end, err := decoder.Token()
+	if err != nil || end != json.Delim('}') {
+		return false, nil
+	}
+	var trailing any
+	if decoder.Decode(&trailing) != io.EOF {
+		return false, nil
+	}
+	return seen["tool"] && seen["profile"] && seen["type"], nil
+}
+
+func validatePeerSnapshot(wire *peerSnapshot, provider string, metadataOnly bool) error {
 	if wire == nil || len(wire.Entries) > peerMaxFiles {
 		return errors.New("invalid sync snapshot")
 	}
@@ -442,8 +578,12 @@ func validatePeerSnapshot(wire *peerSnapshot, metadataOnly bool) error {
 	}
 	seen := map[string]bool{}
 	prefixes := map[string]string{}
+	grantFile := nativeGrantFile(provider)
 	var total int64
 	for _, entry := range wire.Entries {
+		if grantFile != "" && (entry.Dir || entry.Name != grantFile && entry.Name != "meta.json") {
+			return errors.New("unexpected file in native login transfer")
+		}
 		if !utf8.ValidString(entry.Name) || vaulttransfer.ValidateRelativePath(entry.Name) != nil {
 			return errors.New("invalid sync profile path")
 		}
@@ -574,7 +714,7 @@ func newPeerIncomingStage(vault string) (string, func(), error) {
 
 func receivePeerSnapshot(stream *peerStream, vault string, wire *peerSnapshot, ref ProfileRef, metadataOnly bool) (*vaulttransfer.Snapshot, func(), error) {
 	noop := func() {}
-	if err := validatePeerSnapshot(wire, metadataOnly); err != nil {
+	if err := validatePeerSnapshot(wire, ref.Provider, metadataOnly); err != nil {
 		return nil, noop, err
 	}
 	if !wire.Exists || len(wire.Entries) == 0 {
@@ -668,7 +808,139 @@ func receivePeerFile(stream *peerStream, target string, entry peerEntry) error {
 		received += int64(len(message.Data))
 	}
 }
-func checkClaudeTransferOwner(source, destination *vaulttransfer.Snapshot) error {
+
+// Compare the complete validated native credential file byte-for-byte.
+// Neither identity hints, file timestamps nor an apparent token expiry
+// establish a safe ordering for independently renewed grants.
+func inspectNativeGrant(provider string, snapshot *vaulttransfer.Snapshot) ([sha256.Size]byte, error) {
+	var zero [sha256.Size]byte
+	name := nativeGrantFile(provider)
+	if name == "" || snapshot == nil {
+		return zero, errors.New("native login snapshot is unavailable")
+	}
+	for _, entry := range snapshot.Entries() {
+		if entry.Name == name || entry.Name == "meta.json" {
+			if entry.Dir || entry.Size > authfile.MaxDiscoveryFileBytes {
+				return zero, errors.New("invalid native login file")
+			}
+		} else if strings.EqualFold(entry.Name, name) || strings.EqualFold(entry.Name, "meta.json") {
+			return zero, errors.New("native login file has noncanonical casing")
+		}
+	}
+	data, present, err := snapshot.ReadFile(name)
+	if err != nil || !present {
+		return zero, errors.New("selected native login file is unavailable")
+	}
+	switch provider {
+	case "grok":
+		if authfile.ValidateGrokOAuthGrant(data) != nil {
+			return zero, errors.New("sync requires one native Grok OAuth grant")
+		}
+	case "agy":
+		if authfile.ValidateAgyGrant(data) != nil {
+			return zero, errors.New("sync requires a valid native Antigravity grant")
+		}
+	default:
+		return zero, errors.New("unsupported native login transfer")
+	}
+	return sha256.Sum256(data), nil
+}
+
+func inspectPeerCredentials(provider string, snapshot *vaulttransfer.Snapshot) error {
+	switch provider {
+	case "claude":
+		observed, err := vaulttransfer.InspectClaude(snapshot)
+		if err != nil || !observed.HasSelectedAuth {
+			return errors.New("invalid sync Claude identity")
+		}
+	case "gemini":
+		if _, err := vaulttransfer.InspectGemini(snapshot); err != nil {
+			return errors.New("invalid or externally selected sync Gemini credentials")
+		}
+	case "codex":
+		if _, err := vaulttransfer.InspectCodex(snapshot); err != nil {
+			return errors.New("invalid or externally selected sync Codex credentials")
+		}
+	case "cursor":
+		if _, err := vaulttransfer.InspectCursor(snapshot); err != nil {
+			return errors.New("invalid or uncaptured sync Cursor credentials")
+		}
+	case "grok", "agy":
+		_, err := inspectNativeGrant(provider, snapshot)
+		return err
+	default:
+		return errors.New("unsupported guarded credential provider")
+	}
+	return nil
+}
+
+func checkGuardedTransfer(ref ProfileRef, source, destination *vaulttransfer.Snapshot) error {
+	// Handshake snapshots may describe a logical seed. Publication still
+	// requires selected authentication on the incoming side on both hosts.
+	if err := inspectPeerCredentials(ref.Provider, source); err != nil {
+		return err
+	}
+	seed, err := isLogicalProfileSeed(destination, ref)
+	if err != nil {
+		return err
+	}
+	if seed {
+		return nil
+	}
+	provider := ref.Provider
+	if seedOnlyProvider(provider) {
+		if !destination.Exists() {
+			return nil
+		}
+		if err := checkSameSelectedLogin(provider, destination, source); err != nil {
+			return err
+		}
+		// Even a sender bypassing its planner must preserve this destination.
+		return errPeerFreshness
+	}
+	if provider == "codex" {
+		incoming, err := vaulttransfer.InspectCodex(source)
+		if err != nil {
+			return errors.New("invalid incoming Codex credentials")
+		}
+		if !destination.Exists() {
+			return nil
+		}
+		previous, err := vaulttransfer.InspectCodex(destination)
+		if err != nil {
+			return errors.New("invalid destination Codex credentials")
+		}
+		if err := vaulttransfer.CheckCodexReplacement(previous, incoming); err != nil {
+			return err
+		}
+		if previous.ExpiresAt.IsZero() || incoming.ExpiresAt.IsZero() || !incoming.ExpiresAt.After(previous.ExpiresAt) {
+			return errPeerFreshness
+		}
+		return nil
+	}
+	if provider == "gemini" {
+		incoming, err := vaulttransfer.InspectGemini(source)
+		if err != nil {
+			return errors.New("invalid incoming Gemini credentials")
+		}
+		if !destination.Exists() {
+			return nil
+		}
+		previous, err := vaulttransfer.InspectGemini(destination)
+		if err != nil {
+			return errors.New("invalid destination Gemini credentials")
+		}
+		if err := vaulttransfer.CheckGeminiReplacement(previous, incoming); err != nil {
+			return err
+		}
+		if previous.ExpiresAt.IsZero() || incoming.ExpiresAt.IsZero() || !incoming.ExpiresAt.After(previous.ExpiresAt) {
+			return errPeerFreshness
+		}
+		return nil
+	}
+	if provider != "claude" {
+		return errors.New("unsupported guarded credential provider")
+	}
 	incoming, err := vaulttransfer.InspectClaude(source)
 	if err != nil {
 		return errors.New("invalid incoming claude identity")
@@ -685,7 +957,9 @@ func checkClaudeTransferOwner(source, destination *vaulttransfer.Snapshot) error
 func peerResultError(message peerMessage) error {
 	switch message.Code {
 	case "ownership_conflict":
-		return errors.New("peer rejected different or unverified claude ownership; existing profile preserved")
+		return errors.New("peer rejected different or unverified credential ownership; existing profile preserved")
+	case "freshness_conflict":
+		return errPeerFreshness
 	case "generation_changed", "destination_exists":
 		return errors.New("peer profile changed during sync; retry")
 	case "lock_unavailable":
@@ -727,7 +1001,7 @@ func (s *Syncer) syncGuardedProfile(ctx context.Context, client *SSHClient, mach
 		return nil, errors.New("invalid local sync profile path")
 	}
 	planned := false
-	err := authfile.NewVault(s.vaultPath).WithMutationLock(func() error {
+	err := authfile.NewVault(s.vaultPath).WithMutationLockContext(ctx, func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -738,6 +1012,14 @@ func (s *Syncer) syncGuardedProfile(ctx context.Context, client *SSHClient, mach
 		local, err := vaulttransfer.Capture(localPath)
 		if err != nil {
 			return errors.New("cannot capture local sync profile")
+		}
+		if s.expectedLocalDigest != "" && local.Digest() != s.expectedLocalDigest {
+			return errors.New("queued source changed before transfer; newer saved profile was preserved")
+		}
+		if s.beforeTransfer != nil {
+			if err := s.beforeTransfer(ctx); err != nil {
+				return err
+			}
 		}
 		dial := s.peerDial
 		if dial == nil {
@@ -780,12 +1062,17 @@ func (s *Syncer) syncGuardedProfile(ctx context.Context, client *SSHClient, mach
 		if local.Check() != nil {
 			return errors.New("local sync profile changed; retry")
 		}
+		if s.beforeTransfer != nil {
+			if err := s.beforeTransfer(ctx); err != nil {
+				return err
+			}
+		}
 		if op.Direction == SyncPull {
 			if op.PayloadExcluded && local.Exists() {
 				return errors.New("host-local metadata cannot replace an existing profile")
 			}
 			if !op.PayloadExcluded {
-				if err := checkClaudeTransferOwner(remote, local); err != nil {
+				if err := checkGuardedTransfer(ref, remote, local); err != nil {
 					return err
 				}
 			}
@@ -803,6 +1090,11 @@ func (s *Syncer) syncGuardedProfile(ctx context.Context, client *SSHClient, mach
 			recovery, publicationErr := vaulttransfer.Publish(remote, local, &vaulttransfer.Options{
 				Provider: provider,
 				CheckSource: func() error {
+					if s.beforeTransfer != nil {
+						if err := s.beforeTransfer(ctx); err != nil {
+							return err
+						}
+					}
 					if _, err := vaulttransfer.ProfilePath(s.vaultPath, ref.Provider, ref.Profile); err != nil {
 						return errors.New("local vault path changed during publication")
 					}
@@ -823,6 +1115,11 @@ func (s *Syncer) syncGuardedProfile(ctx context.Context, client *SSHClient, mach
 			}
 			return finishErr
 		}
+		if !op.PayloadExcluded {
+			if err := inspectPeerCredentials(ref.Provider, local); err != nil {
+				return err
+			}
+		}
 		outgoing, err := snapshotForPeer(local, ref, op.PayloadExcluded)
 		if err != nil {
 			return err
@@ -841,6 +1138,11 @@ func (s *Syncer) syncGuardedProfile(ctx context.Context, client *SSHClient, mach
 		if ready.Kind != "ready" || !ready.OK {
 			return errors.New("peer rejected sync snapshot")
 		}
+		if s.beforeTransfer != nil {
+			if err := s.beforeTransfer(ctx); err != nil {
+				return err
+			}
+		}
 		if err := sendPeerSnapshotData(stream, outgoing); err != nil {
 			return err
 		}
@@ -852,7 +1154,11 @@ func (s *Syncer) syncGuardedProfile(ctx context.Context, client *SSHClient, mach
 			switch message.Kind {
 			case "check_source":
 				_, pathErr := vaulttransfer.ProfilePath(s.vaultPath, ref.Provider, ref.Profile)
-				if err := stream.send(peerMessage{Kind: "source_checked", OK: pathErr == nil && local.Check() == nil}); err != nil {
+				var permissionErr error
+				if s.beforeTransfer != nil {
+					permissionErr = s.beforeTransfer(ctx)
+				}
+				if err := stream.send(peerMessage{Kind: "source_checked", OK: pathErr == nil && permissionErr == nil && local.Check() == nil}); err != nil {
 					return err
 				}
 			case "result":
@@ -894,6 +1200,44 @@ func planGuardedSync(op *SyncOperation, local, remote *vaulttransfer.Snapshot, w
 	}
 	if wire.Exists && remote == nil {
 		return errors.New("peer profile has no transferable credentials")
+	}
+	ref := ProfileRef{Provider: op.Provider, Profile: op.Profile}
+	localSeed, err := isLogicalProfileSeed(local, ref)
+	if err != nil {
+		return err
+	}
+	remoteSeed, err := isLogicalProfileSeed(remote, ref)
+	if err != nil {
+		return err
+	}
+	if localSeed || remoteSeed {
+		switch {
+		case (localSeed || !local.Exists()) && (remoteSeed || !wire.Exists):
+			op.Note = "logical profiles have no saved authentication to replicate"
+		case localSeed:
+			if err := inspectPeerCredentials(op.Provider, remote); err != nil {
+				return err
+			}
+			op.Direction = SyncPull
+		case remoteSeed:
+			if err := inspectPeerCredentials(op.Provider, local); err != nil {
+				return err
+			}
+			op.Direction = SyncPush
+		}
+		if op.Direction != SyncSkip {
+			warnIfRotatingReplicate(op)
+		}
+		return nil
+	}
+	if op.Provider == "gemini" {
+		return planGuardedGeminiSync(op, local, remote, wire.Exists)
+	}
+	if op.Provider == "codex" {
+		return planGuardedCodexSync(op, local, remote, wire.Exists)
+	}
+	if seedOnlyProvider(op.Provider) {
+		return planGuardedSeedSync(op, local, remote, wire.Exists)
 	}
 	if !local.Exists() {
 		if _, err := vaulttransfer.InspectClaude(remote); err != nil {
@@ -947,6 +1291,148 @@ func planGuardedSync(op *SyncOperation, local, remote *vaulttransfer.Snapshot, w
 	warnIfRotatingReplicate(op)
 	return nil
 }
+
+func planGuardedSeedSync(op *SyncOperation, local, remote *vaulttransfer.Snapshot, remoteExists bool) error {
+	if !local.Exists() {
+		if err := inspectPeerCredentials(op.Provider, remote); err != nil {
+			return err
+		}
+		op.Direction = SyncPull
+		return nil
+	}
+	if !remoteExists {
+		if err := inspectPeerCredentials(op.Provider, local); err != nil {
+			return err
+		}
+		op.Direction = SyncPush
+		return nil
+	}
+	if err := checkSameSelectedLogin(op.Provider, local, remote); err != nil {
+		return err
+	}
+	op.Note = "selected credentials match; existing profiles preserved"
+	return nil
+}
+
+func checkSameSelectedLogin(provider string, local, remote *vaulttransfer.Snapshot) error {
+	if provider != "cursor" {
+		left, err := inspectNativeGrant(provider, local)
+		if err != nil {
+			return err
+		}
+		right, err := inspectNativeGrant(provider, remote)
+		if err != nil {
+			return err
+		}
+		if left != right {
+			return errors.New("selected native credentials differ; use a separate profile name")
+		}
+		return nil
+	}
+	localIdentity, err := vaulttransfer.InspectCursor(local)
+	if err != nil {
+		return errors.New("invalid selected local Cursor credentials")
+	}
+	remoteIdentity, err := vaulttransfer.InspectCursor(remote)
+	if err != nil {
+		return errors.New("invalid selected peer Cursor credentials")
+	}
+	// Browser sessions do not renew. A saved API key can mint another cached
+	// token, but that cache cannot order or replace the selected key itself.
+	return vaulttransfer.CheckCursorReplacement(localIdentity, remoteIdentity)
+}
+
+func planGuardedGeminiSync(op *SyncOperation, local, remote *vaulttransfer.Snapshot, remoteExists bool) error {
+	if !local.Exists() {
+		if err := inspectPeerCredentials("gemini", remote); err != nil {
+			return err
+		}
+		op.Direction = SyncPull
+		return nil
+	}
+	if !remoteExists {
+		if err := inspectPeerCredentials("gemini", local); err != nil {
+			return err
+		}
+		op.Direction = SyncPush
+		return nil
+	}
+	localIdentity, err := vaulttransfer.InspectGemini(local)
+	if err != nil {
+		return errors.New("invalid selected local Gemini credentials")
+	}
+	remoteIdentity, err := vaulttransfer.InspectGemini(remote)
+	if err != nil {
+		return errors.New("invalid selected peer Gemini credentials")
+	}
+	// Compare the selected grant before expiry, so unknown/equal deadlines
+	// cannot conceal a same-name different account or authentication method.
+	if err := vaulttransfer.CheckGeminiReplacement(localIdentity, remoteIdentity); err != nil {
+		return err
+	}
+	op.LocalFreshness = &TokenFreshness{Provider: "gemini", Profile: op.Profile, ExpiresAt: localIdentity.ExpiresAt, IsExpired: !localIdentity.ExpiresAt.IsZero() && time.Now().After(localIdentity.ExpiresAt), Source: "local"}
+	op.RemoteFreshness = &TokenFreshness{Provider: "gemini", Profile: op.Profile, ExpiresAt: remoteIdentity.ExpiresAt, IsExpired: !remoteIdentity.ExpiresAt.IsZero() && time.Now().After(remoteIdentity.ExpiresAt), Source: "peer"}
+	if localIdentity.ExpiresAt.IsZero() || remoteIdentity.ExpiresAt.IsZero() {
+		op.Note = "selected Gemini credential expiry is unavailable; existing profiles preserved"
+		return nil
+	}
+	switch {
+	case localIdentity.ExpiresAt.After(remoteIdentity.ExpiresAt):
+		op.Direction = SyncPush
+	case remoteIdentity.ExpiresAt.After(localIdentity.ExpiresAt):
+		op.Direction = SyncPull
+	}
+	return nil
+}
+
+func planGuardedCodexSync(op *SyncOperation, local, remote *vaulttransfer.Snapshot, remoteExists bool) error {
+	if !local.Exists() {
+		if err := inspectPeerCredentials("codex", remote); err != nil {
+			return err
+		}
+		op.Direction = SyncPull
+		warnIfRotatingReplicate(op)
+		return nil
+	}
+	if !remoteExists {
+		if err := inspectPeerCredentials("codex", local); err != nil {
+			return err
+		}
+		op.Direction = SyncPush
+		warnIfRotatingReplicate(op)
+		return nil
+	}
+	localIdentity, err := vaulttransfer.InspectCodex(local)
+	if err != nil {
+		return errors.New("invalid selected local Codex credentials")
+	}
+	remoteIdentity, err := vaulttransfer.InspectCodex(remote)
+	if err != nil {
+		return errors.New("invalid selected peer Codex credentials")
+	}
+	// A shared label or later expiry must never hide a changed workspace,
+	// different selected key, or unverified rotating refresh-token family.
+	if err := vaulttransfer.CheckCodexReplacement(localIdentity, remoteIdentity); err != nil {
+		return err
+	}
+	op.LocalFreshness = &TokenFreshness{Provider: "codex", Profile: op.Profile, ExpiresAt: localIdentity.ExpiresAt, IsExpired: !localIdentity.ExpiresAt.IsZero() && time.Now().After(localIdentity.ExpiresAt), Source: "local"}
+	op.RemoteFreshness = &TokenFreshness{Provider: "codex", Profile: op.Profile, ExpiresAt: remoteIdentity.ExpiresAt, IsExpired: !remoteIdentity.ExpiresAt.IsZero() && time.Now().After(remoteIdentity.ExpiresAt), Source: "peer"}
+	if localIdentity.ExpiresAt.IsZero() || remoteIdentity.ExpiresAt.IsZero() {
+		op.Note = "selected Codex credential expiry is unavailable; existing profiles preserved"
+		return nil
+	}
+	switch {
+	case localIdentity.ExpiresAt.After(remoteIdentity.ExpiresAt):
+		op.Direction = SyncPush
+	case remoteIdentity.ExpiresAt.After(localIdentity.ExpiresAt):
+		op.Direction = SyncPull
+	}
+	if op.Direction != SyncSkip {
+		warnIfRotatingReplicate(op)
+	}
+	return nil
+}
+
 func capturedClaudeFreshness(snapshot *vaulttransfer.Snapshot, profile string) (*TokenFreshness, error) {
 	for _, name := range []string{".credentials.json", "auth.json", ".claude.json"} {
 		data, exists, err := snapshot.ReadFile(name)

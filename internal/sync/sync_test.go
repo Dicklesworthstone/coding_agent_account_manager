@@ -1,7 +1,12 @@
 package sync
 
 import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -1372,32 +1377,31 @@ func TestSyncStateSaveNilPool(t *testing.T) {
 	}
 }
 
-// TestSyncStateSaveQueueTrimming tests that Save trims queue to max size.
-func TestSyncStateSaveQueueTrimming(t *testing.T) {
+// A full retry queue rejects new work without evicting older requests or
+// publishing the other files from an otherwise successful stale Save.
+func TestSyncStateSaveQueueCapacityPreservesPending(t *testing.T) {
 	tmpDir := t.TempDir()
 	state := NewSyncState(tmpDir)
-
-	// Set a small max size for testing
 	state.Queue.MaxSize = 5
-
-	// Add more entries than max
-	for i := 0; i < 10; i++ {
-		state.Queue.Entries = append(state.Queue.Entries, QueueEntry{
-			Provider: "claude",
-			Profile:  "test",
-			Machine:  "m" + string(rune('0'+i)),
-			AddedAt:  time.Now(),
-		})
+	for i := 0; i < 5; i++ {
+		state.AddToQueue("claude", "test", fmt.Sprintf("m%d", i), "offline")
 	}
-
 	if err := state.Save(); err != nil {
-		t.Fatalf("Save failed: %v", err)
+		t.Fatal(err)
 	}
-
-	// Queue should be trimmed
-	if len(state.Queue.Entries) != 5 {
-		t.Errorf("Queue len after save = %d, want 5", len(state.Queue.Entries))
+	before := syncStateFileContents(t, tmpDir)
+	state.Pool.Enable()
+	state.AddToHistory(HistoryEntry{Timestamp: time.Now(), Profile: "unsaved"})
+	for i := 5; i < 10; i++ {
+		state.AddToQueue("claude", "test", fmt.Sprintf("m%d", i), "offline")
 	}
+	if err := state.Save(); !errors.Is(err, ErrSyncQueueFull) {
+		t.Fatalf("Save error = %v, want ErrSyncQueueFull", err)
+	}
+	if len(state.Queue.Entries) != 10 {
+		t.Fatalf("in-memory pending requests = %d, want all 10", len(state.Queue.Entries))
+	}
+	assertSyncStateFileContents(t, tmpDir, before)
 }
 
 // TestSyncStateSaveHistoryTrimming tests that Save trims history to max size.
@@ -2033,5 +2037,691 @@ func TestDefaultAutoSyncConfig(t *testing.T) {
 	}
 	if config.Verbose {
 		t.Error("Verbose should default to false")
+	}
+}
+
+func readSyncStateForTest(t *testing.T, basePath string) *SyncState {
+	t.Helper()
+	state, err := ReadSyncState(context.Background(), basePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return state
+}
+
+func saveSyncStateForTest(t *testing.T, state *SyncState) {
+	t.Helper()
+	if err := state.Save(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func syncStateFileContents(t *testing.T, basePath string) map[string]string {
+	t.Helper()
+	result := make(map[string]string)
+	for _, name := range []string{poolFileName, queueFileName, historyFileName} {
+		data, err := os.ReadFile(filepath.Join(basePath, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		result[name] = string(data)
+	}
+	return result
+}
+
+func assertSyncStateFileContents(t *testing.T, basePath string, before map[string]string) {
+	t.Helper()
+	for name, want := range before {
+		data, err := os.ReadFile(filepath.Join(basePath, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(data) != want {
+			t.Errorf("%s changed despite rejected state update", name)
+		}
+	}
+}
+
+func TestSyncStateSaveMergesStaleWriters(t *testing.T) {
+	dir := t.TempDir()
+	seed := NewSyncState(dir)
+	machine := NewMachine("original", "old.example")
+	if err := seed.Pool.AddMachine(machine); err != nil {
+		t.Fatal(err)
+	}
+	seed.Pool.Enable()
+	seed.Pool.EnableAutoSync()
+	seed.AddToQueue("claude", "existing", machine.ID, "offline")
+	seed.AddToHistory(HistoryEntry{Timestamp: time.Now(), Profile: "seed"})
+	saveSyncStateForTest(t, seed)
+
+	worker := readSyncStateForTest(t, dir)
+	editor := readSyncStateForTest(t, dir)
+	editor.Pool.Disable()
+	editor.Pool.DisableAutoSync()
+	editor.Pool.GetMachine(machine.ID).Address = "new.example"
+	if err := editor.Pool.AddMachine(NewMachine("added", "added.example")); err != nil {
+		t.Fatal(err)
+	}
+	editor.AddToQueue("gemini", "published", machine.ID, "offline")
+	editor.AddToHistory(HistoryEntry{Timestamp: time.Now(), Profile: "configuration"})
+	saveSyncStateForTest(t, editor)
+
+	worker.Pool.GetMachine(machine.ID).RecordSync()
+	worker.AddToQueue("claude", "retry", machine.ID, "offline")
+	worker.AddToHistory(HistoryEntry{Timestamp: time.Now(), Profile: "finished"})
+	saveSyncStateForTest(t, worker)
+	saveSyncStateForTest(t, worker)
+
+	got := readSyncStateForTest(t, dir)
+	if got.Pool.Enabled || got.Pool.AutoSync {
+		t.Fatal("stale worker re-enabled disabled sync")
+	}
+	if got.Pool.MachineCount() != 2 || got.Pool.GetMachine(machine.ID).Address != "new.example" {
+		t.Fatal("stale worker lost independently saved machine configuration")
+	}
+	if got.Pool.GetMachine(machine.ID).Status != StatusUnknown || !got.Pool.GetMachine(machine.ID).LastSync.IsZero() {
+		t.Fatal("completion for the old address marked the newly configured destination as synced")
+	}
+	if len(got.Queue.Entries) != 3 {
+		t.Fatalf("pending entries = %d, want all three writers' requests", len(got.Queue.Entries))
+	}
+	if len(got.History.Entries) != 3 {
+		t.Fatalf("history entries = %d, want each event once", len(got.History.Entries))
+	}
+	seen := make(map[string]bool)
+	for _, entry := range got.History.Entries {
+		if entry.ID == "" || seen[entry.ID] {
+			t.Fatalf("history event is missing its unique identity: %#v", entry)
+		}
+		seen[entry.ID] = true
+	}
+}
+
+func TestSyncPoolSaveMergesIndependentMachineFields(t *testing.T) {
+	dir := t.TempDir()
+	seed := NewSyncPool()
+	seed.SetBasePath(dir)
+	machine := NewMachine("target", "old.example")
+	if err := seed.AddMachine(machine); err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.Save(); err != nil {
+		t.Fatal(err)
+	}
+	load := func() *SyncPool {
+		pool := NewSyncPool()
+		pool.SetBasePath(dir)
+		if err := pool.Load(); err != nil {
+			t.Fatal(err)
+		}
+		return pool
+	}
+	address, key := load(), load()
+	address.GetMachine(machine.ID).Address = "new.example"
+	if err := address.Save(); err != nil {
+		t.Fatal(err)
+	}
+	key.GetMachine(machine.ID).SSHKeyPath = "/selected/key"
+	if err := key.Save(); err != nil {
+		t.Fatal(err)
+	}
+	got := load().GetMachine(machine.ID)
+	if got.Address != "new.example" || got.SSHKeyPath != "/selected/key" {
+		t.Fatalf("independent machine edits were lost: %#v", got)
+	}
+}
+
+func TestSyncStateSaveDoesNotRecreateRemovedMachine(t *testing.T) {
+	dir := t.TempDir()
+	seed := NewSyncState(dir)
+	machine := NewMachine("target", "host.example")
+	if err := seed.Pool.AddMachine(machine); err != nil {
+		t.Fatal(err)
+	}
+	saveSyncStateForTest(t, seed)
+	worker, editor := readSyncStateForTest(t, dir), readSyncStateForTest(t, dir)
+	if err := editor.Pool.RemoveMachine(machine.ID); err != nil {
+		t.Fatal(err)
+	}
+	saveSyncStateForTest(t, editor)
+	worker.Pool.GetMachine(machine.ID).RecordSync()
+	worker.AddToHistory(HistoryEntry{Timestamp: time.Now(), Machine: machine.Name, Success: true})
+	saveSyncStateForTest(t, worker)
+	got := readSyncStateForTest(t, dir)
+	if got.Pool.GetMachine(machine.ID) != nil {
+		t.Fatal("stale completion recreated a removed machine")
+	}
+	if len(got.History.Entries) != 1 {
+		t.Fatal("completion history was lost when its machine was removed")
+	}
+}
+
+func TestSyncStateConflictingConfigurationPreservesFiles(t *testing.T) {
+	dir := t.TempDir()
+	seed := NewSyncState(dir)
+	machine := NewMachine("target", "original.example")
+	if err := seed.Pool.AddMachine(machine); err != nil {
+		t.Fatal(err)
+	}
+	saveSyncStateForTest(t, seed)
+	first, second := readSyncStateForTest(t, dir), readSyncStateForTest(t, dir)
+	first.Pool.GetMachine(machine.ID).Address = "first.example"
+	second.Pool.GetMachine(machine.ID).Address = "second.example"
+	saveSyncStateForTest(t, first)
+	before := syncStateFileContents(t, dir)
+	second.AddToQueue("claude", "also-unsaved", machine.ID, "offline")
+	if err := second.Save(); !errors.Is(err, ErrSyncStateConflict) {
+		t.Fatalf("conflicting save error = %v, want ErrSyncStateConflict", err)
+	}
+	assertSyncStateFileContents(t, dir, before)
+}
+
+func TestSyncerCloseDoesNotRestoreAcknowledgedRetry(t *testing.T) {
+	dir := t.TempDir()
+	seed := NewSyncState(dir)
+	seed.AddToQueue("claude", "account", "target", "offline")
+	saveSyncStateForTest(t, seed)
+	caller := readSyncStateForTest(t, dir)
+	syncer := &Syncer{state: readSyncStateForTest(t, dir), pool: NewConnectionPool(DefaultConnectOptions())}
+	caller.RemoveFromQueue("claude", "account", "target")
+	saveSyncStateForTest(t, caller)
+	syncer.state.AddToHistory(HistoryEntry{Timestamp: time.Now(), Profile: "account", Success: true})
+	if err := syncer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got := readSyncStateForTest(t, dir)
+	if len(got.Queue.Entries) != 0 || len(got.History.Entries) != 1 {
+		t.Fatalf("Close restored a completed retry or lost its history: queue=%d history=%d", len(got.Queue.Entries), len(got.History.Entries))
+	}
+}
+
+func TestSyncStateQueueGenerationFencesStaleResults(t *testing.T) {
+	for _, outcome := range []string{"acknowledgement", "failure"} {
+		t.Run(outcome, func(t *testing.T) {
+			dir := t.TempDir()
+			seed := NewSyncState(dir)
+			seed.Queue.Entries = append(seed.Queue.Entries, QueueEntry{
+				VaultPath: "/vault/a", Provider: "gemini", Profile: "account", Machine: "target",
+				Generation: "observed", SourceDigest: "old-digest", AddedAt: time.Now(),
+			})
+			saveSyncStateForTest(t, seed)
+			stale := readSyncStateForTest(t, dir)
+			if err := UpdateSyncState(context.Background(), dir, func(current *SyncState) error {
+				current.Queue.Entries[0].Generation = "new-publication"
+				current.Queue.Entries[0].SourceDigest = "new-digest"
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if outcome == "acknowledgement" {
+				stale.Queue.Entries = nil
+			} else {
+				stale.Queue.Entries[0].Attempts++
+				stale.Queue.Entries[0].LastError = "old attempt failed"
+			}
+			saveSyncStateForTest(t, stale)
+			got := readSyncStateForTest(t, dir)
+			if len(got.Queue.Entries) != 1 || got.Queue.Entries[0].Generation != "new-publication" || got.Queue.Entries[0].SourceDigest != "new-digest" || got.Queue.Entries[0].LastError != "" {
+				t.Fatalf("stale result replaced new pending work: %#v", got.Queue.Entries)
+			}
+		})
+	}
+}
+
+func TestSyncStateStaleFailureCannotResurrectCompletedWork(t *testing.T) {
+	dir := t.TempDir()
+	seed := NewSyncState(dir)
+	seed.AddToQueue("claude", "account", "target", "offline")
+	saveSyncStateForTest(t, seed)
+	stale := readSyncStateForTest(t, dir)
+	observed := stale.Queue.Entries[0]
+	if err := UpdateSyncState(context.Background(), dir, func(current *SyncState) error {
+		if current.Queue.Entries[0].Generation != observed.Generation {
+			return errors.New("unexpected test generation")
+		}
+		current.Queue.Completed[observed.Key()] = "delivered-digest"
+		current.Queue.Entries = nil
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stale.AddToQueue("claude", "account", "target", "stale network failure")
+	saveSyncStateForTest(t, stale)
+	got := readSyncStateForTest(t, dir)
+	if len(got.Queue.Entries) != 0 || got.Queue.Completed[observed.Key()] != "delivered-digest" {
+		t.Fatalf("stale failure undid durable completion: %#v", got.Queue)
+	}
+}
+
+func TestSyncStateSavedRequestCanBeAcknowledgedWithoutReload(t *testing.T) {
+	dir := t.TempDir()
+	state := NewSyncState(dir)
+	state.AddToQueue("claude", "account", "target", "offline")
+	saveSyncStateForTest(t, state)
+	state.RemoveFromQueue("claude", "account", "target")
+	saveSyncStateForTest(t, state)
+	if got := readSyncStateForTest(t, dir); len(got.Queue.Entries) != 0 {
+		t.Fatal("JSON time normalization prevented acknowledgement of the saved generation")
+	}
+}
+
+func TestSyncStateLegacyQueueMutationPreservesVaultNamespaces(t *testing.T) {
+	dir := t.TempDir()
+	state := NewSyncState(dir)
+	for _, vaultPath := range []string{"/vault/a", "/vault/b"} {
+		state.Queue.Entries = append(state.Queue.Entries, QueueEntry{
+			VaultPath: vaultPath, Provider: "gemini", Profile: "account", Machine: "target", SourceDigest: vaultPath,
+		})
+	}
+	state.AddToQueue("gemini", "account", "target", "legacy retry")
+	saveSyncStateForTest(t, state)
+	state.AddToQueue("gemini", "account", "target", "another legacy retry")
+	state.RemoveFromQueue("gemini", "account", "target")
+	saveSyncStateForTest(t, state)
+	got := readSyncStateForTest(t, dir)
+	if len(got.Queue.Entries) != 2 || got.Queue.Entries[0].Key() == got.Queue.Entries[1].Key() {
+		t.Fatalf("independent vault queues were conflated: %#v", got.Queue.Entries)
+	}
+	for _, entry := range got.Queue.Entries {
+		if entry.VaultPath == "" || entry.SourceDigest != entry.VaultPath || entry.Attempts != 0 || entry.LastError != "" {
+			t.Fatalf("legacy retry mutated an automatic vault request: %#v", entry)
+		}
+	}
+}
+
+func TestSyncStateCorruptFilesAreNotReset(t *testing.T) {
+	for _, fixture := range []struct {
+		name string
+		file string
+		data string
+	}{
+		{"pool JSON", poolFileName, "{invalid"},
+		{"pool null", poolFileName, "null"},
+		{"null machine", poolFileName, `{"machines":{"target":null}}`},
+		{"machine key mismatch", poolFileName, `{"machines":{"target":{"id":"different","name":"target"}}}`},
+		{"duplicate machine names", poolFileName, `{"machines":{"one":{"id":"one","name":"Target"},"two":{"id":"two","name":"target"}}}`},
+		{"queue JSON", queueFileName, "{invalid"},
+		{"queue null", queueFileName, "null"},
+		{"queue capacity", queueFileName, `{"max_size":-1}`},
+		{"duplicate queue keys", queueFileName, `{"entries":[{"provider":"claude","profile":"account","machine":"target"},{"provider":"claude","profile":"account","machine":"target"}]}`},
+		{"history JSON", historyFileName, "{invalid"},
+		{"history null", historyFileName, "null"},
+		{"history capacity", historyFileName, `{"max_size":-1}`},
+		{"duplicate history IDs", historyFileName, `{"entries":[{"id":"same"},{"id":"same"}]}`},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			dir := t.TempDir()
+			stale := NewSyncState(dir)
+			stale.AddToQueue("claude", "existing", "target", "offline")
+			saveSyncStateForTest(t, stale)
+			if err := os.WriteFile(filepath.Join(dir, fixture.file), []byte(fixture.data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			before := syncStateFileContents(t, dir)
+			if _, err := ReadSyncState(context.Background(), dir); err == nil {
+				t.Fatal("ReadSyncState accepted corrupt durable state")
+			}
+			if err := NewSyncState(dir).Load(); err == nil {
+				t.Fatal("Load accepted corrupt durable state")
+			}
+			stale.Pool.Enable()
+			stale.AddToQueue("claude", "unsaved", "target", "offline")
+			if err := stale.Save(); err == nil {
+				t.Fatal("Save silently reset corrupt durable state")
+			}
+			called := false
+			if err := UpdateSyncState(context.Background(), dir, func(*SyncState) error {
+				called = true
+				return nil
+			}); err == nil || called {
+				t.Fatal("UpdateSyncState ran its callback on corrupt durable state")
+			}
+			assertSyncStateFileContents(t, dir, before)
+		})
+	}
+}
+
+func TestSyncStateQueueReadFailurePreventsAnyPublication(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, queueFileName), 0700); err != nil {
+		t.Fatal(err)
+	}
+	state := NewSyncState(dir)
+	state.Pool.Enable()
+	state.AddToQueue("claude", "account", "target", "offline")
+	if err := state.Save(); err == nil {
+		t.Fatal("Save accepted a queue that could not be read")
+	}
+	for _, filename := range []string{poolFileName, historyFileName} {
+		if _, err := os.Stat(filepath.Join(dir, filename)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s was published despite a queue read failure: %v", filename, err)
+		}
+	}
+	info, err := os.Stat(filepath.Join(dir, queueFileName))
+	if err != nil || !info.IsDir() {
+		t.Fatalf("unreadable queue path was replaced: %v", err)
+	}
+}
+
+func TestSyncStateOverCapacityQueueCanStillDrainAndCoalesce(t *testing.T) {
+	dir := t.TempDir()
+	state := NewSyncState(dir)
+	for i := 0; i < 3; i++ {
+		state.AddToQueue("claude", "account", fmt.Sprintf("target-%d", i), "offline")
+	}
+	saveSyncStateForTest(t, state)
+	state.Queue.MaxSize = 1
+	saveSyncStateForTest(t, state)
+	if err := UpdateSyncState(context.Background(), dir, func(current *SyncState) error {
+		current.Queue.Entries[0].Attempts++
+		current.Queue.Entries[0].LastError = "retry remains queued"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	state = readSyncStateForTest(t, dir)
+	if len(state.Queue.Entries) != 3 || state.Queue.Entries[0].LastError != "retry remains queued" {
+		t.Fatal("lowering capacity dropped work or prevented retry updates")
+	}
+	state.RemoveFromQueue("claude", "account", "target-0")
+	saveSyncStateForTest(t, state)
+	if len(state.Queue.Entries) != 2 {
+		t.Fatal("over-capacity queue could not acknowledge existing work")
+	}
+	before := syncStateFileContents(t, dir)
+	state.AddToQueue("claude", "new-account", "target-3", "offline")
+	if err := state.Save(); !errors.Is(err, ErrSyncQueueFull) {
+		t.Fatalf("new request in over-capacity queue error = %v", err)
+	}
+	assertSyncStateFileContents(t, dir, before)
+	state = readSyncStateForTest(t, dir)
+	state.RemoveFromQueue("claude", "account", "target-1")
+	state.RemoveFromQueue("claude", "account", "target-2")
+	saveSyncStateForTest(t, state)
+	state.AddToQueue("gemini", "new-account", "target-3", "offline")
+	saveSyncStateForTest(t, state)
+	if len(readSyncStateForTest(t, dir).Queue.Entries) != 1 {
+		t.Fatal("drained queue did not accept new work within capacity")
+	}
+}
+
+func TestUpdateSyncStatePreservesClaimGenerationAndDurableCompletion(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CAAM_HOME", home)
+	dir := filepath.Join(home, "custom-sync")
+	state := readSyncStateForTest(t, dir)
+	if state.Identity != nil || state.BasePath() != dir {
+		t.Fatal("snapshot read created an identity or changed its explicit state directory")
+	}
+	for _, filename := range []string{poolFileName, queueFileName, historyFileName} {
+		if _, err := os.Stat(filepath.Join(dir, filename)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("read-only snapshot created %s: %v", filename, err)
+		}
+	}
+	entry := QueueEntry{VaultPath: "/selected/vault", Provider: "gemini", Profile: "account", Machine: "target", Generation: "publication", SourceDigest: "source"}
+	if err := UpdateSyncState(context.Background(), dir, func(current *SyncState) error {
+		current.Queue.Entries = append(current.Queue.Entries, entry)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var claimedGeneration string
+	if err := UpdateSyncState(context.Background(), dir, func(current *SyncState) error {
+		current.Queue.Entries[0].Attempts++
+		current.Queue.Entries[0].LastAttempt = time.Now()
+		claimedGeneration = current.Queue.Entries[0].Generation
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := readSyncStateForTest(t, dir).Queue.Entries[0]; got.Generation != claimedGeneration || got.Generation != entry.Generation || got.Attempts != 1 {
+		t.Fatalf("retry claim changed the publication generation: %#v", got)
+	}
+	if err := UpdateSyncState(context.Background(), dir, func(current *SyncState) error {
+		if current.Queue.Entries[0].Generation != claimedGeneration {
+			return errors.New("claimed publication was unexpectedly replaced")
+		}
+		current.Queue.Entries = nil
+		current.Queue.Completed[entry.Key()] = entry.SourceDigest
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got := readSyncStateForTest(t, dir)
+	if len(got.Queue.Entries) != 0 || got.Queue.Completed[entry.Key()] != entry.SourceDigest {
+		t.Fatal("pending removal and completed source digest did not persist together")
+	}
+	if _, err := os.Stat(identityPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("read/update path unexpectedly created a machine identity: %v", err)
+	}
+}
+
+func TestUpdateSyncStateFailureAndCancellationPreserveFiles(t *testing.T) {
+	dir := t.TempDir()
+	seed := NewSyncState(dir)
+	seed.AddToQueue("claude", "account", "target", "offline")
+	saveSyncStateForTest(t, seed)
+	before := syncStateFileContents(t, dir)
+	rejected := errors.New("transaction rejected")
+	if err := UpdateSyncState(context.Background(), dir, func(current *SyncState) error {
+		current.Pool.Enable()
+		current.Queue.Entries = nil
+		current.AddToHistory(HistoryEntry{Timestamp: time.Now(), Profile: "unsaved"})
+		return rejected
+	}); !errors.Is(err, rejected) {
+		t.Fatalf("callback error = %v", err)
+	}
+	assertSyncStateFileContents(t, dir, before)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := UpdateSyncState(ctx, dir, func(current *SyncState) error {
+		current.Queue.Entries = nil
+		cancel()
+		return nil
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled transaction error = %v", err)
+	}
+	assertSyncStateFileContents(t, dir, before)
+	called := false
+	if err := UpdateSyncState(ctx, dir, func(*SyncState) error {
+		called = true
+		return nil
+	}); !errors.Is(err, context.Canceled) || called {
+		t.Fatalf("already canceled transaction entered callback: called=%t err=%v", called, err)
+	}
+}
+
+func TestSyncStateSaveDoesNotReuseFixedTemporaryNames(t *testing.T) {
+	dir := t.TempDir()
+	for _, filename := range []string{poolFileName, queueFileName, historyFileName} {
+		if err := os.WriteFile(filepath.Join(dir, filename+".tmp"), []byte("another writer's temporary"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state := NewSyncState(dir)
+	state.AddToQueue("claude", "account", "target", "offline")
+	saveSyncStateForTest(t, state)
+	for _, filename := range []string{poolFileName, queueFileName, historyFileName} {
+		data, err := os.ReadFile(filepath.Join(dir, filename+".tmp"))
+		if err != nil || string(data) != "another writer's temporary" {
+			t.Fatalf("writer touched an unowned %s.tmp: %v", filename, err)
+		}
+		remaining, err := filepath.Glob(filepath.Join(dir, "."+filename+"-*"))
+		if err != nil || len(remaining) != 0 {
+			t.Fatalf("published state left its temporary file behind: %v %v", remaining, err)
+		}
+	}
+}
+
+func TestSyncStateHistoryRetainsConcurrentLegacyAndNewEvents(t *testing.T) {
+	dir := t.TempDir()
+	legacy := `{"entries":[{"timestamp":"2026-01-01T00:00:00Z","profile":"legacy"}],"max_size":1000}`
+	if err := os.WriteFile(filepath.Join(dir, historyFileName), []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	first, second := readSyncStateForTest(t, dir), readSyncStateForTest(t, dir)
+	first.History.Entries = append(first.History.Entries, HistoryEntry{Timestamp: time.Now(), Profile: "first"})
+	second.History.Entries = append(second.History.Entries, HistoryEntry{Timestamp: time.Now(), Profile: "second"})
+	saveSyncStateForTest(t, first)
+	saveSyncStateForTest(t, second)
+	saveSyncStateForTest(t, first)
+	saveSyncStateForTest(t, second)
+	got := readSyncStateForTest(t, dir)
+	if len(got.History.Entries) != 3 || got.History.Entries[0].Profile != "legacy" || got.History.Entries[1].Profile != "first" || got.History.Entries[2].Profile != "second" {
+		t.Fatalf("concurrent history was lost or repeated: %#v", got.History.Entries)
+	}
+	if got.History.Entries[1].ID == "" || got.History.Entries[2].ID == "" || got.History.Entries[1].ID == got.History.Entries[2].ID {
+		t.Fatal("new history events lack stable distinct IDs")
+	}
+}
+
+func TestSyncStateConcurrentProcessWriter(t *testing.T) {
+	dir, writer := os.Getenv("CAAM_SYNC_STATE_TEST_DIR"), os.Getenv("CAAM_SYNC_STATE_TEST_WRITER")
+	if dir == "" || writer == "" {
+		t.Skip("subprocess helper")
+	}
+	for i := 0; i < 8; i++ {
+		profile := fmt.Sprintf("writer-%s-event-%d", writer, i)
+		if err := UpdateSyncState(context.Background(), dir, func(state *SyncState) error {
+			state.AddToQueue("claude", profile, "target", "offline")
+			state.AddToHistory(HistoryEntry{Timestamp: time.Now(), Profile: profile})
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestSyncStateConcurrentProcessesRetainEveryRequest(t *testing.T) {
+	dir := t.TempDir()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	commands := make([]*exec.Cmd, 4)
+	outputs := make([]bytes.Buffer, len(commands))
+	for i := range commands {
+		commands[i] = exec.CommandContext(ctx, executable, "-test.run=^TestSyncStateConcurrentProcessWriter$")
+		commands[i].Env = append(os.Environ(), "CAAM_SYNC_STATE_TEST_DIR="+dir, fmt.Sprintf("CAAM_SYNC_STATE_TEST_WRITER=%d", i))
+		commands[i].Stdout, commands[i].Stderr = &outputs[i], &outputs[i]
+		if err := commands[i].Start(); err != nil {
+			cancel()
+			for _, started := range commands[:i] {
+				_ = started.Wait()
+			}
+			t.Fatal(err)
+		}
+	}
+	for i, command := range commands {
+		if err := command.Wait(); err != nil {
+			t.Errorf("writer %d failed: %v\n%s", i, err, outputs[i].String())
+		}
+	}
+	got := readSyncStateForTest(t, dir)
+	if len(got.Queue.Entries) != 32 || len(got.History.Entries) != 32 {
+		t.Fatalf("cross-process writes lost work: queue=%d history=%d, want 32 each", len(got.Queue.Entries), len(got.History.Entries))
+	}
+	pending, history := make(map[string]bool), make(map[string]bool)
+	for _, entry := range got.Queue.Entries {
+		pending[entry.Profile] = true
+	}
+	for _, entry := range got.History.Entries {
+		history[entry.Profile] = true
+	}
+	for writer := 0; writer < len(commands); writer++ {
+		for event := 0; event < 8; event++ {
+			profile := fmt.Sprintf("writer-%d-event-%d", writer, event)
+			if !pending[profile] || !history[profile] {
+				t.Errorf("writer request or history missing: %s", profile)
+			}
+		}
+	}
+}
+
+func TestSyncStateConcurrentMachineNamesRemainUnique(t *testing.T) {
+	for _, standalonePool := range []bool{false, true} {
+		t.Run(fmt.Sprintf("standalone_pool_%t", standalonePool), func(t *testing.T) {
+			dir := t.TempDir()
+			saveSyncStateForTest(t, NewSyncState(dir))
+			first, second := readSyncStateForTest(t, dir), readSyncStateForTest(t, dir)
+			if err := first.Pool.AddMachine(NewMachine("Shared", "first.example")); err != nil {
+				t.Fatal(err)
+			}
+			if err := second.Pool.AddMachine(NewMachine("sHARED", "second.example")); err != nil {
+				t.Fatal(err)
+			}
+			saveSyncStateForTest(t, first)
+			before := syncStateFileContents(t, dir)
+			second.AddToQueue("claude", "unsaved", "target", "offline")
+			var err error
+			if standalonePool {
+				err = second.Pool.Save()
+			} else {
+				err = second.Save()
+			}
+			if !errors.Is(err, ErrSyncStateConflict) {
+				t.Fatalf("case-insensitive duplicate name error = %v", err)
+			}
+			assertSyncStateFileContents(t, dir, before)
+			got := readSyncStateForTest(t, dir)
+			if got.Pool.MachineCount() != 1 || got.Pool.GetMachineByName("shared").Address != "first.example" {
+				t.Fatal("concurrent machine addition made name lookup ambiguous")
+			}
+		})
+	}
+}
+
+func TestSyncStateRejectsMachineIDMapDivergence(t *testing.T) {
+	dir := t.TempDir()
+	state := NewSyncState(dir)
+	machine := NewMachine("target", "target.example")
+	if err := state.Pool.AddMachine(machine); err != nil {
+		t.Fatal(err)
+	}
+	saveSyncStateForTest(t, state)
+	before := syncStateFileContents(t, dir)
+	state.Pool.GetMachine(machine.ID).ID = "different-map-key"
+	if err := state.Save(); !errors.Is(err, ErrSyncStateConflict) {
+		t.Fatalf("machine ID divergence error = %v", err)
+	}
+	assertSyncStateFileContents(t, dir, before)
+}
+
+func TestSyncStateRuntimeObservationBelongsToCapturedDestination(t *testing.T) {
+	for _, fixture := range []struct {
+		name   string
+		change func(*Machine)
+	}{
+		{"unchanged", func(*Machine) {}},
+		{"address", func(machine *Machine) { machine.Address = "new.example" }},
+		{"port", func(machine *Machine) { machine.Port = 2222 }},
+		{"key", func(machine *Machine) { machine.SSHKeyPath = "/new/key" }},
+		{"remote vault", func(machine *Machine) { machine.RemotePath = "/different/data" }},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			dir := t.TempDir()
+			seed := NewSyncState(dir)
+			machine := NewMachine("target", "original.example")
+			if err := seed.Pool.AddMachine(machine); err != nil {
+				t.Fatal(err)
+			}
+			saveSyncStateForTest(t, seed)
+			worker, editor := readSyncStateForTest(t, dir), readSyncStateForTest(t, dir)
+			fixture.change(editor.Pool.GetMachine(machine.ID))
+			saveSyncStateForTest(t, editor)
+			worker.Pool.GetMachine(machine.ID).RecordSync()
+			saveSyncStateForTest(t, worker)
+			got := readSyncStateForTest(t, dir).Pool.GetMachine(machine.ID)
+			if fixture.name == "unchanged" {
+				if got.Status != StatusOnline || got.LastSync.IsZero() {
+					t.Fatal("completion for the unchanged destination was lost")
+				}
+			} else if got.Status != StatusUnknown || !got.LastSync.IsZero() {
+				t.Fatal("completion for an old destination overwrote current machine status")
+			}
+		})
 	}
 }

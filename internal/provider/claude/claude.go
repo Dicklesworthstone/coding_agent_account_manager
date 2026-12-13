@@ -331,40 +331,7 @@ func (p *Provider) setupAPIKeyHelper(prof *profile.Profile) error {
 		return fmt.Errorf("prepare API key settings: %w", err)
 	}
 
-	// Write the helper script
-	helperScript := `#!/bin/bash
-# caam apiKeyHelper for Claude Code
-# This script retrieves the API key from the keychain or environment
-
-# Try environment variable first
-if [ -n "$ANTHROPIC_API_KEY" ]; then
-    echo "$ANTHROPIC_API_KEY"
-    exit 0
-fi
-
-# Try keychain (macOS)
-if command -v security &> /dev/null; then
-    KEY=$(security find-generic-password -a "caam-claude-` + prof.Name + `" -s "anthropic-api-key" -w 2>/dev/null)
-    if [ -n "$KEY" ]; then
-        echo "$KEY"
-        exit 0
-    fi
-fi
-
-# Try secret-tool (Linux)
-if command -v secret-tool &> /dev/null; then
-    KEY=$(secret-tool lookup service caam-claude account ` + prof.Name + ` 2>/dev/null)
-    if [ -n "$KEY" ]; then
-        echo "$KEY"
-        exit 0
-    fi
-fi
-
-echo "Error: No API key found" >&2
-exit 1
-`
-
-	if err := atomicWriteFile(helperPath, []byte(helperScript), 0700); err != nil {
+	if err := atomicWriteFile(helperPath, claudesettings.APIKeyHelperScript(prof.Name), 0700); err != nil {
 		return fmt.Errorf("write helper script: %w", err)
 	}
 
@@ -422,7 +389,110 @@ func (p *Provider) Env(ctx context.Context, prof *profile.Profile) (map[string]s
 		"XDG_CONFIG_HOME":   prof.XDGConfigPath(),
 		"CLAUDE_CONFIG_DIR": configDir,
 	}
+	if provider.AuthMode(prof.AuthMode) == provider.AuthModeAPIKey {
+		statePath := filepath.Join(configDir, ".claude.json")
+		if configDir == claudeLegacyDirForProfile(prof) {
+			statePath = legacyClaudeStatePath(prof)
+		}
+		key, err := claudeAPIKeyForLaunch(configDir, statePath)
+		if err != nil {
+			return nil, err
+		}
+		if key != "" {
+			// A saved account owns its launch even when the parent shell has a
+			// different key. Helpers and unenrolled profiles retain ambient input.
+			env["ANTHROPIC_API_KEY"] = key
+		}
+	}
 	return env, nil
+}
+
+func claudeAPIKeyForLaunch(configDir, statePath string) (string, error) {
+	files := make(map[string][]byte)
+	var unchanged []func() error
+	for _, name := range []string{".credentials.json", "auth.json", "settings.json", ".claude.json"} {
+		path := filepath.Join(configDir, name)
+		if name == ".claude.json" {
+			path = statePath
+		}
+		data, check, err := authfile.CaptureIsolatedFile(path, authfile.CredentialFileSizeLimit("claude", name))
+		if err != nil {
+			return "", fmt.Errorf("inspect selected Claude API-key source: %w", err)
+		}
+		unchanged = append(unchanged, check)
+		if data != nil {
+			files[name] = data
+		}
+	}
+	if _, present := files[".credentials.json"]; present {
+		return "", errors.New("Claude API-key profile selects an OAuth credential store; re-import the selected login")
+	}
+	if data, present := files["auth.json"]; present {
+		key, _, err := authfile.ClaudeStoredAPIKey(map[string][]byte{"auth.json": data})
+		if err != nil || key == "" {
+			return "", errors.New("selected Claude auth.json contains no valid API key; re-import the selected login")
+		}
+	}
+	key, helper, err := authfile.ClaudeStoredAPIKey(files)
+	if err != nil {
+		return "", err
+	}
+	for name, data := range files {
+		var object map[string]json.RawMessage
+		// ClaudeStoredAPIKey already required an object for every document.
+		_ = json.Unmarshal(data, &object)
+		if key != "" && helper {
+			for _, field := range []string{"apiKey", "api_key", "primaryApiKey"} {
+				if field == "primaryApiKey" && name != ".claude.json" {
+					continue
+				}
+				var inline string
+				_ = json.Unmarshal(object[field], &inline)
+				if inline != "" {
+					return "", errors.New("Claude settings select both a stored API key and a credential helper")
+				}
+			}
+			var command string
+			_ = json.Unmarshal(object["apiKeyHelper"], &command)
+			var env map[string]json.RawMessage
+			_ = json.Unmarshal(object["env"], &env)
+			var input string
+			_ = json.Unmarshal(env["ANTHROPIC_API_KEY"], &input)
+			if input != "" && (name != "settings.json" || strings.TrimSpace(command) == "") {
+				return "", errors.New("Claude credential helper conflicts with a key from another saved source")
+			}
+		}
+		for _, field := range []string{"accessToken", "access_token", "oauthToken", "sessionKey", "claudeAiOauth"} {
+			if raw, exists := object[field]; exists && string(bytes.TrimSpace(raw)) != `""` && string(bytes.TrimSpace(raw)) != "null" {
+				return "", errors.New("Claude API-key profile also selects an OAuth credential; re-import the selected login")
+			}
+		}
+		if key != "" && !helper {
+			var env map[string]json.RawMessage
+			_ = json.Unmarshal(object["env"], &env)
+			for name, raw := range env {
+				switch strings.ToUpper(name) {
+				case "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
+					"CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR":
+					if string(bytes.TrimSpace(raw)) != `""` && string(bytes.TrimSpace(raw)) != "null" {
+						return "", errors.New("Claude stored API key conflicts with another saved credential override")
+					}
+				}
+			}
+		}
+	}
+	for _, check := range unchanged {
+		if err := check(); err != nil {
+			return "", err
+		}
+	}
+	if helper {
+		// settings.env can supply input to apiKeyHelper. Let the native CLI
+		// load that environment and invoke the selected helper; exporting the
+		// input as a direct key would bypass the helper's credential choice.
+		return "", nil
+	}
+	return key, nil
 }
 
 // Login initiates the authentication flow.
@@ -1084,15 +1154,6 @@ func (p *Provider) ImportAuth(ctx context.Context, sourcePath string, prof *prof
 		if err := update.Apply(); err != nil {
 			return nil, fmt.Errorf("import settings.json: %w", err)
 		}
-		usesAPIKey, err := claudeSettingsUsesAPIKey(targetPath)
-		if err != nil {
-			return nil, fmt.Errorf("inspect imported API key settings: %w", err)
-		}
-		if usesAPIKey {
-			// A helper may intentionally read ANTHROPIC_API_KEY. Preserve that
-			// documented input when the imported profile is launched.
-			prof.AuthMode = string(provider.AuthModeAPIKey)
-		}
 		copiedFiles = append(copiedFiles, targetPath)
 
 	case "auth.json":
@@ -1125,6 +1186,21 @@ func (p *Provider) ImportAuth(ctx context.Context, sourcePath string, prof *prof
 				return nil, fmt.Errorf("copy %s: %w", basename, err)
 			}
 			copiedFiles = append(copiedFiles, targetPath)
+		}
+	}
+
+	// Legacy key documents are legitimate native account sources too. Infer
+	// their registration only when they own the selected store; importing a
+	// secondary state file must not relabel an existing OAuth primary.
+	if (basename == "auth.json" || basename == ".claude.json" || basename == "settings.json") &&
+		!fileExists(filepath.Join(configDir, ".credentials.json")) &&
+		(basename == "auth.json" || !fileExists(filepath.Join(configDir, "auth.json"))) {
+		usesAPIKey, err := claudeDocumentUsesAPIKey(filepath.Join(configDir, basename))
+		if err != nil {
+			return nil, fmt.Errorf("inspect imported API key credential: %w", err)
+		}
+		if usesAPIKey {
+			prof.AuthMode = string(provider.AuthModeAPIKey)
 		}
 	}
 
@@ -1284,6 +1360,10 @@ func (p *Provider) validateTokenPassive(ctx context.Context, prof *profile.Profi
 		result.Error = "no auth files found"
 		return result, nil
 	}
+	if !credentialsExists && authJsonExists && !authJsonHasAuth {
+		result.Error = "no access credential in auth.json"
+		return result, nil
+	}
 
 	// Check the selected .credentials.json candidate if any exists.
 	if credentialsExists {
@@ -1304,8 +1384,12 @@ func (p *Provider) validateTokenPassive(ctx context.Context, prof *profile.Profi
 		}
 	}
 
-	// Policy-only state is not a login and has no authentication expiry.
-	if claudeJsonHasAuth {
+	// A present .credentials.json or auth.json is authoritative for token
+	// expiry. Retain the structural checks above for every document, but
+	// never let a secondary grant overwrite that primary's deadline or
+	// renewal capability. An unknown primary expiry must remain unknown.
+	// Only use legacy state expiry when neither primary file is present.
+	if !credentialsExists && !authJsonExists && claudeJsonHasAuth {
 		data, err := os.ReadFile(claudeJsonPath)
 		if err != nil {
 			result.Valid = false
@@ -1346,8 +1430,8 @@ func (p *Provider) validateTokenPassive(ctx context.Context, prof *profile.Profi
 		// No further validation needed; different versions may use different field names.
 	}
 
-	// Check auth.json if it exists
-	if authJsonExists {
+	// auth.json supplies expiry only when the modern primary is absent.
+	if !credentialsExists && authJsonExists {
 		data, err := os.ReadFile(authJsonPath)
 		if err != nil {
 			result.Valid = false
@@ -1366,10 +1450,7 @@ func (p *Provider) validateTokenPassive(ctx context.Context, prof *profile.Profi
 		if expiresAt, ok := authData["expires_at"]; ok {
 			if expStr, ok := expiresAt.(string); ok {
 				if exp, err := parseExpiryTime(expStr); err == nil {
-					// Use the earliest expiry
-					if result.ExpiresAt.IsZero() || exp.Before(result.ExpiresAt) {
-						result.ExpiresAt = exp
-					}
+					result.ExpiresAt = exp
 					if exp.Before(timeNow()) {
 						result.Valid = false
 						result.Error = "token has expired"
@@ -1380,7 +1461,9 @@ func (p *Provider) validateTokenPassive(ctx context.Context, prof *profile.Profi
 		}
 	}
 
-	// For API key mode, validate settings.json if present
+	// Generated settings may contain only shared policy while the selected
+	// key lives in auth.json or legacy state. Never borrow that key from a
+	// secondary document when a modern or auth.json primary owns the store.
 	if provider.AuthMode(prof.AuthMode) == provider.AuthModeAPIKey && settingsExists {
 		hasKey, err := claudeSettingsHasAPIKey(settingsPath)
 		if err != nil {
@@ -1388,9 +1471,20 @@ func (p *Provider) validateTokenPassive(ctx context.Context, prof *profile.Profi
 			result.Error = fmt.Sprintf("invalid settings.json: %v", err)
 			return result, nil
 		}
+		if !hasKey && !credentialsExists {
+			selected := claudeJsonPath
+			if authJsonExists {
+				selected = authJsonPath
+			}
+			hasKey, err = claudeDocumentUsesAPIKey(selected)
+			if err != nil {
+				result.Error = fmt.Sprintf("invalid selected API key credential: %v", err)
+				return result, nil
+			}
+		}
 		if !hasKey {
 			result.Valid = false
-			result.Error = "no API key configured in settings.json"
+			result.Error = "no API key configured in selected Claude credentials"
 			return result, nil
 		}
 	}
@@ -1460,7 +1554,7 @@ func (p *Provider) VerifyCredential(ctx context.Context, prof *profile.Profile) 
 			return failClaudeVerification(result, provider.VerificationInvalid, "invalid_source", "Claude profile metadata is malformed"), nil
 		}
 		if metadata.Name != prof.Name || metadata.Provider != p.ID() || metadata.AuthMode != prof.AuthMode ||
-			(metadata.BasePath != "" && filepath.Clean(metadata.BasePath) != filepath.Clean(prof.BasePath)) {
+			!authfile.MatchesIsolatedRegistrationPath(prof.BasePath, metadata.BasePath) {
 			return failClaudeVerification(result, provider.VerificationChanged, "credential_changed", "Claude profile selection changed; reload it and retry"), nil
 		}
 	}
@@ -1750,7 +1844,7 @@ func selectClaudeVerificationCredential(files map[string][]byte, mode provider.A
 		failClaudeVerification(result, provider.VerificationUnsupported, "unsupported_auth_mode", "Claude active verification does not support this authentication mode")
 		return nil
 	}
-	key, helper, err := claudeStoredAPIKey(files)
+	key, helper, err := authfile.ClaudeStoredAPIKey(files)
 	if err != nil {
 		failClaudeVerification(result, provider.VerificationInvalid, "invalid_selection", err.Error())
 		return nil
@@ -1765,7 +1859,7 @@ func selectClaudeVerificationCredential(files map[string][]byte, mode provider.A
 			failClaudeVerification(result, provider.VerificationUnsupported, "ambiguous_auth_selection", "Claude settings and stored credentials do not select one unambiguous authentication mode")
 			return nil
 		}
-		if err := validateClaudeAPIKeySelection(files); err != nil {
+		if err := authfile.ValidateClaudeAPIKeySelection(files); err != nil {
 			failClaudeVerification(result, provider.VerificationUnsupported, "unsupported_auth_selection", err.Error())
 			return nil
 		}
@@ -1826,122 +1920,6 @@ func selectClaudeVerificationCredential(files map[string][]byte, mode provider.A
 // the same key fields as passive validation, but never execute apiKeyHelper or
 // resolve a key from the process environment. Disagreeing declarations are not
 // resolved by guessing which native Claude version would prefer them.
-func claudeStoredAPIKey(files map[string][]byte) (key string, helper bool, err error) {
-	add := func(raw json.RawMessage) error {
-		var value *string
-		if json.Unmarshal(raw, &value) != nil || value == nil {
-			return errors.New("Claude stored API-key selector must be a string")
-		}
-		if *value == "" {
-			return nil
-		}
-		if strings.TrimSpace(*value) != *value || strings.ContainsAny(*value, "\r\n") {
-			return errors.New("Claude stored API key has an invalid format")
-		}
-		if key != "" && key != *value {
-			return errors.New("Claude documents contain conflicting stored API keys")
-		}
-		key = *value
-		return nil
-	}
-	for _, name := range []string{"settings.json", "auth.json", ".claude.json"} {
-		data, present := files[name]
-		if !present {
-			continue
-		}
-		var object map[string]json.RawMessage
-		if json.Unmarshal(data, &object) != nil || object == nil {
-			return "", false, errors.New("Claude credential settings must contain JSON objects")
-		}
-		if raw, exists := object["apiKeyHelper"]; exists {
-			var command *string
-			if json.Unmarshal(raw, &command) != nil || command == nil {
-				return "", false, errors.New("Claude apiKeyHelper must be a string")
-			}
-			helper = helper || strings.TrimSpace(*command) != ""
-		}
-		for _, field := range []string{"apiKey", "api_key", "primaryApiKey"} {
-			if field == "primaryApiKey" && name != ".claude.json" {
-				continue
-			}
-			if raw, exists := object[field]; exists {
-				if err := add(raw); err != nil {
-					return "", false, err
-				}
-			}
-		}
-		if raw, exists := object["env"]; exists {
-			var env map[string]json.RawMessage
-			if json.Unmarshal(raw, &env) != nil || env == nil {
-				return "", false, errors.New("Claude settings env must contain a JSON object")
-			}
-			for field, raw := range env {
-				if strings.EqualFold(field, "ANTHROPIC_API_KEY") {
-					if field != "ANTHROPIC_API_KEY" {
-						return "", false, errors.New("Claude stored API-key selector must use its canonical spelling")
-					}
-					if err := add(raw); err != nil {
-						return "", false, err
-					}
-				}
-			}
-		}
-	}
-	return key, helper, nil
-}
-
-func validateClaudeAPIKeySelection(files map[string][]byte) error {
-	for _, name := range []string{"settings.json", "auth.json", ".claude.json"} {
-		data, present := files[name]
-		if !present {
-			continue
-		}
-		var object map[string]json.RawMessage
-		if json.Unmarshal(data, &object) != nil || object == nil {
-			return errors.New("Claude credential settings must contain JSON objects")
-		}
-		for _, field := range []string{"accessToken", "access_token", "oauthToken", "sessionKey", "claudeAiOauth"} {
-			if raw, exists := object[field]; exists && string(bytes.TrimSpace(raw)) != `""` && string(bytes.TrimSpace(raw)) != "null" {
-				return errors.New("Claude API-key selection also declares another authentication source")
-			}
-		}
-		for _, field := range []string{"apiKey", "api_key", "primaryApiKey"} {
-			if field == "primaryApiKey" && name != ".claude.json" {
-				continue
-			}
-			delete(object, field)
-		}
-		if raw, exists := object["forceLoginMethod"]; exists {
-			var method string
-			if json.Unmarshal(raw, &method) != nil || (method != "" && method != "console") {
-				return errors.New("Claude forceLoginMethod does not select a direct API key")
-			}
-			delete(object, "forceLoginMethod")
-		}
-		if raw, exists := object["env"]; exists {
-			var env map[string]json.RawMessage
-			if json.Unmarshal(raw, &env) != nil || env == nil {
-				return errors.New("Claude settings env must contain a JSON object")
-			}
-			for field := range env {
-				if strings.EqualFold(field, "ANTHROPIC_WORKSPACE_ID") {
-					return errors.New("Claude workspace overrides are not supported by stored-key verification")
-				}
-			}
-			delete(env, "ANTHROPIC_API_KEY")
-			object["env"], _ = json.Marshal(env)
-		}
-		// Only the positively selected key fields are removed from this
-		// in-memory view. Reuse the existing routing/secure-storage guard for
-		// everything else; the original saved files remain byte-for-byte intact.
-		filtered, _ := json.Marshal(object)
-		if err := authfile.ValidateClaudeOAuthSettings(filtered); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 type claudeVerificationTransport struct {
 	base     http.RoundTripper
 	status   int
@@ -2025,7 +2003,7 @@ func claudeSettingsHasAPIKey(path string) (bool, error) {
 	return claudeDocumentHasAuth(path)
 }
 
-func claudeSettingsUsesAPIKey(path string) (bool, error) {
+func claudeDocumentUsesAPIKey(path string) (bool, error) {
 	data, err := claudesettings.Read(path)
 	if err != nil {
 		return false, err
@@ -2034,7 +2012,11 @@ func claudeSettingsUsesAPIKey(path string) (bool, error) {
 	if err := json.Unmarshal(data, &obj); err != nil {
 		return false, err
 	}
-	found, err := nonemptyClaudeFields(obj, "apiKeyHelper", "apiKey", "api_key")
+	fields := []string{"apiKeyHelper", "apiKey", "api_key"}
+	if filepath.Base(path) == ".claude.json" {
+		fields = append(fields, "primaryApiKey")
+	}
+	found, err := nonemptyClaudeFields(obj, fields...)
 	if err != nil {
 		return false, err
 	}

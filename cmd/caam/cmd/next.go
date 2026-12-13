@@ -45,7 +45,7 @@ func init() {
 	nextCmd.Flags().String("algorithm", "", "override rotation algorithm (smart, round_robin, random)")
 	nextCmd.Flags().String("policy", "", "override rotation policy: availability (default), drain (prefer soonest-resetting usable quota; pair with --usage-aware)")
 	nextCmd.Flags().Bool("usage-aware", false, "fetch real-time rate limits to inform selection")
-	nextCmd.Flags().Bool("reload-daemon", false, "for codex: SIGTERM a running codex app-server/mcp-server daemon so the switched auth takes effect (it respawns on next use)")
+	nextCmd.Flags().Bool("reload-daemon", false, "for codex: send SIGTERM to daemons serving the switched Codex home (they respawn on next use)")
 	rootCmd.AddCommand(nextCmd)
 }
 
@@ -123,6 +123,9 @@ func runNext(cmd *cobra.Command, args []string) error {
 	var db *caamdb.DB
 	db, err = caamdb.Open()
 	if err != nil {
+		if spmCfg.Stealth.Cooldown.Enabled && !force {
+			return fmt.Errorf("open database for cooldown enforcement: %w", err)
+		}
 		if !quiet {
 			fmt.Printf("Warning: could not open database: %v\n", err)
 		}
@@ -182,7 +185,11 @@ func runNext(cmd *cobra.Command, args []string) error {
 	// Check cooldown (unless force specified)
 	if !force && spmCfg.Stealth.Cooldown.Enabled && db != nil {
 		now := time.Now().UTC()
-		if ev, err := db.ActiveCooldown(tool, selection.Selected, now); err == nil && ev != nil {
+		ev, err := rotation.ActiveProfileCooldown(db, vault, tool, selection.Selected, now)
+		if err != nil {
+			return fmt.Errorf("recheck cooldown for %s/%s: %w", tool, selection.Selected, err)
+		}
+		if ev != nil {
 			remaining := time.Until(ev.CooldownUntil)
 			if remaining < 0 {
 				remaining = 0
@@ -198,8 +205,10 @@ func runNext(cmd *cobra.Command, args []string) error {
 	// Preserve the live grant before switching, including unnamed credentials
 	// and tokens rotated since the outgoing profile's last snapshot.
 	switched, err := vault.Switch(fileSet, selection.Selected, authfile.SwitchOptions{
-		BackupMode:     spmCfg.Safety.AutoBackupBeforeSwitch,
-		MaxAutoBackups: spmCfg.Safety.MaxAutoBackups,
+		BackupMode:       spmCfg.Safety.AutoBackupBeforeSwitch,
+		MaxAutoBackups:   spmCfg.Safety.MaxAutoBackups,
+		ExpectedIncoming: selection.QuotaIdentity,
+		QuotaValidUntil:  selection.QuotaValidUntil,
 	})
 	if err != nil {
 		return fmt.Errorf("activate failed: %w", err)
@@ -236,7 +245,7 @@ func runNext(cmd *cobra.Command, args []string) error {
 
 	// Codex daemon check (see issue #21): warn (or --reload-daemon restart) a
 	// running codex app-server that has cached the previous account's auth.
-	daemonWarn := checkCodexDaemon(tool, reloadDaemon)
+	daemonWarn := checkCodexDaemon(fileSet, reloadDaemon)
 	if !quiet {
 		printCodexDaemonWarning(cmd.ErrOrStderr(), daemonWarn)
 	}
@@ -254,36 +263,18 @@ func pluralize(n int) string {
 
 // fetchUsageDataForProfiles fetches real-time usage data for all profiles.
 func fetchUsageDataForProfiles(tool string, profiles []string) map[string]*rotation.UsageInfo {
-	vaultDir := authfile.DefaultVaultPath()
-	if vault != nil {
-		vaultDir = vault.BasePath()
-	}
-	var credentials map[string]string
-	var err error
-	if tool == "grok" || tool == "cursor" {
-		credentials = nativeRotationCredentials(tool, profiles)
-	} else {
-		credentials, err = usage.LoadProfileCredentials(vaultDir, tool)
-	}
-	if err != nil || len(credentials) == 0 {
-		// Non-nil means usage was requested but no account was measured.
-		// A nil map would silently opt out of quota eligibility checks.
-		return map[string]*rotation.UsageInfo{}
-	}
-	// Query only the candidates in the vault that will actually be activated.
-	// Other profiles (including recovery snapshots) cannot supply their quota.
-	selectedCredentials := make(map[string]string, len(profiles))
-	for _, name := range profiles {
-		if token := credentials[name]; token != "" && authfile.IsAutoSelectableProfile(name) {
-			selectedCredentials[name] = token
-		}
+	v := vault
+	if v == nil {
+		v = authfile.NewVault(authfile.DefaultVaultPath())
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	fetcher := usage.NewMultiProfileFetcher()
-	results := fetcher.FetchAllProfiles(ctx, tool, selectedCredentials)
+	// Bind each request and result to the credential selected in this vault.
+	// A native login or renewal during a quota read cannot route its successor
+	// using quota that belonged to an earlier account generation.
+	results := fetchSavedProfileUsage(ctx, v, tool, profiles)
 
 	usageData := make(map[string]*rotation.UsageInfo)
 	for _, r := range results {
@@ -301,19 +292,19 @@ func fetchUsageDataForProfiles(tool string, profiles []string) map[string]*rotat
 
 // Native quota reads must use the same vault and candidate set that will be
 // activated, not an identically named profile in the default vault.
-func nativeRotationCredentials(tool string, profiles []string) map[string]string {
+func nativeRotationCredentials(tool string, profiles []string) map[string]usage.ProfileCredential {
 	v := vault
 	if v == nil {
 		v = authfile.NewVault(authfile.DefaultVaultPath())
 	}
-	credentials := make(map[string]string)
+	credentials := make(map[string]usage.ProfileCredential)
 	for _, name := range profiles {
 		if !authfile.IsAutoSelectableProfile(name) {
 			continue
 		}
 		path := filepath.Join(v.ProfilePath(tool, name), "auth.json")
 		if locator, err := usage.NativeCredentialLocator(tool, path); err == nil {
-			credentials[name] = locator
+			credentials[name] = usage.ProfileCredential{AccessToken: locator}
 		}
 	}
 	return credentials

@@ -17,6 +17,7 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/claude"
+	caamsync "github.com/Dicklesworthstone/coding_agent_account_manager/internal/sync"
 	"github.com/spf13/cobra"
 )
 
@@ -40,6 +41,87 @@ func executeBackupSourceTest(t *testing.T, args ...string) (string, string, erro
 	root.SetArgs(append([]string{"backup"}, args...))
 	err := root.Execute()
 	return out.String(), stderr.String(), err
+}
+
+func TestNativeBackupQueuesOnlyAcceptedCustomVaultSnapshot(t *testing.T) {
+	for _, outcome := range []string{"accepted", "caller-canceled", "failed", "queue-corrupt"} {
+		t.Run(outcome, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("CAAM_HOME", filepath.Join(root, "caam"))
+			t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
+			t.Setenv("CODEX_HOME", filepath.Join(root, "native"))
+			if err := os.MkdirAll(os.Getenv("CODEX_HOME"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(os.Getenv("CODEX_HOME"), "auth.json"), []byte(`{"OPENAI_API_KEY":"synthetic-native-key"}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			oldVault := vault
+			t.Cleanup(func() { vault = oldVault })
+			vault = authfile.NewVault(filepath.Join(root, "custom-vault"))
+			if outcome == "failed" {
+				if err := os.WriteFile(vault.BasePath(), []byte("blocked directory"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			machine := caamsync.NewMachine("configured-peer", "localhost")
+			if err := caamsync.UpdateSyncState(context.Background(), caamsync.SyncDataDir(), func(state *caamsync.SyncState) error {
+				state.Pool.Enabled, state.Pool.AutoSync = true, true
+				state.Pool.Machines[machine.ID] = machine
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			queuePath := filepath.Join(caamsync.SyncDataDir(), "queue.json")
+			if outcome == "queue-corrupt" {
+				if err := os.WriteFile(queuePath, []byte(`{"entries":`), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			command := &cobra.Command{}
+			if outcome == "caller-canceled" {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				command.SetContext(ctx)
+			}
+			command.Flags().Bool("json", true, "")
+			var stdout bytes.Buffer
+			command.SetOut(&stdout)
+			err := runBackup(command, []string{"codex", "accepted-target"})
+			var output backupOutput
+			if decodeErr := json.Unmarshal(stdout.Bytes(), &output); decodeErr != nil {
+				t.Fatal(decodeErr)
+			}
+			if outcome == "failed" {
+				if err == nil || output.Success {
+					t.Fatal("failed vault publication was reported as accepted")
+				}
+			} else if err != nil || !output.Success {
+				t.Fatalf("accepted backup became a failed command: %v", err)
+			}
+			if outcome == "queue-corrupt" {
+				data, readErr := os.ReadFile(queuePath)
+				if readErr != nil || string(data) != `{"entries":` || len(output.Warnings) != 1 || !strings.Contains(output.Warnings[0], "could not be queued") {
+					t.Fatal("accepted backup hid or overwrote a queue persistence failure")
+				}
+				return
+			}
+			state, stateErr := caamsync.ReadSyncState(context.Background(), caamsync.SyncDataDir())
+			if stateErr != nil {
+				t.Fatal(stateErr)
+			}
+			if outcome == "failed" {
+				if len(state.Queue.Entries) != 0 {
+					t.Fatal("failed publication created an automatic job")
+				}
+				return
+			}
+			canonical, pathErr := filepath.EvalSymlinks(vault.BasePath())
+			if pathErr != nil || len(state.Queue.Entries) != 1 || state.Queue.Entries[0].VaultPath != canonical || state.Queue.Entries[0].Profile != "accepted-target" || state.Queue.Entries[0].Trigger != "backup" {
+				t.Fatal("native backup queued the wrong vault or profile")
+			}
+		})
+	}
 }
 
 func TestBackupFromProfilePublishesUsableVaultWithoutTouchingLive(t *testing.T) {
@@ -112,6 +194,122 @@ func TestBackupFromProfilePublishesUsableVaultWithoutTouchingLive(t *testing.T) 
 	requireImportedClaudeIdentity(t, filepath.Join(home, ".claude.json"), binding)
 	assertBackupTreeUnchanged(t, liveRoot, before)
 	assertBackupTreeUnchanged(t, sourceRoot, sourceBefore)
+}
+
+func TestImportedCodexAccountCanEnterVaultWithoutSwitchingLiveLogin(t *testing.T) {
+	setupInitImport(t)
+	native := filepath.Join(os.Getenv("CODEX_HOME"), "auth.json")
+	writeInitCredential(t, native, initCodexCredential)
+	cmd := initImportCommand(context.Background())
+	if err := cmd.ParseFlags([]string{"--provider", "codex", "--name", "imported"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := captureStdout(t, func() error { return runInitWizard(cmd, nil) }); err != nil {
+		t.Fatal(err)
+	}
+	writeInitCredential(t, native, `{"OPENAI_API_KEY":"synthetic-unrelated-live-key"}`)
+	nativeConfig := filepath.Join(os.Getenv("CODEX_HOME"), "config.toml")
+	writeInitCredential(t, nativeConfig, "cli_auth_credentials_store = 'keyring'\n")
+	source := profileStore.ProfilePath("codex", "imported")
+	sourceTree, err := captureBackupTree(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveTree, err := captureBackupTree(filepath.Dir(native))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := authfile.NewVault(authfile.DefaultVaultPath())
+	for _, tc := range []struct {
+		name string
+		run  func(*testing.T, ...string) (string, string, error)
+		args []string
+	}{
+		{"first", executeBackupSourceTest, []string{"CODEX", "first", "--from-profile", "imported", "--json"}},
+		{"second", executeProfileBackupTest, []string{"codex", "imported", "--as", "second", "--json"}},
+	} {
+		out, stderr, err := tc.run(t, tc.args...)
+		var result profileBackupResult
+		if err != nil || stderr != "" || json.Unmarshal([]byte(out), &result) != nil ||
+			!result.Published || !result.Success || result.Tool != "codex" || result.SourceProfile != "imported" ||
+			result.Profile != tc.name || result.Path != v.ProfilePath("codex", tc.name) || strings.Contains(out, "synthetic-") {
+			t.Fatalf("unexpected %s command result: %s, %s, %v", tc.name, out, stderr, err)
+		}
+		assertBackupTreeUnchanged(t, source, sourceTree)
+		assertBackupTreeUnchanged(t, filepath.Dir(native), liveTree)
+		saved, err := os.ReadFile(filepath.Join(result.Path, "auth.json"))
+		if err != nil || string(saved) != initCodexCredential {
+			t.Fatalf("vault entry %s does not contain the isolated login: %v", tc.name, err)
+		}
+	}
+	// A future activation must still honor the native store's own policy.
+	if err := v.Restore(authfile.CodexAuthFiles(), "second"); err == nil {
+		t.Fatal("activated an inactive native credential file")
+	}
+	assertBackupTreeUnchanged(t, filepath.Dir(native), liveTree)
+	writeInitCredential(t, nativeConfig, "cli_auth_credentials_store = 'file'\n")
+	if err := v.Restore(authfile.CodexAuthFiles(), "second"); err != nil {
+		t.Fatal(err)
+	}
+	activated, err := os.ReadFile(native)
+	if err != nil || string(activated) != initCodexCredential {
+		t.Fatalf("failed to activate the isolated login from the vault: %v", err)
+	}
+}
+
+func TestImportedGeminiKeyCanEnterVaultAndActivateWithoutLeakingOtherSecrets(t *testing.T) {
+	setupInitImport(t)
+	native := os.Getenv("GEMINI_HOME")
+	settings := `{"security":{"auth":{"selectedType":"gemini-api-key"}}}`
+	writeInitCredential(t, filepath.Join(native, "settings.json"), settings)
+	writeInitCredential(t, filepath.Join(native, ".env"), "GEMINI_API_KEY=synthetic-source-key\n")
+	cmd := initImportCommand(context.Background())
+	if err := cmd.ParseFlags([]string{"--provider", "gemini", "--name", "imported"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := captureStdout(t, func() error { return runInitWizard(cmd, nil) }); err != nil {
+		t.Fatal(err)
+	}
+	source := profileStore.ProfilePath("gemini", "imported")
+	sourceDir := filepath.Join(source, "home", ".gemini")
+	writeInitCredential(t, filepath.Join(sourceDir, ".env"), "GEMINI_API_KEY=synthetic-source-key\nUNRELATED_SECRET=synthetic-private-value\n")
+	writeInitCredential(t, filepath.Join(sourceDir, "oauth_creds.json"), initGeminiCredential)
+	writeInitCredential(t, filepath.Join(native, ".env"), "GEMINI_API_KEY=synthetic-live-key\nLOCAL_SETTING=keep\n")
+	liveBefore, err := captureBackupTree(native)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sourceBefore, err := captureBackupTree(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	output, stderr, err := executeProfileBackupTest(t, "gemini", "imported", "--as", "saved", "--json")
+	var result profileBackupResult
+	if err != nil || stderr != "" || json.Unmarshal([]byte(output), &result) != nil || !result.Published || !result.Success ||
+		result.SourceProfile != "imported" || result.Profile != "saved" || result.Tool != "gemini" || strings.Contains(output, "synthetic-") {
+		t.Fatalf("unexpected Gemini backup output: %s, %s, %v", output, stderr, err)
+	}
+	assertBackupTreeUnchanged(t, native, liveBefore)
+	assertBackupTreeUnchanged(t, source, sourceBefore)
+	savedEnv, err := os.ReadFile(filepath.Join(result.Path, ".env"))
+	if err != nil || !bytes.Contains(savedEnv, []byte("synthetic-source-key")) || bytes.Contains(savedEnv, []byte("synthetic-private-value")) {
+		t.Fatalf("snapshot must contain only the selected key and its routing settings: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(result.Path, "oauth_creds.json")); !os.IsNotExist(err) {
+		t.Fatalf("snapshot copied the unused OAuth login: %v", err)
+	}
+	if _, _, err := executeBackupSourceTest(t, "gemini", "saved", "--from-profile", "imported", "--json"); err == nil {
+		t.Fatal("backup replaced an existing vault account")
+	}
+	v := authfile.NewVault(authfile.DefaultVaultPath())
+	if err := v.Restore(authfile.GeminiAuthFiles(), "saved"); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(native, ".env"))
+	if err != nil || !bytes.Contains(data, []byte("GEMINI_API_KEY=synthetic-source-key")) || !bytes.Contains(data, []byte("LOCAL_SETTING=keep")) {
+		t.Fatalf("restored key or machine-local setting missing: %v", err)
+	}
+	assertBackupTreeUnchanged(t, source, sourceBefore)
 }
 
 // cacheSyntheticImportedClaudeIdentity models a historical provider check of
@@ -206,6 +404,7 @@ func TestBackupFromProfileFailuresNeverFallBackToNative(t *testing.T) {
 		{"claude", "../escape", "--from-profile", "isolated"},
 		{"claude", "_original", "--from-profile", "isolated"},
 		{"codex", "saved", "--from-profile", "isolated"},
+		{"gemini", "saved", "--from-profile", "isolated"},
 	} {
 		out, stderr, err := executeBackupSourceTest(t, append(args, "--json")...)
 		var result profileBackupResult

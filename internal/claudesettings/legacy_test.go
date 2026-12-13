@@ -58,6 +58,98 @@ func TestLegacyMCPPolicyFollowsLiveNotAccountSnapshot(t *testing.T) {
 	}
 }
 
+func TestLegacyLSPRecommendationsFollowMachine(t *testing.T) {
+	live := []byte(`{
+		"oauthAccount":{"accountUuid":"alice"},"sessionKey":"alice-session",
+		"apiKeyHelper":"alice-helper","env":{"ANTHROPIC_API_KEY":"alice-key"},
+		"cachedUsageUtilization":{"account":"alice"},"unknownAccountCache":"alice",
+		"lspRecommendationDisabled":true,
+		"lspRecommendationNeverPlugins":["typescript-lsp","pyright-lsp"],
+		"lspRecommendationIgnoredCount":5
+	}`)
+	// The target was saved before Claude recorded any LSP recommendation state.
+	account := []byte(`{
+		"oauthAccount":{"accountUuid":"bob"},"sessionKey":"bob-session",
+		"apiKeyHelper":"bob-helper","env":{"ANTHROPIC_API_KEY":"bob-key"},
+		"cachedUsageUtilization":{"account":"bob"},"unknownAccountCache":"bob"
+	}`)
+	got, err := MergeLegacy(live, account, Policy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertJSON(t, got, `{
+		"oauthAccount":{"accountUuid":"bob"},"sessionKey":"bob-session",
+		"apiKeyHelper":"bob-helper","env":{"ANTHROPIC_API_KEY":"bob-key"},
+		"cachedUsageUtilization":{"account":"bob"},"unknownAccountCache":"bob",
+		"lspRecommendationDisabled":true,
+		"lspRecommendationNeverPlugins":["typescript-lsp","pyright-lsp"],
+		"lspRecommendationIgnoredCount":5
+	}`)
+
+	// A missing snapshot (including logout) retains UI choices, never the
+	// outgoing account's credentials, helpers, environment or session caches.
+	got, err = MergeLegacy(live, nil, Policy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertJSON(t, got, `{"lspRecommendationDisabled":true,"lspRecommendationNeverPlugins":["typescript-lsp","pyright-lsp"],"lspRecommendationIgnoredCount":5}`)
+}
+
+func TestLegacyLSPRecommendationResetsAndOverrides(t *testing.T) {
+	const disabled = `{"lspRecommendationDisabled":true,"lspRecommendationNeverPlugins":["old-plugin"],"lspRecommendationIgnoredCount":5}`
+	const reset = `{"lspRecommendationDisabled":false,"lspRecommendationNeverPlugins":[],"lspRecommendationIgnoredCount":0}`
+	for _, tc := range []struct {
+		name    string
+		live    []byte
+		account string
+		policy  Policy
+		want    string
+	}{
+		{
+			name: "live suppression replaces stale reset", live: []byte(disabled), account: reset,
+			want: disabled,
+		},
+		{
+			name: "explicit false zero and empty list reset suppression", live: []byte(reset), account: disabled,
+			want: reset,
+		},
+		{
+			name: "deleted preferences do not return from snapshot", live: []byte(`{}`), account: disabled,
+			want: `{}`,
+		},
+		{
+			name: "missing live document bootstraps snapshot", account: disabled,
+			want: disabled,
+		},
+		{
+			name: "per-profile mode keeps selected preferences", live: []byte(reset), account: disabled,
+			policy: Policy{Mode: "per-profile"}, want: disabled,
+		},
+		{
+			name: "per-profile mode does not inherit omitted preferences", live: []byte(disabled), account: `{}`,
+			policy: Policy{Mode: "per-profile"}, want: `{}`,
+		},
+		{
+			name: "individual profile override leaves other preferences shared", live: []byte(reset), account: disabled,
+			policy: Policy{ProfileKeys: []string{"lspRecommendationNeverPlugins"}},
+			want:   `{"lspRecommendationDisabled":false,"lspRecommendationNeverPlugins":["old-plugin"],"lspRecommendationIgnoredCount":0}`,
+		},
+		{
+			name: "missing profile override never inherits live value", live: []byte(disabled), account: `{}`,
+			policy: Policy{ProfileKeys: []string{"lspRecommendationIgnoredCount"}},
+			want:   `{"lspRecommendationDisabled":true,"lspRecommendationNeverPlugins":["old-plugin"]}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := MergeLegacy(tc.live, []byte(tc.account), tc.policy)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertJSON(t, got, tc.want)
+		})
+	}
+}
+
 func TestDirectAndLegacyAPIKeysAreProfileScoped(t *testing.T) {
 	for _, key := range []string{"apiKey", "api_key"} {
 		live := []byte(`{"` + key + `":"alice","model":"latest"}`)

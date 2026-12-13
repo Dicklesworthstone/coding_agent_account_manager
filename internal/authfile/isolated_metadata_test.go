@@ -139,7 +139,7 @@ func TestIsolatedOAuthSelectionDoesNotConsultAmbientCredentials(t *testing.T) {
 	}
 }
 
-func TestIsolatedClaudeMetadataRequiresSelectedOAuth(t *testing.T) {
+func TestIsolatedClaudeMetadataRequiresSupportedSelectedMode(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "claude", "source")
 	for _, mode := range []any{"oauth", "api-key", "vertex-adc", "device-code", "", "OAuth", " oauth ", nil, 42, true, map[string]string{"secret": "do-not-print"}} {
 		metadata := map[string]any{
@@ -151,7 +151,7 @@ func TestIsolatedClaudeMetadataRequiresSelectedOAuth(t *testing.T) {
 			t.Fatal(err)
 		}
 		err = validateIsolatedClaudeMetadata(data, root)
-		wantOK := mode == any("oauth")
+		wantOK := mode == any("oauth") || mode == any("api-key")
 		if (err == nil) != wantOK {
 			t.Fatalf("mode %v: error=%v, want success=%v", mode, err, wantOK)
 		}
@@ -209,11 +209,11 @@ func TestIsolatedMetadataReadAndValidationAreReadOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := validateIsolatedClaudeMetadata(source.data, root); err == nil {
-		t.Fatal("API-key source accepted")
+	if err := validateIsolatedClaudeMetadata(source.data, root); err != nil {
+		t.Fatal("registered API-key source refused", err)
 	}
 	if err := source.unchanged(); err != nil {
-		t.Fatalf("failed validation changed source: %v", err)
+		t.Fatalf("validation changed source: %v", err)
 	}
 	entries, err := os.ReadDir(root)
 	if err != nil || len(entries) != 1 || entries[0].Name() != "profile.json" {

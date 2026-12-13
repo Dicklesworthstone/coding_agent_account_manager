@@ -2,9 +2,21 @@ package sync
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"log"
+	"path/filepath"
+	"sort"
 	"sync"
 	"time"
+
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/config"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/vaulttransfer"
+	"github.com/google/uuid"
 )
 
 // Default configuration for auto-sync.
@@ -103,6 +115,20 @@ type AutoSyncConfig struct {
 
 	// Verbose enables verbose logging.
 	Verbose bool
+
+	// StatePath selects the sync pool and durable queue. Empty uses SyncDataDir.
+	StatePath string
+
+	// PollInterval controls how quickly the owned worker notices queued work.
+	PollInterval time.Duration
+
+	// OnError reports queue, policy and transfer failures without abandoning work.
+	OnError func(error)
+
+	// attempt permits deterministic queue tests and real helper-process peers.
+	attempt   func(context.Context, QueueEntry, *Machine, *PolicyResolver, func(context.Context) error, string) (*SyncResult, error)
+	manual    bool
+	completed func()
 }
 
 // DefaultAutoSyncConfig returns the default auto-sync configuration.
@@ -114,94 +140,195 @@ func DefaultAutoSyncConfig() AutoSyncConfig {
 		VaultPath:        defaultSyncerConfig.VaultPath,
 		RemoteVaultPath:  defaultSyncerConfig.RemoteVaultPath,
 		Verbose:          false,
+		PollInterval:     2 * time.Second,
 	}
 }
 
-// TriggerSyncIfEnabled checks if auto-sync is enabled and triggers sync
-// for the specified profile. Returns immediately - sync runs in background.
-// This is the main entry point for auto-sync after backup/refresh.
-func TriggerSyncIfEnabled(provider, profile string) {
-	TriggerSyncIfEnabledWithConfig(provider, profile, DefaultAutoSyncConfig())
+// TriggerSyncIfEnabled durably queues an accepted profile publication. It does
+// not open a network connection; the daemon owns subsequent attempts.
+func TriggerSyncIfEnabled(provider, profile string) error {
+	return TriggerSyncIfEnabledWithConfig(provider, profile, DefaultAutoSyncConfig())
 }
 
 // TriggerSyncIfEnabledWithConfig is like TriggerSyncIfEnabled but with custom config.
-func TriggerSyncIfEnabledWithConfig(provider, profile string, config AutoSyncConfig) {
-	state, err := LoadSyncState()
-	if err != nil {
-		// Sync not configured, silently ignore
-		return
-	}
-
-	// Apply throttle interval from config (if set)
-	SetThrottleInterval(config.ThrottleInterval)
-
-	// Check if sync is enabled (both enabled and auto_sync must be true)
-	if state.Pool == nil || !state.Pool.Enabled || !state.Pool.AutoSync {
-		// Sync disabled, do nothing
-		return
-	}
-
-	if len(state.Pool.Machines) == 0 {
-		// No machines to sync with
-		return
-	}
-
-	// Check throttle to prevent sync storms
-	if !globalThrottler.ShouldSync(provider, profile) {
-		// Recently synced, skip
-		return
-	}
-
-	// Run sync in background goroutine
-	go runBackgroundSync(provider, profile, state, config)
+func TriggerSyncIfEnabledWithConfig(provider, profile string, cfg AutoSyncConfig) error {
+	SetThrottleInterval(cfg.ThrottleInterval)
+	return queuePublishedProfile(context.Background(), provider, profile, "backup", cfg)
 }
 
-// runBackgroundSync performs the actual sync operation in the background.
-func runBackgroundSync(provider, profile string, state *SyncState, config AutoSyncConfig) {
-	ctx, cancel := context.WithTimeout(context.Background(), config.SyncTimeout)
+// QueuePublishedProfile records work only after the caller has durably accepted
+// a credential publication and released its publication locks. VaultPath is
+// retained in each job, so a custom vault can never be replaced by the default.
+// A missing or canceled caller context cannot discard an accepted publication;
+// the queue operation supplies its own five-second persistence context.
+func QueuePublishedProfile(ctx context.Context, vaultPath, provider, profile, trigger string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cfg := DefaultAutoSyncConfig()
+	cfg.VaultPath = vaultPath
+	return queuePublishedProfile(context.WithoutCancel(ctx), provider, profile, trigger, cfg)
+}
+
+func normalizedAutoSyncConfig(cfg AutoSyncConfig) AutoSyncConfig {
+	defaults := DefaultAutoSyncConfig()
+	if cfg.VaultPath == "" {
+		cfg.VaultPath = defaults.VaultPath
+	}
+	if cfg.StatePath == "" {
+		cfg.StatePath = SyncDataDir()
+	}
+	if cfg.RemoteVaultPath == "" {
+		cfg.RemoteVaultPath = defaults.RemoteVaultPath
+	}
+	if cfg.SyncTimeout <= 0 {
+		cfg.SyncTimeout = defaults.SyncTimeout
+	}
+	if cfg.ThrottleInterval <= 0 {
+		cfg.ThrottleInterval = defaults.ThrottleInterval
+	}
+	if cfg.PollInterval <= 0 {
+		cfg.PollInterval = defaults.PollInterval
+	}
+	return cfg
+}
+
+func readAutomaticState(ctx context.Context, basePath string) (*SyncState, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	return ReadSyncState(ctx, basePath)
+}
 
-	syncerConfig := SyncerConfig{
-		VaultPath:       config.VaultPath,
-		RemoteVaultPath: config.RemoteVaultPath,
-		ConnectOptions:  DefaultConnectOptions(),
-	}
+func automaticSyncEnabled(state *SyncState) bool {
+	return state != nil && state.Pool != nil && state.Pool.Enabled && state.Pool.AutoSync
+}
 
-	syncer, err := NewSyncer(syncerConfig)
+func queueDrainEnabled(state *SyncState, cfg AutoSyncConfig) bool {
+	return state != nil && state.Pool != nil && (cfg.manual || automaticSyncEnabled(state))
+}
+
+func automaticPolicy() (*PolicyResolver, error) {
+	cfg, err := config.Load()
 	if err != nil {
-		logSyncError("create syncer", err, config.Verbose)
-		return
+		return nil, fmt.Errorf("read automatic sync policy: %w", err)
 	}
-	defer syncer.Close()
+	policy := NewPolicyResolver(cfg.SyncPolicy.Providers, cfg.SyncPolicy.Profiles)
+	if len(policy.InvalidEntries()) != 0 {
+		return nil, errors.New("automatic sync policy contains an invalid mode")
+	}
+	return policy, nil
+}
 
-	// Override syncer's state with our loaded state
-	syncer.state = state
+func checkAutomaticPolicy(policy *PolicyResolver, provider, profile string) error {
+	if err := vaulttransfer.ValidateProfileRef(provider, profile); err != nil {
+		return err
+	}
+	if policy.ModeFor(provider, profile) != ModeHostLocal && !guardedCredentialProvider(provider) {
+		return fmt.Errorf("automatic credential transfer is unavailable for %s; configure host-local sync or use explicit manual sync", provider)
+	}
+	return nil
+}
 
-	results, err := syncer.SyncProfile(ctx, provider, profile)
+// captureAutomaticProfile uses the same complete snapshots and source checks
+// as the guarded peer. No state lease is held while waiting for vault access.
+func captureAutomaticProfile(ctx context.Context, vaultPath, provider, profile string, policy *PolicyResolver) (string, string, error) {
+	if err := checkAutomaticPolicy(policy, provider, profile); err != nil {
+		return "", "", err
+	}
+	if _, err := vaulttransfer.ProfilePath(vaultPath, provider, profile); err != nil {
+		return "", "", err
+	}
+	canonical, err := filepath.EvalSymlinks(vaultPath)
 	if err != nil {
-		logSyncError("sync profile", err, config.Verbose)
-		// Record throttle even on failure to prevent sync storms
-		globalThrottler.RecordSync(provider, profile)
-		// Queue for retry
-		queueFailedSync(state, provider, profile, err.Error())
-		return
+		return "", "", err
 	}
-
-	// Log results and queue failures
-	logSyncResults(results, config.Verbose)
-
-	// Update throttle timestamp
-	globalThrottler.RecordSync(provider, profile)
-
-	// Queue any failed machines for retry
-	failedMachines := getFailedMachines(results)
-	if len(failedMachines) > 0 {
-		for _, machineID := range failedMachines {
-			errMsg := getErrorForMachine(results, machineID)
-			state.AddToQueue(provider, profile, machineID, errMsg)
+	canonical, err = filepath.Abs(canonical)
+	if err != nil {
+		return "", "", err
+	}
+	var digest string
+	err = authfile.NewVault(canonical).WithMutationLockContext(ctx, func() error {
+		path, err := vaulttransfer.ProfilePath(canonical, provider, profile)
+		if err != nil {
+			return err
 		}
-		state.Save()
+		snapshot, err := vaulttransfer.Capture(path)
+		if err != nil {
+			return err
+		}
+		if !snapshot.Exists() {
+			return errors.New("published sync profile is absent")
+		}
+		if _, err := snapshotForPeer(snapshot, ProfileRef{Provider: provider, Profile: profile}, policy.ModeFor(provider, profile) == ModeHostLocal); err != nil {
+			return err
+		}
+		digest = snapshot.Digest()
+		return nil
+	})
+	return canonical, digest, err
+}
+
+// The work digest includes transfer policy and destination configuration.
+// Changing host-local to replicate, or editing a machine's destination, must
+// create work even when the saved credential bytes have not changed.
+func automaticWorkDigest(source string, mode SyncMode, machine *Machine, remoteVault string) string {
+	data, _ := json.Marshal([]any{source, mode, machine.Address, machine.Port, machine.SSHUser, machine.SSHKeyPath, machine.RemotePath, remoteVault})
+	digest := sha256.Sum256(data)
+	return hex.EncodeToString(digest[:])
+}
+
+func queuePublishedProfile(ctx context.Context, provider, profile, trigger string, cfg AutoSyncConfig) error {
+	cfg = normalizedAutoSyncConfig(cfg)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	state, err := readAutomaticState(ctx, cfg.StatePath)
+	if err != nil || !automaticSyncEnabled(state) || len(state.Pool.Machines) == 0 {
+		return err
 	}
+	policy, err := automaticPolicy()
+	if err != nil {
+		return err
+	}
+	vaultPath, source, err := captureAutomaticProfile(ctx, cfg.VaultPath, provider, profile, policy)
+	if err != nil {
+		return err
+	}
+	return UpdateSyncState(ctx, cfg.StatePath, func(current *SyncState) error {
+		if !automaticSyncEnabled(current) {
+			return nil
+		}
+		for _, machine := range current.Pool.ListMachines() {
+			entry := QueueEntry{VaultPath: vaultPath, Provider: provider, Profile: profile, Machine: machine.ID, Trigger: trigger}
+			entry.SourceDigest = automaticWorkDigest(source, policy.ModeFor(provider, profile), machine, cfg.RemoteVaultPath)
+			position := queuedEntryIndex(current, entry.Key())
+			if position >= 0 && current.Queue.Entries[position].SourceDigest == entry.SourceDigest {
+				continue
+			}
+			if position < 0 && current.Queue.Completed[entry.Key()] == entry.SourceDigest {
+				continue
+			}
+			entry.Generation = uuid.NewString()
+			entry.AddedAt = time.Now()
+			if position >= 0 {
+				current.Queue.Entries[position] = entry
+			} else {
+				if current.Queue.MaxSize > 0 && len(current.Queue.Entries) >= current.Queue.MaxSize {
+					return errors.New("automatic sync queue is full; pending work was preserved")
+				}
+				current.Queue.Entries = append(current.Queue.Entries, entry)
+			}
+		}
+		return nil
+	})
+}
+
+func queuedEntryIndex(state *SyncState, key string) int {
+	for i := range state.Queue.Entries {
+		if state.Queue.Entries[i].Key() == key {
+			return i
+		}
+	}
+	return -1
 }
 
 // logSyncResults logs the results of sync operations.
@@ -269,92 +396,334 @@ func queueFailedSync(state *SyncState, provider, profile, errorMsg string) {
 	}
 }
 
-// ProcessQueueIfNeeded processes pending sync retries in the background.
-// Call this during idle periods to retry failed syncs.
-func ProcessQueueIfNeeded() {
-	ProcessQueueIfNeededWithConfig(DefaultAutoSyncConfig())
+// ProcessQueueIfNeeded runs one bounded drain in the caller's lifetime.
+func ProcessQueueIfNeeded() error {
+	return ProcessQueueIfNeededWithConfig(DefaultAutoSyncConfig())
 }
 
 // ProcessQueueIfNeededWithConfig processes pending sync retries with custom config.
-func ProcessQueueIfNeededWithConfig(config AutoSyncConfig) {
-	state, err := LoadSyncState()
-	if err != nil || state.Pool == nil || !state.Pool.Enabled {
-		return
-	}
-
-	// Clean up old entries (> 24 hours)
-	state.ClearOldQueueEntries(24 * time.Hour)
-
-	if state.Queue == nil || len(state.Queue.Entries) == 0 {
-		return
-	}
-
-	// Process queue in background
-	go processQueue(state, config)
+func ProcessQueueIfNeededWithConfig(cfg AutoSyncConfig) error {
+	cfg = normalizedAutoSyncConfig(cfg)
+	ctx, cancel := context.WithTimeout(context.Background(), cfg.SyncTimeout)
+	defer cancel()
+	return DrainAutoSyncQueue(ctx, cfg)
 }
 
-// processQueue processes all pending queue entries.
-func processQueue(state *SyncState, config AutoSyncConfig) {
-	ctx, cancel := context.WithTimeout(context.Background(), config.SyncTimeout)
-	defer cancel()
-
-	syncerConfig := SyncerConfig{
-		VaultPath:       config.VaultPath,
-		RemoteVaultPath: config.RemoteVaultPath,
-		ConnectOptions:  DefaultConnectOptions(),
+// RunAutoSync owns reconciliation and retries until ctx is canceled. Callers
+// that start it in a goroutine must join that goroutine during shutdown.
+func RunAutoSync(ctx context.Context, cfg AutoSyncConfig) error {
+	cfg = normalizedAutoSyncConfig(cfg)
+	ticker := time.NewTicker(cfg.PollInterval)
+	defer ticker.Stop()
+	var reconciled time.Time
+	lastError := ""
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+		var problems []error
+		if reconciled.IsZero() || time.Since(reconciled) >= cfg.ThrottleInterval {
+			problems = append(problems, reconcileAutomaticProfiles(ctx, cfg))
+			reconciled = time.Now()
+		}
+		problems = append(problems, DrainAutoSyncQueue(ctx, cfg))
+		if ctx.Err() != nil {
+			return nil
+		}
+		if err := errors.Join(problems...); err != nil {
+			if err.Error() != lastError {
+				if cfg.OnError != nil {
+					cfg.OnError(err)
+				} else {
+					log.Printf("Automatic sync: %v", err)
+				}
+				lastError = err.Error()
+			}
+		} else {
+			lastError = ""
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		}
 	}
+}
 
-	syncer, err := NewSyncer(syncerConfig)
+// Reconciliation repairs the crash window between publication and enqueue and
+// also discovers accepted profiles written through other local entry points.
+// Completed work digests make repeated scans and daemon restarts idempotent.
+func reconcileAutomaticProfiles(ctx context.Context, cfg AutoSyncConfig) error {
+	state, err := readAutomaticState(ctx, cfg.StatePath)
+	if err != nil || !automaticSyncEnabled(state) || len(state.Pool.Machines) == 0 {
+		return err
+	}
+	profiles, err := (&Syncer{vaultPath: cfg.VaultPath}).listLocalProfiles()
 	if err != nil {
-		logSyncError("create syncer for queue", err, config.Verbose)
-		return
+		return err
 	}
-	defer syncer.Close()
-
-	// Override syncer's state
-	syncer.state = state
-
-	// Track entries to remove after iteration (modifying slice during range is unsafe)
-	type entryKey struct {
-		provider, profile, machine string
+	var problems []error
+	for _, ref := range filterProfiles(profiles, "", "") {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := queuePublishedProfile(ctx, ref.Provider, ref.Profile, "reconcile", cfg); err != nil {
+			problems = append(problems, fmt.Errorf("queue %s/%s: %w", ref.Provider, ref.Profile, err))
+		}
 	}
-	var toRemove []entryKey
+	return errors.Join(problems...)
+}
 
-	// Take a snapshot of entries to process (in case underlying slice changes)
-	entries := make([]QueueEntry, len(state.Queue.Entries))
-	copy(entries, state.Queue.Entries)
+func automaticRetryDelay(entry QueueEntry, interval time.Duration) time.Duration {
+	delay := interval
+	for attempt := 1; attempt < entry.Attempts && attempt < 6; attempt++ {
+		delay *= 2
+	}
+	if delay > 15*time.Minute {
+		return 15 * time.Minute
+	}
+	return delay
+}
 
-	// Process each queue entry individually with its specific machine
-	for _, entry := range entries {
-		// Find the specific machine that failed
-		machine := state.Pool.GetMachine(entry.Machine)
-		if machine == nil {
-			// Machine was removed from pool, mark for removal
-			toRemove = append(toRemove, entryKey{entry.Provider, entry.Profile, entry.Machine})
+// DrainSyncQueue explicitly retries pending work even while automatic sync is
+// disabled. It retains guarded transfer policy and each job's vault namespace.
+// The count includes only generations durably acknowledged by this invocation.
+func DrainSyncQueue(ctx context.Context, cfg AutoSyncConfig) (int, error) {
+	completed := 0
+	cfg.manual = true
+	cfg.completed = func() { completed++ }
+	err := DrainAutoSyncQueue(ctx, cfg)
+	return completed, err
+}
+
+// DrainAutoSyncQueue processes a bounded batch under a separate drain lease.
+// State transactions remain short: neither SSH nor vault capture holds the
+// state lease, so publication, disabling sync and editing machines stay live.
+func DrainAutoSyncQueue(ctx context.Context, cfg AutoSyncConfig) error {
+	cfg = normalizedAutoSyncConfig(cfg)
+	leaseCtx, stopWaiting := context.WithTimeout(ctx, 50*time.Millisecond)
+	release, err := authfile.AcquireDirectoryMutationLock(leaseCtx, filepath.Join(cfg.StatePath, ".drain"))
+	stopWaiting()
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			if cfg.manual {
+				return errors.New("another sync worker owns the queue; retry after its current attempt")
+			}
+			return nil // Another joined worker or manual drain owns the queue.
+		}
+		return err
+	}
+	defer release()
+	state, err := readAutomaticState(ctx, cfg.StatePath)
+	if err != nil || !queueDrainEnabled(state, cfg) {
+		return err
+	}
+	entries := append([]QueueEntry(nil), state.Queue.Entries...)
+	sort.SliceStable(entries, func(i, j int) bool { return entries[i].LastAttempt.Before(entries[j].LastAttempt) })
+	var problems []error
+	attempted := 0
+	for _, observed := range entries {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(problems, err)...)
+		}
+		if !cfg.manual && state.Pool.GetMachine(observed.Machine) != nil && !observed.LastAttempt.IsZero() && time.Since(observed.LastAttempt) < automaticRetryDelay(observed, cfg.ThrottleInterval) {
 			continue
 		}
-
-		// Sync only with the specific machine that failed
-		result, err := syncer.SyncProfileWithMachine(ctx, entry.Provider, entry.Profile, machine)
+		if !cfg.manual && attempted >= 16 {
+			break
+		}
+		err := drainAutomaticEntry(ctx, cfg, observed)
+		attempted++
 		if err != nil {
-			logSyncError("process queue entry", err, config.Verbose)
-			continue
-		}
-
-		if result.Success {
-			toRemove = append(toRemove, entryKey{entry.Provider, entry.Profile, entry.Machine})
+			problems = append(problems, fmt.Errorf("sync %s/%s: %w", observed.Provider, observed.Profile, err))
 		}
 	}
+	return errors.Join(problems...)
+}
 
-	// Remove completed/orphaned entries after iteration
-	for _, key := range toRemove {
-		state.RemoveFromQueue(key.provider, key.profile, key.machine)
+func drainAutomaticEntry(ctx context.Context, cfg AutoSyncConfig, observed QueueEntry) error {
+	current, err := readAutomaticState(ctx, cfg.StatePath)
+	if err != nil || !queueDrainEnabled(current, cfg) {
+		return err
 	}
-
-	// Save updated queue
-	if err := state.Save(); err != nil {
-		logSyncError("save state", err, config.Verbose)
+	position := queuedEntryIndex(current, observed.Key())
+	if position < 0 || current.Queue.Entries[position].Generation != observed.Generation {
+		return nil
 	}
+	preserveFailure := func(cause error) error {
+		persistErr := UpdateSyncState(ctx, cfg.StatePath, func(latest *SyncState) error {
+			position := queuedEntryIndex(latest, observed.Key())
+			if position < 0 || latest.Queue.Entries[position].Generation != observed.Generation {
+				return nil
+			}
+			latest.Queue.Entries[position].Attempts++
+			latest.Queue.Entries[position].LastAttempt = time.Now()
+			latest.Queue.Entries[position].LastError = cause.Error()
+			latest.AddToHistory(HistoryEntry{Timestamp: time.Now(), Trigger: observed.Trigger, Provider: observed.Provider,
+				Profile: observed.Profile, Machine: observed.Machine, Action: string(SyncSkip), Error: cause.Error()})
+			return nil
+		})
+		return errors.Join(cause, persistErr)
+	}
+	machine := current.Pool.GetMachine(observed.Machine)
+	if machine == nil {
+		// Removing a destination explicitly cancels its outstanding work. Do
+		// not let orphaned jobs permanently consume capacity for other peers.
+		return UpdateSyncState(ctx, cfg.StatePath, func(latest *SyncState) error {
+			position := queuedEntryIndex(latest, observed.Key())
+			if position < 0 || latest.Queue.Entries[position].Generation != observed.Generation || latest.Pool.GetMachine(observed.Machine) != nil {
+				return nil
+			}
+			latest.Queue.Entries = append(latest.Queue.Entries[:position], latest.Queue.Entries[position+1:]...)
+			latest.AddToHistory(HistoryEntry{Timestamp: time.Now(), Trigger: observed.Trigger, Provider: observed.Provider,
+				Profile: observed.Profile, Machine: observed.Machine, Action: "cancel", Error: "destination machine was removed"})
+			return nil
+		})
+	}
+	machineCopy := *machine
+	machine = &machineCopy
+	policy, err := automaticPolicy()
+	if err != nil {
+		return preserveFailure(err)
+	}
+	vaultPath := observed.VaultPath
+	if vaultPath == "" {
+		if !cfg.manual {
+			return preserveFailure(errors.New("legacy retry has no vault namespace; use caam sync queue --process to select the current vault explicitly"))
+		}
+		vaultPath = cfg.VaultPath
+	}
+	vaultPath, source, err := captureAutomaticProfile(ctx, vaultPath, observed.Provider, observed.Profile, policy)
+	if err != nil {
+		return preserveFailure(err)
+	}
+	mode := policy.ModeFor(observed.Provider, observed.Profile)
+	workDigest := automaticWorkDigest(source, mode, machine, cfg.RemoteVaultPath)
+	claimed := false
+	err = UpdateSyncState(ctx, cfg.StatePath, func(latest *SyncState) error {
+		if !queueDrainEnabled(latest, cfg) {
+			return nil
+		}
+		position := queuedEntryIndex(latest, observed.Key())
+		liveMachine := latest.Pool.GetMachine(observed.Machine)
+		if position < 0 || latest.Queue.Entries[position].Generation != observed.Generation || liveMachine == nil ||
+			automaticWorkDigest("", mode, liveMachine, cfg.RemoteVaultPath) != automaticWorkDigest("", mode, machine, cfg.RemoteVaultPath) {
+			return nil
+		}
+		entry := latest.Queue.Entries[position]
+		if entry.SourceDigest != workDigest {
+			entry.SourceDigest = workDigest
+			entry.Generation = uuid.NewString()
+			entry.Attempts = 0
+		}
+		entry.Attempts++
+		entry.LastAttempt = time.Now()
+		latest.Queue.Entries[position] = entry
+		observed = entry
+		claimed = true
+		return nil
+	})
+	if err != nil || !claimed {
+		return err
+	}
+	permission := func(attemptCtx context.Context) error {
+		freshPolicy, err := automaticPolicy()
+		if err != nil {
+			return err
+		}
+		if err := checkAutomaticPolicy(freshPolicy, observed.Provider, observed.Profile); err != nil {
+			return err
+		}
+		if freshPolicy.ModeFor(observed.Provider, observed.Profile) != mode {
+			return errors.New("automatic sync policy changed before transfer")
+		}
+		return UpdateSyncState(attemptCtx, cfg.StatePath, func(latest *SyncState) error {
+			position := queuedEntryIndex(latest, observed.Key())
+			liveMachine := latest.Pool.GetMachine(observed.Machine)
+			if !queueDrainEnabled(latest, cfg) || position < 0 || latest.Queue.Entries[position].Generation != observed.Generation ||
+				liveMachine == nil || automaticWorkDigest("", mode, liveMachine, cfg.RemoteVaultPath) != automaticWorkDigest("", mode, machine, cfg.RemoteVaultPath) {
+				return errors.New("automatic sync was disabled or queued work changed before transfer")
+			}
+			return nil
+		})
+	}
+	attemptCtx, cancel := context.WithTimeout(ctx, cfg.SyncTimeout)
+	started := time.Now()
+	attemptEntry := observed
+	attemptEntry.VaultPath = vaultPath
+	var result *SyncResult
+	if err = permission(attemptCtx); err == nil {
+		if cfg.attempt != nil {
+			result, err = cfg.attempt(attemptCtx, attemptEntry, machine, policy, permission, source)
+		} else {
+			// Each attempt owns its pool. Canceling its session can never close
+			// a transport concurrently borrowed by another sync operation.
+			syncer := &Syncer{
+				pool: NewConnectionPool(DefaultConnectOptions()), state: NewSyncState(cfg.StatePath),
+				vaultPath: vaultPath, remoteVaultPath: cfg.RemoteVaultPath, policy: policy,
+				beforeTransfer: permission, expectedLocalDigest: source,
+			}
+			result, err = syncer.SyncProfileWithMachine(attemptCtx, observed.Provider, observed.Profile, machine)
+			syncer.pool.CloseAll()
+		}
+	}
+	cancel()
+	if err == nil && (result == nil || !result.Success) {
+		if result != nil && result.Error != nil {
+			err = result.Error
+		} else {
+			err = errors.New("automatic sync did not complete")
+		}
+	}
+	succeeded := err == nil
+	stable := false
+	if succeeded {
+		_, after, checkErr := captureAutomaticProfile(ctx, vaultPath, observed.Provider, observed.Profile, policy)
+		stable = checkErr == nil && automaticWorkDigest(after, mode, machine, cfg.RemoteVaultPath) == observed.SourceDigest
+		if !stable {
+			err = errors.New("saved profile changed during sync; newer work remains pending")
+		}
+	}
+	// A canceled operation still records its outcome synchronously before the
+	// joined worker exits. No short-lived background goroutine owns this write.
+	persistCtx, stopPersistence := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stopPersistence()
+	acknowledged := false
+	persistErr := UpdateSyncState(persistCtx, cfg.StatePath, func(latest *SyncState) error {
+		position := queuedEntryIndex(latest, observed.Key())
+		if position >= 0 && latest.Queue.Entries[position].Generation == observed.Generation {
+			if succeeded && stable {
+				if latest.Queue.Completed == nil {
+					latest.Queue.Completed = make(map[string]string)
+				}
+				latest.Queue.Completed[observed.Key()] = observed.SourceDigest
+				latest.Queue.Entries = append(latest.Queue.Entries[:position], latest.Queue.Entries[position+1:]...)
+				acknowledged = true
+			} else {
+				latest.Queue.Entries[position].LastError = errorToString(err)
+			}
+		}
+		if live := latest.Pool.GetMachine(observed.Machine); live != nil &&
+			automaticWorkDigest("", mode, live, cfg.RemoteVaultPath) == automaticWorkDigest("", mode, machine, cfg.RemoteVaultPath) {
+			if succeeded {
+				live.RecordSync()
+			} else {
+				live.SetError(errorToString(err))
+			}
+		}
+		action := string(SyncSkip)
+		if result != nil && result.Operation != nil {
+			action = result.Operation.HistoryAction()
+		}
+		latest.AddToHistory(HistoryEntry{Timestamp: time.Now(), Trigger: observed.Trigger, Provider: observed.Provider,
+			Profile: observed.Profile, Machine: machine.Name, Action: action, Success: succeeded,
+			Error: errorToString(err), Duration: time.Since(started)})
+		return nil
+	})
+	if persistErr == nil && acknowledged && cfg.completed != nil {
+		cfg.completed()
+	}
+	return errors.Join(err, persistErr)
 }
 
 // SetThrottleInterval updates the global throttle interval.

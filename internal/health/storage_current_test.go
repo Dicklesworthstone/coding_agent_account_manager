@@ -225,6 +225,99 @@ func TestStorageClaudeInvalidPrimaryDoesNotReviveLegacyLogin(t *testing.T) {
 	}
 }
 
+func TestStorageClaudeHydratesOnlySelectedSavedGrant(t *testing.T) {
+	const old = `{"accessToken":"synthetic-old-access","refreshToken":"synthetic-old-refresh","expiresAt":1893456000}`
+	for _, tc := range []struct {
+		name, source, data, fingerprint string
+		expiry                          time.Time
+		renewable, brokenLegacy         bool
+	}{
+		{
+			name: "modern_metadata_without_access_is_not_a_login", source: ".credentials.json",
+			data: `{"claudeAiOauth":{"refreshToken":"synthetic-selected-refresh","expiresAt":1893456000000}}`,
+		},
+		{
+			name: "modern_null_refresh_is_not_usable", source: ".credentials.json",
+			data: `{"claudeAiOauth":{"accessToken":"synthetic-selected-access","refreshToken":null,"expiresAt":1893456000000}}`,
+		},
+		{
+			name: "modern_unknown_expiry_stays_unknown", source: ".credentials.json", fingerprint: "synthetic-selected-refresh", renewable: true,
+			data: `{"claudeAiOauth":{"accessToken":"synthetic-selected-access","refreshToken":"synthetic-selected-refresh"}}`,
+		},
+		{
+			name: "flat_expired_access_does_not_inherit_legacy_renewal", source: "auth.json", fingerprint: "synthetic-selected-access",
+			data: `{"access_token":"synthetic-selected-access","expires_at":1700000000}`, expiry: time.Unix(1700000000, 0),
+		},
+		{
+			name: "flat_unknown_expiry_does_not_inherit_legacy_deadline", source: "auth.json", fingerprint: "synthetic-selected-refresh", renewable: true,
+			data: `{"access_token":"synthetic-selected-access","refresh_token":"synthetic-selected-refresh","expires_in":7200}`,
+		},
+		{
+			name: "flat_empty_primary_does_not_revive_legacy", source: "auth.json", data: `{}`,
+		},
+		{
+			name: "helper_does_not_revive_legacy", source: "settings.json", data: `{"apiKeyHelper":"synthetic-helper"}`,
+		},
+		{
+			name: "mixed_api_key_has_no_oauth_deadline", source: "auth.json", data: `{"apiKey":"synthetic-key","accessToken":"synthetic-unused","refreshToken":"synthetic-unused-refresh","expiresAt":1893456000}`,
+		},
+		{
+			name: "unused_broken_legacy_cannot_erase_primary_health", source: ".credentials.json", fingerprint: "synthetic-selected-refresh", renewable: true, brokenLegacy: true,
+			data: `{"claudeAiOauth":{"accessToken":"synthetic-selected-access","refreshToken":"synthetic-selected-refresh","expiresAt":1700000000000}}`, expiry: time.UnixMilli(1700000000000),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, "vault", "claude", "work")
+			writeLiveExpiryFile(t, filepath.Join(dir, tc.source), tc.data)
+			if tc.brokenLegacy {
+				if err := os.Mkdir(filepath.Join(dir, ".claude.json"), 0700); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				writeLiveExpiryFile(t, filepath.Join(dir, ".claude.json"), old)
+			}
+			s := NewStorage(filepath.Join(root, "health.json"))
+			rejected := credentialFingerprint(tc.fingerprint)
+			if rejected == "" {
+				rejected = credentialFingerprint("synthetic-selected-access")
+			}
+			if err := s.UpdateProfile("claude", "work", &ProfileHealth{
+				TokenExpiresAt: time.Unix(1893456000, 0), PlanType: "max", ErrorCount1h: 2,
+				ProviderRejectedAt: time.Now().Add(-time.Minute), ProviderRejection: "access_token_rejected", RejectedFingerprint: rejected,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.ReadFile(s.Path())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, list := range []bool{false, true} {
+				var h *ProfileHealth
+				if list {
+					all, listErr := s.ListProfiles()
+					err, h = listErr, all["claude/work"]
+				} else {
+					h, err = s.GetProfile("claude", "work")
+				}
+				if err != nil || h == nil {
+					t.Fatalf("read selected health: %+v, %v", h, err)
+				}
+				if !h.TokenExpiresAt.Equal(tc.expiry) || h.TokenRenewable != tc.renewable || h.SelfRefreshing != tc.renewable || h.CredentialFingerprint != credentialFingerprint(tc.fingerprint) {
+					t.Fatalf("hydration revived cached or secondary credential facts: %+v", h)
+				}
+				if !h.ProviderRejected() || h.PlanType != "max" || h.ErrorCount1h != 2 {
+					t.Fatalf("unavailable or unchanged login lost rejection/health history: %+v", h)
+				}
+			}
+			after, err := os.ReadFile(s.Path())
+			if err != nil || !bytes.Equal(before, after) {
+				t.Fatalf("passive hydration changed persisted health: %v", err)
+			}
+		})
+	}
+}
+
 func TestStorageListProfilesToleratesNullMetadata(t *testing.T) {
 	s := NewStorage(filepath.Join(t.TempDir(), "health.json"))
 	if err := os.WriteFile(s.Path(), []byte(`{"profiles":{"claude/absent":null,"unknown/absent":null,"bad-key":null}}`), 0600); err != nil {

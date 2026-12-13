@@ -35,7 +35,15 @@ This command queries the provider's API to get current rate limit utilization,
 which is useful for deciding when to switch accounts. It also parses local logs
 to estimate token burn rate and predict when limits will be hit.
 
-Live limit fetching is available for providers with usage APIs (claude, codex, grok, cursor).
+Live limit fetching is available for claude, codex, grok, cursor, and agy.
+
+On Linux, Antigravity quota is read through the native agy CLI (version 1.1.11 or newer).
+The command uses a private home with the selected access credential, without
+renewing its grant, opening a login, or sending a model prompt. It reports the
+five-hour and weekly allowances for each model group. --model gemini or
+--model claude selects a group; an omitted model considers every group.
+On macOS and Windows, native system-keyring selection cannot yet be isolated;
+caam reports quota unavailable and directs you to /usage inside agy.
 
 Examples:
   caam limits                     # Show limits for all supported providers
@@ -43,6 +51,7 @@ Examples:
   caam limits codex               # Show Codex limits only
   caam limits grok                # Show Grok billing for each saved profile
   caam limits cursor              # Show Cursor limit status for each saved profile
+  caam limits agy --model gemini  # Show Antigravity's Gemini quota group
   caam limits --profile work      # Show limits for a specific profile
   caam limits --format json       # Output as JSON
   caam limits --best              # Show the best profile for rotation
@@ -52,11 +61,19 @@ Examples:
   caam limits claude --profile work --source isolated   # Read a specific credential store
   caam limits grok --profile work --source live         # Read the same account's current host login
   caam limits cursor --profile work --source live --format json
+  caam limits agy --profile work --source live --model gemini  # Linux: follow native renewal
 
 Claude reports a separate weekly allowance per model on top of the 5-hour and
 weekly windows. The SCOPED column shows the per-model allowance closest to its
 cap; --model narrows scores and eligibility to the allowance for one model, so
 an account out of Fable capacity is still offered for Sonnet work.
+
+When Claude reports banked limit resets, the table also shows reset-credit
+counts by kind and their next expiry. JSON includes usage.reset_credits with
+display-safe grant details. This inventory is read-only: caam never redeems a
+reset, and unspent reset credits do not change quota scores or account eligibility.
+If the provider declines reset inventory, its reason is shown while ordinary
+usage remains available. --cached reads the same inventory from the saved snapshot.
 
 Credential namespaces (--source)
 --------------------------------
@@ -69,12 +86,16 @@ name, and refuses to report a verdict when an unselected namespace holds a
 strictly healthier credential. Pass --source vault|isolated|shallow to choose
 explicitly. Credentials are never copied between namespaces.
 
-For Grok and Cursor, --source live reads the host's current file-backed login.
+For Grok, Cursor and Antigravity, --source live reads the host's current file-backed login.
 It requires a provider and --profile, and verifies that the live credential
 belongs to that saved account. Unknown or different identities are refused.
 This follows native token rotation without repeatedly backing up the login.
 It does not change the vault or the live credential. Cursor uses its platform
-credential path; Grok honors GROK_HOME.
+credential path; Grok honors GROK_HOME. Antigravity honors GEMINI_HOME on Linux
+and requires the same selected grant or an unchanged renewal token, with no
+conflicting account evidence. Matching email labels alone are insufficient.
+The saved source and the captured live credential must remain unchanged while
+the quota command runs; a newer native renewal requires retrying the read.
 
 Offline mode (--cached)
 -----------------------
@@ -127,7 +148,7 @@ func init() {
 	limitsCmd.Flags().Bool("recommend", false, "show smart rotation recommendations")
 	limitsCmd.Flags().Bool("forecast", false, "show usage forecasts and optimal switch times")
 	limitsCmd.Flags().String("model", "", "model the work will run on (e.g. opus, fable); scores and eligibility then honor that model's own quota")
-	limitsCmd.Flags().String("source", "", "credential namespace: vault (default), isolated, shallow, or live (grok/cursor; requires --profile)")
+	limitsCmd.Flags().String("source", "", "credential namespace: vault (default), isolated, shallow, or live (grok/cursor/agy; requires --profile; agy is Linux-only)")
 	limitsCmd.Flags().Bool("cached", false, "read the usage snapshot Claude Code cached on disk instead of querying the API (offline, presents no token; claude only)")
 	addLimitsRankFlags(limitsCmd)
 }
@@ -165,14 +186,14 @@ func runLimitsWithFetcher(cmd *cobra.Command, args []string, fetcher *usage.Mult
 		return fmt.Errorf("unknown --source %q (want one of: %s)", source, credentialSourceNames)
 	}
 	if source == credNamespaceLive {
-		if len(args) != 1 || (strings.ToLower(args[0]) != "grok" && strings.ToLower(args[0]) != "cursor") {
-			return fmt.Errorf("--source live requires one provider: grok or cursor")
+		if len(args) != 1 || (strings.ToLower(args[0]) != "grok" && strings.ToLower(args[0]) != "cursor" && strings.ToLower(args[0]) != "agy") {
+			return fmt.Errorf("--source live requires one provider: grok, cursor or agy")
 		}
 		if strings.TrimSpace(profileArg) == "" {
 			return fmt.Errorf("--source live requires --profile to verify the live account against its saved identity")
 		}
 		if cached {
-			return fmt.Errorf("--source live is unavailable with --cached: Grok and Cursor have no offline usage cache")
+			return fmt.Errorf("--source live is unavailable with --cached: Grok, Cursor and Antigravity have no offline usage cache")
 		}
 	}
 
@@ -227,7 +248,11 @@ func runLimitsWithFetcher(cmd *cobra.Command, args []string, fetcher *usage.Mult
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	parent := cmd.Context()
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, 60*time.Second)
 	defer cancel()
 
 	vaultDir := getVaultDir()
@@ -266,7 +291,9 @@ func runLimitsWithFetcher(cmd *cobra.Command, args []string, fetcher *usage.Mult
 			if cached {
 				results = []usage.ProfileUsage{cachedProfileUsage(provider, profileArg, res.Selected.ClaudeJSON, now)}
 			} else {
-				results = fetchLimitsUsage(ctx, fetcher, vaultDir, provider, res.Selected.Namespace, map[string]string{profileArg: res.Selected.Token})
+				results = fetchLimitsUsage(ctx, fetcher, vaultDir, provider, res.Selected.Namespace, map[string]usage.ProfileCredential{
+					profileArg: {AccessToken: res.Selected.Token, AccountID: res.Selected.AccountID},
+				})
 			}
 			report := res.report()
 			for i := range results {
@@ -290,7 +317,7 @@ func runLimitsWithFetcher(cmd *cobra.Command, args []string, fetcher *usage.Mult
 				}
 				continue
 			}
-			credentials := make(map[string]string, len(names))
+			credentials := make(map[string]usage.ProfileCredential, len(names))
 			for _, name := range names {
 				if cached {
 					// An offline read needs no credential at all — that is
@@ -302,7 +329,7 @@ func runLimitsWithFetcher(cmd *cobra.Command, args []string, fetcher *usage.Mult
 				if !c.Found() {
 					continue
 				}
-				credentials[name] = c.Token
+				credentials[name] = usage.ProfileCredential{AccessToken: c.Token, AccountID: c.AccountID}
 			}
 			if len(credentials) > 0 {
 				// Fetch the namespace as one batch so every profile shares the
@@ -382,7 +409,7 @@ func sortResultsForModel(results []usage.ProfileUsage, model string) {
 }
 
 // limitsProviders are the providers with live limit/usage API support.
-var limitsProviders = []string{"claude", "codex", "grok", "cursor"}
+var limitsProviders = []string{"claude", "codex", "grok", "cursor", "agy"}
 
 func isLimitsProvider(p string) bool {
 	for _, lp := range limitsProviders {
@@ -462,13 +489,13 @@ func cachedProfileUsage(provider, name, claudeJSON string, now time.Time) usage.
 	return row
 }
 
-// nativeProfilesWithoutCredentialNotes names the saved grok/cursor profiles
+// nativeProfilesWithoutCredentialNotes names the saved native profiles
 // that LoadProfileCredentials skipped because the vault copy has no usable
 // auth.json. A backup taken by an older caam can hold only cli-config.json;
 // without this note such a profile vanishes from the table and the command
 // reports "No profiles found" (GH #109).
-func nativeProfilesWithoutCredentialNotes(vaultDir, provider string, loaded map[string]string) []string {
-	if provider != "grok" && provider != "cursor" {
+func nativeProfilesWithoutCredentialNotes(vaultDir, provider string, loaded map[string]usage.ProfileCredential) []string {
+	if provider != "grok" && provider != "cursor" && provider != "agy" {
 		return nil
 	}
 	entries, err := os.ReadDir(filepath.Join(vaultDir, provider))
@@ -476,6 +503,10 @@ func nativeProfilesWithoutCredentialNotes(vaultDir, provider string, loaded map[
 		return nil
 	}
 	var notes []string
+	credentialName := "auth.json"
+	if provider == "agy" {
+		credentialName = "antigravity-oauth-token"
+	}
 	for _, entry := range entries {
 		name := entry.Name()
 		if !entry.IsDir() || !authfile.IsAutoSelectableProfile(name) {
@@ -485,8 +516,8 @@ func nativeProfilesWithoutCredentialNotes(vaultDir, provider string, loaded map[
 			continue
 		}
 		notes = append(notes, fmt.Sprintf(
-			"%s/%s: skipped, the saved profile has no auth.json with an access token (re-run `caam backup %s %s` while logged in to that account)",
-			provider, name, provider, name))
+			"%s/%s: skipped, the saved profile has no %s with an access token (re-run `caam backup %s %s` while logged in to that account)",
+			provider, name, credentialName, provider, name))
 	}
 	return notes
 }
@@ -519,7 +550,81 @@ func cursorTeamPoolNotes(results []usage.ProfileUsage) []string {
 	return notes
 }
 
+// claudeResetCreditNotes keeps optional reset inventory separate from measured
+// headroom. A banked reset still requires an operator to redeem it, and a grant
+// can be available in the inventory without being usable at this moment.
+func claudeResetCreditNotes(results []usage.ProfileUsage) []string {
+	var notes []string
+	for _, row := range results {
+		if row.Provider != "claude" || row.Usage == nil || row.Usage.ResetCredits == nil {
+			continue
+		}
+		credits := row.Usage.ResetCredits
+		prefix := fmt.Sprintf("claude/%s: ", row.ProfileName)
+		readiness := "usable now"
+		if row.Usage.Source == usage.SourceCache {
+			readiness = "usable at snapshot"
+		}
+		if !credits.Eligible {
+			note := "not eligible"
+			if credits.IneligibleReason != "" {
+				// Provider text is untrusted terminal content. Quote it so
+				// control characters cannot rewrite the surrounding output.
+				note += fmt.Sprintf(" (%q)", credits.IneligibleReason)
+			}
+			notes = append(notes, prefix+note)
+			continue
+		}
+		if credits.AvailableCount == 0 {
+			notes = append(notes, prefix+"none available")
+			continue
+		}
+
+		var parts []string
+		for _, kind := range []string{usage.ResetCreditFull, usage.ResetCreditFable, usage.ResetCreditSession, usage.ResetCreditOther} {
+			count := credits.ByKind[kind]
+			if count <= 0 {
+				continue
+			}
+			var expiry time.Time
+			usable, unknown := 0, 0
+			for _, grant := range credits.Grants {
+				if grant.Kind != kind {
+					continue
+				}
+				if !grant.EndsAt.IsZero() && (expiry.IsZero() || grant.EndsAt.Before(expiry)) {
+					expiry = grant.EndsAt
+				}
+				if grant.UsableNow == nil {
+					unknown += grant.ResetsLeft
+				} else if *grant.UsableNow {
+					usable += grant.ResetsLeft
+				}
+			}
+			part := fmt.Sprintf("%d %s", count, kind)
+			var details []string
+			if !expiry.IsZero() {
+				details = append(details, "next expiry "+expiry.UTC().Format("2006-01-02 15:04 UTC"))
+			}
+			if unknown == 0 {
+				details = append(details, fmt.Sprintf("%d %s", usable, readiness))
+			} else if usable > 0 {
+				details = append(details, fmt.Sprintf("at least %d %s", usable, readiness))
+			}
+			if len(details) > 0 {
+				part += " (" + strings.Join(details, "; ") + ")"
+			}
+			parts = append(parts, part)
+		}
+		notes = append(notes, prefix+strings.Join(parts, ", "))
+	}
+	return notes
+}
+
 func getVaultDir() string {
+	if vault != nil {
+		return vault.BasePath()
+	}
 	return authfile.DefaultVaultPath()
 }
 
@@ -635,6 +740,33 @@ func renderLimits(w io.Writer, format string, results []usage.ProfileUsage, mode
 		}
 
 		tw.Flush()
+		for _, row := range results {
+			if row.Provider != "agy" || row.Usage == nil {
+				continue
+			}
+			if row.Usage.Error != "" {
+				fmt.Fprintf(w, "agy/%s: %s\n", row.ProfileName, row.Usage.Error)
+				continue
+			}
+			for _, window := range row.Usage.ScopedWindows {
+				if window == nil {
+					continue
+				}
+				reset := "window not started"
+				if !window.ResetsAt.IsZero() {
+					reset = window.ResetsAt.Format(time.RFC3339)
+				}
+				fmt.Fprintf(w, "agy/%s: %s (%s): %.1f%% used; reset %s\n", row.ProfileName, window.Label,
+					formatLimitsDuration(window.WindowDuration), 100*window.Utilization, reset)
+			}
+		}
+		if notes := claudeResetCreditNotes(results); len(notes) > 0 {
+			fmt.Fprintln(w)
+			fmt.Fprintln(w, "Claude reset credits (reported inventory; redemption is manual)")
+			for _, note := range notes {
+				fmt.Fprintln(w, note)
+			}
+		}
 		if notes := cursorTeamPoolNotes(results); len(notes) > 0 {
 			fmt.Fprintln(w)
 			for _, note := range notes {
@@ -724,7 +856,7 @@ func renderBestProfile(w io.Writer, format string, results []usage.ProfileUsage,
 	// seat and it is not a reason to switch.
 	var usable, available []usage.ProfileUsage
 	for _, r := range results {
-		if r.Usage == nil || !r.Usage.NumericQuotaKnown() || r.Usage.IsNearLimitForModel(1, model) {
+		if !r.Usage.QuotaKnownForModel(model, time.Now()) || r.Usage.IsNearLimitForModel(1, model) {
 			continue
 		}
 		usable = append(usable, r)
@@ -936,7 +1068,7 @@ func generateLimitsRecommendations(results []usage.ProfileUsage, threshold float
 		// Find profiles that need attention
 		var nearLimit, healthy []usage.ProfileUsage
 		for _, p := range profiles {
-			if p.Usage == nil || !p.Usage.NumericQuotaKnown() {
+			if !p.Usage.QuotaKnownForModel(model, time.Now()) {
 				continue
 			}
 			if p.Usage.IsNearLimitForModel(1, model) || p.Usage.IsNearLimitForModel(threshold, model) {
@@ -1124,26 +1256,27 @@ func generateForecasts(results []usage.ProfileUsage, model string) []Forecast {
 type codexUsageCredential struct {
 	data        []byte
 	accessToken string
+	accountID   string
 	fingerprint string
 	expiresAt   time.Time
 }
 
-func captureCodexUsageCredentials(vaultDir string, credentials map[string]string) map[string]codexUsageCredential {
+func captureCodexUsageCredentials(vaultDir string, credentials map[string]usage.ProfileCredential) map[string]codexUsageCredential {
 	captured := make(map[string]codexUsageCredential, len(credentials))
-	for name, requestedToken := range credentials {
+	for name, requested := range credentials {
 		data, err := os.ReadFile(filepath.Join(vaultDir, "codex", name, "auth.json"))
 		if err != nil {
 			continue
 		}
-		token, _, err := usage.ParseCodexCredentials(data)
-		if err != nil || token == "" || token != requestedToken {
+		token, accountID, err := usage.ParseCodexCredentials(data)
+		if err != nil || token == "" || token != requested.AccessToken || accountID != requested.AccountID {
 			continue // The namespace changed after credential selection.
 		}
 		fingerprint := health.CodexCredentialFingerprint(data)
 		if fingerprint == "" {
 			continue
 		}
-		snapshot := codexUsageCredential{data: data, accessToken: token, fingerprint: fingerprint}
+		snapshot := codexUsageCredential{data: data, accessToken: token, accountID: accountID, fingerprint: fingerprint}
 		if info, err := health.ParseCodexCredentialExpiry(data); err == nil && info != nil {
 			snapshot.expiresAt = info.ExpiresAt
 		}
@@ -1154,15 +1287,15 @@ func captureCodexUsageCredentials(vaultDir string, credentials map[string]string
 
 // Only a vault read may update vault health. Capture evidence before the batch
 // starts, including for a named profile or an explicit --source vault request.
-func fetchLimitsUsage(ctx context.Context, fetcher *usage.MultiProfileFetcher, vaultDir, provider, namespace string, credentials map[string]string) []usage.ProfileUsage {
+func fetchLimitsUsage(ctx context.Context, fetcher *usage.MultiProfileFetcher, vaultDir, provider, namespace string, credentials map[string]usage.ProfileCredential) []usage.ProfileUsage {
 	var captured map[string]codexUsageCredential
 	var changed []usage.ProfileUsage
 	if provider == "codex" && namespace == credNamespaceVault {
 		captured = captureCodexUsageCredentials(vaultDir, credentials)
-		bound := make(map[string]string, len(captured))
-		for name, token := range credentials {
+		bound := make(map[string]usage.ProfileCredential, len(captured))
+		for name, credential := range credentials {
 			if _, ok := captured[name]; ok {
-				bound[name] = token
+				bound[name] = credential
 				continue
 			}
 			// Do not present a token after discovering that the selected
@@ -1206,7 +1339,7 @@ func recordCodexUsageVerdicts(vaultDir string, results []usage.ProfileUsage, cap
 		}
 		authPath := filepath.Join(vaultDir, "codex", r.ProfileName, "auth.json")
 		data, err := os.ReadFile(authPath)
-		if !ok || r.AccessToken != snapshot.accessToken || err != nil || !bytes.Equal(data, snapshot.data) {
+		if !ok || r.AccessToken != snapshot.accessToken || r.Usage.AccountID != snapshot.accountID || err != nil || !bytes.Equal(data, snapshot.data) {
 			// The profile name now selects another generation. Keep the
 			// diagnostic row but do not route new work using its old quota.
 			r.Usage.QuotaStatus = usage.QuotaUnavailable

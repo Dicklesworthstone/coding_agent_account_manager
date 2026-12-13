@@ -23,18 +23,22 @@ import (
 	"bytes"
 	"context"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -81,14 +85,7 @@ func (p *Provider) SupportedAuthModes() []provider.AuthMode {
 
 // geminiHome returns the Gemini home directory.
 func geminiHome() string {
-	if home := os.Getenv("GEMINI_HOME"); home != "" {
-		return home
-	}
-	if home := os.Getenv("GEMINI_CLI_HOME"); home != "" {
-		return filepath.Join(home, ".gemini")
-	}
-	homeDir, _ := os.UserHomeDir()
-	return filepath.Join(homeDir, ".gemini")
+	return authfile.GeminiHome()
 }
 
 // AuthFiles returns the auth file specifications for Gemini CLI.
@@ -157,6 +154,209 @@ func (p *Provider) PrepareProfile(ctx context.Context, prof *profile.Profile) er
 
 // Env returns the environment variables for running Gemini in this profile's context.
 func (p *Provider) Env(ctx context.Context, prof *profile.Profile) (map[string]string, error) {
+	env, _, err := p.CaptureEnvironment(ctx, prof)
+	return env, err
+}
+
+// CaptureEnvironment binds a saved API key and its selection to the registered
+// account until process startup or environment export. An unenrolled profile
+// can still receive its key from the caller's environment; a present, invalid
+// saved source cannot silently fall back to that unrelated key.
+func (p *Provider) CaptureEnvironment(ctx context.Context, prof *profile.Profile) (map[string]string, func() error, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if prof == nil || strings.TrimSpace(prof.BasePath) == "" {
+		return nil, nil, fmt.Errorf("Gemini profile directory is required")
+	}
+	if provider.AuthMode(prof.AuthMode) != provider.AuthModeAPIKey {
+		env, err := geminiProfileEnvironment(prof)
+		return env, nil, err
+	}
+	if prof.Provider != p.ID() {
+		return nil, nil, fmt.Errorf("selected profile is not a Gemini account")
+	}
+	root, err := filepath.Abs(prof.BasePath)
+	if err != nil {
+		return nil, nil, err
+	}
+	selected := *prof
+	selected.BasePath = root
+	env, err := geminiProfileEnvironment(&selected)
+	if err != nil {
+		return nil, nil, err
+	}
+	var directories, files []func() error
+	for _, path := range []string{root, selected.HomePath(), env["GEMINI_HOME"]} {
+		check, err := captureGeminiDirectory(path, path == root)
+		if err != nil {
+			return nil, nil, err
+		}
+		directories = append(directories, check)
+	}
+	capture := func(path string) ([]byte, error) {
+		data, check, err := authfile.CaptureIsolatedFile(path, authfile.MaxDiscoveryFileBytes)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, check)
+		return data, nil
+	}
+	metadata, err := capture(selected.MetaPath())
+	if err != nil {
+		return nil, nil, err
+	}
+	if metadata == nil && filepath.Base(root) == selected.Name && filepath.Base(filepath.Dir(root)) == p.ID() {
+		return nil, nil, fmt.Errorf("isolated Gemini registration disappeared before selection")
+	}
+	if metadata != nil {
+		data, check, err := authfile.CaptureIsolatedRegistration(root)
+		if err != nil {
+			return nil, nil, err
+		}
+		var registered profile.Profile
+		if json.Unmarshal(data, &registered) != nil || registered.Name != selected.Name || registered.Provider != p.ID() ||
+			registered.AuthMode != selected.AuthMode || !authfile.MatchesIsolatedRegistrationPath(root, registered.BasePath) {
+			return nil, nil, fmt.Errorf("isolated Gemini registration no longer matches the selected account")
+		}
+		files = append(files, check)
+	}
+	settings, err := capture(filepath.Join(env["GEMINI_HOME"], "settings.json"))
+	if err != nil {
+		return nil, nil, err
+	}
+	dotenv, err := capture(filepath.Join(env["GEMINI_HOME"], ".env"))
+	if err != nil {
+		return nil, nil, err
+	}
+	method, err := authfile.GeminiSelectedAuthType(settings)
+	if err != nil || method != "" && method != "gemini-api-key" {
+		return nil, nil, fmt.Errorf("Gemini settings conflict with the registered API-key account")
+	}
+	// The registration chooses API-key mode even before native settings have
+	// recorded it. Supply that choice only to the read-only policy validator;
+	// keep the captured source bytes intact for the generation check.
+	validationSettings := settings
+	if settings != nil && method == "" {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(settings, &fields); err != nil {
+			return nil, nil, fmt.Errorf("invalid Gemini account settings")
+		}
+		fields["selectedAuthType"] = json.RawMessage("\"gemini-api-key\"")
+		validationSettings, err = json.Marshal(fields)
+		if err != nil {
+			return nil, nil, fmt.Errorf("cannot inspect Gemini account settings")
+		}
+	}
+	method, err = authfile.ValidateGeminiCapturedAuth(validationSettings, dotenv)
+	if err != nil || method != "" && method != "gemini-api-key" {
+		return nil, nil, fmt.Errorf("Gemini account settings or dotenv select unsupported authentication")
+	}
+	check := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		for _, checks := range [][]func() error{directories, files, directories} {
+			for _, unchanged := range checks {
+				if err := unchanged(); err != nil {
+					return err
+				}
+			}
+		}
+		return ctx.Err()
+	}
+	if dotenv != nil {
+		key, err := authfile.GeminiSelectedAPIKey(dotenv)
+		if err != nil {
+			return nil, nil, fmt.Errorf("selected Gemini dotenv has no unambiguous saved API key")
+		}
+		values, err := authfile.ParseGeminiEnv(dotenv)
+		if err != nil {
+			return nil, nil, fmt.Errorf("selected Gemini dotenv is malformed")
+		}
+		env["GEMINI_API_KEY"] = key
+		// Define these variables, including absent values. Gemini's project
+		// dotenv loads before the home dotenv and can reintroduce an account,
+		// gateway, or billing project when a variable was merely unset.
+		for _, name := range []string{
+			"GOOGLE_CLOUD_ACCESS_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CONFIG",
+			"GOOGLE_GEMINI_BASE_URL", "GOOGLE_VERTEX_BASE_URL", "CODE_ASSIST_ENDPOINT", "GEMINI_CLI_CUSTOM_HEADERS",
+		} {
+			env[name] = ""
+		}
+		for _, name := range []string{"GEMINI_FORCE_ENCRYPTED_FILE_STORAGE", "CLOUD_SHELL", "GEMINI_CLI_USE_COMPUTE_ADC"} {
+			env[name] = "false"
+		}
+		env["GEMINI_API_KEY_AUTH_MECHANISM"] = "x-goog-api-key"
+		for _, name := range []string{
+			"GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID", "GCLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT",
+			"GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_CLOUD_LOCATION",
+		} {
+			env[name] = values[name]
+		}
+	}
+	if err := check(); err != nil {
+		return nil, nil, err
+	}
+	return env, check, nil
+}
+
+// Normal launch preparation may create absent directories. Existing source
+// directories must stay private and retain their identities; file checks keep
+// absence authoritative even when an empty parent is created.
+func captureGeminiDirectory(path string, required bool) (func() error, error) {
+	before, err := os.Lstat(path)
+	if err != nil && (!os.IsNotExist(err) || required) {
+		return nil, fmt.Errorf("inspect Gemini account directory: %w", err)
+	}
+	if before != nil && !before.IsDir() {
+		return nil, fmt.Errorf("Gemini API-key account requires private, non-symlink directories")
+	}
+	return func() error {
+		current, err := os.Lstat(path)
+		if before == nil && os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil || !current.IsDir() || before != nil && !os.SameFile(before, current) {
+			return fmt.Errorf("Gemini account directory changed before launch")
+		}
+		return nil
+	}, nil
+}
+
+// UnsetEnvironment needs no credential reads: damaged or removed saved keys
+// must not prevent leaving an exported profile. Recovery records names only.
+func (p *Provider) UnsetEnvironment(ctx context.Context, prof *profile.Profile) (provider.EnvironmentChanges, error) {
+	if err := ctx.Err(); err != nil {
+		return provider.EnvironmentChanges{}, err
+	}
+	if prof == nil {
+		return provider.EnvironmentChanges{}, fmt.Errorf("Gemini profile is required")
+	}
+	keys := []string{"HOME", "GEMINI_HOME", "GEMINI_CLI_HOME"}
+	switch provider.AuthMode(prof.AuthMode) {
+	case provider.AuthModeAPIKey:
+		keys = append(keys, "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA",
+			"GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CONFIG", "GOOGLE_CLOUD_ACCESS_TOKEN",
+			"GOOGLE_GEMINI_BASE_URL", "GOOGLE_VERTEX_BASE_URL", "CODE_ASSIST_ENDPOINT", "GEMINI_CLI_CUSTOM_HEADERS",
+			"GEMINI_API_KEY_AUTH_MECHANISM", "GEMINI_FORCE_ENCRYPTED_FILE_STORAGE", "CLOUD_SHELL", "GEMINI_CLI_USE_COMPUTE_ADC",
+			"GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID", "GCLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT",
+			"GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_CLOUD_LOCATION")
+	case provider.AuthModeOAuth:
+		keys = append(keys, "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA")
+	case provider.AuthModeVertexADC:
+		keys = append(keys, "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA",
+			"GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CONFIG", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID", "GOOGLE_CLOUD_LOCATION")
+	}
+	if runtime.GOOS == "windows" {
+		keys = append(keys, "USERPROFILE", "HOMEDRIVE", "HOMEPATH")
+	}
+	sort.Strings(keys)
+	return provider.EnvironmentChanges{Set: map[string]string{}, Unset: keys}, nil
+}
+
+// geminiProfileEnvironment selects the isolated paths and authentication mode.
+func geminiProfileEnvironment(prof *profile.Profile) (map[string]string, error) {
 	env := map[string]string{
 		"HOME":            prof.HomePath(),
 		"GEMINI_HOME":     filepath.Join(prof.HomePath(), ".gemini"),
@@ -190,17 +390,6 @@ func (p *Provider) Env(ctx context.Context, prof *profile.Profile) (map[string]s
 			}
 		}
 	} else if provider.AuthMode(prof.AuthMode) == provider.AuthModeAPIKey {
-		data, err := readGeminiImportFile(filepath.Join(prof.HomePath(), ".gemini", ".env"))
-		if err != nil && !os.IsNotExist(err) {
-			return nil, err
-		}
-		if err == nil {
-			values, err := parseGeminiEnv(data)
-			if err != nil || values["GEMINI_API_KEY"] == "" {
-				return nil, fmt.Errorf("profile .env has no usable GEMINI_API_KEY")
-			}
-			env["GEMINI_API_KEY"] = values["GEMINI_API_KEY"]
-		}
 		env["GOOGLE_GENAI_USE_VERTEXAI"] = "false"
 		env["GOOGLE_GENAI_USE_GCA"] = "false"
 		env["GOOGLE_API_KEY"] = ""
@@ -517,6 +706,7 @@ func (p *Provider) DetectExistingAuth() (*provider.AuthDetection, error) {
 				detection.Found = true
 				primary := authLoc
 				detection.Primary = &primary
+				detection.GuardImport = bundle.detectedImportGuard(dir)
 			}
 		} else {
 			authLoc.ValidationError = bundleErr.Error()
@@ -548,10 +738,7 @@ func (p *Provider) ImportAuth(ctx context.Context, sourcePath string, prof *prof
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		target := filepath.Join(prof.HomePath(), ".gemini", file.name)
-		if file.name == "application_default_credentials.json" {
-			target = filepath.Join(prof.BasePath, "gcloud", file.name)
-		}
+		target := geminiImportTarget(prof, file.name)
 		if err := atomicWriteFile(target, file.data, 0600); err != nil {
 			return nil, fmt.Errorf("write imported %s: %w", file.name, err)
 		}
@@ -571,6 +758,61 @@ type geminiImportBundle struct {
 	mode    provider.AuthMode
 	primary string
 	files   []geminiImportFile
+}
+
+func geminiImportTarget(prof *profile.Profile, name string) string {
+	if name == "application_default_credentials.json" {
+		return filepath.Join(prof.BasePath, "gcloud", name)
+	}
+	return filepath.Join(prof.HomePath(), ".gemini", name)
+}
+
+type geminiImportStamp struct {
+	source string
+	digest [sha256.Size]byte
+}
+
+func (b *geminiImportBundle) stamps() map[string]geminiImportStamp {
+	result := make(map[string]geminiImportStamp, len(b.files))
+	for _, file := range b.files {
+		result[file.name] = geminiImportStamp{file.source, sha256.Sum256(file.data)}
+	}
+	return result
+}
+
+// A detected Gemini login may depend on several files, including settings
+// selecting the auth mode and a project-specific .env alongside external ADC.
+// Compare the staged files and re-resolve the native selection at publication.
+func (b *geminiImportBundle) detectedImportGuard(dir string) func(*profile.Profile) error {
+	want, mode, primary := b.stamps(), b.mode, b.primary
+	changed := errors.New("Gemini login changed since detection; retry import")
+	return func(prof *profile.Profile) error {
+		if prof.AuthMode != string(mode) {
+			return changed
+		}
+		for _, name := range []string{"oauth_creds.json", ".env", "settings.json", "application_default_credentials.json"} {
+			stamp, selected := want[name]
+			data, err := readGeminiImportFile(geminiImportTarget(prof, name))
+			if !selected && os.IsNotExist(err) {
+				continue
+			}
+			if !selected || err != nil || sha256.Sum256(data) != stamp.digest {
+				return changed
+			}
+		}
+		prof.GuardImportSource(func() error {
+			currentDir, err := filepath.Abs(geminiHome())
+			if err != nil || currentDir != dir {
+				return changed
+			}
+			current, err := loadGeminiDirectory(dir, "")
+			if err != nil || current.mode != mode || current.primary != primary || !maps.Equal(current.stamps(), want) {
+				return changed
+			}
+			return nil
+		})
+		return nil
+	}
 }
 
 // Credential reads are bounded, including a source that grows after Stat.
@@ -676,10 +918,10 @@ func loadGeminiDirectory(dir string, explicitMode provider.AuthMode) (*geminiImp
 			if err != nil {
 				return nil, err
 			}
-			if _, err := parseGeminiOAuth(data); err != nil {
+			if _, err := authfile.ParseGeminiOAuth(data); err != nil {
 				return nil, fmt.Errorf("invalid %s: %w", name, err)
 			}
-			if embedded != nil && !sameGeminiGrant(embedded, data) {
+			if embedded != nil && !authfile.SameGeminiGrant(embedded, data) {
 				return nil, fmt.Errorf("settings.json and %s contain different OAuth grants", name)
 			}
 			candidates = append(candidates, &geminiImportBundle{mode: provider.AuthModeOAuth, primary: path,
@@ -773,7 +1015,7 @@ func loadGeminiImport(sourcePath string) (*geminiImportBundle, error) {
 		if filepath.Base(path) == "settings.json" {
 			return loadGeminiDirectory(filepath.Dir(path), "")
 		}
-		if _, err := parseGeminiOAuth(data); err != nil {
+		if _, err := authfile.ParseGeminiOAuth(data); err != nil {
 			return nil, err
 		}
 		bundle.mode = provider.AuthModeOAuth
@@ -818,7 +1060,7 @@ func loadGeminiImport(sourcePath string) (*geminiImportBundle, error) {
 	if mode != "" && mode != bundle.mode {
 		return nil, fmt.Errorf("companion settings.json selects a different auth method")
 	}
-	if embedded != nil && (bundle.mode != provider.AuthModeOAuth || !sameGeminiGrant(embedded, data)) {
+	if embedded != nil && (bundle.mode != provider.AuthModeOAuth || !authfile.SameGeminiGrant(embedded, data)) {
 		return nil, fmt.Errorf("companion settings.json contains a different OAuth grant")
 	}
 	bundle.files = append(bundle.files, geminiImportFile{settingsPath, "settings.json", settings})
@@ -833,147 +1075,23 @@ func geminiJSONObject(data []byte) (map[string]json.RawMessage, error) {
 	return obj, nil
 }
 
-// An omitted optional slot is different from a present but unusable credential.
-func geminiCredentialString(obj map[string]json.RawMessage, keys ...string) (string, error) {
-	var selected string
-	for _, key := range keys {
-		raw, exists := obj[key]
-		if !exists {
-			continue
-		}
-		var value string
-		if json.Unmarshal(raw, &value) != nil || strings.TrimSpace(value) == "" {
-			return "", fmt.Errorf("%s must be a nonempty string", key)
-		}
-		if selected != "" && value != selected {
-			return "", fmt.Errorf("credential aliases contain conflicting values")
-		}
-		selected = value
-	}
-	return selected, nil
-}
-
-func parseGeminiOAuth(data []byte) (map[string]json.RawMessage, error) {
-	obj, err := geminiJSONObject(data)
-	if err != nil {
-		return nil, err
-	}
-	access, err := geminiCredentialString(obj, "access_token", "accessToken")
-	if err != nil || access == "" {
-		return nil, fmt.Errorf("OAuth access token is missing or malformed")
-	}
-	if _, err := geminiCredentialString(obj, "refresh_token", "refreshToken"); err != nil {
-		return nil, err
-	}
-	for _, key := range []string{"id_token", "idToken", "email", "user_email", "client_email", "client_id", "client_secret"} {
-		if _, err := geminiCredentialString(obj, key); err != nil {
-			return nil, err
-		}
-	}
-	for _, key := range authfile.GeminiExpiryKeys {
-		raw, exists := obj[key]
-		if !exists {
-			continue
-		}
-		if _, err := authfile.GeminiCredentialExpiry(key, raw); err != nil {
-			return nil, err
-		}
-	}
-	return obj, nil
-}
-
-func sameGeminiGrant(a, b []byte) bool {
-	left, leftErr := parseGeminiOAuth(a)
-	right, rightErr := parseGeminiOAuth(b)
-	if leftErr != nil || rightErr != nil {
-		return false
-	}
-	for _, keys := range [][]string{{"access_token", "accessToken"}, {"refresh_token", "refreshToken"}} {
-		l, _ := geminiCredentialString(left, keys...)
-		r, _ := geminiCredentialString(right, keys...)
-		if l != r {
-			return false
-		}
-	}
-	for _, keys := range [][]string{{"id_token", "idToken"}, {"email", "user_email", "client_email"}} {
-		l, lerr := geminiCredentialString(left, keys...)
-		r, rerr := geminiCredentialString(right, keys...)
-		if lerr != nil || rerr != nil || (l != "" && r != "" && l != r) {
-			return false
-		}
-	}
-	return true
-}
-
 func parseGeminiSettings(data []byte) (provider.AuthMode, []byte, error) {
-	if data == nil {
-		return "", nil, nil
-	}
-	obj, err := geminiJSONObject(data)
+	selected, err := authfile.GeminiSelectedAuthType(data)
 	if err != nil {
 		return "", nil, err
-	}
-	selected, err := geminiCredentialString(obj, "selectedAuthType")
-	if err != nil {
-		return "", nil, err
-	}
-	if raw, exists := obj["security"]; exists {
-		security, err := geminiJSONObject(raw)
-		if err != nil {
-			return "", nil, fmt.Errorf("security must be an object")
-		}
-		if raw, exists := security["auth"]; exists {
-			auth, err := geminiJSONObject(raw)
-			if err != nil {
-				return "", nil, fmt.Errorf("security.auth must be an object")
-			}
-			current, err := geminiCredentialString(auth, "selectedType")
-			if err != nil {
-				return "", nil, err
-			}
-			if selected != "" && current != "" && selected != current {
-				return "", nil, fmt.Errorf("conflicting selected auth types")
-			}
-			if current != "" {
-				selected = current
-			}
-		}
 	}
 	var mode provider.AuthMode
 	switch selected {
-	case "":
 	case "oauth-personal":
 		mode = provider.AuthModeOAuth
 	case "gemini-api-key":
 		mode = provider.AuthModeAPIKey
 	case "vertex-ai":
 		mode = provider.AuthModeVertexADC
-	default:
-		return "", nil, fmt.Errorf("unsupported Gemini selected auth type")
 	}
-	var embedded []byte
-	for _, key := range []string{"oauth", "credentials", "googleOAuth"} {
-		if raw, exists := obj[key]; exists {
-			if _, err := parseGeminiOAuth(raw); err != nil {
-				return "", nil, fmt.Errorf("%s contains incomplete OAuth credentials", key)
-			}
-			if embedded != nil && !sameGeminiGrant(embedded, raw) {
-				return "", nil, fmt.Errorf("settings contain conflicting OAuth grants")
-			}
-			embedded = raw
-		}
-	}
-	for _, key := range []string{"access_token", "accessToken", "refresh_token", "refreshToken"} {
-		if _, exists := obj[key]; exists {
-			if _, err := parseGeminiOAuth(data); err != nil {
-				return "", nil, err
-			}
-			if embedded != nil && !sameGeminiGrant(embedded, data) {
-				return "", nil, fmt.Errorf("settings contain conflicting OAuth grants")
-			}
-			embedded = data
-			break
-		}
+	embedded, err := authfile.GeminiEmbeddedOAuth(data)
+	if err != nil {
+		return "", nil, err
 	}
 	return mode, embedded, nil
 }
@@ -1046,7 +1164,7 @@ func validateGeminiADC(data []byte) error {
 	if err != nil {
 		return err
 	}
-	kind, err := geminiCredentialString(obj, "type")
+	kind, err := authfile.GeminiCredentialString(obj, "type")
 	if err != nil {
 		return err
 	}
@@ -1060,13 +1178,13 @@ func validateGeminiADC(data []byte) error {
 		return fmt.Errorf("unsupported or missing ADC type")
 	}
 	for _, key := range required {
-		value, err := geminiCredentialString(obj, key)
+		value, err := authfile.GeminiCredentialString(obj, key)
 		if err != nil || value == "" {
 			return fmt.Errorf("ADC requires a nonempty %s", key)
 		}
 	}
 	if kind == "service_account" {
-		key, _ := geminiCredentialString(obj, "private_key")
+		key, _ := authfile.GeminiCredentialString(obj, "private_key")
 		block, rest := pem.Decode([]byte(key))
 		if block == nil || len(bytes.TrimSpace(rest)) != 0 {
 			return fmt.Errorf("service account private_key is not a PEM private key")
@@ -1078,7 +1196,7 @@ func validateGeminiADC(data []byte) error {
 		if _, ok := parsed.(*rsa.PrivateKey); err != nil || !ok {
 			return fmt.Errorf("service account private_key is not an RSA private key")
 		}
-		uri, _ := geminiCredentialString(obj, "token_uri")
+		uri, _ := authfile.GeminiCredentialString(obj, "token_uri")
 		endpoint, err := url.Parse(uri)
 		if err != nil || endpoint.Scheme != "https" || endpoint.Hostname() == "" || endpoint.User != nil {
 			return fmt.Errorf("service account token_uri must be an HTTPS endpoint")
@@ -1194,7 +1312,7 @@ func (p *Provider) validateTokenPassive(ctx context.Context, prof *profile.Profi
 		var grant map[string]json.RawMessage
 		for _, file := range bundle.files {
 			if file.name == "oauth_creds.json" {
-				grant, _ = parseGeminiOAuth(file.data) // Already validated by the loader.
+				grant, _ = authfile.ParseGeminiOAuth(file.data) // Already validated by the loader.
 			}
 		}
 		for _, key := range authfile.GeminiExpiryKeys {
@@ -1205,7 +1323,7 @@ func (p *Provider) validateTokenPassive(ctx context.Context, prof *profile.Profi
 			result.ExpiresAt, _ = authfile.GeminiCredentialExpiry(key, raw)
 			break
 		}
-		refresh, _ := geminiCredentialString(grant, "refresh_token", "refreshToken")
+		refresh, _ := authfile.GeminiCredentialString(grant, "refresh_token", "refreshToken")
 		// The native CLI can renew a complete cached grant. Preserve expiry
 		// for health reporting without forcing that account to log in again.
 		if !result.ExpiresAt.IsZero() && !result.ExpiresAt.After(time.Now()) && refresh == "" {
@@ -1387,7 +1505,7 @@ func verifyGeminiCredential(ctx context.Context, dir string, prof *profile.Profi
 				return geminiVerificationFailure(result, provider.VerificationInvalid, "invalid_source", "Gemini profile metadata is malformed"), nil
 			}
 			if metadata.Name != prof.Name || metadata.Provider != "gemini" || metadata.AuthMode != prof.AuthMode ||
-				(metadata.BasePath != "" && filepath.Clean(metadata.BasePath) != filepath.Clean(prof.BasePath)) {
+				!authfile.MatchesIsolatedRegistrationPath(prof.BasePath, metadata.BasePath) {
 				return geminiVerificationFailure(result, provider.VerificationChanged, "credential_changed", "Gemini profile selection changed; reload it and retry"), nil
 			}
 		}
@@ -1433,18 +1551,14 @@ func selectGeminiVerificationCredential(source *geminiVerificationCapture, dir s
 	}
 	envData := source.files[filepath.Join(dir, ".env")].data
 	if mode == "" {
-		values, err := parseGeminiEnv(envData)
+		selection, err := authfile.GeminiEffectiveAuthType(settings, envData)
 		if err != nil {
 			return invalid("Gemini saved environment is malformed")
 		}
-		switch {
-		case values["GOOGLE_GENAI_USE_GCA"] == "true":
-			mode = provider.AuthModeOAuth
-		case values["GOOGLE_GENAI_USE_VERTEXAI"] == "true":
-			mode = provider.AuthModeVertexADC
-		case values["GEMINI_API_KEY"] != "" || values["GOOGLE_API_KEY"] != "":
+		switch selection {
+		case "gemini-api-key":
 			mode = provider.AuthModeAPIKey
-		case geminiEnvSelectsADC(values):
+		case "vertex-ai":
 			mode = provider.AuthModeVertexADC
 		default:
 			mode = provider.AuthModeOAuth
@@ -1473,15 +1587,15 @@ func selectGeminiVerificationCredential(source *geminiVerificationCapture, dir s
 				break // A present current cache cannot fall back to an older login.
 			}
 		}
-		grant, parseErr := parseGeminiOAuth(data)
+		grant, parseErr := authfile.ParseGeminiOAuth(data)
 		if parseErr != nil {
 			return invalid("Gemini selected OAuth credential is missing or malformed")
 		}
-		if embedded != nil && !sameGeminiGrant(embedded, data) {
+		if embedded != nil && !authfile.SameGeminiGrant(embedded, data) {
 			return invalid("Gemini settings and selected cache contain different OAuth grants")
 		}
-		token, _ = geminiCredentialString(grant, "access_token", "accessToken")
-		refresh, _ = geminiCredentialString(grant, "refresh_token", "refreshToken")
+		token, _ = authfile.GeminiCredentialString(grant, "access_token", "accessToken")
+		refresh, _ = authfile.GeminiCredentialString(grant, "refresh_token", "refreshToken")
 		result.AccessTokenOnly, result.HasRefreshToken = true, refresh != ""
 		for _, key := range authfile.GeminiExpiryKeys {
 			if raw, present := grant[key]; present {
@@ -1624,4 +1738,5 @@ func classifyGeminiVerification(result *provider.CredentialVerification, body []
 
 // Ensure Provider implements the interface.
 var _ provider.Provider = (*Provider)(nil)
+var _ provider.ProfileEnvironmentCapturer = (*Provider)(nil)
 var _ provider.CredentialVerifier = (*Provider)(nil)

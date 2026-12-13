@@ -2,15 +2,18 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/claude"
 	"github.com/spf13/cobra"
 )
 
@@ -18,9 +21,10 @@ func claudeHealthCredential(expiry time.Time) string {
 	return fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"synthetic-health-token","expiresAt":%d}}`, expiry.UnixMilli())
 }
 
-func TestClaudeIsolatedHealthUsesNativeCredentialDirectory(t *testing.T) {
+func TestClaudeIsolatedAndSavedHealthUseTheirOwnCredentials(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	selectedExpiry := now.Add(3 * time.Hour)
+	savedExpiry := now.Add(-24 * time.Hour)
 	for _, tc := range []struct {
 		name      string
 		xdg       string
@@ -53,26 +57,32 @@ func TestClaudeIsolatedHealthUsesNativeCredentialDirectory(t *testing.T) {
 			if tc.legacy != "" {
 				writeNativeTestCredential(t, filepath.Join(prof.HomePath(), ".claude", ".credentials.json"), tc.legacy)
 			}
-			writeNativeTestCredential(t, filepath.Join(vault.ProfilePath("claude", "work"), ".credentials.json"), claudeHealthCredential(now.Add(-24*time.Hour)))
+			// The same display name is allowed in both stores. The saved
+			// account is deliberately different from the isolated login.
+			saved := strings.Replace(claudeHealthCredential(savedExpiry), "synthetic-health-token", "synthetic-saved-account-token", 1)
+			writeNativeTestCredential(t, filepath.Join(vault.ProfilePath("claude", "work"), ".credentials.json"), saved)
 			if err := healthStore.SetTokenExpiry("claude", "work", now.Add(-48*time.Hour)); err != nil {
 				t.Fatal(err)
 			}
+			isolated, err := claude.New().ValidateToken(context.Background(), prof, true)
+			if err != nil || isolated == nil || !isolated.ExpiresAt.Equal(tc.want) {
+				t.Fatalf("isolated validation used another credential directory: %+v, %v", isolated, err)
+			}
+			if tc.wantKnown && !isolated.Valid {
+				t.Fatalf("valid isolated credential was rejected: %+v", isolated)
+			}
 			ph := buildProfileHealth("claude", "work")
-			if !ph.TokenExpiresAt.Equal(tc.want) {
-				t.Fatalf("health expiry = %v, want native expiry %v", ph.TokenExpiresAt, tc.want)
+			if !ph.TokenExpiresAt.Equal(savedExpiry) || ph.CredentialRenewable() {
+				t.Fatalf("saved account borrowed isolated expiry or renewal: %+v", ph)
 			}
 			status := buildStatusHealth(ph)
 			rows := runLsJSONForTest(t, "claude")
 			row, ok := rows["work"]
 			if !ok {
-				t.Fatal("ls omitted isolated profile with a saved vault snapshot")
+				t.Fatal("ls omitted the saved account sharing an isolated profile name")
 			}
-			if tc.wantKnown {
-				if status.ExpiresAt != tc.want.Format(time.RFC3339) || row.Health.ExpiresAt != tc.want.Format(time.RFC3339) {
-					t.Fatalf("status/listing lost selected expiry: status=%+v listing=%+v", status, row)
-				}
-			} else if status.ExpiresAt != "" || row.Health.ExpiresAt != "" || ph.SelfRefreshing || ph.TokenRenewable {
-				t.Fatalf("unknown selected credentials borrowed stale health: status=%+v listing=%+v health=%+v", status, row, ph)
+			if status.ExpiresAt != savedExpiry.Format(time.RFC3339) || row.Health.ExpiresAt != savedExpiry.Format(time.RFC3339) {
+				t.Fatalf("saved status/listing borrowed isolated expiry: status=%+v listing=%+v", status, row)
 			}
 		})
 	}

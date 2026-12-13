@@ -30,7 +30,7 @@ func writeNativeTestCredential(t *testing.T, path, data string) {
 // Exercise the native ACP reader with a fresh billing period, an exhausted
 // account, and a malformed control. All credentials and executable responses
 // are synthetic; the real Grok CLI and network are never used.
-func setupGrokResetProfiles(t *testing.T) (map[string]string, time.Time) {
+func setupGrokResetProfiles(t *testing.T) (map[string]usage.ProfileCredential, time.Time) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("shell process fixture")
@@ -247,7 +247,7 @@ func TestNativeRotationUsesSelectedVaultAndCandidates(t *testing.T) {
 	writeNativeTestCredential(t, filepath.Join(vault.ProfilePath("cursor", "other"), "auth.json"), `{"accessToken":"SYNTHETIC-OTHER"}`)
 	writeNativeTestCredential(t, filepath.Join(authfile.DefaultVaultPath(), "cursor", "seat", "auth.json"), `{"accessToken":"SYNTHETIC-DEFAULT"}`)
 	got := nativeRotationCredentials("cursor", []string{"seat"})
-	if len(got) != 1 || got["seat"] != "cursor-root:"+selected {
+	if len(got) != 1 || got["seat"].AccessToken != "cursor-root:"+selected {
 		t.Fatalf("rotation read a different vault or candidate set: %v", got)
 	}
 }

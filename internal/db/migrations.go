@@ -96,6 +96,14 @@ VALUES
     ('gemini', 2, 0, CURRENT_TIMESTAMP);
 `,
 	},
+	{
+		Version: 4,
+		Name:    "account_bound_cooldowns",
+		Up: `
+ALTER TABLE limit_events ADD COLUMN account_identity TEXT;
+CREATE INDEX IF NOT EXISTS idx_limit_events_provider_cooldown ON limit_events(provider, cooldown_until);
+`,
+	},
 }
 
 func RunMigrations(db *sql.DB) error {

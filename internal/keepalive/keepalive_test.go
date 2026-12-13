@@ -17,6 +17,8 @@ import (
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/keychain"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/testutil"
 )
 
 var engineNow = time.Date(2026, 10, 6, 20, 0, 0, 0, time.UTC)
@@ -210,6 +212,203 @@ func TestRunClaudeRenewsExpiredBoundTokenBeforeIdentityVerification(t *testing.T
 				t.Fatal("identity verification rewrote the native token generation")
 			}
 		})
+	}
+}
+
+func TestRunClaudeKeychainRenewsOnlyTheVerifiedNativeAuthority(t *testing.T) {
+	for _, behavior := range []string{"expired bound", "valid unbound", "expired unbound", "unavailable identity", "different organization", "changed before renewal", "changed during verification", "deleted item", "file-only renewal"} {
+		t.Run(behavior, func(t *testing.T) {
+			now := time.Now().UTC().Truncate(time.Second)
+			expires := now.Add(-time.Hour)
+			bound := behavior != "valid unbound" && behavior != "expired unbound" && behavior != "changed before renewal"
+			if behavior == "valid unbound" || behavior == "changed before renewal" {
+				expires = now.Add(time.Hour)
+			}
+			discovery, items, original := keychainDiscoveryFixture(t, expires, bound)
+			grants, err := Discover(context.Background(), discovery)
+			if err != nil {
+				t.Fatal(err)
+			}
+			grant := findDiscoveryGrant(t, grants, "host:claude")
+			owner := AccountIdentity{AccountID: "keychain-account", OrganizationID: "keychain-organization", Email: "keychain@example.test"}
+			renewed := syncCredentialJSON(t, "claude", "renewed-keychain-access", AccountIdentity{}, now.Add(6*time.Hour))
+			replaced := syncCredentialJSON(t, "claude", "concurrent-keychain-access", AccountIdentity{}, now.Add(8*time.Hour))
+			next := filepath.Join(t.TempDir(), "renewed.json")
+			writeSyncFile(t, next, renewed)
+			t.Setenv("CAAM_TEST_RENEWED_CREDENTIAL", next)
+			script := `cp "$CAAM_TEST_RENEWED_CREDENTIAL" "$CAAM_FAKE_KEYCHAIN_DIR/Claude_Code_credentials.secret"`
+			if behavior == "deleted item" {
+				// A stale usable file must not rescue an authority the native
+				// client removed, even when the client exits successfully.
+				writeSyncFile(t, grant.AuthPath, renewed)
+				script = `mv "$CAAM_FAKE_KEYCHAIN_DIR/Claude_Code_credentials.secret" "$CAAM_FAKE_KEYCHAIN_DIR/retired.secret"`
+			} else if behavior == "file-only renewal" {
+				script = `cp "$CAAM_TEST_RENEWED_CREDENTIAL" "$HOME/.claude/.credentials.json"`
+			}
+			opts := engineOptions(t, "claude", engineCLI(t, script))
+			opts.Now = func() time.Time { return now }
+			calls, synchronized := 0, 0
+			opts.IdentityClient = &http.Client{Transport: keepaliveIdentityTransport(func(req *http.Request) (*http.Response, error) {
+				calls++
+				access := "Bearer renewed-keychain-access"
+				if (behavior == "valid unbound" || behavior == "changed before renewal") && calls == 1 {
+					access = "Bearer keychain-access"
+				}
+				if req.URL.Scheme != "https" || req.URL.Host != "api.anthropic.com" || req.URL.Path != "/api/oauth/profile" || req.Header.Get("Authorization") != access {
+					t.Error("identity verification did not use the selected captured keychain token")
+				}
+				if behavior == "unavailable identity" {
+					return nil, errors.New("renewed-keychain-access must never appear in diagnostics")
+				}
+				if behavior == "changed before renewal" || behavior == "changed during verification" {
+					testutil.FakeKeychainStore(t, items, keychain.ClaudeService, keychain.LoginAccount(), string(replaced))
+				}
+				organization := owner.OrganizationID
+				if behavior == "different organization" {
+					organization = "another-organization"
+				}
+				body := fmt.Sprintf(`{"account":{"uuid":%q,"email":%q},"organization":{"uuid":%q}}`, owner.AccountID, owner.Email, organization)
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+			})}
+			opts.AfterRenew = func(_ context.Context, _ Grant, snapshot CredentialSnapshot) ([]SyncResult, error) {
+				synchronized++
+				if !snapshot.Identity.Verified || snapshot.claudeIdentity == nil || !snapshot.claudeIdentity.MatchesCredentials(renewed) || !SameAccount(snapshot.Identity, owner) {
+					t.Fatal("synchronization received unverified or unrelated keychain credentials")
+				}
+				return nil, nil
+			}
+			result := runEngine(t, grant, opts)
+			wantCalls := 1
+			switch behavior {
+			case "expired bound", "valid unbound":
+				if behavior == "valid unbound" {
+					wantCalls = 2
+				}
+				if !result.Attempted || !result.Success || result.Status != "rotated" || synchronized != 1 {
+					t.Fatalf("keychain renewal = %+v, syncs=%d", result, synchronized)
+				}
+				observed, err := ReadCredential(grant)
+				if err != nil || observed.claudeIdentity == nil || !observed.Identity.Verified || !SameAccount(observed.Identity, owner) {
+					t.Fatalf("renewed keychain proof was not cached: %v", err)
+				}
+			case "expired unbound":
+				wantCalls = 0
+				if result.Attempted || result.Success || result.Reason != "source_identity_unverified" || synchronized != 0 {
+					t.Fatalf("expired unbound keychain was treated as proven: %+v", result)
+				}
+			case "unavailable identity":
+				if result.Success || result.Reason != "renewed_identity_unverified" || synchronized != 0 {
+					t.Fatalf("unverified renewal was published: %+v", result)
+				}
+			case "different organization":
+				if result.Success || result.Reason != "account_changed" || synchronized != 0 {
+					t.Fatalf("another organization inherited native ownership: %+v", result)
+				}
+			case "changed before renewal":
+				if result.Attempted || result.Success || result.Reason != "credential_changed_before_renewal" || synchronized != 0 {
+					t.Fatalf("changed keychain reached native renewal: %+v", result)
+				}
+				if _, err := os.Stat(filepath.Join(opts.StateDir, grantKey(grant)+".json")); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("unstarted keychain renewal consumed the minimum interval")
+				}
+			case "changed during verification":
+				if result.Success || result.Reason != "credential_changed_after_renewal" || synchronized != 0 {
+					t.Fatalf("verification of stale keychain bytes reached publication: %+v", result)
+				}
+			case "deleted item":
+				wantCalls = 0
+				if result.Success || result.Reason != "credential_invalid" || synchronized != 0 {
+					t.Fatalf("exit-zero item deletion fell back to a file: %+v", result)
+				}
+			case "file-only renewal":
+				wantCalls = 0
+				if result.Success || result.Reason != "still_expired" || synchronized != 0 {
+					t.Fatalf("a newer disk mirror impersonated keychain renewal: %+v", result)
+				}
+			}
+			if calls != wantCalls {
+				t.Fatalf("identity requests=%d, want %d", calls, wantCalls)
+			}
+			stored, present := testutil.FakeKeychainRead(t, items, keychain.ClaudeService)
+			wantStored := renewed
+			if behavior == "expired unbound" || behavior == "file-only renewal" {
+				wantStored = original
+			}
+			if behavior == "changed before renewal" || behavior == "changed during verification" {
+				wantStored = replaced
+			}
+			if behavior == "deleted item" {
+				if present {
+					t.Fatal("CAAM rewrote the removed native keychain item")
+				}
+			} else if !present || stored != string(wantStored) {
+				t.Fatal("CAAM changed the native client's authoritative keychain generation")
+			}
+			if behavior == "deleted item" || behavior == "file-only renewal" {
+				if string(readSyncFile(t, grant.AuthPath)) != string(renewed) {
+					t.Fatal("CAAM changed the independent native disk file")
+				}
+			} else if _, err := os.Lstat(grant.AuthPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("native keepalive materialized a keychain credential mirror")
+			}
+			encoded, err := json.Marshal(result)
+			if err != nil || strings.Contains(string(encoded), "renewed-keychain-access") || strings.Contains(string(encoded), "synthetic-refresh") {
+				t.Fatal("keychain result disclosed credential material")
+			}
+		})
+	}
+}
+
+func TestRunClaudeKeychainSharesLockAcrossIndependentStateRoots(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	discovery, _, _ := keychainDiscoveryFixture(t, now.Add(time.Hour), true)
+	grants, err := Discover(context.Background(), discovery)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant := findDiscoveryGrant(t, grants, "host:claude")
+	control := t.TempDir()
+	started, release := filepath.Join(control, "started"), filepath.Join(control, "release")
+	t.Setenv("CAAM_KEEPALIVE_STARTED", started)
+	t.Setenv("CAAM_KEEPALIVE_RELEASE", release)
+	bin := engineCLI(t, `printf started > "$CAAM_KEEPALIVE_STARTED"
+while [ ! -f "$CAAM_KEEPALIVE_RELEASE" ]; do sleep 0.01; done`)
+	opts := engineOptions(t, "claude", bin)
+	opts.Now = func() time.Time { return now }
+	t.Cleanup(func() { _ = os.WriteFile(release, []byte("release"), 0600) })
+	type outcome struct {
+		results []Result
+		err     error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		results, err := Run(context.Background(), []Grant{grant}, opts)
+		done <- outcome{results, err}
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, err := os.Stat(started); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("first native keychain renewal did not start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	other := opts
+	other.StateDir = filepath.Join(t.TempDir(), "another-state-root")
+	result := runEngine(t, grant, other)
+	if result.Attempted || result.Reason != "already_running" {
+		t.Fatalf("keychain renewal bypassed its live lock: %+v", result)
+	}
+	if err := os.WriteFile(release, []byte("release"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if first := <-done; first.err != nil || len(first.results) != 1 || !first.results[0].Success {
+		t.Fatalf("first native keychain renewal = %+v", first)
+	}
+	if _, err := os.Lstat(grant.AuthPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("concurrent keepalive created a keychain mirror")
 	}
 }
 

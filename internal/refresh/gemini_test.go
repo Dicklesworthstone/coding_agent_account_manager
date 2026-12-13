@@ -1,8 +1,10 @@
 package refresh
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 )
 
@@ -503,5 +506,145 @@ func TestUpdateGeminiHealth_NoExpiresIn(t *testing.T) {
 	// TokenExpiresAt should be zero when ExpiresIn is 0
 	if !h.TokenExpiresAt.IsZero() {
 		t.Errorf("TokenExpiresAt should be zero when ExpiresIn is 0, got %v", h.TokenExpiresAt)
+	}
+}
+
+func TestGeminiRefreshUsesCapturedDeadline(t *testing.T) {
+	refreshedAt := time.Date(2026, 12, 3, 1, 2, 3, 456789000, time.UTC)
+	stale := refreshedAt.Add(-48 * time.Hour)
+	for _, key := range authfile.GeminiExpiryKeys {
+		for _, lifetime := range []int{0, 3600} {
+			t.Run(fmt.Sprintf("%s/%d", key, lifetime), func(t *testing.T) {
+				original := map[string]any{
+					"access_token": "SYNTHETIC-OLD-ACCESS", "refresh_token": "SYNTHETIC-REFRESH",
+					"expires_in": 60, "expiresIn": 60,
+					"issued_at": stale.Format(time.RFC3339), "issuedTime": stale.Format(time.RFC3339),
+					"token_expiry": stale.Format(time.RFC3339), "expires": stale.Format(time.RFC3339),
+					"client_id": "SYNTHETIC-CLIENT", "client_secret": "SYNTHETIC-SECRET",
+				}
+				original[key] = stale.Format(time.RFC3339)
+				if key == "expiry_date" {
+					original[key] = stale.UnixMilli()
+				}
+				before, err := json.Marshal(original)
+				if err != nil {
+					t.Fatal(err)
+				}
+				updated, err := updatedGeminiAuth(before, &GoogleTokenResponse{AccessToken: "SYNTHETIC-NEW-ACCESS", ExpiresIn: lifetime}, true, refreshedAt)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := authfile.ValidateCredentialData("gemini", "oauth_creds.json", updated); err != nil {
+					t.Fatalf("renewal produced an invalid native credential: %v", err)
+				}
+				var fields map[string]json.RawMessage
+				if err := json.Unmarshal(updated, &fields); err != nil {
+					t.Fatal(err)
+				}
+				for _, relative := range []string{"expires_in", "expiresIn"} {
+					if _, present := fields[relative]; present {
+						t.Fatalf("previous generation's relative lifetime %s survived", relative)
+					}
+				}
+				wantKey := key
+				if key == "token_expiry" || key == "expires" {
+					wantKey = "expiry"
+				}
+				for _, expiry := range authfile.GeminiExpiryKeys {
+					if _, present := fields[expiry]; present && (lifetime == 0 || expiry != wantKey) {
+						t.Fatalf("obsolete deadline %s survived", expiry)
+					}
+				}
+				dir := t.TempDir()
+				writeTransactionFile(t, filepath.Join(dir, "oauth_creds.json"), updated)
+				info, err := health.ParseGeminiExpiry(dir)
+				if err != nil {
+					t.Fatalf("renewed credential health: %v", err)
+				}
+				want := time.Time{}
+				if lifetime > 0 {
+					want = refreshedAt.Truncate(time.Millisecond).Add(time.Duration(lifetime) * time.Second)
+				}
+				if !info.ExpiresAt.Equal(want) {
+					t.Fatalf("expiry = %s, want captured deadline %s", info.ExpiresAt, want)
+				}
+			})
+		}
+	}
+}
+
+func TestUpdateGeminiAuthRejectsInvalidSuccessor(t *testing.T) {
+	for _, retained := range []string{
+		`"id_token":null`, `"id_token":{}`, `"email":[]`,
+		`"id_token":"` + geminiRefreshTestJWT(`{"sub":17}`) + `"`,
+	} {
+		t.Run(retained, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "oauth_creds.json")
+			original := []byte(`{"access_token":"SYNTHETIC-OLD","refresh_token":"SYNTHETIC-REFRESH",` + retained + `}`)
+			writeTransactionFile(t, path, original)
+			before, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := UpdateGeminiAuth(path, &GoogleTokenResponse{AccessToken: "SYNTHETIC-NEW", ExpiresIn: 3600}); err == nil {
+				t.Fatal("published a successor rejected by the saved-source parser")
+			}
+			got, readErr := os.ReadFile(path)
+			after, statErr := os.Stat(path)
+			if readErr != nil || statErr != nil || !bytes.Equal(got, original) || !os.SameFile(before, after) || !before.ModTime().Equal(after.ModTime()) {
+				t.Fatal("invalid successor changed the credential source")
+			}
+		})
+	}
+}
+
+func TestUpdateGeminiAuthNestedCompleteGeneration(t *testing.T) {
+	oldID := geminiRefreshTestJWT(`{"sub":"synthetic-user"}`)
+	newID := geminiRefreshTestJWT(`{"sub":"synthetic-user","email":"updated@example.invalid"}`)
+	for _, nested := range []string{"oauth", "credentials"} {
+		t.Run(nested, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "settings.json")
+			original := map[string]any{
+				"access_token": "SYNTHETIC-UNSELECTED-ACCESS", "theme": "dark",
+				nested: map[string]any{
+					"accessToken": "SYNTHETIC-OLD-ACCESS", "refreshToken": "SYNTHETIC-OLD-REFRESH", "idToken": oldID,
+					"expiresAt": "2020-01-01T00:00:00Z", "local_note": "preserve",
+				},
+			}
+			data, err := json.Marshal(original)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeTransactionFile(t, path, data)
+			response := &GoogleTokenResponse{AccessToken: "SYNTHETIC-NEW-ACCESS", RefreshToken: "SYNTHETIC-NEW-REFRESH", IDToken: newID, ExpiresIn: 3600}
+			if err := UpdateGeminiAuth(path, response); err != nil {
+				t.Fatalf("nested renewal: %v", err)
+			}
+			data, err = os.ReadFile(path)
+			var updated map[string]any
+			if err != nil || json.Unmarshal(data, &updated) != nil {
+				t.Fatal("cannot read renewed nested credential")
+			}
+			if updated["access_token"] != "SYNTHETIC-UNSELECTED-ACCESS" || updated["theme"] != "dark" {
+				t.Fatal("nested renewal modified unrelated outer fields")
+			}
+			grant, ok := updated[nested].(map[string]any)
+			if !ok {
+				t.Fatal("nested grant was lost")
+			}
+			for key, want := range map[string]string{
+				"access_token": response.AccessToken, "accessToken": response.AccessToken,
+				"refresh_token": response.RefreshToken, "refreshToken": response.RefreshToken,
+				"id_token": newID, "idToken": newID, "local_note": "preserve",
+			} {
+				if grant[key] != want {
+					t.Errorf("nested generation field %s was not preserved or synchronized", key)
+				}
+			}
+			candidate, err := json.Marshal(grant)
+			if err != nil || authfile.ValidateCredentialData("gemini", "oauth_creds.json", candidate) != nil {
+				t.Fatal("updated nested generation is not a valid Gemini grant")
+			}
+		})
 	}
 }

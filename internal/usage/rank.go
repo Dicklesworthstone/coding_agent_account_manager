@@ -308,7 +308,7 @@ func classify(row ProfileUsage, model string, ceiling int, requireModelWindow bo
 	// A degraded row can retain a valid primary window for display while a
 	// different pool or limit stage makes the account unsafe to route to.
 	// Check the whole row before deriving headroom or considering credits.
-	if !u.NumericQuotaKnown() {
+	if !u.QuotaKnownForModel(model, now) {
 		out.Reason = u.QuotaNote
 		if out.Reason == "" && u.PrimaryWindow == nil && u.SecondaryWindow == nil &&
 			u.TertiaryWindow == nil && len(u.ModelWindows) == 0 && len(u.ScopedWindows) == 0 {

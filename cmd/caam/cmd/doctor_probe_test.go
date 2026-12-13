@@ -29,6 +29,7 @@ import (
 	cursorprovider "github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/cursor"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/refresh"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/testutil"
+	"github.com/spf13/cobra"
 )
 
 func TestDoctorValidatesIsolatedCursorCredentials(t *testing.T) {
@@ -130,6 +131,94 @@ func doctorTokenChecksByName(t *testing.T) map[string]CheckResult {
 		byName[check.Name] = check
 	}
 	return byName
+}
+
+func TestDoctorJSONValidatesSelectedIsolatedClaudeGrant(t *testing.T) {
+	root := setupDoctorValidationStores(t)
+	home := filepath.Join(root, "home")
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
+	t.Setenv("APPDATA", filepath.Join(root, "config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "data"))
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("CAAM_KEYCHAIN", "0")
+	tools = map[string]func() authfile.AuthFileSet{
+		"claude": func() authfile.AuthFileSet { return authfile.AuthFileSet{Tool: "claude"} },
+	}
+	past, future := time.Now().Add(-2*time.Hour), time.Now().Add(4*time.Hour)
+	wants := make(map[string]string)
+	for _, tc := range []struct {
+		name, primary, status string
+		secondary             time.Time
+	}{
+		{"fresh", fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"synthetic-selected","expiresAt":%d}}`, future.UnixMilli()), "pass", past},
+		{"renewable", fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"synthetic-selected","refreshToken":"synthetic-refresh","expiresAt":%d}}`, past.UnixMilli()), "pass", past},
+		{"expired", fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"synthetic-selected","expiresAt":%d}}`, past.UnixMilli()), "fail", future},
+		{"empty", `{}`, "fail", future},
+	} {
+		prof, err := profileStore.Create("claude", tc.name, "oauth")
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := filepath.Join(prof.XDGConfigPath(), "claude-code")
+		writeNativeTestCredential(t, filepath.Join(dir, ".credentials.json"), tc.primary)
+		writeNativeTestCredential(t, filepath.Join(dir, "auth.json"), fmt.Sprintf(`{"access_token":"synthetic-old-access","expires_at":%q}`, tc.secondary.Format(time.RFC3339)))
+		writeNativeTestCredential(t, filepath.Join(dir, ".claude.json"), fmt.Sprintf(`{"sessionKey":"synthetic-old-session","expiresAt":%d}`, tc.secondary.UnixMilli()))
+		wants["claude/"+tc.name+" (isolated)"] = tc.status
+	}
+	before, err := captureBackupTree(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldTransport := http.DefaultTransport
+	requests := 0
+	http.DefaultTransport = quotaTestTransport(func(*http.Request) (*http.Response, error) {
+		requests++
+		return nil, fmt.Errorf("unexpected network request during isolated validation")
+	})
+	t.Cleanup(func() { http.DefaultTransport = oldTransport })
+	cmd := &cobra.Command{}
+	cmd.Flags().Bool("json", true, "")
+	cmd.Flags().Bool("validate", true, "")
+	for _, name := range []string{"fix", "auto", "yes"} {
+		cmd.Flags().Bool(name, false, "")
+	}
+	// The complete doctor report can exceed a pipe buffer. Capture it in a
+	// separate file while running the real command handler and validators.
+	output, err := os.Create(filepath.Join(t.TempDir(), "doctor.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = output.Close() })
+	err = func() error {
+		oldStdout := os.Stdout
+		os.Stdout = output
+		defer func() { os.Stdout = oldStdout }()
+		return doctorCmd.RunE(cmd, nil)
+	}()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := output.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	var report DoctorReport
+	if err := json.NewDecoder(output).Decode(&report); err != nil {
+		t.Fatal(err)
+	}
+	if len(report.TokenValidation) != len(wants) {
+		t.Fatalf("doctor omitted isolated profiles: %+v", report.TokenValidation)
+	}
+	for _, check := range report.TokenValidation {
+		if want, ok := wants[check.Name]; !ok || check.Status != want {
+			t.Errorf("doctor validation = %+v, want status %q", check, want)
+		}
+	}
+	if requests != 0 {
+		t.Errorf("isolated validation made %d network requests", requests)
+	}
+	assertBackupTreeUnchanged(t, root, before)
 }
 
 func TestDoctorTokenValidationCoversVaultOnlyProvidersWithoutNetwork(t *testing.T) {

@@ -12,12 +12,13 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authpool"
 	caamdb "github.com/Dicklesworthstone/coding_agent_account_manager/internal/db"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/rotation"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/usage"
 )
 
 // ProfileFetcher fetches usage data for multiple profiles.
 type ProfileFetcher interface {
-	FetchAllProfiles(ctx context.Context, provider string, profiles map[string]string) []usage.ProfileUsage
+	FetchAllProfiles(ctx context.Context, provider string, profiles map[string]usage.ProfileCredential) []usage.ProfileUsage
 }
 
 // Monitor manages real-time usage monitoring across profiles.
@@ -149,7 +150,7 @@ func (m *Monitor) Refresh(ctx context.Context) error {
 		return errors.Join(errs...)
 	}
 
-	cooldowns, cdErrs := m.loadCooldowns()
+	cooldowns, cdErrs := m.loadCooldowns(profilesByProvider)
 	if len(cdErrs) > 0 {
 		errs = append(errs, cdErrs...)
 	}
@@ -168,12 +169,12 @@ func (m *Monitor) Refresh(ctx context.Context) error {
 			continue
 		}
 
-		tokens := make(map[string]string)
+		credentials := make(map[string]usage.ProfileCredential)
 		for _, name := range profiles {
 			if !authfile.IsAutoSelectableProfile(name) {
 				continue
 			}
-			token, err := m.readAccessToken(provider, name)
+			credential, err := m.readProfileCredential(provider, name)
 			if err != nil {
 				state.Profiles[profileKey(provider, name)] = m.buildProfileState(provider, name, &usage.UsageInfo{
 					Provider:    provider,
@@ -183,7 +184,7 @@ func (m *Monitor) Refresh(ctx context.Context) error {
 				}, cooldowns)
 				continue
 			}
-			if token == "" {
+			if credential.AccessToken == "" {
 				state.Profiles[profileKey(provider, name)] = m.buildProfileState(provider, name, &usage.UsageInfo{
 					Provider:    provider,
 					ProfileName: name,
@@ -192,19 +193,19 @@ func (m *Monitor) Refresh(ctx context.Context) error {
 				}, cooldowns)
 				continue
 			}
-			tokens[name] = token
+			credentials[name] = credential
 		}
 
-		if len(tokens) == 0 || m.fetcher == nil {
+		if len(credentials) == 0 || m.fetcher == nil {
 			continue
 		}
 
 		wg.Add(1)
-		go func(provider string, tokens map[string]string) {
+		go func(provider string, credentials map[string]usage.ProfileCredential) {
 			defer wg.Done()
-			results := m.fetcher.FetchAllProfiles(ctx, provider, tokens)
+			results := m.fetcher.FetchAllProfiles(ctx, provider, credentials)
 			resultsCh <- providerResult{provider: provider, results: results}
-		}(provider, tokens)
+		}(provider, credentials)
 	}
 
 	wg.Wait()
@@ -272,42 +273,52 @@ func (m *Monitor) setState(state *MonitorState, errs []error) {
 	m.mu.Unlock()
 }
 
-func (m *Monitor) loadCooldowns() (map[string]time.Time, []error) {
+func (m *Monitor) loadCooldowns(profiles map[string][]string) (map[string]time.Time, []error) {
 	out := make(map[string]time.Time)
 	if m.db == nil {
 		return out, nil
 	}
-
-	events, err := m.db.ListActiveCooldowns(time.Now())
-	if err != nil {
-		return out, []error{err}
+	var errs []error
+	now := time.Now()
+	for _, provider := range m.providers {
+		for _, name := range profiles[provider] {
+			if !authfile.IsAutoSelectableProfile(name) {
+				continue
+			}
+			ev, err := rotation.ActiveProfileCooldown(m.db, m.vault, provider, name, now)
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			if ev != nil {
+				out[profileKey(provider, name)] = ev.CooldownUntil
+			}
+		}
 	}
-	for _, ev := range events {
-		out[profileKey(ev.Provider, ev.ProfileName)] = ev.CooldownUntil
-	}
-	return out, nil
+	return out, errs
 }
 
-func (m *Monitor) readAccessToken(provider, name string) (string, error) {
+func (m *Monitor) readProfileCredential(provider, name string) (usage.ProfileCredential, error) {
 	if m.vault == nil {
-		return "", fmt.Errorf("vault is nil")
+		return usage.ProfileCredential{}, fmt.Errorf("vault is nil")
 	}
 
 	switch provider {
 	case "claude":
 		selected, err := usage.ReadClaudeProfileCredentials(m.vault.ProfilePath(provider, name))
-		return selected.AccessToken, err
+		return usage.ProfileCredential{AccessToken: selected.AccessToken, AccountID: selected.AccountID}, err
 	case "codex":
 		authPath := filepath.Join(m.vault.ProfilePath(provider, name), "auth.json")
-		token, _, err := usage.ReadCodexCredentials(authPath)
-		return token, err
+		token, accountID, err := usage.ReadCodexCredentials(authPath)
+		return usage.ProfileCredential{AccessToken: token, AccountID: accountID}, err
 	case "grok", "cursor":
 		authPath := filepath.Join(m.vault.ProfilePath(provider, name), "auth.json")
-		return usage.NativeCredentialLocator(provider, authPath)
+		locator, err := usage.NativeCredentialLocator(provider, authPath)
+		return usage.ProfileCredential{AccessToken: locator}, err
 	case "opencode":
-		return "", fmt.Errorf("usage fetch not yet supported for provider %s", provider)
+		return usage.ProfileCredential{}, fmt.Errorf("usage fetch not yet supported for provider %s", provider)
 	default:
-		return "", fmt.Errorf("usage fetch unsupported for provider %s", provider)
+		return usage.ProfileCredential{}, fmt.Errorf("usage fetch unsupported for provider %s", provider)
 	}
 }
 

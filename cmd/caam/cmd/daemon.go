@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -100,14 +101,49 @@ func init() {
 // Discovery settings must be valid before the root pre-run migrates a store,
 // checks credentials, or starts any other work on behalf of the daemon.
 func prepareDaemonStart(cmd *cobra.Command, args []string) error {
-	if _, err := loadDaemonSPMConfig(); err != nil {
+	if _, err := loadDaemonStartConfig(cmd); err != nil {
 		return err
 	}
 	return rootCmd.PersistentPreRunE(cmd, args)
 }
 
+func loadDaemonStartConfig(cmd *cobra.Command) (*config.SPMConfig, error) {
+	cfg, err := loadDaemonSPMConfig()
+	if err != nil {
+		return nil, err
+	}
+	flags := cmd.Flags()
+	if flags.Changed("pool") {
+		cfg.Daemon.AuthPool.Enabled, _ = flags.GetBool("pool")
+	}
+	if flags.Changed("verbose") {
+		cfg.Daemon.Verbose, _ = flags.GetBool("verbose")
+	}
+	if flags.Changed("interval") {
+		interval, _ := flags.GetDuration("interval")
+		cfg.Daemon.CheckInterval = config.Duration(interval)
+	}
+	if flags.Changed("threshold") {
+		threshold, _ := flags.GetDuration("threshold")
+		cfg.Daemon.RefreshThreshold = config.Duration(threshold)
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid daemon start settings: %w", err)
+	}
+	if cfg.Daemon.CheckInterval == 0 {
+		cfg.Daemon.CheckInterval = config.Duration(daemon.DefaultCheckInterval)
+	}
+	if cfg.Daemon.RefreshThreshold == 0 {
+		cfg.Daemon.RefreshThreshold = config.Duration(daemon.DefaultRefreshThreshold)
+	}
+	return cfg, nil
+}
+
 func loadDaemonSPMConfig() (*config.SPMConfig, error) {
-	cfg, err := config.LoadSPMConfig()
+	return normalizedDaemonConfig(config.LoadSPMConfig())
+}
+
+func normalizedDaemonConfig(cfg *config.SPMConfig, err error) (*config.SPMConfig, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load daemon configuration: %w", err)
 	}
@@ -127,13 +163,9 @@ func loadDaemonSPMConfig() (*config.SPMConfig, error) {
 
 func runDaemonStart(cmd *cobra.Command, args []string) error {
 	foreground, _ := cmd.Flags().GetBool("fg")
-	interval, _ := cmd.Flags().GetDuration("interval")
-	threshold, _ := cmd.Flags().GetDuration("threshold")
-	verbose, _ := cmd.Flags().GetBool("verbose")
-	usePool, _ := cmd.Flags().GetBool("pool")
 
 	// Validate before GetDaemonStatus, which may remove a stale PID file.
-	spmCfg, err := loadDaemonSPMConfig()
+	spmCfg, err := loadDaemonStartConfig(cmd)
 	if err != nil {
 		return err
 	}
@@ -151,21 +183,15 @@ func runDaemonStart(cmd *cobra.Command, args []string) error {
 	}
 
 	if foreground {
-		return runDaemonForeground(interval, threshold, verbose, usePool)
+		return runDaemonForeground(spmCfg)
 	}
 
-	return runDaemonBackground(interval, threshold, verbose, usePool)
+	return runDaemonBackground(cmd, spmCfg.Daemon)
 }
 
-func runDaemonForeground(interval, threshold time.Duration, verbose, usePool bool) error {
-	// The background child re-reads configuration, so a file changed between
-	// parent preflight and launch also fails before daemon initialization.
-	spmCfg, err := loadDaemonSPMConfig()
-	if err != nil {
-		return err
-	}
+func runDaemonForeground(spmCfg *config.SPMConfig) error {
 	fmt.Println("Starting daemon in foreground mode...")
-	if usePool {
+	if spmCfg.Daemon.AuthPool.Enabled {
 		fmt.Println("Auth pool enabled")
 	}
 	fmt.Println("Press Ctrl+C to stop")
@@ -175,11 +201,12 @@ func runDaemonForeground(interval, threshold time.Duration, verbose, usePool boo
 	hs := health.NewStorage(health.DefaultHealthPath())
 
 	cfg := &daemon.Config{
-		CheckInterval:    interval,
-		RefreshThreshold: threshold,
-		Verbose:          verbose,
-		UseAuthPool:      usePool,
-		Discovery:        spmCfg.Daemon.Discovery,
+		CheckInterval:          spmCfg.Daemon.CheckInterval.Duration(),
+		RefreshThreshold:       spmCfg.Daemon.RefreshThreshold.Duration(),
+		Verbose:                spmCfg.Daemon.Verbose,
+		UseAuthPool:            spmCfg.Daemon.AuthPool.Enabled,
+		MaxConcurrentRefreshes: spmCfg.Daemon.AuthPool.MaxConcurrentRefresh,
+		Discovery:              spmCfg.Daemon.Discovery,
 	}
 	// The daemon's own output is its log; alerts go to the configured
 	// desktop and webhook channels.
@@ -191,25 +218,25 @@ func runDaemonForeground(interval, threshold time.Duration, verbose, usePool boo
 	return d.Start()
 }
 
-func runDaemonBackground(interval, threshold time.Duration, verbose, usePool bool) error {
-	// Build the command to run in background
-	args := []string{"daemon", "start", "--fg",
-		"--interval", interval.String(),
-		"--threshold", threshold.String(),
+// The foreground child loads and validates the saved configuration for itself.
+// Forward explicit overrides, including false boolean values.
+func daemonChildArgs(cmd *cobra.Command) []string {
+	args := []string{"daemon", "start", "--fg"}
+	for _, name := range []string{"interval", "threshold", "verbose", "pool"} {
+		if flag := cmd.Flags().Lookup(name); flag != nil && flag.Changed {
+			args = append(args, "--"+name+"="+flag.Value.String())
+		}
 	}
-	if verbose {
-		args = append(args, "--verbose")
-	}
-	if usePool {
-		args = append(args, "--pool")
-	}
+	return args
+}
 
+func runDaemonBackground(start *cobra.Command, settings config.DaemonConfig) error {
 	executable, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("get executable path: %w", err)
 	}
 
-	cmd := exec.Command(executable, args...)
+	cmd := exec.Command(executable, daemonChildArgs(start)...)
 
 	// Redirect output to log file
 	logPath := daemon.LogFilePath()
@@ -235,25 +262,57 @@ func runDaemonBackground(interval, threshold time.Duration, verbose, usePool boo
 
 	logFile.Close()
 
-	// Give it a moment to start and check if it's still running
-	time.Sleep(100 * time.Millisecond)
-
-	if cmd.Process != nil {
-		fmt.Printf("Daemon started (pid %d)\n", cmd.Process.Pid)
-		fmt.Printf("Logs: %s\n", logPath)
-		fmt.Printf("Check interval: %v\n", interval)
-		fmt.Printf("Refresh threshold: %v before expiry\n", threshold)
+	ctx, cancel := context.WithTimeout(start.Context(), 15*time.Second)
+	defer cancel()
+	if err := waitForDaemonStartup(ctx, cmd); err != nil {
+		return fmt.Errorf("start background daemon (see %s): %w", logPath, err)
 	}
-
+	out := start.OutOrStdout()
+	fmt.Fprintf(out, "Daemon started (pid %d)\n", cmd.Process.Pid)
+	fmt.Fprintf(out, "Logs: %s\n", logPath)
+	fmt.Fprintf(out, "Check interval: %v\n", settings.CheckInterval.Duration())
+	fmt.Fprintf(out, "Refresh threshold: %v before expiry\n", settings.RefreshThreshold.Duration())
 	return nil
 }
 
-func runDaemonStop(cmd *cobra.Command, args []string) error {
-	// Load global config to check for PID file setting
-	if spmCfg, err := config.LoadSPMConfig(); err == nil {
-		if spmCfg.Runtime.PIDFilePath != "" {
-			daemon.SetPIDFilePath(spmCfg.Runtime.PIDFilePath)
+// The child publishes its own PID only after it has acquired the daemon lock.
+// Never accept an existing competitor's PID. Reap failed children and stop a
+// launch that outlives its caller's deadline, so it cannot start unexpectedly.
+func waitForDaemonStartup(ctx context.Context, cmd *exec.Cmd) error {
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case err := <-exited:
+			if err == nil {
+				return fmt.Errorf("child exited before acquiring the daemon PID file")
+			}
+			return fmt.Errorf("child exited before startup: %w", err)
+		case <-ctx.Done():
+			if err := cmd.Process.Kill(); err == nil {
+				<-exited
+			}
+			return ctx.Err()
+		case <-ticker.C:
+			if pid, err := daemon.ReadPIDFile(); err == nil && pid == cmd.Process.Pid {
+				return nil
+			}
 		}
+	}
+}
+
+func runDaemonStop(cmd *cobra.Command, args []string) error {
+	// Later edits to unrelated daemon settings cannot change which running
+	// process the operator intends to stop. An unreadable PID location must
+	// not silently redirect a stop to the default daemon.
+	pidPath, err := readDaemonStatusPIDPath()
+	if err != nil {
+		return fmt.Errorf("locate daemon PID file: %w", err)
+	}
+	if pidPath != "" {
+		daemon.SetPIDFilePath(pidPath)
 	}
 
 	running, pid, err := daemon.GetDaemonStatus()
@@ -272,22 +331,20 @@ func runDaemonStop(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("stop daemon: %w", err)
 	}
 
-	// Wait for process to exit
+	// Wait for this registration to be relinquished. A new daemon may
+	// already own the path; only that owner may remove its registration.
 	for i := 0; i < 30; i++ {
 		time.Sleep(100 * time.Millisecond)
-		if !daemon.IsProcessRunning(pid) {
-			break
+		running, current, err := daemon.GetDaemonStatus()
+		if err != nil {
+			return fmt.Errorf("check stopping daemon: %w", err)
+		}
+		if !running || current != pid {
+			fmt.Println("Daemon stopped")
+			return nil
 		}
 	}
-
-	if daemon.IsProcessRunning(pid) {
-		fmt.Println("Warning: daemon did not stop within 3 seconds")
-		return nil
-	}
-
-	daemon.RemovePIDFile()
-	fmt.Println("Daemon stopped")
-	return nil
+	return fmt.Errorf("daemon (pid %d) is still stopping after 3 seconds", pid)
 }
 
 func runDaemonStatus(cmd *cobra.Command, args []string) error {
@@ -603,12 +660,11 @@ func runDaemonAutoDiscover(cmd *cobra.Command, _ []string) error {
 	if err := cmd.Context().Err(); err != nil {
 		return err
 	}
-	cfg, err := loadDaemonSPMConfig()
+	cfg, err := normalizedDaemonConfig(config.LoadStoredSPMConfig())
 	if err != nil {
 		return err
 	}
-	previous := cfg.Daemon.Discovery
-	next := previous
+	next := cfg.Daemon.Discovery
 	if cmd.Flags().Changed("enable") {
 		next.Enabled, _ = cmd.Flags().GetBool("enable")
 	}
@@ -645,21 +701,9 @@ func runDaemonAutoDiscover(cmd *cobra.Command, _ []string) error {
 		}
 		next.DebounceInterval = config.Duration(interval)
 	}
-	cfg.Daemon.Discovery = next
-	if err := cfg.Validate(); err != nil {
-		return fmt.Errorf("invalid daemon configuration: %w", err)
-	}
-	changed := previous.Enabled != next.Enabled ||
-		previous.PollInterval != next.PollInterval ||
-		previous.DebounceInterval != next.DebounceInterval ||
-		!slices.Equal(previous.Providers, next.Providers)
-	if changed {
-		if err := cmd.Context().Err(); err != nil {
-			return err
-		}
-		if err := cfg.Save(); err != nil {
-			return fmt.Errorf("save daemon configuration: %w", err)
-		}
+	changed, err := updateDaemonDiscovery(cmd.Context(), cfg, next, true)
+	if err != nil {
+		return err
 	}
 	configured := daemonDiscoveryConfiguration(next)
 	if asJSON, _ := cmd.Flags().GetBool("json"); asJSON {
@@ -673,6 +717,29 @@ func runDaemonAutoDiscover(cmd *cobra.Command, _ []string) error {
 		fmt.Fprintln(cmd.OutOrStdout(), "Saved. Start the daemon with 'caam daemon start', or restart it with 'caam daemon stop && caam daemon start'.")
 	}
 	return nil
+}
+
+// updateDaemonDiscovery uses the same validation and change detection for
+// standalone configuration and the first-run wizard's preview and apply.
+func updateDaemonDiscovery(ctx context.Context, cfg *config.SPMConfig, next config.DiscoveryConfig, apply bool) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	previous := cfg.Daemon.Discovery
+	cfg.Daemon.Discovery = next
+	if err := cfg.Validate(); err != nil {
+		return false, fmt.Errorf("invalid daemon configuration: %w", err)
+	}
+	changed := previous.Enabled != next.Enabled ||
+		previous.PollInterval != next.PollInterval ||
+		previous.DebounceInterval != next.DebounceInterval ||
+		!slices.Equal(previous.Providers, next.Providers)
+	if apply && changed {
+		if err := cfg.Save(); err != nil {
+			return false, fmt.Errorf("save daemon configuration: %w", err)
+		}
+	}
+	return changed, nil
 }
 
 func runDaemonLogs(cmd *cobra.Command, _ []string) error {

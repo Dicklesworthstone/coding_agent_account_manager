@@ -3,9 +3,11 @@ package refresh
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -33,10 +35,12 @@ type ADC struct {
 
 // GoogleTokenResponse represents the Google OAuth token response.
 type GoogleTokenResponse struct {
-	AccessToken string `json:"access_token"`
-	ExpiresIn   int    `json:"expires_in"` // Seconds
-	Scope       string `json:"scope"`
-	TokenType   string `json:"token_type"`
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token,omitempty"`
+	IDToken      string `json:"id_token,omitempty"`
+	ExpiresIn    int    `json:"expires_in"` // Seconds
+	Scope        string `json:"scope"`
+	TokenType    string `json:"token_type"`
 }
 
 // RefreshGeminiToken refreshes the OAuth token for Google Gemini.
@@ -80,9 +84,31 @@ var RefreshGeminiToken = func(ctx context.Context, clientID, clientSecret, refre
 		return nil, fmt.Errorf("gemini refresh error %d", resp.StatusCode)
 	}
 
+	// Token responses are small. Reject truncated, oversized or malformed
+	// documents without copying credential values into diagnostics.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodySize+1))
+	if err != nil || len(body) > maxErrorBodySize {
+		return nil, fmt.Errorf("read Gemini token response: invalid or oversized body")
+	}
 	var tokenResp GoogleTokenResponse
-	if err := json.NewDecoder(resp.Body).Decode(&tokenResp); err != nil {
-		return nil, fmt.Errorf("decode response: %w", err)
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(body, &tokenResp) != nil || json.Unmarshal(body, &fields) != nil || fields == nil {
+		return nil, fmt.Errorf("decode response: invalid Gemini token response")
+	}
+	// Missing/null optional tokens keep their previous generation. A supplied
+	// empty token is a malformed replacement, not permission to erase one.
+	for _, key := range []string{"refresh_token", "id_token"} {
+		raw, present := fields[key]
+		if !present || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			continue
+		}
+		var value string
+		if json.Unmarshal(raw, &value) != nil || strings.TrimSpace(value) == "" {
+			return nil, fmt.Errorf("decode response: invalid optional Gemini token")
+		}
+	}
+	if err := validateGeminiRefreshResponse(&tokenResp); err != nil {
+		return nil, err
 	}
 
 	return &tokenResp, nil
@@ -104,8 +130,41 @@ func parseADC(data []byte) (*ADC, error) {
 		return nil, fmt.Errorf("parse ADC file: %w", err)
 	}
 
-	if adc.ClientID == "" || adc.ClientSecret == "" || adc.RefreshToken == "" {
+	if strings.TrimSpace(adc.ClientID) == "" || strings.TrimSpace(adc.ClientSecret) == "" || strings.TrimSpace(adc.RefreshToken) == "" {
 		return nil, fmt.Errorf("%w (need client_id, client_secret, refresh_token)", ErrADCIncomplete)
+	}
+	if strings.TrimSpace(adc.RefreshToken) != adc.RefreshToken {
+		return nil, fmt.Errorf("invalid Gemini refresh token")
+	}
+	// Selection and renewal must agree about aliases and source structure.
+	// This also accepts client_id/client_secret/refresh_token without access.
+	if err := authfile.ValidateCredentialData("gemini", "oauth_creds.json", data); err != nil {
+		return nil, fmt.Errorf("invalid Gemini OAuth credential")
+	}
+	// A canonical refresh-only ADC has no access token yet. Its special
+	// acceptance path does not check optional identity fields. Validate those
+	// separately, using the same parser's credentialless settings path, so a
+	// malformed retained identity cannot invalidate the renewed login. Blank
+	// optional strings keep their existing native meaning.
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(data, &fields) != nil || fields == nil {
+		return nil, fmt.Errorf("invalid Gemini OAuth credential")
+	}
+	retained := make(map[string]json.RawMessage)
+	for _, key := range []string{"account_id", "accountId", "user_id", "email", "user_email", "client_email", "id_token", "idToken"} {
+		if value, present := fields[key]; present {
+			retained[key] = value
+		}
+	}
+	metadata, _ := json.Marshal(retained)
+	if err := authfile.ValidateCredentialData("gemini", "settings.json", metadata); err != nil && !errors.Is(err, authfile.ErrNoCredentials) {
+		return nil, fmt.Errorf("invalid retained Gemini identity metadata")
+	}
+	var nativeID, aliasID string
+	_ = json.Unmarshal(fields["id_token"], &nativeID)
+	_ = json.Unmarshal(fields["idToken"], &aliasID)
+	if strings.TrimSpace(nativeID) != "" && strings.TrimSpace(aliasID) != "" && nativeID != aliasID {
+		return nil, fmt.Errorf("conflicting saved Gemini ID token aliases")
 	}
 
 	return &adc, nil
@@ -117,16 +176,16 @@ func UpdateGeminiAuth(path string, resp *GoogleTokenResponse) error {
 	if err != nil {
 		return fmt.Errorf("read auth file: %w", err)
 	}
-	data, err := updatedGeminiAuth(source.data, resp, false)
+	data, err := updatedGeminiAuth(source.data, resp, false, time.Now().UTC())
 	if err != nil {
 		return err
 	}
 	return source.publish(data)
 }
 
-func updatedGeminiAuth(data []byte, resp *GoogleTokenResponse, flatADC bool) ([]byte, error) {
-	if resp == nil || strings.TrimSpace(resp.AccessToken) == "" || resp.ExpiresIn < 0 {
-		return nil, fmt.Errorf("refresh returned an invalid access credential")
+func updatedGeminiAuth(data []byte, resp *GoogleTokenResponse, flatADC bool, refreshedAt time.Time) ([]byte, error) {
+	if err := validateGeminiRefreshResponse(resp); err != nil {
+		return nil, err
 	}
 	var auth map[string]interface{}
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -135,36 +194,44 @@ func updatedGeminiAuth(data []byte, resp *GoogleTokenResponse, flatADC bool) ([]
 		return nil, fmt.Errorf("auth file must contain a JSON object")
 	}
 
-	// Check for nested structures common in settings.json
-	updated := false
+	// Legacy direct updates may target a nested grant. ADC renewal always
+	// updates the flat grant it actually sent to the provider.
+	tokens := auth
 	if oauth, ok := auth["oauth"].(map[string]interface{}); ok && !flatADC {
-		updateGeminiTokenMap(oauth, resp)
-		updated = true
+		tokens = oauth
 	} else if creds, ok := auth["credentials"].(map[string]interface{}); ok && !flatADC {
-		updateGeminiTokenMap(creds, resp)
-		updated = true
+		tokens = creds
 	}
-
-	// If no nested structure found, or if we want to support flat files too (like oauth_creds.json),
-	// we check if we should update the top level.
-	// If we updated a nested object, we shouldn't update top level unless it ALSO has token fields.
-	// But usually it's one or the other.
-	// If we didn't find a nested object, assume flat.
-	if !updated {
-		updateGeminiTokenMap(auth, resp)
+	if resp.IDToken != "" {
+		if err := checkGeminiRefreshIDToken(tokens, resp); err != nil {
+			return nil, err
+		}
+	}
+	updateGeminiTokenMap(tokens, resp, refreshedAt)
+	// In particular, adding the first access token must not promote a
+	// refresh-only ADC into a malformed saved login. Validate the actual
+	// successor before either credentials or acceptance evidence are written.
+	candidate, err := json.Marshal(tokens)
+	if err != nil || authfile.ValidateCredentialData("gemini", "oauth_creds.json", candidate) != nil {
+		return nil, fmt.Errorf("refreshed Gemini credential is invalid")
 	}
 
 	return json.MarshalIndent(auth, "", "  ")
 }
 
-func updateGeminiTokenMap(m map[string]interface{}, resp *GoogleTokenResponse) {
-	// Access token (support both snake_case and camelCase).
-	if _, ok := m["access_token"]; ok {
-		m["access_token"] = resp.AccessToken
-	} else if _, ok := m["accessToken"]; ok {
-		m["accessToken"] = resp.AccessToken
-	} else {
-		m["access_token"] = resp.AccessToken
+func updateGeminiTokenMap(m map[string]interface{}, resp *GoogleTokenResponse, refreshedAt time.Time) {
+	setGeminiRefreshedToken(m, "access_token", "accessToken", resp.AccessToken)
+	if resp.RefreshToken != "" {
+		setGeminiRefreshedToken(m, "refresh_token", "refreshToken", resp.RefreshToken)
+	}
+	if resp.IDToken != "" {
+		setGeminiRefreshedToken(m, "id_token", "idToken", resp.IDToken)
+	}
+	if resp.Scope != "" {
+		m["scope"] = resp.Scope
+	}
+	if resp.TokenType != "" {
+		setGeminiRefreshedToken(m, "token_type", "tokenType", resp.TokenType)
 	}
 
 	// Prefer the existing spelling, but never attach an older generation's
@@ -185,13 +252,81 @@ func updateGeminiTokenMap(m map[string]interface{}, resp *GoogleTokenResponse) {
 		delete(m, key)
 	}
 	if resp.ExpiresIn > 0 {
-		deadline := time.Now().Add(time.Duration(resp.ExpiresIn) * time.Second)
+		// Share the native millisecond deadline across every captured delivery.
+		deadline := refreshedAt.UTC().Truncate(time.Millisecond).Add(time.Duration(resp.ExpiresIn) * time.Second)
 		if expiryKey == "expiry_date" {
 			m[expiryKey] = deadline.UnixMilli()
 		} else {
-			m[expiryKey] = deadline.UTC().Format(time.RFC3339)
+			m[expiryKey] = deadline.Format(time.RFC3339Nano)
 		}
 	}
+}
+
+func validateGeminiRefreshResponse(resp *GoogleTokenResponse) error {
+	const maxLifetimeSeconds int64 = (1<<63 - 1) / int64(time.Second)
+	if resp == nil || resp.AccessToken == "" || strings.TrimSpace(resp.AccessToken) != resp.AccessToken ||
+		resp.ExpiresIn < 0 || int64(resp.ExpiresIn) > maxLifetimeSeconds {
+		return fmt.Errorf("refresh returned an invalid access credential")
+	}
+	for _, token := range []string{resp.RefreshToken, resp.IDToken} {
+		if token != "" && strings.TrimSpace(token) != token {
+			return fmt.Errorf("refresh returned an invalid optional credential")
+		}
+	}
+	if resp.IDToken != "" {
+		if _, err := geminiRefreshSubject(resp.IDToken); err != nil {
+			return fmt.Errorf("refresh returned an invalid ID token")
+		}
+	}
+	return nil
+}
+
+// Publish the native spelling and keep any existing alias on the same token
+// generation. An ignored stale alias must not make the successor unselectable.
+func setGeminiRefreshedToken(tokens map[string]interface{}, primary, alias, value string) {
+	tokens[primary] = value
+	if _, present := tokens[alias]; present {
+		tokens[alias] = value
+	}
+}
+
+// The HTTPS token endpoint answered the selected refresh request. These local
+// checks only prevent inconsistent identity claims from changing its account;
+// they do not verify JWT signatures or establish a new ownership proof. Google
+// uses sub as the stable identity; an account's email can legitimately change.
+func checkGeminiRefreshIDToken(tokens map[string]interface{}, resp *GoogleTokenResponse) error {
+	subject, err := geminiRefreshSubject(resp.IDToken)
+	if err != nil {
+		return fmt.Errorf("refresh returned an invalid ID token")
+	}
+	for _, key := range []string{"id_token", "idToken", "access_token", "accessToken"} {
+		previous, _ := tokens[key].(string)
+		if other, err := geminiRefreshSubject(previous); err == nil && other != subject {
+			return fmt.Errorf("refresh returned an ID token for a different account")
+		}
+	}
+	if other, err := geminiRefreshSubject(resp.AccessToken); err == nil && other != subject {
+		return fmt.Errorf("refresh returned conflicting token identities")
+	}
+	return nil
+}
+
+func geminiRefreshSubject(token string) (string, error) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" || strings.TrimSpace(token) != token {
+		return "", fmt.Errorf("invalid token claims")
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return "", fmt.Errorf("invalid token claims")
+	}
+	var claims *struct {
+		Subject string `json:"sub"`
+	}
+	if json.Unmarshal(payload, &claims) != nil || claims == nil || claims.Subject == "" || strings.TrimSpace(claims.Subject) != claims.Subject {
+		return "", fmt.Errorf("invalid token claims")
+	}
+	return claims.Subject, nil
 }
 
 // UpdateGeminiHealth updates the health metadata with the new expiry.

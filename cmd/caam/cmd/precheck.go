@@ -3,11 +3,13 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -40,17 +42,20 @@ provider and shows:
 Examples:
   caam precheck claude              # Full session planner for Claude
   caam precheck codex               # Full session planner for Codex
+  caam precheck grok                # Native Grok billing quota
+  caam precheck cursor              # Native Cursor session quota
+  caam precheck agy --model gemini  # Antigravity model-group quota (Linux)
   caam precheck claude --format json    # JSON output for scripting
   caam precheck claude --format brief   # One-line recommendation
-  caam precheck claude --no-fetch       # Skip API calls (use cached data)`,
+  caam precheck claude --no-fetch       # Check health and cooldowns only`,
 	Args: cobra.MaximumNArgs(1),
 	RunE: runPrecheckCmd,
 }
 
 func init() {
 	precheckCmd.Flags().String("format", "table", "output format: table, json, brief")
-	precheckCmd.Flags().Bool("no-fetch", false, "skip real-time API fetch (use cached/health data)")
-	precheckCmd.Flags().Duration("timeout", 30*time.Second, "timeout for API fetches")
+	precheckCmd.Flags().Bool("no-fetch", false, "skip quota fetches (check health and cooldowns only)")
+	precheckCmd.Flags().Duration("timeout", 40*time.Second, "timeout for API and native quota fetches")
 	precheckCmd.Flags().String("algorithm", "", "override rotation algorithm (smart, round_robin, random)")
 	precheckCmd.Flags().String("policy", "", "override rotation policy: availability (default), drain (prefer soonest-resetting usable quota)")
 	precheckCmd.Flags().String("model", "", "model the session will use (e.g. opus, fable); only that model's own quota then constrains a profile")
@@ -59,16 +64,17 @@ func init() {
 
 // PrecheckResult contains the structured output for precheck.
 type PrecheckResult struct {
-	Provider    string                  `json:"provider"`
-	Recommended *ProfileRecommendation  `json:"recommended,omitempty"`
-	Backups     []ProfileRecommendation `json:"backups"`
-	InCooldown  []CooldownProfile       `json:"in_cooldown"`
-	Alerts      []PrecheckAlert         `json:"alerts"`
-	Summary     *UsageSummary           `json:"summary"`
-	Forecast    *RotationForecast       `json:"forecast,omitempty"`
-	Algorithm   string                  `json:"algorithm"`
-	Explanation string                  `json:"explanation,omitempty"`
-	FetchedAt   time.Time               `json:"fetched_at"`
+	Provider     string                  `json:"provider"`
+	Recommended  *ProfileRecommendation  `json:"recommended,omitempty"`
+	Backups      []ProfileRecommendation `json:"backups"`
+	InCooldown   []CooldownProfile       `json:"in_cooldown"`
+	Alerts       []PrecheckAlert         `json:"alerts"`
+	Summary      *UsageSummary           `json:"summary"`
+	Forecast     *RotationForecast       `json:"forecast,omitempty"`
+	Algorithm    string                  `json:"algorithm"`
+	Explanation  string                  `json:"explanation,omitempty"`
+	FetchedAt    time.Time               `json:"fetched_at"`
+	QuotaChecked bool                    `json:"quota_checked"`
 }
 
 // ProfileRecommendation represents a profile with its recommendation data.
@@ -141,11 +147,33 @@ func runPrecheckCmd(cmd *cobra.Command, args []string) error {
 	algoOverride, _ := cmd.Flags().GetString("algorithm")
 	policyOverride, _ := cmd.Flags().GetString("policy")
 	model, _ := cmd.Flags().GetString("model")
+	format = strings.ToLower(strings.TrimSpace(format))
+	switch format {
+	case "table", "json", "brief":
+	default:
+		return fmt.Errorf("unknown format: %s (supported: table, json, brief)", format)
+	}
+	if timeout <= 0 {
+		return fmt.Errorf("quota timeout must be positive")
+	}
+	algoOverride = strings.ToLower(strings.TrimSpace(algoOverride))
+	switch algoOverride {
+	case "", "smart", "round_robin", "random":
+	default:
+		return fmt.Errorf("unknown algorithm: %s (supported: smart, round_robin, random)", algoOverride)
+	}
 	policyOverride = strings.ToLower(policyOverride)
 	switch policyOverride {
 	case "", "availability", "drain":
 	default:
 		return fmt.Errorf("unknown policy: %s (supported: availability, drain)", policyOverride)
+	}
+	ctx := cmd.Context()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	// Default to claude if no provider specified
@@ -156,7 +184,12 @@ func runPrecheckCmd(cmd *cobra.Command, args []string) error {
 
 	// Validate provider
 	if _, ok := tools[provider]; !ok {
-		return fmt.Errorf("unknown provider: %s (supported: claude, codex, gemini)", provider)
+		supported := make([]string, 0, len(tools))
+		for name := range tools {
+			supported = append(supported, name)
+		}
+		sort.Strings(supported)
+		return fmt.Errorf("unknown provider: %s (supported: %s)", provider, strings.Join(supported, ", "))
 	}
 
 	// Initialize dependencies
@@ -191,7 +224,7 @@ func runPrecheckCmd(cmd *cobra.Command, args []string) error {
 	// Load SPM config
 	spmCfg, err := config.LoadSPMConfig()
 	if err != nil {
-		spmCfg = config.DefaultSPMConfig()
+		return fmt.Errorf("load planner settings: %w", err)
 	}
 
 	if algoOverride != "" {
@@ -202,47 +235,41 @@ func runPrecheckCmd(cmd *cobra.Command, args []string) error {
 	var db *caamdb.DB
 	db, err = caamdb.Open()
 	if err != nil {
-		fmt.Fprintf(cmd.OutOrStderr(), "Warning: could not open database: %v\n", err)
+		if spmCfg.Stealth.Cooldown.Enabled {
+			return fmt.Errorf("open database for cooldown enforcement: %w", err)
+		}
+		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: could not open database: %v\n", err)
 	} else {
 		defer db.Close()
 	}
 
 	// Initialize auth pool
 	pool := authpool.NewAuthPool(authpool.WithVault(vaultInst))
-	ctx := context.Background()
 	if loadErr := pool.LoadFromVault(ctx); loadErr != nil {
 		// Non-fatal: pool can still work without pre-loaded data
-		fmt.Fprintf(cmd.OutOrStderr(), "Warning: could not load auth pool: %v\n", loadErr)
+		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: could not load auth pool: %v\n", loadErr)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	// Fetch real-time usage data (unless --no-fetch)
-	var usageResults []usage.ProfileUsage
 	var usageMap map[string]*usage.UsageInfo
 
-	if !noFetch && (provider == "claude" || provider == "codex") {
+	if !noFetch && isLimitsProvider(provider) {
 		// Keep a failed requested read distinct from --no-fetch. An empty map
 		// must not disable quota checks and recommend an unmeasured account.
 		usageMap = make(map[string]*usage.UsageInfo)
-		credentials, err := usage.LoadProfileCredentials(vaultInst.BasePath(), provider)
-		if err == nil && len(credentials) > 0 {
-			selectedCredentials := make(map[string]string, len(userProfiles))
-			for _, name := range userProfiles {
-				if token := credentials[name]; token != "" {
-					selectedCredentials[name] = token
-				}
-			}
-			fetchCtx, cancel := context.WithTimeout(ctx, timeout)
-			defer cancel()
-
-			fetcher := usage.NewMultiProfileFetcher()
-			usageResults = fetcher.FetchAllProfiles(fetchCtx, provider, selectedCredentials)
-
-			for _, r := range usageResults {
-				if r.Usage != nil {
-					usageMap[r.ProfileName] = r.Usage
-				}
+		fetchCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		for _, r := range fetchSavedProfileUsage(fetchCtx, vaultInst, provider, userProfiles) {
+			if r.Usage != nil {
+				usageMap[r.ProfileName] = r.Usage
 			}
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	// Build rotation selector
@@ -270,12 +297,15 @@ func runPrecheckCmd(cmd *cobra.Command, args []string) error {
 
 	// Run rotation selection
 	selectionResult, err := selector.Select(provider, userProfiles, currentProfile)
-	if err != nil && !strings.Contains(err.Error(), "cooldown") {
+	if err != nil && !errors.Is(err, rotation.ErrAllProfilesCooling) {
 		return fmt.Errorf("rotation selection failed: %w", err)
 	}
 
 	// Build precheck result
-	result := buildPrecheckResult(provider, userProfiles, selectionResult, usageMap, pool, healthStoreInst, db, string(algorithm), model)
+	result := buildPrecheckResult(provider, userProfiles, selectionResult, usageMap, pool, healthStoreInst, db, string(algorithm), model, vaultInst)
+	if errors.Is(err, rotation.ErrAllProfilesCooling) && result.Explanation == "" {
+		result.Explanation = "All usable profiles are in cooldown"
+	}
 
 	// Output based on format
 	switch format {
@@ -288,6 +318,81 @@ func runPrecheckCmd(cmd *cobra.Command, args []string) error {
 	}
 }
 
+// fetchSavedProfileUsage measures each selected saved account independently.
+// Capture the whole selection before starting any requests. Even a queued
+// account must not silently resolve to a replacement login or storage policy.
+func fetchSavedProfileUsage(ctx context.Context, v *authfile.Vault, provider string, profiles []string) []usage.ProfileUsage {
+	if ctx.Err() != nil {
+		return nil
+	}
+	results := make([]usage.ProfileUsage, len(profiles))
+	unavailable := func(name, reason string) usage.ProfileUsage {
+		return usage.ProfileUsage{ProfileName: name, Provider: provider, Usage: &usage.UsageInfo{
+			Provider: provider, QuotaStatus: usage.QuotaUnavailable, Error: reason,
+		}}
+	}
+	captured := make([]*usage.SavedQuotaCredential, len(profiles))
+	for i, name := range profiles {
+		if err := ctx.Err(); err != nil {
+			results[i] = unavailable(name, err.Error())
+			continue
+		}
+		snapshot, err := usage.CaptureSavedQuotaCredential(v, provider, name)
+		if err != nil {
+			results[i] = unavailable(name, err.Error())
+			continue
+		}
+		captured[i] = snapshot
+	}
+
+	// Bound both transport work and private native processes. The caller's
+	// deadline covers the queue as well as the actual requests.
+	parallel := 4
+	if provider == "agy" {
+		parallel = 2
+	}
+	slots := make(chan struct{}, parallel)
+	var wg sync.WaitGroup
+	for i, snapshot := range captured {
+		if snapshot == nil {
+			continue
+		}
+		name := profiles[i]
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			results[i] = unavailable(name, ctx.Err().Error())
+			continue
+		}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			info, err := snapshot.Fetch(ctx)
+			switch {
+			case errors.Is(err, usage.ErrSavedQuotaChanged):
+				results[i] = unavailable(name, "saved credential changed during quota fetch")
+			case info == nil:
+				results[i] = unavailable(name, "saved quota request failed")
+			default:
+				info.ProfileName = name
+				// Preserve partial evidence such as a credit balance or scoped
+				// windows, without exposing a transport error to robot clients.
+				if err != nil && (info.Error == "" || info.Source == "") {
+					info.Error = "saved quota request failed"
+				}
+				results[i] = usage.ProfileUsage{Provider: provider, ProfileName: name, Usage: info}
+			}
+		})
+	}
+	wg.Wait()
+	// An early result can become stale while a slower sibling is in flight.
+	for i, result := range results {
+		if result.Usage.CredentialIdentity != nil && captured[i].Check() != nil {
+			results[i] = unavailable(result.ProfileName, "saved credential changed during quota fetch")
+		}
+	}
+	return results
+}
+
 func buildPrecheckResult(
 	provider string,
 	profiles []string,
@@ -298,14 +403,16 @@ func buildPrecheckResult(
 	db *caamdb.DB,
 	algorithm string,
 	model string,
+	vaultInst *authfile.Vault,
 ) *PrecheckResult {
 	result := &PrecheckResult{
-		Provider:   provider,
-		Backups:    make([]ProfileRecommendation, 0),
-		InCooldown: make([]CooldownProfile, 0),
-		Alerts:     make([]PrecheckAlert, 0),
-		Algorithm:  algorithm,
-		FetchedAt:  time.Now(),
+		Provider:     provider,
+		Backups:      make([]ProfileRecommendation, 0),
+		InCooldown:   make([]CooldownProfile, 0),
+		Alerts:       make([]PrecheckAlert, 0),
+		Algorithm:    algorithm,
+		FetchedAt:    time.Now(),
+		QuotaChecked: usageMap != nil,
 	}
 	if selection != nil {
 		result.Explanation = selection.Explanation
@@ -362,6 +469,9 @@ func buildPrecheckResult(
 				if general == nil {
 					general = info.SecondaryWindow
 				}
+				if general == nil {
+					general = info.ScopedLimit(model)
+				}
 				if general != nil && !general.Unmeasured && !general.Rolled {
 					rec.UsagePercent = max(general.UsedPercent, int(general.Utilization*100))
 					totalUsage += rec.UsagePercent
@@ -416,7 +526,16 @@ func buildPrecheckResult(
 
 		// Check cooldown
 		if db != nil {
-			if ev, err := db.ActiveCooldown(provider, profileName, now); err == nil && ev != nil {
+			ev, err := rotation.ActiveProfileCooldown(db, vaultInst, provider, profileName, now)
+			if err != nil {
+				result.Alerts = append(result.Alerts, PrecheckAlert{
+					Type: "profile_unavailable", Profile: profileName, Urgency: "high",
+					Message: "Saved credential or cooldown could not be checked",
+					Action:  "check the saved credential and retry",
+				})
+				continue
+			}
+			if ev != nil {
 				remaining := time.Until(ev.CooldownUntil)
 				if remaining > 0 {
 					result.InCooldown = append(result.InCooldown, CooldownProfile{
@@ -446,10 +565,12 @@ func buildPrecheckResult(
 		}
 
 		// Get score and reasons from selection result
+		eligible := selection != nil && selection.Selected == profileName
 		if selection != nil {
 			for _, ps := range selection.Alternatives {
 				if ps.Name == profileName {
 					rec.Score = ps.Score
+					eligible = eligible || ps.Score > -9000
 					for _, r := range ps.Reasons {
 						prefix := "+"
 						if !r.Positive {
@@ -461,12 +582,20 @@ func buildPrecheckResult(
 				}
 			}
 		}
+		if !eligible {
+			result.Alerts = append(result.Alerts, PrecheckAlert{
+				Type: "profile_unavailable", Profile: profileName, Urgency: "high",
+				Message: "Profile did not pass selection eligibility checks",
+				Action:  "check the saved credential and health status",
+			})
+			continue
+		}
 
 		// Determine if recommended or backup
 		if selection != nil && selection.Selected == profileName {
 			result.Recommended = &rec
 			summary.ReadyProfiles++
-		} else if rec.Score > -9000 { // Not in cooldown
+		} else {
 			result.Backups = append(result.Backups, rec)
 			summary.ReadyProfiles++
 		}
@@ -535,8 +664,10 @@ func precheckOutputJSON(w io.Writer, result *PrecheckResult) error {
 
 func precheckOutputBrief(w io.Writer, result *PrecheckResult) error {
 	if result.Recommended == nil {
-		if len(result.InCooldown) > 0 {
+		if result.Summary != nil && result.Summary.TotalProfiles > 0 && result.Summary.CooldownCount == result.Summary.TotalProfiles {
 			fmt.Fprintf(w, "%s: all in cooldown\n", result.Provider)
+		} else if result.Summary != nil && result.Summary.TotalProfiles > 0 {
+			fmt.Fprintf(w, "%s: no eligible profiles\n", result.Provider)
 		} else {
 			fmt.Fprintf(w, "%s: no profiles\n", result.Provider)
 		}
@@ -564,6 +695,11 @@ func precheckOutputTable(w io.Writer, result *PrecheckResult) error {
 		result.FetchedAt.Format("15:04:05"))
 	fmt.Fprintln(w, strings.Repeat("=", 72))
 	fmt.Fprintln(w)
+
+	if !result.QuotaChecked {
+		fmt.Fprintln(w, "  Quota not checked; recommendations use credential health and cooldowns.")
+		fmt.Fprintln(w)
+	}
 
 	// Recommended profile
 	if result.Recommended != nil {

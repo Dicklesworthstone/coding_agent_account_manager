@@ -22,6 +22,7 @@ import (
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/keychain"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 	claudeprovider "github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/claude"
 	grokprovider "github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/grok"
@@ -60,6 +61,7 @@ type Grant struct {
 	Kind                   string            `json:"kind"`
 	Home                   string            `json:"home"`
 	AuthPath               string            `json:"auth_path,omitempty"`
+	CredentialSource       string            `json:"credential_source,omitempty"`
 	IdentityPath           string            `json:"identity_path,omitempty"`
 	Env                    map[string]string `json:"-"`
 	Scrub                  []string          `json:"-"`
@@ -87,13 +89,16 @@ type grantSource struct {
 	canonicalAuth, canonicalIdentity                   string
 	blockedReason, owner                               string
 	identity                                           AccountIdentity
+	credentialSource                                   string
+	keychainEnv                                        map[string]string
+	keychainAccount                                    string
 	env                                                map[string]string
 	scrub                                              []string
 	vaultPaths                                         []string
 	discovery                                          *DiscoverOptions
 }
 
-// CredentialSnapshot is a read of one exact native file. Secret material is
+// CredentialSnapshot is a read of one exact native authority. Secret material is
 // private to this package so results and diagnostics cannot serialize it.
 type CredentialSnapshot struct {
 	Identity               AccountIdentity `json:"identity"`
@@ -187,7 +192,7 @@ func Discover(ctx context.Context, opts DiscoverOptions) ([]Grant, error) {
 				}
 			}
 		}
-		if _, statErr := os.Lstat(authPath); !errors.Is(statErr, os.ErrNotExist) || cfg != "" || hasClaudeKeychain(home) {
+		if _, statErr := os.Lstat(authPath); !errors.Is(statErr, os.ErrNotExist) || cfg != "" || hasClaudeKeychain(home) || configuredClaudeKeychain(home) {
 			grants = append(grants, inspectGrant(Grant{Provider: "claude", Kind: "host", Home: home,
 				AuthPath: authPath, IdentityPath: identityPath, Env: env, Scrub: []string{"CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME"},
 				BlockedReason: blockedReason}, vaultPaths))
@@ -340,14 +345,24 @@ func discoverIsolated(ctx context.Context, basePath, providerID string, vaultPat
 }
 
 func inspectGrant(g Grant, vaultPaths []string) Grant {
+	g.CredentialSource = "file"
 	g.source = &grantSource{provider: g.Provider, name: g.Name, kind: g.Kind, home: g.Home,
 		authPath: g.AuthPath, identityPath: g.IdentityPath, canonicalAuth: canonicalPath(g.AuthPath),
 		canonicalIdentity: canonicalPath(g.IdentityPath), blockedReason: g.BlockedReason, identity: g.Identity,
-		env: maps.Clone(g.Env), scrub: slices.Clone(g.Scrub), vaultPaths: slices.Clone(vaultPaths)}
-	if g.Provider == "claude" && hasClaudeKeychain(g.Home) {
-		g.BlockedReason = "Claude uses this home's login keychain; use a file-backed shallow or isolated home so keepalive can verify its live grant"
-		freezeGrant(&g)
-		return g
+		credentialSource: g.CredentialSource,
+		env:              maps.Clone(g.Env), scrub: slices.Clone(g.Scrub), vaultPaths: slices.Clone(vaultPaths)}
+	if g.Provider == "claude" && (hasClaudeKeychain(g.Home) || configuredClaudeKeychain(g.Home)) {
+		if !defaultClaudeKeychainGrant(g) || !keychain.Enabled() {
+			g.BlockedReason = "Claude login keychain renewal requires the current default host HOME and an enabled keychain reader; configured and isolated keychain namespaces are unsupported"
+			freezeGrant(&g)
+			return g
+		}
+		g.CredentialSource, g.source.credentialSource = "keychain", "keychain"
+		g.source.keychainAccount = keychain.LoginAccount()
+		g.source.keychainEnv = make(map[string]string)
+		for _, name := range []string{"HOME", "CLAUDE_CONFIG_DIR", "CAAM_KEYCHAIN", "CAAM_KEYCHAIN_BIN"} {
+			g.source.keychainEnv[name] = os.Getenv(name)
+		}
 	}
 	snapshot, err := ReadCredential(g)
 	// A malformed expiry or refresh field does not erase a verified account.
@@ -358,6 +373,11 @@ func inspectGrant(g Grant, vaultPaths []string) Grant {
 	if err != nil {
 		if g.BlockedReason == "" {
 			g.BlockedReason = err.Error()
+			if g.CredentialSource == "keychain" {
+				// security diagnostics can contain arbitrary provider text. A
+				// missing or denied authority never permits a mirror fallback.
+				g.BlockedReason = "Claude login keychain credential is unavailable or invalid; native files were left unchanged"
+			}
 		}
 		freezeGrant(&g)
 		return g
@@ -367,6 +387,22 @@ func inspectGrant(g Grant, vaultPaths []string) Grant {
 	}
 	freezeGrant(&g)
 	return g
+}
+
+// The configured security binary is the existing keychain package's portable
+// test/backend seam. It still belongs only to the current host HOME; it must
+// never make a shallow or isolated home borrow the caller's login keychain.
+func configuredClaudeKeychain(home string) bool {
+	currentHome, err := os.UserHomeDir()
+	return err == nil && os.Getenv("CAAM_KEYCHAIN_BIN") != "" && canonicalPath(home) == canonicalPath(currentHome)
+}
+
+func defaultClaudeKeychainGrant(g Grant) bool {
+	home, err := os.UserHomeDir()
+	return err == nil && g.Kind == "host" && canonicalPath(g.Home) == canonicalPath(home) &&
+		os.Getenv("CLAUDE_CONFIG_DIR") == "" && g.Env["CLAUDE_CONFIG_DIR"] == "" &&
+		g.Env["HOME"] == g.Home && filepath.Clean(g.AuthPath) == filepath.Join(g.Home, ".claude", ".credentials.json") &&
+		filepath.Clean(g.IdentityPath) == filepath.Join(g.Home, ".claude.json")
 }
 
 func hasClaudeKeychain(home string) bool {
@@ -416,7 +452,7 @@ func recheckGrantOwnership(ctx context.Context, grant Grant) error {
 		if current.BlockedReason != "" || current.Owner != "" {
 			return fmt.Errorf("live account ownership is no longer unambiguous; run caam keepalive --dry-run to inspect owners")
 		}
-		if current.Home != grant.Home || current.AuthPath != grant.AuthPath || current.IdentityPath != grant.IdentityPath ||
+		if current.Home != grant.Home || current.AuthPath != grant.AuthPath || current.IdentityPath != grant.IdentityPath || current.CredentialSource != grant.CredentialSource ||
 			!maps.Equal(current.Env, grant.Env) || !slices.Equal(current.Scrub, grant.Scrub) ||
 			(grant.Provider == "claude" && current.CredentialFingerprint != grant.CredentialFingerprint &&
 				(!current.Identity.Verified || !grant.Identity.Verified || !SameAccount(current.Identity, grant.Identity))) ||
@@ -435,7 +471,21 @@ func ReadCredential(g Grant) (CredentialSnapshot, error) {
 	if err := validateGrantSource(g); err != nil {
 		return CredentialSnapshot{}, err
 	}
-	snapshot, err := readCredentialFiles(g.Provider, g.AuthPath, g.IdentityPath)
+	var snapshot CredentialSnapshot
+	var err error
+	if g.CredentialSource == "keychain" {
+		var data []byte
+		data, err = keychain.ReadClaude()
+		if err == nil {
+			if len(data) > 8<<20 {
+				err = fmt.Errorf("claude keychain credential is larger than 8 MiB")
+			} else {
+				snapshot, err = readCredentialData(g.Provider, g.AuthPath, g.IdentityPath, data)
+			}
+		}
+	} else {
+		snapshot, err = readCredentialFiles(g.Provider, g.AuthPath, g.IdentityPath)
+	}
 	if err := validateGrantSource(g); err != nil {
 		return CredentialSnapshot{}, err
 	}
@@ -446,14 +496,24 @@ func validateGrantSource(g Grant) error {
 	s := g.source
 	if s == nil || g.Provider != s.provider || g.Name != s.name || g.Kind != s.kind || g.Home != s.home ||
 		g.AuthPath != s.authPath || g.IdentityPath != s.identityPath || g.BlockedReason != s.blockedReason ||
+		g.CredentialSource != s.credentialSource ||
 		g.Owner != s.owner || g.Identity != s.identity || !maps.Equal(g.Env, s.env) || !slices.Equal(g.Scrub, s.scrub) {
 		return fmt.Errorf("credential source is not an unchanged discovered live home")
 	}
 	if canonicalPath(g.AuthPath) != s.canonicalAuth || canonicalPath(g.IdentityPath) != s.canonicalIdentity {
 		return fmt.Errorf("live credential source changed its filesystem target")
 	}
-	if g.Provider == "claude" && hasClaudeKeychain(g.Home) {
-		return fmt.Errorf("Claude login keychain owns this home; use a file-backed shallow or isolated home")
+	if g.CredentialSource == "keychain" {
+		if g.Provider != "claude" || !defaultClaudeKeychainGrant(g) || !keychain.Enabled() || keychain.LoginAccount() != s.keychainAccount {
+			return fmt.Errorf("claude login keychain selection changed since discovery")
+		}
+		for name, value := range s.keychainEnv {
+			if os.Getenv(name) != value {
+				return fmt.Errorf("claude login keychain selection changed since discovery")
+			}
+		}
+	} else if g.Provider == "claude" && (hasClaudeKeychain(g.Home) || configuredClaudeKeychain(g.Home)) {
+		return fmt.Errorf("Claude login keychain became the native authority; rediscover the live grant")
 	}
 	for _, root := range s.vaultPaths {
 		if pathWithin(root, g.AuthPath) || pathWithin(root, g.Home) || (g.IdentityPath != "" && pathWithin(root, g.IdentityPath)) {
@@ -468,6 +528,9 @@ func validateGrantSource(g Grant) error {
 		}
 	}
 	info, err := os.Lstat(g.AuthPath)
+	if errors.Is(err, os.ErrNotExist) && g.CredentialSource == "keychain" {
+		return nil // A keychain-only login has no credential mirror to inspect.
+	}
 	if err != nil {
 		return fmt.Errorf("inspect native credential file: %w", err)
 	}
@@ -525,6 +588,13 @@ func readCredentialFiles(providerID, authPath, identityPath string) (CredentialS
 	if err != nil {
 		return CredentialSnapshot{}, fmt.Errorf("read %s credential: %w", providerID, err)
 	}
+	return readCredentialData(providerID, authPath, identityPath, data)
+}
+
+// The credential path selects CAAM's token-bound identity cache; data is the
+// already captured authority and need not exist in a native credential file.
+func readCredentialData(providerID, authPath, identityPath string, data []byte) (CredentialSnapshot, error) {
+	var err error
 	var root map[string]json.RawMessage
 	if json.Unmarshal(data, &root) != nil || root == nil {
 		return CredentialSnapshot{}, fmt.Errorf("%s credential must be a JSON object", providerID)
@@ -821,6 +891,16 @@ func samePhysicalFile(a, b string) bool {
 	return ae == nil && be == nil && os.SameFile(ai, bi)
 }
 
+func sameLiveAuthority(a, b Grant) bool {
+	if a.CredentialSource != b.CredentialSource {
+		return false
+	}
+	if a.CredentialSource == "keychain" {
+		return canonicalPath(a.Home) == canonicalPath(b.Home) && canonicalPath(a.AuthPath) == canonicalPath(b.AuthPath)
+	}
+	return samePhysicalFile(a.AuthPath, b.AuthPath)
+}
+
 func sameClaudeGrantOwner(a, b Grant) bool {
 	if a.Provider != "claude" || b.Provider != "claude" {
 		return false
@@ -846,7 +926,7 @@ func resolveOwners(grants []Grant) {
 			}
 			for j := range grants {
 				if i != j && grants[j].Provider == providerID && grants[j].CredentialFingerprint != "" &&
-					!samePhysicalFile(candidate.AuthPath, grants[j].AuthPath) {
+					!sameLiveAuthority(candidate, grants[j]) {
 					grants[j].BlockedReason = "cannot establish independent account ownership while " + candidate.Ref() + " has no live identity"
 				}
 			}
@@ -867,7 +947,7 @@ func resolveOwners(grants []Grant) {
 				if seen[j] || a.Provider != b.Provider || b.AuthPath == "" {
 					continue
 				}
-				if samePhysicalFile(a.AuthPath, b.AuthPath) || SameAccount(a.Identity, b.Identity) ||
+				if sameLiveAuthority(a, b) || SameAccount(a.Identity, b.Identity) ||
 					(a.RefreshFingerprint != "" && a.RefreshFingerprint == b.RefreshFingerprint) {
 					seen[j] = true
 					group = append(group, j)
@@ -897,7 +977,8 @@ func resolveOwners(grants []Grant) {
 		for _, i := range group[1:] {
 			// Directory aliases share the exact credential and its sibling
 			// lock across native atomic replacement. File hard links do not.
-			allSameFile = allSameFile && canonicalPath(grants[owner].AuthPath) == canonicalPath(grants[i].AuthPath)
+			allSameFile = allSameFile && grants[owner].CredentialSource == grants[i].CredentialSource &&
+				canonicalPath(grants[owner].AuthPath) == canonicalPath(grants[i].AuthPath)
 			conflicting := knownIdentity(grants[owner].Identity) && knownIdentity(grants[i].Identity) && !SameAccount(grants[owner].Identity, grants[i].Identity)
 			if grants[owner].Provider == "claude" {
 				conflicting = conflicting && grants[owner].Identity.Verified && grants[i].Identity.Verified

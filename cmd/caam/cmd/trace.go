@@ -167,9 +167,7 @@ func getTracePaths(agent string, noProjects bool, extraPaths []string) ([]string
 		paths = []string{codexHome}
 
 	case "gemini":
-		paths = []string{
-			filepath.Join(homeDir, ".gemini"),
-		}
+		paths = []string{authfile.GeminiHome()}
 
 	case "opencode":
 		dataHome := os.Getenv("XDG_DATA_HOME")

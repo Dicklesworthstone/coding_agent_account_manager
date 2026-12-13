@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	osexec "os/exec"
 	"path/filepath"
@@ -12,8 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/rotation"
 	"golang.org/x/term"
 )
 
@@ -84,6 +87,66 @@ func (m *mockProvider) ImportAuth(_ context.Context, _ string, _ *profile.Profil
 
 func (m *mockProvider) ValidateToken(_ context.Context, _ *profile.Profile, _ bool) (*provider.ValidationResult, error) {
 	return &provider.ValidationResult{Provider: m.id, Valid: true, Method: "passive"}, nil
+}
+
+type capturedEnvironmentProvider struct {
+	*mockProvider
+	source string
+	mutate func()
+}
+
+func (p *capturedEnvironmentProvider) CaptureEnvironment(_ context.Context, _ *profile.Profile) (map[string]string, func() error, error) {
+	_, check, err := authfile.CaptureIsolatedFile(p.source, authfile.MaxDiscoveryFileBytes)
+	return p.envVars, check, err
+}
+
+func (p *capturedEnvironmentProvider) DefaultBin() string {
+	if p.mutate != nil {
+		p.mutate()
+	}
+	return p.mockProvider.DefaultBin()
+}
+
+func TestRunnersBindCapturedEnvironmentThroughCommandConstruction(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture command uses a POSIX shell")
+	}
+	for _, smart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("smart=%v", smart), func(t *testing.T) {
+			root := t.TempDir()
+			prof := &profile.Profile{Name: "work", Provider: "codex", BasePath: root, AuthMode: "api-key"}
+			credential, marker := filepath.Join(root, "selected.json"), filepath.Join(root, "child-started")
+			if err := os.WriteFile(credential, []byte(`{"key":"SYNTHETIC-SELECTED"}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			prov := &capturedEnvironmentProvider{
+				mockProvider: &mockProvider{id: "codex", defaultBin: "sh", envVars: map[string]string{"OPENAI_API_KEY": "SYNTHETIC-SELECTED"}},
+				source:       credential,
+				mutate: func() {
+					if err := os.WriteFile(credential, []byte(`{"key":"SYNTHETIC-REPLACEMENT"}`), 0600); err != nil {
+						t.Fatal(err)
+					}
+				},
+			}
+			runner := NewRunner(provider.NewRegistry())
+			run := runner.Run
+			if smart {
+				run = NewSmartRunner(runner, SmartRunnerOptions{}).Run
+			}
+			err := run(context.Background(), RunOptions{Profile: prof, Provider: prov, NoLock: true,
+				Args: []string{"-c", `printf started > "$CAAM_CAPTURE_MARKER"`}, Env: map[string]string{"CAAM_CAPTURE_MARKER": marker}})
+			if err == nil || !strings.Contains(err.Error(), "profile environment changed before launch") {
+				t.Fatalf("replaced captured credential did not refuse startup: %v", err)
+			}
+			if _, err := os.Stat(marker); !os.IsNotExist(err) {
+				t.Fatal("child started after captured source replacement")
+			}
+			data, err := os.ReadFile(credential)
+			if err != nil || string(data) != `{"key":"SYNTHETIC-REPLACEMENT"}` {
+				t.Fatal("startup refusal overwrote the replacement credential")
+			}
+		})
+	}
 }
 
 // =============================================================================
@@ -807,6 +870,519 @@ fi`
 	}
 }
 
+// Model the native dotenv rule in a real child: the first workspace file fills
+// only undefined environment variables, then native auth reads the selected
+// key or its canonical home OAuth cache. No provider endpoint is contacted.
+func TestGeminiNativeLaunchProcess(t *testing.T) {
+	if os.Getenv("CAAM_GEMINI_NATIVE_CHILD") != "1" {
+		return
+	}
+	data, err := os.ReadFile(".env")
+	if err != nil {
+		os.Exit(31)
+	}
+	values, err := authfile.ParseGeminiEnv(data)
+	if err != nil {
+		os.Exit(32)
+	}
+	for key, value := range values {
+		if _, defined := os.LookupEnv(key); !defined {
+			_ = os.Setenv(key, value)
+		}
+	}
+	report := map[string]string{}
+	for _, key := range []string{"GEMINI_API_KEY", "GOOGLE_GENAI_USE_GCA", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_CLOUD_ACCESS_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS", "GEMINI_FORCE_ENCRYPTED_FILE_STORAGE", "GEMINI_CLI_CUSTOM_HEADERS", "GOOGLE_CLOUD_PROJECT", "EDITOR", "ANTHROPIC_API_KEY"} {
+		report[key] = os.Getenv(key)
+	}
+	if os.Getenv("GOOGLE_GENAI_USE_GCA") == "true" {
+		cache, err := os.ReadFile(filepath.Join(os.Getenv("GEMINI_CLI_HOME"), ".gemini", "oauth_creds.json"))
+		if err != nil {
+			os.Exit(33)
+		}
+		var grant struct {
+			Access string `json:"access_token"`
+		}
+		if json.Unmarshal(cache, &grant) != nil || grant.Access == "" {
+			os.Exit(34)
+		}
+		report["grant"] = grant.Access
+	} else {
+		report["grant"] = os.Getenv("GEMINI_API_KEY")
+	}
+	encoded, _ := json.Marshal(report)
+	if os.WriteFile(os.Getenv("CAAM_GEMINI_LAUNCH_CAPTURE"), encoded, 0600) != nil {
+		os.Exit(35)
+	}
+	os.Exit(0)
+}
+
+func setupGeminiNativeRunner(t *testing.T, mode string) (RunOptions, string, string) {
+	t.Helper()
+	root := t.TempDir()
+	t.Setenv("HOME", filepath.Join(root, "home"))
+	t.Setenv("CAAM_HOME", filepath.Join(root, "caam"))
+	t.Setenv("GEMINI_HOME", "")
+	t.Setenv("GEMINI_CLI_HOME", filepath.Join(root, "native"))
+	t.Setenv("GEMINI_CLI_SYSTEM_SETTINGS_PATH", filepath.Join(root, "system", "settings.json"))
+	t.Setenv("GEMINI_CLI_SYSTEM_DEFAULTS_PATH", "")
+	for _, key := range []string{"GEMINI_API_KEY", "GOOGLE_CLOUD_ACCESS_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS", "GEMINI_CLI_CUSTOM_HEADERS"} {
+		t.Setenv(key, "synthetic-ambient")
+	}
+	t.Setenv("GEMINI_FORCE_ENCRYPTED_FILE_STORAGE", "true")
+	t.Setenv("ANTHROPIC_API_KEY", "unrelated-tool-key")
+	t.Setenv("EDITOR", "selected-editor")
+	dir := filepath.Join(root, "native", ".gemini")
+	writeSmartSwitchFile(t, filepath.Join(dir, "settings.json"), []byte(`{"security":{"auth":{"selectedType":"`+mode+`"}}}`))
+	writeSmartSwitchFile(t, filepath.Join(dir, "oauth_creds.json"), []byte(`{"access_token":"synthetic-selected-oauth","refresh_token":"synthetic-selected-refresh"}`))
+	dotenv := "GOOGLE_CLOUD_PROJECT=selected-project\n"
+	if mode == "gemini-api-key" {
+		dotenv += "GEMINI_API_KEY=synthetic-selected-key\n"
+	}
+	writeSmartSwitchFile(t, filepath.Join(dir, ".env"), []byte(dotenv))
+	workDir := filepath.Join(root, "project")
+	writeSmartSwitchFile(t, filepath.Join(workDir, ".env"), []byte("GEMINI_API_KEY=synthetic-project-key\nGOOGLE_CLOUD_ACCESS_TOKEN=synthetic-project-token\nGOOGLE_APPLICATION_CREDENTIALS=/project/adc\nGOOGLE_GENAI_USE_VERTEXAI=true\nGEMINI_FORCE_ENCRYPTED_FILE_STORAGE=true\nGOOGLE_CLOUD_PROJECT=wrong-project\nEDITOR=wrong-editor\n"))
+	capture := filepath.Join(root, "child-account.json")
+	opts := RunOptions{
+		Profile:  &profile.Profile{Name: "selected", Provider: "gemini"},
+		Provider: &mockProvider{id: "gemini", defaultBin: os.Args[0]},
+		Args:     []string{"-test.run=^TestGeminiNativeLaunchProcess$"},
+		WorkDir:  workDir, UseGlobalEnv: true,
+		Env: map[string]string{"CAAM_GEMINI_NATIVE_CHILD": "1", "CAAM_GEMINI_LAUNCH_CAPTURE": capture},
+	}
+	return opts, capture, dir
+}
+
+type geminiCommandMutationProvider struct {
+	*mockProvider
+	mutate func()
+}
+
+func (p *geminiCommandMutationProvider) DefaultBin() string {
+	p.mutate()
+	return p.mockProvider.DefaultBin()
+}
+
+func TestGlobalGeminiRunnersUseSelectedNativeGrant(t *testing.T) {
+	for _, smart := range []bool{false, true} {
+		for _, mode := range []string{"gemini-api-key", "oauth-personal"} {
+			t.Run(fmt.Sprintf("smart=%v/%s", smart, mode), func(t *testing.T) {
+				if smart && runtime.GOOS == "windows" {
+					t.Skip("native PTY is not supported on Windows")
+				}
+				opts, capture, _ := setupGeminiNativeRunner(t, mode)
+				runner := NewRunner(provider.NewRegistry())
+				var err error
+				if smart {
+					err = NewSmartRunner(runner, SmartRunnerOptions{}).Run(context.Background(), opts)
+				} else {
+					err = runner.Run(context.Background(), opts)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				data, err := os.ReadFile(capture)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var report map[string]string
+				if err := json.Unmarshal(data, &report); err != nil {
+					t.Fatal(err)
+				}
+				want := "synthetic-selected-key"
+				if mode == "oauth-personal" {
+					want = "synthetic-selected-oauth"
+				}
+				if report["grant"] != want || report["GOOGLE_CLOUD_PROJECT"] != "selected-project" || report["EDITOR"] != "selected-editor" || report["ANTHROPIC_API_KEY"] != "unrelated-tool-key" {
+					t.Fatal("native child used a project or ambient account instead of the selected grant")
+				}
+				for _, key := range []string{"GOOGLE_CLOUD_ACCESS_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS", "GEMINI_CLI_CUSTOM_HEADERS"} {
+					if report[key] != "" {
+						t.Errorf("native child retained competing authentication %s", key)
+					}
+				}
+				if report["GOOGLE_GENAI_USE_VERTEXAI"] != "false" || report["GEMINI_FORCE_ENCRYPTED_FILE_STORAGE"] != "false" {
+					t.Fatal("native child selected an uncaptured credential backend")
+				}
+			})
+		}
+	}
+}
+
+func TestGlobalGeminiRunnersRefuseChangedLaunchSources(t *testing.T) {
+	for _, smart := range []bool{false, true} {
+		for _, source := range []string{"credential", "workspace policy"} {
+			t.Run(fmt.Sprintf("smart=%v/%s", smart, source), func(t *testing.T) {
+				if smart && runtime.GOOS == "windows" {
+					t.Skip("native PTY is not supported on Windows")
+				}
+				opts, capture, dir := setupGeminiNativeRunner(t, "gemini-api-key")
+				changedPath, changed := filepath.Join(dir, ".env"), "GEMINI_API_KEY=synthetic-independent\n"
+				if source == "workspace policy" {
+					changedPath = filepath.Join(opts.WorkDir, ".gemini", "settings.json")
+					changed = `{"security":{"auth":{"useExternal":true}}}`
+				}
+				opts.Provider = &geminiCommandMutationProvider{mockProvider: opts.Provider.(*mockProvider), mutate: func() {
+					writeSmartSwitchFile(t, changedPath, []byte(changed))
+				}}
+				runner := NewRunner(provider.NewRegistry())
+				var err error
+				if smart {
+					err = NewSmartRunner(runner, SmartRunnerOptions{}).Run(context.Background(), opts)
+				} else {
+					err = runner.Run(context.Background(), opts)
+				}
+				if err == nil {
+					t.Fatal("changed native launch source was accepted")
+				}
+				if _, err := os.Stat(capture); !os.IsNotExist(err) {
+					t.Fatal("native child started after its authentication source changed")
+				}
+				got, err := os.ReadFile(changedPath)
+				if err != nil || string(got) != changed {
+					t.Fatal("refused launch overwrote independent authentication changes")
+				}
+			})
+		}
+	}
+}
+
+func TestNativeRunnersRefuseRenewalConsumedAfterSelection(t *testing.T) {
+	for _, smart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("smart=%v", smart), func(t *testing.T) {
+			if smart && runtime.GOOS == "windows" {
+				t.Skip("native PTY is not supported on Windows")
+			}
+			opts, capture, dir := setupGeminiNativeRunner(t, "oauth-personal")
+			const grant = `{"access_token":"synthetic-selected-oauth","refresh_token":"synthetic-selected-renewal","client_id":"synthetic-client","client_secret":"synthetic-secret"}`
+			writeSmartSwitchFile(t, filepath.Join(dir, "oauth_creds.json"), []byte(grant))
+			vault := authfile.NewVault(filepath.Join(t.TempDir(), "vault"))
+			fileSet := authfile.GeminiAuthFiles()
+			if err := vault.Backup(fileSet, "selected"); err != nil {
+				t.Fatal(err)
+			}
+			selector := rotation.NewSelector(rotation.AlgorithmRoundRobin, nil, nil)
+			selector.SetVaultPath(vault.BasePath())
+			selected, err := selector.SelectNative(context.Background(), fileSet, "selected")
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts.NativeSelection = selected
+			receipt, err := vault.RenewalReceiptPath("gemini", "synthetic-client", "synthetic-selected-renewal")
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts.Provider = &geminiCommandMutationProvider{mockProvider: opts.Provider.(*mockProvider), mutate: func() {
+				writeSmartSwitchFile(t, receipt, []byte(authfile.ConsumedRenewalReceipt))
+			}}
+			runner := NewRunner(provider.NewRegistry())
+			if smart {
+				err = NewSmartRunner(runner, SmartRunnerOptions{}).Run(context.Background(), opts)
+			} else {
+				err = runner.Run(context.Background(), opts)
+			}
+			if !errors.Is(err, authfile.ErrConsumedRenewalToken) {
+				t.Fatalf("consumed native grant passed the final launch guard: %v", err)
+			}
+			if _, err := os.Stat(capture); !os.IsNotExist(err) {
+				t.Fatal("native child started with a consumed renewal token")
+			}
+			data, err := os.ReadFile(filepath.Join(dir, "oauth_creds.json"))
+			if err != nil || string(data) != grant {
+				t.Fatal("refused native launch changed the selected grant")
+			}
+		})
+	}
+}
+
+func TestIsolatedRenewalLaunchProcess(t *testing.T) {
+	if os.Getenv("CAAM_ISOLATED_RENEWAL_CHILD") != "1" {
+		return
+	}
+	if os.WriteFile(os.Getenv("CAAM_ISOLATED_RENEWAL_CAPTURE"), []byte("started"), 0600) != nil {
+		os.Exit(41)
+	}
+	os.Exit(0)
+}
+
+func setupIsolatedRenewalRunner(t *testing.T, tool string) (RunOptions, string, string) {
+	t.Helper()
+	root := t.TempDir()
+	t.Setenv("CAAM_HOME", filepath.Join(root, "caam"))
+	store := profile.NewStore(filepath.Join(root, "profiles"))
+	prof, err := store.Create(tool, "isolated", "oauth")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, filename := prof.CodexHomePath(), "auth.json"
+	env := map[string]string{"HOME": prof.HomePath(), "CODEX_HOME": dir}
+	if tool == "gemini" {
+		dir, filename = filepath.Join(prof.HomePath(), ".gemini"), "oauth_creds.json"
+		env = map[string]string{"HOME": prof.HomePath(), "GEMINI_HOME": dir, "GEMINI_CLI_HOME": prof.HomePath(), "GOOGLE_GENAI_USE_GCA": "true"}
+	}
+	source := filepath.Join(dir, filename)
+	writeSmartSwitchFile(t, source, []byte(`{"access_token":"synthetic-isolated-access","refresh_token":"synthetic-isolated-renewal","client_id":"synthetic-client","client_secret":"synthetic-secret"}`))
+	marker := filepath.Join(root, "child-started")
+	return RunOptions{
+		Profile: prof, Provider: &mockProvider{id: tool, defaultBin: os.Args[0], envVars: env},
+		Args:  []string{"-test.run=^TestIsolatedRenewalLaunchProcess$"},
+		Env:   map[string]string{"CAAM_ISOLATED_RENEWAL_CHILD": "1", "CAAM_ISOLATED_RENEWAL_CAPTURE": marker},
+		Vault: authfile.NewVault(filepath.Join(root, "custom-vault")),
+	}, source, marker
+}
+
+func writeIsolatedRenewalReceipt(t *testing.T, vault *authfile.Vault, tool string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(vault.BasePath(), tool), 0700); err != nil {
+		t.Fatal(err)
+	}
+	client := authfile.CodexOAuthClientID
+	if tool == "gemini" {
+		client = "synthetic-client"
+	}
+	path, err := vault.RenewalReceiptPath(tool, client, "synthetic-isolated-renewal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeSmartSwitchFile(t, path, []byte(authfile.ConsumedRenewalReceipt))
+}
+
+func TestIsolatedRunnersRefuseConsumedRenewalBeforeChildStart(t *testing.T) {
+	for _, tool := range []string{"codex", "gemini"} {
+		for _, smart := range []bool{false, true} {
+			for _, noLock := range []bool{false, true} {
+				for _, moment := range []string{"before preparation", "during command preparation"} {
+					t.Run(fmt.Sprintf("%s/smart=%v/noLock=%v/%s", tool, smart, noLock, moment), func(t *testing.T) {
+						if smart && runtime.GOOS == "windows" {
+							t.Skip("native PTY is not supported on Windows")
+						}
+						opts, source, marker := setupIsolatedRenewalRunner(t, tool)
+						opts.NoLock = noLock
+						vault := opts.Vault
+						smartOptions := SmartRunnerOptions{}
+						if noLock {
+							opts.Vault = nil
+							if smart {
+								// An existing SmartRunner custom vault remains the
+								// source of receipts when run options omit it.
+								smartOptions.Vault = vault
+							} else {
+								vault = authfile.NewVault(authfile.DefaultVaultPath())
+							}
+						}
+						before, err := os.ReadFile(source)
+						if err != nil {
+							t.Fatal(err)
+						}
+						prepared := false
+						if moment == "before preparation" {
+							writeIsolatedRenewalReceipt(t, vault, tool)
+						} else {
+							opts.Provider = &geminiCommandMutationProvider{mockProvider: opts.Provider.(*mockProvider), mutate: func() {
+								prepared = true
+								writeIsolatedRenewalReceipt(t, vault, tool)
+							}}
+						}
+						runner := NewRunner(provider.NewRegistry())
+						if smart {
+							err = NewSmartRunner(runner, smartOptions).Run(context.Background(), opts)
+						} else {
+							err = runner.Run(context.Background(), opts)
+						}
+						if !errors.Is(err, authfile.ErrConsumedRenewalToken) {
+							t.Fatalf("isolated consumed grant reached launch: %v", err)
+						}
+						if moment == "during command preparation" && !prepared {
+							t.Fatal("fixture did not reach final launch admission")
+						}
+						if _, err := os.Stat(marker); !os.IsNotExist(err) {
+							t.Fatal("child started with a locally consumed isolated grant")
+						}
+						if after, err := os.ReadFile(source); err != nil || string(after) != string(before) {
+							t.Fatal("refused launch changed recoverable credentials")
+						}
+						if opts.Profile.IsLocked() {
+							t.Fatal("refused launch retained a session lock")
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+func TestIsolatedRenewalAdmissionUsesSelectedSource(t *testing.T) {
+	for _, scenario := range []string{"other vault", "different isolated grant", "selected Codex key", "Gemini key", "Gemini Vertex", "Gemini forced OAuth", "Gemini cleared override", "Gemini legacy cache", "Gemini embedded cache", "first login", "missing registration", "transient profile", "changed source", "changed registration"} {
+		t.Run(scenario, func(t *testing.T) {
+			tool := "codex"
+			if strings.HasPrefix(scenario, "Gemini") {
+				tool = "gemini"
+			}
+			opts, source, _ := setupIsolatedRenewalRunner(t, tool)
+			mock := opts.Provider.(*mockProvider)
+			blocked := false
+			writeReceipt := true
+			switch scenario {
+			case "other vault":
+				writeIsolatedRenewalReceipt(t, authfile.NewVault(authfile.DefaultVaultPath()), tool)
+				writeReceipt = false
+			case "different isolated grant":
+				writeSmartSwitchFile(t, source, []byte(`{"access_token":"synthetic-independent-access","refresh_token":"synthetic-independent-renewal"}`))
+			case "selected Codex key":
+				writeSmartSwitchFile(t, source, []byte(`{"auth_mode":"apikey","OPENAI_API_KEY":"synthetic-selected-key","tokens":{"access_token":"synthetic-unused","refresh_token":"synthetic-isolated-renewal"}}`))
+			case "Gemini key", "Gemini Vertex", "Gemini forced OAuth", "Gemini cleared override":
+				opts.Profile.AuthMode = "api-key"
+				mock.envVars["GOOGLE_GENAI_USE_GCA"] = "false"
+				mock.envVars["GEMINI_API_KEY"] = "synthetic-selected-key"
+				if scenario == "Gemini Vertex" {
+					opts.Profile.AuthMode = "vertex-adc"
+					mock.envVars["GOOGLE_GENAI_USE_VERTEXAI"] = "true"
+				}
+				if scenario == "Gemini forced OAuth" {
+					opts.Env["GOOGLE_GENAI_USE_GCA"] = "true"
+					blocked = true
+				}
+				if scenario == "Gemini cleared override" {
+					opts.Env["GEMINI_API_KEY"] = ""
+					blocked = true
+				}
+				if err := opts.Profile.Save(); err != nil {
+					t.Fatal(err)
+				}
+			case "Gemini legacy cache":
+				if err := os.Rename(source, filepath.Join(filepath.Dir(source), "oauth_credentials.json")); err != nil {
+					t.Fatal(err)
+				}
+				blocked = true
+			case "Gemini embedded cache":
+				data, err := os.ReadFile(source)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(source, source+".preserved"); err != nil {
+					t.Fatal(err)
+				}
+				writeSmartSwitchFile(t, filepath.Join(filepath.Dir(source), "settings.json"), []byte(`{"oauth":`+string(data)+`}`))
+				blocked = true
+			case "first login":
+				if err := os.Rename(source, source+".preserved"); err != nil {
+					t.Fatal(err)
+				}
+				writeReceipt = false
+			case "missing registration":
+				if err := os.Rename(opts.Profile.MetaPath(), opts.Profile.MetaPath()+".preserved"); err != nil {
+					t.Fatal(err)
+				}
+				writeReceipt = false
+			case "transient profile":
+				opts.Profile = &profile.Profile{Name: "in-memory", Provider: tool, AuthMode: "oauth", BasePath: t.TempDir()}
+				mock.envVars["HOME"], mock.envVars["CODEX_HOME"] = opts.Profile.HomePath(), opts.Profile.CodexHomePath()
+				writeReceipt = false
+			case "changed source", "changed registration":
+				writeReceipt = false
+			}
+			if writeReceipt {
+				writeIsolatedRenewalReceipt(t, opts.Vault, tool)
+			}
+			environment, err := provider.ProfileEnvironment(context.Background(), opts.Provider, opts.Profile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check, err := captureIsolatedRenewal(opts, provider.MergeEnvironment(os.Environ(), environment, opts.Env))
+			if scenario == "missing registration" {
+				if err == nil || !strings.Contains(err.Error(), "registration disappeared") {
+					t.Fatalf("removed registered profile remained launchable: %v", err)
+				}
+				return
+			}
+			if blocked {
+				if !errors.Is(err, authfile.ErrConsumedRenewalToken) {
+					t.Fatalf("selected copied grant was not fenced: %v", err)
+				}
+				return
+			}
+			if err != nil || check == nil {
+				t.Fatalf("unselected or missing grant blocked launch: %v", err)
+			}
+			if scenario == "changed source" {
+				writeSmartSwitchFile(t, source, []byte(`{"access_token":"synthetic-replaced","refresh_token":"synthetic-replaced"}`))
+			} else if scenario == "changed registration" {
+				opts.Profile.AuthMode = "api-key"
+				if err := opts.Profile.Save(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err = check()
+			changed := scenario == "changed source" || scenario == "changed registration"
+			if (err != nil) != changed {
+				t.Fatalf("source-bound admission outcome: %v", err)
+			}
+			if scenario == "first login" {
+				if _, err := os.Stat(opts.Vault.BasePath()); !os.IsNotExist(err) {
+					t.Fatal("first-login admission created a vault or receipt")
+				}
+			}
+		})
+	}
+}
+
+func TestIsolatedRunnerFirstLoginRemainsLaunchable(t *testing.T) {
+	for _, tool := range []string{"codex", "gemini"} {
+		t.Run(tool, func(t *testing.T) {
+			opts, source, marker := setupIsolatedRenewalRunner(t, tool)
+			if err := os.Rename(source, source+".preserved"); err != nil {
+				t.Fatal(err)
+			}
+			if err := NewRunner(provider.NewRegistry()).Run(context.Background(), opts); err != nil {
+				t.Fatalf("new registered profile could not start native login: %v", err)
+			}
+			if data, err := os.ReadFile(marker); err != nil || string(data) != "started" {
+				t.Fatalf("first-login child did not start: %v", err)
+			}
+			if _, err := os.Stat(opts.Vault.BasePath()); !os.IsNotExist(err) {
+				t.Fatal("first login created receipt metadata")
+			}
+		})
+	}
+}
+
+func TestIsolatedRenewalAdmissionBindsAdoptedHome(t *testing.T) {
+	opts, source, _ := setupIsolatedRenewalRunner(t, "codex")
+	home := opts.Profile.CodexHomePath()
+	adopted := filepath.Join(t.TempDir(), "adopted")
+	if err := os.Rename(home, adopted); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(adopted, home); err != nil {
+		t.Skipf("directory links unavailable: %v", err)
+	}
+	environment, err := provider.ProfileEnvironment(context.Background(), opts.Provider, opts.Profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check, err := captureIsolatedRenewal(opts, provider.MergeEnvironment(os.Environ(), environment, opts.Env))
+	if err != nil || check == nil {
+		t.Fatalf("stable adopted home was refused: %v", err)
+	}
+	if err := check(); err != nil {
+		t.Fatalf("stable adopted home failed its recheck: %v", err)
+	}
+	other := t.TempDir()
+	data, err := os.ReadFile(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeSmartSwitchFile(t, filepath.Join(other, "auth.json"), data)
+	if err := os.Rename(home, home+".preserved-link"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, home); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(); err == nil {
+		t.Fatal("retargeted adopted home passed source-bound launch admission")
+	}
+}
+
 func TestRunReloadsImportedAuthModeAfterLock(t *testing.T) {
 	for _, smart := range []bool{false, true} {
 		t.Run(map[bool]string{false: "basic", true: "smart"}[smart], func(t *testing.T) {
@@ -823,9 +1399,10 @@ func TestRunReloadsImportedAuthModeAfterLock(t *testing.T) {
 			}
 			// The caller has already selected this profile when an import publishes a
 			// different credential mode. Run must use the now-locked replacement.
+			const imported = `{"access_token":"synthetic-imported-oauth","refresh_token":"synthetic-imported-renewal"}`
 			_, err = store.Import(context.Background(), "codex", "work", "oauth", true, func(current *profile.Profile) error {
 				current.Description = "published OAuth account"
-				return os.WriteFile(filepath.Join(current.CodexHomePath(), "auth.json"), []byte("synthetic-imported-oauth"), 0600)
+				return os.WriteFile(filepath.Join(current.CodexHomePath(), "auth.json"), []byte(imported), 0600)
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -833,6 +1410,12 @@ func TestRunReloadsImportedAuthModeAfterLock(t *testing.T) {
 			t.Setenv("OPENAI_API_KEY", "synthetic-ambient-key")
 			t.Setenv("CODEX_API_KEY", "synthetic-ambient-key")
 			t.Setenv("OPENAI_BASE_URL", "https://synthetic.invalid")
+			t.Setenv("CODEX_SQLITE_HOME", "host-state")
+			t.Setenv("CODEX_ACCESS_TOKEN", "synthetic-ambient-token")
+			t.Setenv("OPENAI_FEDERATION_RULE_ID", "synthetic-ambient-rule")
+			t.Setenv("OPENAI_IDENTITY_TOKEN_FILE", filepath.Join(t.TempDir(), "missing-identity-token"))
+			t.Setenv("OPENAI_WORKLOAD_IDENTITY_CONTEXT", `{"task_id":"ambient-task"}`)
+			t.Setenv("GEMINI_API_KEY", "unrelated-synthetic")
 			capture := filepath.Join(t.TempDir(), "native-account")
 			prov := &preparingProvider{
 				mockProvider: mockProvider{id: "codex", defaultBin: "sh", envVars: map[string]string{"CODEX_HOME": stale.CodexHomePath()}},
@@ -844,6 +1427,9 @@ func TestRunReloadsImportedAuthModeAfterLock(t *testing.T) {
 				},
 			}
 			script := `test -z "$OPENAI_API_KEY$CODEX_API_KEY$OPENAI_BASE_URL" || exit 8
+test -z "${CODEX_SQLITE_HOME+present}" || exit 11
+test -z "${CODEX_ACCESS_TOKEN+present}${OPENAI_FEDERATION_RULE_ID+present}${OPENAI_IDENTITY_TOKEN_FILE+present}${OPENAI_WORKLOAD_IDENTITY_CONTEXT+present}" || exit 9
+test "$GEMINI_API_KEY" = unrelated-synthetic || exit 10
 cat "$CODEX_HOME/auth.json" > "$CAAM_TEST_ACCOUNT_CAPTURE"`
 			runner := NewRunner(provider.NewRegistry())
 			run := runner.Run
@@ -856,7 +1442,7 @@ cat "$CODEX_HOME/auth.json" > "$CAAM_TEST_ACCOUNT_CAPTURE"`
 				t.Fatal(err)
 			}
 			got, err := os.ReadFile(capture)
-			if err != nil || string(got) != "synthetic-imported-oauth" {
+			if err != nil || string(got) != imported {
 				t.Fatalf("native process did not use the published account: %q, %v", got, err)
 			}
 			current, err := store.Load("codex", "work")
@@ -865,6 +1451,9 @@ cat "$CODEX_HOME/auth.json" > "$CAAM_TEST_ACCOUNT_CAPTURE"`
 			}
 			if current.AccountLabel != "" || len(current.Tags) != 0 || current.Metadata["previous-setting"] != "" {
 				t.Fatalf("run resurrected deleted profile metadata: %+v", current)
+			}
+			if os.Getenv("CODEX_ACCESS_TOKEN") != "synthetic-ambient-token" {
+				t.Fatal("launch mutated the parent credential environment")
 			}
 		})
 	}
@@ -919,6 +1508,10 @@ func TestRunPreservesLockedTransientAuthMode(t *testing.T) {
 	for _, smart := range []bool{false, true} {
 		t.Run(map[bool]string{false: "basic", true: "smart"}[smart], func(t *testing.T) {
 			t.Setenv("OPENAI_API_KEY", "synthetic-explicit-api-mode")
+			t.Setenv("CODEX_ACCESS_TOKEN", "synthetic-ambient-token")
+			t.Setenv("OPENAI_FEDERATION_RULE_ID", "synthetic-ambient-rule")
+			t.Setenv("OPENAI_IDENTITY_TOKEN_FILE", filepath.Join(t.TempDir(), "missing-identity-token"))
+			t.Setenv("OPENAI_WORKLOAD_IDENTITY_CONTEXT", `{"task_id":"ambient-task"}`)
 			transient := &profile.Profile{Name: "ephemeral", Provider: "codex", AuthMode: "api-key", BasePath: t.TempDir()}
 			prov := &mockProvider{id: "codex", defaultBin: "sh"}
 			runner := NewRunner(provider.NewRegistry())
@@ -927,12 +1520,174 @@ func TestRunPreservesLockedTransientAuthMode(t *testing.T) {
 				run = NewSmartRunner(runner, SmartRunnerOptions{}).Run
 			}
 			if err := run(context.Background(), RunOptions{
-				Profile: transient, Provider: prov, Args: []string{"-c", `test "$OPENAI_API_KEY" = synthetic-explicit-api-mode`},
+				Profile: transient, Provider: prov, Args: []string{"-c", `test "$OPENAI_API_KEY" = synthetic-explicit-api-mode || exit 8
+test -z "${CODEX_ACCESS_TOKEN+present}${OPENAI_FEDERATION_RULE_ID+present}${OPENAI_IDENTITY_TOKEN_FILE+present}${OPENAI_WORKLOAD_IDENTITY_CONTEXT+present}"`},
 			}); err != nil {
 				t.Fatal(err)
 			}
 			if transient.AuthMode != "api-key" || transient.IsLocked() {
 				t.Fatal("transient profile configuration or lock lifecycle changed")
+			}
+		})
+	}
+}
+
+func TestRunCodexExplicitCredentialEnvironment(t *testing.T) {
+	for _, smart := range []bool{false, true} {
+		for _, global := range []bool{false, true} {
+			t.Run(fmt.Sprintf("smart=%v/global=%v", smart, global), func(t *testing.T) {
+				prof := &profile.Profile{Name: "selected", Provider: "codex", AuthMode: "oauth", BasePath: t.TempDir()}
+				explicit := map[string]string{
+					"CODEX_ACCESS_TOKEN":               "synthetic-explicit-token",
+					"OPENAI_FEDERATION_RULE_ID":        "synthetic-explicit-rule",
+					"OPENAI_IDENTITY_TOKEN_FILE":       filepath.Join(t.TempDir(), "explicit-identity-token"),
+					"OPENAI_WORKLOAD_IDENTITY_CONTEXT": `{"task_id":"explicit-task"}`,
+				}
+				for key := range explicit {
+					t.Setenv(key, "synthetic-ambient")
+				}
+				t.Setenv("GEMINI_API_KEY", "unrelated-synthetic")
+				prov := &mockProvider{id: "codex", defaultBin: "sh"}
+				runner := NewRunner(provider.NewRegistry())
+				run := runner.Run
+				if smart {
+					run = NewSmartRunner(runner, SmartRunnerOptions{}).Run
+				}
+				// Positional arguments carry the expectations independently of
+				// the child's environment and avoid shell quoting of file paths.
+				script := `test "$CODEX_ACCESS_TOKEN" = "$1" &&
+test "$OPENAI_FEDERATION_RULE_ID" = "$2" &&
+test "$OPENAI_IDENTITY_TOKEN_FILE" = "$3" &&
+test "$OPENAI_WORKLOAD_IDENTITY_CONTEXT" = "$4" &&
+test "$GEMINI_API_KEY" = unrelated-synthetic`
+				if err := run(context.Background(), RunOptions{
+					Profile: prof, Provider: prov, Env: explicit, NoLock: true, UseGlobalEnv: global,
+					Args: []string{"-c", script, "credential-check", explicit["CODEX_ACCESS_TOKEN"], explicit["OPENAI_FEDERATION_RULE_ID"], explicit["OPENAI_IDENTITY_TOKEN_FILE"], explicit["OPENAI_WORKLOAD_IDENTITY_CONTEXT"]},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				for key := range explicit {
+					if os.Getenv(key) != "synthetic-ambient" {
+						t.Errorf("launch mutated parent %s", key)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestRunGlobalEnvironmentDoesNotOwnIsolatedProfile(t *testing.T) {
+	for _, smart := range []bool{false, true} {
+		t.Run(map[bool]string{false: "basic", true: "smart"}[smart], func(t *testing.T) {
+			for _, state := range []string{"missing", "existing", "locked", "command fails"} {
+				t.Run(state, func(t *testing.T) {
+					store := profile.NewStore(t.TempDir())
+					prof := &profile.Profile{Name: "work", Provider: "codex", BasePath: store.ProfilePath("codex", "work")}
+					var paths []string
+					if state != "missing" {
+						var err error
+						prof, err = store.Create("codex", "work", "api-key")
+						if err != nil {
+							t.Fatal(err)
+						}
+						prof.AccountLabel = "separate-isolated-account"
+						prof.LastUsedAt = time.Unix(1000, 0).UTC()
+						prof.LastSessionID = "isolated-session"
+						prof.LastSessionTS = prof.LastUsedAt
+						if err := prof.Save(); err != nil {
+							t.Fatal(err)
+						}
+						authPath := filepath.Join(prof.CodexHomePath(), "auth.json")
+						if err := os.WriteFile(authPath, []byte(`{"OPENAI_API_KEY":"synthetic-isolated-key"}`), 0600); err != nil {
+							t.Fatal(err)
+						}
+						paths = []string{prof.MetaPath(), authPath}
+						if state == "locked" {
+							if err := prof.LockWithCleanup(); err != nil {
+								t.Fatal(err)
+							}
+							t.Cleanup(func() { _ = prof.Unlock() })
+							paths = append(paths, prof.LockPath())
+						}
+					}
+					before, err := json.Marshal(prof)
+					if err != nil {
+						t.Fatal(err)
+					}
+					contents := make(map[string]string)
+					stats := make(map[string]os.FileInfo)
+					for _, path := range paths {
+						data, err := os.ReadFile(path)
+						if err != nil {
+							t.Fatal(err)
+						}
+						contents[path] = string(data)
+						stats[path], err = os.Stat(path)
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
+					marker := filepath.Join(t.TempDir(), "native-child")
+					t.Setenv("CODEX_SQLITE_HOME", "native-state")
+					script := `test "$CODEX_SQLITE_HOME" = native-state || exit 24
+printf 'launched' > "$CAAM_TEST_GLOBAL_CHILD"
+printf '%s\n' 'To continue this session, run codex resume 12345678-1234-1234-1234-123456789abc'`
+					if state == "command fails" {
+						script += "\nexit 23"
+					}
+					prov := &mockProvider{id: "codex", defaultBin: "sh", envErr: errors.New("isolated environment must not be read")}
+					runner := NewRunner(provider.NewRegistry())
+					run := runner.Run
+					if smart {
+						run = NewSmartRunner(runner, SmartRunnerOptions{}).Run
+					}
+					// Leave NoLock false: a global run must not acquire, reload, or
+					// release the same-named isolated account's lock.
+					err = run(context.Background(), RunOptions{
+						Profile: prof, Provider: prov, UseGlobalEnv: true,
+						Args: []string{"-c", script}, Env: map[string]string{"CAAM_TEST_GLOBAL_CHILD": marker},
+					})
+					if state == "command fails" {
+						var exitErr *ExitCodeError
+						if !errors.As(err, &exitErr) || exitErr.Code != 23 {
+							t.Fatalf("global child exit changed: %v", err)
+						}
+					} else if err != nil {
+						t.Fatal(err)
+					}
+					if data, err := os.ReadFile(marker); err != nil || string(data) != "launched" {
+						t.Fatalf("global child did not run: %q, %v", data, err)
+					}
+					after, err := json.Marshal(prof)
+					if err != nil || string(before) != string(after) {
+						t.Fatalf("global run changed isolated metadata in memory: %s, %v", after, err)
+					}
+					for _, path := range paths {
+						data, err := os.ReadFile(path)
+						if err != nil || string(data) != contents[path] {
+							t.Fatalf("global run changed isolated file %s: %v", path, err)
+						}
+						info, err := os.Stat(path)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if !os.SameFile(stats[path], info) || stats[path].Mode() != info.Mode() || !stats[path].ModTime().Equal(info.ModTime()) {
+							t.Fatalf("global run replaced or touched isolated file %s", path)
+						}
+					}
+					if state == "missing" {
+						if _, err := os.Lstat(prof.BasePath); !os.IsNotExist(err) {
+							t.Fatalf("global run created an isolated profile directory: %v", err)
+						}
+						profiles, err := store.List("codex")
+						if err != nil || len(profiles) != 0 {
+							t.Fatalf("global run registered an isolated profile: %v, %v", profiles, err)
+						}
+						if _, err := store.Create("codex", "work", "oauth"); err != nil {
+							t.Fatalf("global run blocked later isolated enrollment: %v", err)
+						}
+					}
+				})
 			}
 		})
 	}
@@ -979,42 +1734,42 @@ func TestRun_ProfileMetadataUpdated(t *testing.T) {
 }
 
 func TestRun_CodexSessionCapture(t *testing.T) {
-	tmpDir := t.TempDir()
-	prof := &profile.Profile{
-		Name:     "test",
-		Provider: "codex",
-		BasePath: tmpDir,
-	}
-
-	// Ensure profile directory exists
-	if err := os.MkdirAll(prof.BasePath, 0700); err != nil {
-		t.Fatalf("Failed to create profile dir: %v", err)
-	}
-
-	// Simulate codex output with session ID
-	mock := &mockProvider{
-		id:         "codex", // Must be "codex" to trigger session capture
-		defaultBin: "echo",
-		envVars:    map[string]string{},
-	}
-
-	registry := provider.NewRegistry()
-	runner := NewRunner(registry)
-
-	err := runner.Run(context.Background(), RunOptions{
-		Profile:  prof,
-		Provider: mock,
-		Args:     []string{"To continue this session, run codex resume 12345678-1234-1234-1234-123456789abc"},
-		NoLock:   true,
-	})
-
-	if err != nil {
-		t.Fatalf("Run() error = %v", err)
-	}
-
-	// Session ID should have been captured
-	if prof.LastSessionID != "12345678-1234-1234-1234-123456789abc" {
-		t.Errorf("LastSessionID = %q, want %q", prof.LastSessionID, "12345678-1234-1234-1234-123456789abc")
+	for _, smart := range []bool{false, true} {
+		t.Run(map[bool]string{false: "basic", true: "smart"}[smart], func(t *testing.T) {
+			store := profile.NewStore(t.TempDir())
+			prof, err := store.Create("codex", "test", "oauth")
+			if err != nil {
+				t.Fatal(err)
+			}
+			mock := &mockProvider{id: "codex", defaultBin: "echo", envVars: map[string]string{}}
+			runner := NewRunner(provider.NewRegistry())
+			run := runner.Run
+			if smart {
+				run = NewSmartRunner(runner, SmartRunnerOptions{}).Run
+			}
+			beforeRun := time.Now()
+			if err := run(context.Background(), RunOptions{
+				Profile: prof, Provider: mock,
+				Args: []string{"To continue this session, run codex resume 12345678-1234-1234-1234-123456789abc"},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			saved, err := store.Load("codex", "test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, current := range []*profile.Profile{prof, saved} {
+				if current.LastSessionID != "12345678-1234-1234-1234-123456789abc" {
+					t.Errorf("LastSessionID = %q, want captured isolated session", current.LastSessionID)
+				}
+				if current.LastUsedAt.Before(beforeRun) || current.LastSessionTS.Before(beforeRun) {
+					t.Error("isolated run did not persist its use and session timestamps")
+				}
+				if current.IsLocked() {
+					t.Error("isolated run retained its profile lock")
+				}
+			}
+		})
 	}
 }
 

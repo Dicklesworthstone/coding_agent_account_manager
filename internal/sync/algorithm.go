@@ -138,6 +138,14 @@ type Syncer struct {
 
 	// peerDial permits testing the production protocol over helper subprocesses.
 	peerDial func(context.Context, *SSHClient) (io.ReadWriteCloser, error)
+
+	// beforeTransfer rechecks automatic work ownership after network setup and
+	// immediately before guarded payload publication. Manual sync leaves it nil.
+	beforeTransfer func(context.Context) error
+
+	// expectedLocalDigest binds a queued attempt to the complete profile it
+	// captured before connection establishment. Empty means manual planning.
+	expectedLocalDigest string
 }
 
 // SyncerConfig configures a Syncer instance.
@@ -442,7 +450,7 @@ func (s *Syncer) SyncProfileWithMachine(ctx context.Context, provider, profile s
 	default:
 	}
 
-	client, err := s.pool.Get(m)
+	client, err := s.pool.GetContext(ctx, m)
 	if err != nil {
 		m.SetError(err.Error())
 		s.mirrorMachine(m)
@@ -622,12 +630,12 @@ func (s *Syncer) syncProfileOperation(ctx context.Context, client *SSHClient, m 
 	// its old client. Reacquire before either peer or legacy SFTP work.
 	if s.pool != nil && (client == nil || !client.IsConnected()) {
 		var err error
-		client, err = s.pool.Get(m)
+		client, err = s.pool.GetContext(ctx, m)
 		if err != nil {
 			return nil, fmt.Errorf("reconnect sync peer: %w", err)
 		}
 	}
-	if p.Provider == "claude" || s.policy.ModeFor(p.Provider, p.Profile) == ModeHostLocal {
+	if guardedCredentialProvider(p.Provider) || s.policy.ModeFor(p.Provider, p.Profile) == ModeHostLocal {
 		return s.syncGuardedProfile(ctx, client, m, p)
 	}
 	op, err := s.determineSyncOperation(client, m, p)
@@ -818,13 +826,13 @@ func (s *Syncer) executeOperation(client *SSHClient, op *SyncOperation) *SyncRes
 	return result
 }
 
-// pushProfile retains SFTP replication for other providers. Claude and every
+// pushProfile retains SFTP replication for other providers. Claude, Gemini, Codex and every
 // metadata-only seed must use the guarded peer protocol.
 func (s *Syncer) pushProfile(client *SSHClient, machine *Machine, provider, profile string, metadataOnly bool) error {
 	if err := validateSyncProfileRef(ProfileRef{Provider: provider, Profile: profile}); err != nil {
 		return err
 	}
-	if provider == "claude" || metadataOnly {
+	if guardedCredentialProvider(provider) || metadataOnly {
 		return errPeerUnavailable
 	}
 	localPath := filepath.Join(s.vaultPath, provider, profile)
@@ -848,13 +856,13 @@ func (s *Syncer) pushProfile(client *SSHClient, machine *Machine, provider, prof
 	return nil
 }
 
-// pullProfile retains SFTP replication for other providers. Claude and every
+// pullProfile retains SFTP replication for other providers. Claude, Gemini, Codex and every
 // metadata-only seed must use the guarded peer protocol.
 func (s *Syncer) pullProfile(client *SSHClient, machine *Machine, provider, profile string, metadataOnly bool) error {
 	if err := validateSyncProfileRef(ProfileRef{Provider: provider, Profile: profile}); err != nil {
 		return err
 	}
-	if provider == "claude" || metadataOnly {
+	if guardedCredentialProvider(provider) || metadataOnly {
 		return errPeerUnavailable
 	}
 	localPath := filepath.Join(s.vaultPath, provider, profile)
@@ -1059,9 +1067,7 @@ func (s *Syncer) getRemoteFreshness(client *SSHClient, machine *Machine, p Profi
 func (s *Syncer) listLocalProfiles() ([]ProfileRef, error) {
 	var profiles []ProfileRef
 
-	providers := []string{"claude", "codex", "gemini", "opencode", "cursor"}
-
-	for _, provider := range providers {
+	for _, provider := range syncedProviders {
 		providerPath := filepath.Join(s.vaultPath, provider)
 
 		entries, err := os.ReadDir(providerPath)
@@ -1089,9 +1095,7 @@ func (s *Syncer) listLocalProfiles() ([]ProfileRef, error) {
 func (s *Syncer) listRemoteProfiles(client *SSHClient, machine *Machine) ([]ProfileRef, error) {
 	var profiles []ProfileRef
 
-	providers := []string{"claude", "codex", "gemini", "opencode", "cursor"}
-
-	for _, provider := range providers {
+	for _, provider := range syncedProviders {
 		// Use posixJoin for remote paths since SFTP always uses forward slashes
 		providerPath := posixJoin(s.remoteVaultForMachine(machine), provider)
 

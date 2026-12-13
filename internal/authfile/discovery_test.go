@@ -235,6 +235,12 @@ func TestCaptureDiscoveryRecognizesCompleteNativeSources(t *testing.T) {
 		{"Cursor API key empty access", "cursor", "auth.json", `{"apiKey":"synthetic-api-key","accessToken":""}`, "auto-"},
 		{"Cursor API key blank access", "cursor", "auth.json", `{"apiKey":"synthetic-api-key","accessToken":"  "}`, "auto-"},
 		{"Cursor access null API key", "cursor", "auth.json", `{"accessToken":"synthetic-access","apiKey":null}`, "auto-"},
+		{"Cursor API key with session alias", "cursor", "auth.json", `{"apiKey":"synthetic-api-key","refreshToken":"synthetic-session-alias"}`, "auto-"},
+		{"Cursor API key null access with session alias", "cursor", "auth.json", `{"apiKey":"synthetic-api-key","accessToken":null,"refreshToken":"synthetic-session-alias"}`, "auto-"},
+		{"Cursor API key empty access with session alias", "cursor", "auth.json", `{"apiKey":"synthetic-api-key","accessToken":"","refreshToken":"synthetic-session-alias"}`, "auto-"},
+		{"Cursor API key blank access with session alias", "cursor", "auth.json", `{"apiKey":"synthetic-api-key","accessToken":"  ","refreshToken":"synthetic-session-alias"}`, "auto-"},
+		{"Cursor API key empty refresh alias", "cursor", "auth.json", `{"apiKey":"synthetic-api-key","refreshToken":""}`, "auto-"},
+		{"Cursor access empty refresh alias", "cursor", "auth.json", `{"accessToken":"synthetic-access","refreshToken":""}`, "auto-"},
 		{"agy opaque", "agy", "antigravity-oauth-token", "synthetic-native-agy-token", "auto-"},
 		{"agy JSON", "agy", "antigravity-oauth-token", agyFakeToken, "auto-"},
 		{"agy legacy string beside another access alias", "agy", "antigravity-oauth-token", `{"auth_method":"oauth","token":"SYNTHETIC-AGY-TOKEN-NOT-REAL","access_token":"different-synthetic-access"}`, "auto-"},
@@ -308,7 +314,8 @@ func TestCaptureDiscoveryRejectsIncompleteAndMalformedSources(t *testing.T) {
 		{"null expiry", "claude", map[string]string{".credentials.json": `{"claudeAiOauth":{"accessToken":"synthetic-access","expiresAt":null}}`}, ErrInvalidCredentials},
 		{"fractional expiry", "claude", map[string]string{".credentials.json": `{"claudeAiOauth":{"accessToken":"synthetic-access","expiresAt":123.5}}`}, ErrInvalidCredentials},
 		{"Gemini identity without access", "gemini", map[string]string{"oauth_creds.json": `{"email":"label@example.com"}`}, ErrInvalidCredentials},
-		{"Gemini blank API key", "gemini", map[string]string{".env": "GEMINI_API_KEY=\n"}, ErrInvalidCredentials},
+		{"Gemini unset API key without a login", "gemini", map[string]string{".env": "GEMINI_API_KEY=\n"}, ErrNoCredentials},
+		{"Gemini selected blank API key", "gemini", map[string]string{"settings.json": `{"selectedAuthType":"gemini-api-key"}`, ".env": "GEMINI_API_KEY=\n", "oauth_creds.json": `{"access_token":"unused-oauth","refresh_token":"unused-refresh"}`}, ErrInvalidCredentials},
 		{"Gemini unfinished API key", "gemini", map[string]string{".env": "GEMINI_API_KEY='synthetic"}, ErrInvalidCredentials},
 		{"Grok null entry", "grok", map[string]string{"auth.json": `{"issuer::client":null}`}, ErrInvalidCredentials},
 		{"Grok incomplete key", "grok", map[string]string{"auth.json": `{"key":"","refresh_token":"synthetic-refresh"}`}, ErrInvalidCredentials},
@@ -321,6 +328,9 @@ func TestCaptureDiscoveryRejectsIncompleteAndMalformedSources(t *testing.T) {
 		{"Cursor refresh alias only", "cursor", map[string]string{"auth.json": `{"refreshToken":"synthetic-session-alias"}`, "cli-config.json": `{"authInfo":{"email":"label@example.com"}}`}, ErrInvalidCredentials},
 		{"Cursor malformed access with API key", "cursor", map[string]string{"auth.json": `{"accessToken":{},"apiKey":"synthetic-api-key"}`, "cli-config.json": `{"authInfo":{"email":"label@example.com"}}`}, ErrInvalidCredentials},
 		{"Cursor malformed API key with access", "cursor", map[string]string{"auth.json": `{"accessToken":"synthetic-access","apiKey":false}`, "cli-config.json": `{"authInfo":{"email":"label@example.com"}}`}, ErrInvalidCredentials},
+		{"Cursor API key conflicting refresh aliases", "cursor", map[string]string{"auth.json": `{"apiKey":"synthetic-api-key","refreshToken":"synthetic-alias-one","refresh_token":"synthetic-alias-two"}`, "cli-config.json": `{"authInfo":{"email":"label@example.com"}}`}, ErrInvalidCredentials},
+		{"Cursor API key mistyped refresh alias", "cursor", map[string]string{"auth.json": `{"apiKey":"synthetic-api-key","refreshToken":42}`, "cli-config.json": `{"authInfo":{"email":"label@example.com"}}`}, ErrInvalidCredentials},
+		{"Cursor API key null refresh alias", "cursor", map[string]string{"auth.json": `{"apiKey":"synthetic-api-key","refreshToken":null}`, "cli-config.json": `{"authInfo":{"email":"label@example.com"}}`}, ErrInvalidCredentials},
 		{"agy empty token", "agy", map[string]string{"antigravity-oauth-token": "  "}, ErrInvalidCredentials},
 		{"agy incomplete JSON", "agy", map[string]string{"antigravity-oauth-token": `{"token":`}, ErrInvalidCredentials},
 		{"agy nested refresh only", "agy", map[string]string{"antigravity-oauth-token": `{"token":{"refresh_token":"synthetic-refresh"}}`}, ErrInvalidCredentials},
@@ -1084,6 +1094,49 @@ func TestDiscoveryFileFingerprintIgnoresPolicyButTracksAuth(t *testing.T) {
 	}
 	if DiscoveryFileFingerprint("codex", "auth.json", []byte(`null`)) == DiscoveryFileFingerprint("codex", "auth.json", []byte(`[]`)) {
 		t.Fatal("different malformed states cannot be observed independently")
+	}
+}
+
+func TestCaptureDiscoveryConsultsLiveCodexStoreAtPublication(t *testing.T) {
+	v, set, live := discoveryFixture(t, "codex", map[string]string{"auth.json": `{"OPENAI_API_KEY":"synthetic-key"}`})
+	captured, err := readSwitchStateLimited(set, "", MaxDiscoveryFileBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(live, "config.toml")
+	for _, tc := range []struct {
+		name, config string
+		inactive     bool
+	}{
+		{"keyring", "cli_auth_credentials_store='keyring'", true},
+		{"automatic", "cli_auth_credentials_store='auto'", true},
+		{"ephemeral", "cli_auth_credentials_store='ephemeral'", true},
+		{"malformed", "cli_auth_credentials_store={", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeFixtureFile(t, configPath, tc.config)
+			if err := checkDiscoveryUnchanged(set, captured); err == nil {
+				t.Fatal("a store change after credential capture allowed publication")
+			}
+			result, err := v.CaptureDiscovery(set)
+			if result != nil || err == nil || errors.Is(err, ErrNoCredentials) != tc.inactive {
+				t.Fatalf("capture from inactive or unreadable store = %+v, %v", result, err)
+			}
+			if _, err := os.Stat(v.BasePath()); !os.IsNotExist(err) {
+				t.Fatalf("a skipped native credential initialized the vault: %v", err)
+			}
+		})
+	}
+	writeFixtureFile(t, configPath, "model='updated'\n[profiles.work]\ncli_auth_credentials_store='keyring'")
+	if err := checkDiscoveryUnchanged(set, captured); err != nil {
+		t.Fatalf("unrelated settings interrupted capture: %v", err)
+	}
+	result, err := v.CaptureDiscovery(set)
+	if err != nil || !result.Created {
+		t.Fatalf("file-backed capture = %+v, %v", result, err)
+	}
+	if _, err := os.Stat(v.BackupPath("codex", result.Profile, "config.toml")); !os.IsNotExist(err) {
+		t.Fatalf("native policy was copied into the saved login: %v", err)
 	}
 }
 

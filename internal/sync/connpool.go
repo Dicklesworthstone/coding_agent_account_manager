@@ -1,6 +1,7 @@
 package sync
 
 import (
+	"context"
 	"sync"
 )
 
@@ -22,8 +23,16 @@ func NewConnectionPool(opts ConnectOptions) *ConnectionPool {
 // Get returns a connected SSH client for the given machine.
 // If a connection already exists, it is reused.
 func (p *ConnectionPool) Get(machine *Machine) (*SSHClient, error) {
+	return p.GetContext(context.Background(), machine)
+}
+
+// GetContext makes a new connection's entire handshake cancellable.
+func (p *ConnectionPool) GetContext(ctx context.Context, machine *Machine) (*SSHClient, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	// Check for existing connection
 	if client, exists := p.clients[machine.ID]; exists {
@@ -37,7 +46,7 @@ func (p *ConnectionPool) Get(machine *Machine) (*SSHClient, error) {
 
 	// Create new connection
 	client := NewSSHClient(machine)
-	if err := client.Connect(p.opts); err != nil {
+	if err := client.ConnectContext(ctx, p.opts); err != nil {
 		return nil, err
 	}
 

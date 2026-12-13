@@ -1,6 +1,7 @@
 package shallow
 
 import (
+	"encoding/json"
 	"maps"
 	"os"
 	"path/filepath"
@@ -585,6 +586,12 @@ func TestValidateClaudeLibraryReadOnly(t *testing.T) {
 		{"alias descendant", true},
 		{"alias chain", true},
 		{"unresolved alias", true},
+		{"missing sibling host entry", true},
+		{"missing non-Library host entry", true},
+		{"dangling host alias", true},
+		{"dangling host Preferences", true},
+		{"missing host Library parent", true},
+		{"symlinked host Library parent", true},
 		{"cyclic alias", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -641,6 +648,23 @@ func TestValidateClaudeLibraryReadOnly(t *testing.T) {
 				link("Bridge", filepath.Join(lib, "Alias"))
 			case "unresolved alias":
 				link("missing", filepath.Join(lib, "Alias"))
+			case "missing sibling host entry":
+				link(filepath.Join(hostLibrary, "Missing"), filepath.Join(lib, "Alias"))
+			case "missing non-Library host entry":
+				link(filepath.Join(mgr.RealHome(), "Alias"), filepath.Join(lib, "Alias"))
+			case "dangling host alias":
+				link(filepath.Join(hostKeys, "missing"), filepath.Join(hostLibrary, "Alias"))
+				link(filepath.Join(hostLibrary, "Alias"), filepath.Join(lib, "Alias"))
+			case "dangling host Preferences":
+				link(filepath.Join(hostLibrary, "Preferences"), filepath.Join(lib, "Preferences"))
+			case "missing host Library parent", "symlinked host Library parent":
+				if err := os.Rename(hostLibrary, hostLibrary+".old"); err != nil {
+					t.Fatal(err)
+				}
+				if tc.name == "symlinked host Library parent" {
+					link(hostLibrary+".old", hostLibrary)
+				}
+				link(filepath.Join(hostLibrary, "Alias"), filepath.Join(lib, "Alias"))
 			case "cyclic alias":
 				link("Alias", filepath.Join(lib, "Alias"))
 			}
@@ -657,6 +681,72 @@ func TestValidateClaudeLibraryReadOnly(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Issue #147: the host removed an ordinary resource after CAAM mirrored it.
+// Validate the same profile as the resource disappears and changes identity.
+func TestClaudeLibraryPassthroughAfterHostEntryDisappears(t *testing.T) {
+	mgr, profile := claudeLibrarySourceFixture(t)
+	hostLibrary := filepath.Join(mgr.RealHome(), "Library")
+	resource := filepath.Join(hostLibrary, "Stickers")
+	writeFile(t, filepath.Join(resource, "data"), "ordinary resource")
+	if runtime.GOOS == "darwin" {
+		if _, err := mgr.Create("p", CreateOptions{Provider: "claude"}); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		// Exercise the same filesystem policy on builders without macOS.
+		if err := os.MkdirAll(filepath.Join(profile, "Library"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		layout := &providerLayout{provider: "claude", realEntries: []string{"Library/Keychains"}}
+		if err := mgr.populateInnerSymlinks(profile, "Library", layout); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	check := func(phase string, wantErr bool) {
+		t.Helper()
+		before := snapshotClaudeLibraryTree(t, profile)
+		hostBefore := snapshotClaudeLibraryTree(t, mgr.RealHome())
+		err := mgr.validateClaudeLibrary(profile)
+		if (err != nil) != wantErr {
+			t.Fatalf("%s: validation error = %v, want error %v", phase, err, wantErr)
+		}
+		if runtime.GOOS == "darwin" {
+			if err := mgr.ValidateClaudeKeychainBoundary("p"); (err != nil) != wantErr {
+				t.Fatalf("%s: export validation error = %v, want error %v", phase, err, wantErr)
+			}
+		}
+		if !maps.Equal(before, snapshotClaudeLibraryTree(t, profile)) ||
+			!maps.Equal(hostBefore, snapshotClaudeLibraryTree(t, mgr.RealHome())) {
+			t.Fatalf("%s: validation modified profile or host", phase)
+		}
+		if runtime.GOOS == "darwin" {
+			if err := mgr.RepairClaudeKeychainBoundary("p"); (err != nil) != wantErr {
+				t.Fatalf("%s: preparation error = %v, want error %v", phase, err, wantErr)
+			}
+		}
+	}
+	if got := readFile(t, filepath.Join(profile, "Library", "Stickers", "data")); got != "ordinary resource" {
+		t.Fatalf("mirrored resource = %q", got)
+	}
+	moved := filepath.Join(mgr.RealHome(), "previous-stickers")
+	if err := os.Rename(resource, moved); err != nil {
+		t.Fatal(err)
+	}
+	check("absent", false)
+	if err := os.Rename(moved, resource); err != nil {
+		t.Fatal(err)
+	}
+	check("restored directory", false)
+	if err := os.Rename(resource, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(hostLibrary, "Keychains"), resource); err != nil {
+		t.Fatal(err)
+	}
+	check("replaced with Keychains alias", true)
 }
 
 // Exercise the private Preferences layout without requiring native macOS.
@@ -780,6 +870,415 @@ func TestClaudeLibraryRejectsKeychainPreferencesReadOnly(t *testing.T) {
 			if !maps.Equal(beforeProfile, snapshotClaudeLibraryTree(t, profile)) ||
 				!maps.Equal(beforeHost, snapshotClaudeLibraryTree(t, mgr.RealHome())) {
 				t.Fatal("validation changed the profile or host preferences")
+			}
+		})
+	}
+}
+
+func TestHostKeychainPolicyIsRecordedAndGuarded(t *testing.T) {
+	mgr, _ := claudeLibrarySourceFixture(t)
+	home, err := mgr.Create("seat", CreateOptions{Provider: "claude"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaPath := filepath.Join(home, ProfileMetaFilename)
+	data, err := os.ReadFile(metaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var metadata map[string]json.RawMessage
+	if err := json.Unmarshal(data, &metadata); err != nil {
+		t.Fatal(err)
+	}
+	metadata["operator_extension"] = json.RawMessage(`{"keep":"unchanged"}`)
+	data, err = json.Marshal(metadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(metaPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	beforeHost := snapshotClaudeLibraryTree(t, mgr.RealHome())
+	beforeProfile := snapshotClaudeLibraryTree(t, home)
+	if policy, err := mgr.CaptureHostKeychainPolicy("seat"); err != nil || policy.Enabled() {
+		t.Fatalf("default profile gained host Keychain access: %v", err)
+	}
+	if _, err := mgr.SetHostKeychain("seat", true); err != nil {
+		t.Fatal(err)
+	}
+	policy, err := mgr.CaptureHostKeychainPolicy("seat")
+	if err != nil || !policy.Enabled() {
+		t.Fatalf("explicit policy not recorded: %v", err)
+	}
+	if err := policy.Check(); err != nil {
+		t.Fatal(err)
+	}
+	afterProfile := snapshotClaudeLibraryTree(t, home)
+	for path, before := range beforeProfile {
+		if path != metaPath && afterProfile[path] != before {
+			t.Fatalf("recording the policy changed %s", path)
+		}
+	}
+	if len(afterProfile) != len(beforeProfile) || !maps.Equal(beforeHost, snapshotClaudeLibraryTree(t, mgr.RealHome())) {
+		t.Fatal("recording the policy changed host resources or profile layout")
+	}
+	data, err = os.ReadFile(metaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &metadata); err != nil || !strings.Contains(string(metadata["operator_extension"]), "unchanged") {
+		t.Fatalf("operator metadata was lost: %v", err)
+	}
+	beforeInfo, err := os.Stat(metaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.SetHostKeychain("seat", true); err != nil {
+		t.Fatal(err)
+	}
+	afterInfo, err := os.Stat(metaPath)
+	if err != nil || !os.SameFile(beforeInfo, afterInfo) || !beforeInfo.ModTime().Equal(afterInfo.ModTime()) {
+		t.Fatal("idempotent policy configuration rewrote metadata")
+	}
+	if _, err := mgr.SetHostKeychain("seat", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := policy.Check(); err == nil {
+		t.Fatal("launch retained a revoked host-keychain policy")
+	}
+	if policy, err := mgr.CaptureHostKeychainPolicy("seat"); err != nil || policy.Enabled() {
+		t.Fatalf("revoked policy remained enabled: %v", err)
+	}
+}
+
+func TestHostKeychainPolicyRejectsUnrelatedOrLinkedMetadata(t *testing.T) {
+	for _, kind := range []string{"codex", "metadata link", "different profile", "different real home"} {
+		t.Run(kind, func(t *testing.T) {
+			mgr, _ := claudeLibrarySourceFixture(t)
+			tool := "claude"
+			if kind == "codex" {
+				tool = "codex"
+				if _, err := mgr.Create("invalid", CreateOptions{Provider: tool, HostKeychain: true}); err == nil {
+					t.Fatal("host-keychain creation accepted another provider")
+				}
+				if _, err := os.Lstat(filepath.Join(mgr.BaseDir(), "invalid")); !os.IsNotExist(err) {
+					t.Fatal("rejected creation published a profile")
+				}
+			}
+			home, err := mgr.Create("seat", CreateOptions{Provider: tool})
+			if err != nil {
+				t.Fatal(err)
+			}
+			metaPath := filepath.Join(home, ProfileMetaFilename)
+			meta, err := readMeta(home)
+			if err != nil {
+				t.Fatal(err)
+			}
+			meta.HostKeychain = true
+			switch kind {
+			case "different profile":
+				meta.Name = "another"
+			case "different real home":
+				meta.RealHome = t.TempDir()
+			}
+			if err := writeMeta(home, meta); err != nil {
+				t.Fatal(err)
+			}
+			if kind == "metadata link" {
+				backup := metaPath + ".preserved"
+				if err := os.Rename(metaPath, backup); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(backup, metaPath); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := snapshotClaudeLibraryTree(t, home)
+			if _, err := mgr.CaptureHostKeychainPolicy("seat"); err == nil {
+				t.Fatal("invalid sidecar granted a host-keychain exception")
+			}
+			if _, err := mgr.SetHostKeychain("seat", true); err == nil {
+				t.Fatal("invalid sidecar was rewritten")
+			}
+			if !maps.Equal(before, snapshotClaudeLibraryTree(t, home)) {
+				t.Fatal("invalid metadata inspection changed the profile")
+			}
+		})
+	}
+}
+
+func TestHostKeychainPolicyWriteCannotFollowReplacedHome(t *testing.T) {
+	mgr, _ := claudeLibrarySourceFixture(t)
+	home, err := mgr.Create("seat", CreateOptions{Provider: "claude"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	captured, err := mgr.captureHostKeychainMeta("seat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeHost := snapshotClaudeLibraryTree(t, mgr.RealHome())
+	check := captured.check
+	replaced := false
+	captured.check = func() error {
+		if err := check(); err != nil {
+			return err
+		}
+		if !replaced {
+			replaced = true
+			if err := os.Rename(home, home+".preserved"); err != nil {
+				return err
+			}
+			return os.Symlink(mgr.RealHome(), home)
+		}
+		return nil
+	}
+	if err := saveHostKeychainPolicy(home, []byte(`{"host_keychain":true}`), captured); err == nil {
+		t.Fatal("policy update followed a replaced shallow home")
+	}
+	if !maps.Equal(beforeHost, snapshotClaudeLibraryTree(t, mgr.RealHome())) {
+		t.Fatal("policy update wrote through a host-home alias")
+	}
+	if got := readFile(t, filepath.Join(home+".preserved", ProfileMetaFilename)); got != string(captured.data) {
+		t.Fatal("refused policy update changed the original sidecar")
+	}
+}
+
+func TestHostKeychainPolicyRejectsPromotionOfCapturedDefault(t *testing.T) {
+	for _, kind := range []string{"ordinary", "missing metadata", "invalid metadata", "linked metadata"} {
+		t.Run(kind, func(t *testing.T) {
+			mgr, _ := claudeLibrarySourceFixture(t)
+			home, err := mgr.Create("seat", CreateOptions{Provider: "claude"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			meta, err := readMeta(home)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(home, ProfileMetaFilename)
+			switch kind {
+			case "missing metadata", "linked metadata":
+				if err := os.Rename(path, path+".preserved"); err != nil {
+					t.Fatal(err)
+				}
+				if kind == "linked metadata" {
+					if err := os.Symlink(path+".preserved", path); err != nil {
+						t.Fatal(err)
+					}
+				}
+			case "invalid metadata":
+				writeFile(t, path, "invalid metadata")
+			}
+			policy, err := mgr.CaptureHostKeychainPolicy("seat")
+			if err != nil || policy.Enabled() {
+				t.Fatalf("capture default policy: %v", err)
+			}
+			meta.HostKeychain = true
+			if err := writeMeta(home, meta); err != nil {
+				t.Fatal(err)
+			}
+			before := snapshotClaudeLibraryTree(t, home)
+			beforeHost := snapshotClaudeLibraryTree(t, mgr.RealHome())
+			for _, check := range []func() error{policy.Check, policy.Validate, policy.Prepare} {
+				if err := check(); err == nil {
+					t.Fatal("captured default policy admitted a later host-keychain choice")
+				}
+			}
+			if policy.Enabled() || !maps.Equal(before, snapshotClaudeLibraryTree(t, home)) ||
+				!maps.Equal(beforeHost, snapshotClaudeLibraryTree(t, mgr.RealHome())) {
+				t.Fatal("refused policy promotion changed the seat or host")
+			}
+		})
+	}
+}
+
+func TestHostKeychainPolicyCannotChangeModeInsidePreparation(t *testing.T) {
+	mgr, _ := claudeLibrarySourceFixture(t)
+	home, err := mgr.Create("seat", CreateOptions{Provider: "claude"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := mgr.CaptureHostKeychainPolicy("seat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := policy.check
+	promoted := false
+	policy.check = func() error {
+		if err := check(); err != nil {
+			return err
+		}
+		if !promoted {
+			promoted = true
+			_, err := mgr.SetHostKeychain("seat", true)
+			return err
+		}
+		return nil
+	}
+	beforeHost := snapshotClaudeLibraryTree(t, mgr.RealHome())
+	if err := policy.Prepare(); err == nil {
+		t.Fatal("preparation ignored a policy change immediately after its first guard")
+	}
+	if policy.Enabled() {
+		t.Fatal("preparation recaptured the wider host-keychain policy")
+	}
+	if runtime.GOOS == "darwin" {
+		if _, err := os.Lstat(filepath.Join(home, "Library", "Keychains")); !os.IsNotExist(err) {
+			t.Fatal("default preparation added host access after a metadata race")
+		}
+	}
+	if !maps.Equal(beforeHost, snapshotClaudeLibraryTree(t, mgr.RealHome())) {
+		t.Fatal("policy race changed the host home")
+	}
+}
+
+// These tests exercise the same filesystem policy on Linux and macOS. They do
+// not establish native security(1), gh, git, or Claude Keychain behavior.
+func TestHostKeychainLibraryPreservesExistingSeats(t *testing.T) {
+	for _, kind := range []string{"private library", "legacy library", "legacy preferences", "private preference", "private keychain", "unrelated preferences"} {
+		t.Run(kind, func(t *testing.T) {
+			mgr, home := claudeLibrarySourceFixture(t)
+			hostLibrary := filepath.Join(mgr.RealHome(), "Library")
+			writeFile(t, filepath.Join(hostLibrary, "Preferences", "com.apple.security.plist"), "synthetic-host-selection")
+			writeFile(t, filepath.Join(hostLibrary, "Preferences", "app.plist"), "synthetic-app-preference")
+			if err := os.MkdirAll(home, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			library := filepath.Join(home, "Library")
+			preferences := filepath.Join(library, "Preferences")
+			if kind == "legacy library" {
+				if err := os.Symlink(hostLibrary, library); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := os.Mkdir(library, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				switch kind {
+				case "legacy preferences":
+					if err := os.Symlink(filepath.Join(hostLibrary, "Preferences"), preferences); err != nil {
+						t.Fatal(err)
+					}
+				case "private preference":
+					writeFile(t, filepath.Join(preferences, "com.apple.security.plist"), "profile-owned-selection")
+				case "private keychain":
+					writeFile(t, filepath.Join(library, "Keychains", "login.keychain-db"), "profile-owned-keychain")
+				case "unrelated preferences":
+					if err := os.Symlink(t.TempDir(), preferences); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			beforeHost := snapshotClaudeLibraryTree(t, mgr.RealHome())
+			beforeProfile := snapshotClaudeLibraryTree(t, home)
+			err := mgr.prepareHostKeychainLibrary(home, func() error { return nil })
+			wantError := kind == "private keychain" || kind == "unrelated preferences"
+			if (err != nil) != wantError {
+				t.Fatalf("prepare host-keychain layout: %v, want error %v", err, wantError)
+			}
+			if !maps.Equal(beforeHost, snapshotClaudeLibraryTree(t, mgr.RealHome())) {
+				t.Fatal("host-keychain preparation modified the real home")
+			}
+			if wantError {
+				if !maps.Equal(beforeProfile, snapshotClaudeLibraryTree(t, home)) {
+					t.Fatal("rejected host-keychain layout was changed")
+				}
+				return
+			}
+			if got := readFile(t, filepath.Join(library, "Keychains", "login.keychain-db")); got != "host-secret" {
+				t.Fatal("selected host Keychain is unavailable to the seat")
+			}
+			if kind == "private preference" && readFile(t, filepath.Join(preferences, "com.apple.security.plist")) != "profile-owned-selection" {
+				t.Fatal("profile-owned preferences were overwritten")
+			}
+			if kind == "legacy preferences" {
+				if _, err := os.Readlink(preferences); err != nil {
+					t.Fatal("legacy whole-Preferences link was replaced")
+				}
+			}
+			if err := mgr.validateClaudeLibrary(home); err == nil {
+				t.Fatal("default isolation accepted the host-keychain layout")
+			}
+			after := snapshotClaudeLibraryTree(t, home)
+			if err := mgr.prepareHostKeychainLibrary(home, func() error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+			if !maps.Equal(after, snapshotClaudeLibraryTree(t, home)) {
+				t.Fatal("repeated host-keychain preparation changed the seat")
+			}
+		})
+	}
+}
+
+func TestHostKeychainLibraryDoesNotFollowReplacedParents(t *testing.T) {
+	mgr, home := claudeLibrarySourceFixture(t)
+	if err := os.MkdirAll(filepath.Join(home, "Library", "Preferences"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(mgr.RealHome(), "Library", "Preferences", "com.apple.security.plist"), "host-selection")
+	beforeHost := snapshotClaudeLibraryTree(t, mgr.RealHome())
+	checks := 0
+	err := mgr.prepareHostKeychainLibrary(home, func() error {
+		checks++
+		if checks == 3 {
+			library := filepath.Join(home, "Library")
+			if err := os.Rename(library, library+".preserved"); err != nil {
+				return err
+			}
+			return os.Symlink(filepath.Join(mgr.RealHome(), "Library"), library)
+		}
+		return nil
+	})
+	if err == nil {
+		t.Fatal("preparation followed an independently replaced Library")
+	}
+	if !maps.Equal(beforeHost, snapshotClaudeLibraryTree(t, mgr.RealHome())) {
+		t.Fatal("replaced parent caused a write to the host Library")
+	}
+}
+
+func TestHostKeychainTokenSettingsRejectOverrideAndReplacement(t *testing.T) {
+	for _, body := range []string{
+		`{"permissions":{"allow":["Read"]}}`,
+		`{"permissions":{},"env":{"CLAUDE_CODE_DISABLE_AGENT_VIEW":"1"}}`,
+		`{"apiKeyHelper":"synthetic-private-helper"}`,
+		`{"env":{"CLAUDE_CODE_OAUTH_TOKEN":"synthetic-competing-token"}}`,
+		`{"env":{"CLAUDE_CODE_OAUTH_TOKEN":""}}`,
+		`{"env":{"claude_code_oauth_token":""}}`,
+		`{"env":{"CLAUDE_CODE_DISABLE_AGENT_VIEW":"0"}}`,
+		`{"env":{"claude_code_disable_agent_view":false}}`,
+		`{"env":{"ANTHROPIC_BASE_URL":"https://example.invalid/private-route"}}`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			mgr, _ := claudeLibrarySourceFixture(t)
+			home, err := mgr.Create("seat", CreateOptions{Provider: "claude", HostKeychain: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			settings := filepath.Join(home, ".claude", "settings.json")
+			writeFile(t, settings, body)
+			before := snapshotClaudeLibraryTree(t, home)
+			check, err := mgr.CaptureHostKeychainTokenSettings("seat")
+			wantError := !strings.Contains(body, "permissions")
+			if (err != nil) != wantError {
+				t.Fatalf("capture setup-token settings: %v, want error %v", err, wantError)
+			}
+			if !maps.Equal(before, snapshotClaudeLibraryTree(t, home)) {
+				t.Fatal("settings inspection changed the seat")
+			}
+			if wantError {
+				if strings.Contains(err.Error(), "synthetic-competing-token") || strings.Contains(err.Error(), "https://example.invalid/private-route") {
+					t.Fatal("settings error disclosed a private value")
+				}
+				return
+			}
+			if err := check(); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, settings, `{"env":{"ANTHROPIC_API_KEY":"synthetic-later-account"}}`)
+			if err := check(); err == nil {
+				t.Fatal("captured token settings accepted a competing replacement")
 			}
 		})
 	}

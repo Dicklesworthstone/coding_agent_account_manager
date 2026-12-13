@@ -276,37 +276,12 @@ func retireClaudeInheritedAuth(repair claudeIdentityRepair, guard func() error) 
 	if err := guard(); err != nil {
 		return err
 	}
-	placeholder, err := os.CreateTemp(filepath.Dir(repair.path), ".caam-inherited-auth-")
+	dir, err := os.OpenRoot(filepath.Dir(repair.path))
 	if err != nil {
 		return err
 	}
-	backup := placeholder.Name()
-	if err := placeholder.Close(); err != nil {
-		_ = os.Remove(backup)
-		return err
-	}
-	if err := guard(); err != nil {
-		_ = os.Remove(backup)
-		return err
-	}
-	if err := os.Rename(repair.path, backup); err != nil {
-		_ = os.Remove(backup)
-		return err
-	}
-	info, err := os.Lstat(backup)
-	if err != nil || !os.SameFile(info, repair.info) {
-		// Link restores an unexpected entry only if the destination remains
-		// absent. Never overwrite a second native login during recovery.
-		if err := os.Link(backup, repair.path); err == nil {
-			_ = os.Remove(backup)
-			return fmt.Errorf("claude alternate credentials changed during isolation repair; retry")
-		}
-		return fmt.Errorf("claude alternate credentials changed during isolation repair; preserved at %s", backup)
-	}
-	if err := os.Remove(backup); err != nil {
-		return fmt.Errorf("remove inherited Claude authentication alias: %w", err)
-	}
-	return nil
+	defer dir.Close()
+	return retireInheritedAuth(dir, filepath.Base(repair.path), repair.info, guard)
 }
 
 func (m *Manager) validateClaudeIdentityBoundary(home string) error {

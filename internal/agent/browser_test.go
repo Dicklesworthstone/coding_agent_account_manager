@@ -182,8 +182,9 @@ func TestMockedOAuthServer(t *testing.T) {
 	// Create a mock server that simulates the coordinator
 	coordinatorServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/auth/pending":
+		case "/auth/queue":
 			// Return empty array - no pending requests
+			w.Header().Set("X-Caam-Auth-Claim", "1")
 			w.Header().Set("Content-Type", "application/json")
 			w.Write([]byte("[]"))
 		case "/auth/complete":
@@ -326,8 +327,9 @@ func TestIntegrationMockCoordinator(t *testing.T) {
 	// Create mock coordinator
 	coordinator := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/auth/pending":
+		case "/auth/queue":
 			pendingCalled = true
+			w.Header().Set("X-Caam-Auth-Claim", "1")
 			w.Header().Set("Content-Type", "application/json")
 			// Return empty array for this test
 			w.Write([]byte("[]"))
@@ -353,7 +355,7 @@ func TestIntegrationMockCoordinator(t *testing.T) {
 	agent.checkPendingRequests(ctx)
 
 	if !pendingCalled {
-		t.Error("agent did not call /auth/pending")
+		t.Error("agent did not call /auth/queue")
 	}
 
 	// completeCalled should still be false since no pending requests were returned

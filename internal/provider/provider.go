@@ -3,15 +3,18 @@ package provider
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/keychain"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 )
 
@@ -29,24 +32,240 @@ const (
 // caller's environment or credentials. Unset applies only to inherited values;
 // explicit caller overrides may still supply a different credential.
 type EnvironmentChanges struct {
-	Set   map[string]string `json:"set"`
-	Unset []string          `json:"unset"`
+	Set            map[string]string `json:"set"`
+	Unset          []string          `json:"unset"`
+	checkUnchanged func() error
+}
+
+// CheckUnchanged binds a captured profile environment to its source until the
+// caller starts a process or emits an export. The guard stays private: JSON
+// exports contain only the explicit set/unset contract, never captured files.
+func (e EnvironmentChanges) CheckUnchanged(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if e.checkUnchanged != nil {
+		if err := e.checkUnchanged(); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+// ProfileEnvironmentCapturer supplies a coherent environment and a read-only
+// source check for providers that select a stored credential into that
+// environment. Callers retain the check through command construction.
+type ProfileEnvironmentCapturer interface {
+	CaptureEnvironment(context.Context, *profile.Profile) (map[string]string, func() error, error)
+}
+
+// NativeLaunchPlan binds a managed native launch to its captured credential
+// source. Gemini also needs the selected grant in its process environment so
+// a project's dotenv cannot replace the account selected by CAAM.
+type NativeLaunchPlan struct {
+	Environment      EnvironmentChanges
+	Identity         *authfile.AccountIdentity
+	Gemini           *authfile.GeminiLaunchPlan
+	ExplicitOverride bool
+	nativeProvider   string
+	nativeSnapshot   *authfile.LiveAuthSnapshot
+}
+
+func (p *NativeLaunchPlan) String() string   { return "<native launch plan>" }
+func (p *NativeLaunchPlan) GoString() string { return p.String() }
+
+// NativeEnvironment resolves the managed native login without changing files
+// or the parent environment. Explicit caller authentication overrides retain
+// final priority; those launches do not claim the captured native account.
+func NativeEnvironment(ctx context.Context, providerID, workDir string, expected *authfile.AccountIdentity, explicit map[string]string) (*NativeLaunchPlan, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	plan := &NativeLaunchPlan{Environment: CredentialEnvironment(providerID, AuthModeOAuth, nil)}
+	if providerID == "agy" {
+		if AgyExplicitAuthOverride(explicit) {
+			plan.ExplicitOverride = true
+			return plan, nil
+		}
+		// Native capture treats an explicit home or disabled bridge as file
+		// storage too. AGY needs its own selector in the child environment;
+		// otherwise it can still use a different desktop keychain account.
+		if !keychain.AgyEnabled() {
+			plan.Environment.Set[AgyFileStorageEnv] = "1"
+		}
+	}
+	if providerID != "gemini" {
+		// A plain global-environment execution has no selected vault grant.
+		// When a caller did select one, capture its actual native authority
+		// after activation and retain it through command construction. Matching
+		// account labels or renewed tokens do not preserve grant-specific quota
+		// and health evidence; require the exact selected credential.
+		if expected == nil {
+			return plan, nil
+		}
+		fileSet, ok := authfile.GetAuthFileSet(providerID)
+		if !ok {
+			return nil, fmt.Errorf("unknown native provider for managed launch")
+		}
+		snapshot, err := authfile.CaptureLiveAuth(fileSet)
+		if err != nil {
+			return nil, fmt.Errorf("capture native %s authentication before launch: %w", providerID, err)
+		}
+		observed, err := authfile.CaptureLiveIdentity(fileSet)
+		if err != nil {
+			return nil, fmt.Errorf("read native %s credential before launch: %w", providerID, err)
+		}
+		if !expected.SameCredential(observed) {
+			return nil, fmt.Errorf("native %s credential no longer matches the selected grant", providerID)
+		}
+		if err := snapshot.CheckUnchanged(fileSet); err != nil {
+			return nil, fmt.Errorf("native %s authentication changed while preparing launch: %w", providerID, err)
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		plan.Identity, plan.nativeProvider, plan.nativeSnapshot = observed, providerID, snapshot
+		return plan, nil
+	}
+	if GeminiExplicitAuthOverride(explicit) {
+		plan.ExplicitOverride = true
+		return plan, nil
+	}
+	captured, err := authfile.CaptureGeminiLaunchPlan(authfile.GeminiAuthFiles(), workDir, expected)
+	if err != nil {
+		return nil, fmt.Errorf("resolve native Gemini launch: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	plan.Environment = CredentialEnvironment(providerID, AuthModeOAuth, captured.Environment())
+	plan.Identity, plan.Gemini = captured.Identity(), captured
+	return plan, nil
+}
+
+// CheckUnchanged is called immediately before starting the native process,
+// after command construction and explicit environment merging are complete.
+func (p *NativeLaunchPlan) CheckUnchanged(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if p != nil && p.Gemini != nil {
+		if err := p.Gemini.CheckUnchanged(authfile.GeminiAuthFiles()); err != nil {
+			return err
+		}
+	}
+	if p != nil && p.nativeSnapshot != nil {
+		// Re-resolve native paths as well as bytes: a changed HOME/config-dir
+		// or credential-store selection can redirect an otherwise unchanged
+		// auth file to another login.
+		fileSet, ok := authfile.GetAuthFileSet(p.nativeProvider)
+		if !ok {
+			return fmt.Errorf("native authentication provider changed before launch")
+		}
+		if err := p.nativeSnapshot.CheckUnchanged(fileSet); err != nil {
+			return fmt.Errorf("native %s authentication changed before launch: %w", p.nativeProvider, err)
+		}
+	}
+	return ctx.Err()
+}
+
+// GeminiExplicitAuthOverride recognizes both credentials and paths that can
+// redirect the child away from a managed native login. Empty assignments also
+// matter to dotenv precedence. Unrelated tool and workflow variables do not.
+func GeminiExplicitAuthOverride(explicit map[string]string) bool {
+	for key := range explicit {
+		if runtime.GOOS == "windows" {
+			key = strings.ToUpper(key)
+		}
+		switch key {
+		case "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "GEMINI_HOME", "GEMINI_CLI_HOME",
+			"GEMINI_CLI_SYSTEM_SETTINGS_PATH", "GEMINI_CLI_SYSTEM_DEFAULTS_PATH",
+			"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_GCA", "GOOGLE_GENAI_USE_VERTEXAI",
+			"GOOGLE_CLOUD_ACCESS_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS", "GEMINI_FORCE_ENCRYPTED_FILE_STORAGE",
+			"GOOGLE_GEMINI_BASE_URL", "GOOGLE_VERTEX_BASE_URL", "CODE_ASSIST_ENDPOINT",
+			"GEMINI_CLI_CUSTOM_HEADERS", "GEMINI_API_KEY_AUTH_MECHANISM", "CLOUD_SHELL", "GEMINI_CLI_USE_COMPUTE_ADC",
+			"CLOUDSDK_CONFIG", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID", "GCLOUD_PROJECT",
+			"CLOUDSDK_CORE_PROJECT", "GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_CLOUD_LOCATION":
+			return true
+		}
+	}
+	return false
+}
+
+// AgyExplicitAuthOverride identifies child authentication that cannot be
+// attributed to the captured native account. Even an empty storage selector
+// can switch a file-backed parent to the desktop keychain in the child.
+func AgyExplicitAuthOverride(explicit map[string]string) bool {
+	for key := range explicit {
+		if runtime.GOOS == "windows" {
+			key = strings.ToUpper(key)
+		}
+		switch key {
+		case AgyFileStorageEnv, "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
+			"XDG_CONFIG_HOME", "GEMINI_HOME", "GEMINI_CLI_HOME", "GEMINI_API_KEY", "GOOGLE_API_KEY",
+			"GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA":
+			return true
+		}
+	}
+	return false
 }
 
 // ProfileEnvironment resolves the selected profile's paths and credential
 // policy. Like Provider.Env, this is read-only; launch preparation is separate.
 func ProfileEnvironment(ctx context.Context, prov Provider, prof *profile.Profile) (EnvironmentChanges, error) {
-	env, err := prov.Env(ctx, prof)
+	if checker, ok := prov.(interface{ CheckProfileCredentialStore(*profile.Profile) error }); ok {
+		if err := checker.CheckProfileCredentialStore(prof); err != nil {
+			return EnvironmentChanges{}, err
+		}
+	}
+	return profileEnvironmentChanges(ctx, prov, prof)
+}
+
+// UnsetProfileEnvironment clears exported assignments even when a later
+// config change has made the credential backend unsuitable for a new launch.
+func UnsetProfileEnvironment(ctx context.Context, prov Provider, prof *profile.Profile) (EnvironmentChanges, error) {
+	if cleaner, ok := prov.(interface {
+		UnsetEnvironment(context.Context, *profile.Profile) (EnvironmentChanges, error)
+	}); ok {
+		return cleaner.UnsetEnvironment(ctx, prof)
+	}
+	changes, err := profileEnvironmentChanges(ctx, prov, prof)
 	if err != nil {
 		return EnvironmentChanges{}, err
 	}
-	return CredentialEnvironment(prov.ID(), AuthMode(prof.AuthMode), env), nil
+	reset := EnvironmentChanges{Set: map[string]string{}, Unset: []string{}}
+	for key := range changes.Set {
+		reset.Unset = append(reset.Unset, key)
+	}
+	sort.Strings(reset.Unset)
+	return reset, nil
 }
+
+func profileEnvironmentChanges(ctx context.Context, prov Provider, prof *profile.Profile) (EnvironmentChanges, error) {
+	var env map[string]string
+	var check func() error
+	var err error
+	if captured, ok := prov.(ProfileEnvironmentCapturer); ok {
+		env, check, err = captured.CaptureEnvironment(ctx, prof)
+	} else {
+		env, err = prov.Env(ctx, prof)
+	}
+	if err != nil {
+		return EnvironmentChanges{}, err
+	}
+	changes := CredentialEnvironment(prov.ID(), AuthMode(prof.AuthMode), env)
+	changes.checkUnchanged = check
+	return changes, nil
+}
+
+// AgyFileStorageEnv selects Antigravity's file-backed OAuth token store.
+const AgyFileStorageEnv = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
 
 // CredentialEnvironment removes inherited overrides for the selected
 // provider, leaving other providers' keys available to tools. API-key profiles
-// retain their documented ambient key inputs. Callers selecting a saved vault
-// credential use OAuth mode here even if that file itself contains an API key:
+// retain their documented ambient key inputs unless a saved key was selected.
+// Callers selecting a saved vault credential use OAuth mode here even if that
+// file itself contains an API key:
 // the saved file, rather than an ambient key, is the selected account.
 // set may be nil for a global-home launch or contain shallow/isolated paths.
 func CredentialEnvironment(providerID string, mode AuthMode, set map[string]string) EnvironmentChanges {
@@ -68,17 +287,58 @@ func credentialEnvironmentForOS(providerID string, mode AuthMode, set map[string
 			"CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
 			"ANTHROPIC_PROFILE", "ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_ORGANIZATION_ID",
 			"ANTHROPIC_IDENTITY_TOKEN_FILE")
-		if !apiKey {
+		_, savedKey := changes.Set["ANTHROPIC_API_KEY"]
+		if !apiKey || savedKey {
+			// Imported direct keys select an account. Ambient bearer tokens,
+			// endpoints, or headers must not redirect that saved credential.
+			// Helpers and unenrolled API-key profiles still keep ambient input.
 			unset = append(unset, "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS")
 		}
 	case "codex":
-		if !apiKey {
+		// Codex stores thread state and daemon enrollment in SQLite. Let an
+		// isolated CODEX_HOME select its database as well as its credentials.
+		if changes.Set["CODEX_HOME"] != "" {
+			unset = append(unset, "CODEX_SQLITE_HOME")
+		}
+		// A selected profile must not inherit an access token or workload
+		// identity from another account. Clear workload audit context too;
+		// explicit caller overrides are still applied by MergeEnvironment.
+		unset = append(unset, "CODEX_ACCESS_TOKEN", "OPENAI_FEDERATION_RULE_ID",
+			"OPENAI_IDENTITY_TOKEN_FILE", "OPENAI_WORKLOAD_IDENTITY_CONTEXT")
+		_, savedOpenAIKey := changes.Set["OPENAI_API_KEY"]
+		_, savedCodexKey := changes.Set["CODEX_API_KEY"]
+		if !apiKey || savedOpenAIKey || savedCodexKey {
+			// A saved key selects the account and must not inherit another
+			// endpoint or a competing key for interactive or exec mode.
 			unset = append(unset, "OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL")
 		}
 	case "gemini", "agy":
+		// GEMINI_HOME selects the profile directory, but a desktop keyring
+		// can still select the host account unless agy uses its token file.
+		if providerID == "agy" && changes.Set["GEMINI_HOME"] != "" {
+			changes.Set[AgyFileStorageEnv] = "1"
+		}
 		unset = append(unset, "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA")
 		if !apiKey {
 			unset = append(unset, "GEMINI_API_KEY", "GOOGLE_API_KEY")
+		}
+		if providerID == "gemini" && apiKey && changes.Set["GEMINI_API_KEY"] != "" {
+			// A stored Gemini key selects its account and route. Keep ambient
+			// enrollment inputs only until the profile has a saved key; apply
+			// captured routing defaults before explicit caller overrides.
+			unset = append(unset, "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_CLOUD_ACCESS_TOKEN", "CLOUDSDK_CONFIG",
+				"GOOGLE_GEMINI_BASE_URL", "GOOGLE_VERTEX_BASE_URL", "CODE_ASSIST_ENDPOINT", "GEMINI_CLI_CUSTOM_HEADERS",
+				"GEMINI_API_KEY_AUTH_MECHANISM", "GEMINI_FORCE_ENCRYPTED_FILE_STORAGE", "CLOUD_SHELL", "GEMINI_CLI_USE_COMPUTE_ADC",
+				"GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID", "GCLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT",
+				"GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_CLOUD_LOCATION")
+		}
+	case "opencode":
+		// Let OpenCode select its channel's database under the private data
+		// root. A host override can redirect even a standalone server. Keep
+		// native launches on the user's own service and database.
+		if changes.Set["XDG_DATA_HOME"] != "" {
+			unset = append(unset, "OPENCODE_DB", "OPENCODE_TEST_HOME", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG",
+				"OPENCODE_CONFIG_CONTENT", "OPENCODE_AUTH_CONTENT", "OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD")
 		}
 	case "grok":
 		unset = append(unset, "GROK_AUTH", "GROK_AUTH_PATH", "GROK_API_KEY", "GROK_DEPLOYMENT_KEY",
@@ -87,7 +347,8 @@ func credentialEnvironmentForOS(providerID string, mode AuthMode, set map[string
 		// The direct session-token override bypasses both the saved login
 		// and API-key mode. Only an explicit caller override may supply it.
 		unset = append(unset, "CURSOR_AUTH_TOKEN")
-		if !apiKey {
+		_, savedKey := changes.Set["CURSOR_API_KEY"]
+		if !apiKey || savedKey {
 			unset = append(unset, "CURSOR_API_KEY")
 		}
 	}
@@ -186,9 +447,12 @@ type AuthDetection struct {
 }
 
 // DetectAuthJSON describes a native, single-file login, including an invalid
-// file so the caller can distinguish it from a missing login.
-func DetectAuthJSON(tool, path, description string) *AuthDetection {
-	detection := &AuthDetection{Provider: tool, Locations: []AuthLocation{{Path: path, Description: description}}}
+// file so the caller can distinguish it from a missing login. These adapters
+// put the native auth.json first in AuthFiles and import it into profileDir.
+func DetectAuthJSON(p Provider, profileDir func(*profile.Profile) string) *AuthDetection {
+	spec := p.AuthFiles()[0]
+	path := spec.Path
+	detection := &AuthDetection{Provider: p.ID(), Locations: []AuthLocation{{Path: path, Description: spec.Description}}}
 	location := &detection.Locations[0]
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -198,11 +462,32 @@ func DetectAuthJSON(tool, path, description string) *AuthDetection {
 		return detection
 	}
 	location.Exists, location.LastModified, location.FileSize = true, info.ModTime(), info.Size()
-	if _, err := authfile.ReadAuthJSON(tool, path); err != nil {
+	data, err := authfile.ReadAuthJSON(p.ID(), path)
+	if err != nil {
 		location.ValidationError = err.Error()
 		return detection
 	}
 	location.IsValid, detection.Found, detection.Primary = true, true, location
+	want := sha256.Sum256(data)
+	check := func(file string) error {
+		current, err := authfile.ReadAuthJSON(p.ID(), file)
+		if err != nil || sha256.Sum256(current) != want {
+			return fmt.Errorf("%s login changed since detection; retry import", p.DisplayName())
+		}
+		return nil
+	}
+	detection.GuardImport = func(prof *profile.Profile) error {
+		if err := check(filepath.Join(profileDir(prof), "auth.json")); err != nil {
+			return err
+		}
+		prof.GuardImportSource(func() error {
+			if p.AuthFiles()[0].Path != path {
+				return fmt.Errorf("%s credential directory changed since detection; retry import", p.DisplayName())
+			}
+			return check(path)
+		})
+		return nil
+	}
 	return detection
 }
 

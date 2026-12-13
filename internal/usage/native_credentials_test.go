@@ -61,7 +61,7 @@ func TestLoadNativeCredentialsUsesCanonicalVaultLayout(t *testing.T) {
 			}
 		}
 		got, err := LoadProfileCredentials(root, provider)
-		if err != nil || len(got) != 1 || got["selected"] == "" {
+		if err != nil || len(got) != 1 || got["selected"].AccessToken == "" {
 			t.Errorf("%s credential lookup = %v, %v", provider, got, err)
 		}
 	}
@@ -88,7 +88,7 @@ func TestUsageCredentialInventoryMatchesAutomaticCandidates(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(credentials) != 3 || credentials["work"] == "" || credentials["personal.account"] == "" || credentials["user+tag@example.com"] == "" {
+			if len(credentials) != 3 || credentials["work"].AccessToken == "" || credentials["personal.account"].AccessToken == "" || credentials["user+tag@example.com"].AccessToken == "" {
 				t.Fatalf("usage inventory included hidden/recovery data or lost an account: count=%d", len(credentials))
 			}
 			candidates, err := vault.ListCandidates(provider)
@@ -96,7 +96,7 @@ func TestUsageCredentialInventoryMatchesAutomaticCandidates(t *testing.T) {
 				t.Fatalf("vault and usage candidate inventories disagree: %v, %v", candidates, err)
 			}
 			for _, name := range candidates {
-				if credentials[name] == "" {
+				if credentials[name].AccessToken == "" {
 					t.Fatalf("automatic candidate %q was absent from usage inventory", name)
 				}
 			}
@@ -151,6 +151,146 @@ func writeNativeLiveFixture(t *testing.T, path string, data []byte) {
 	}
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestAgyLiveCredentialRequiresGrantContinuity(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("native quota probes require Linux file-backed credential isolation")
+	}
+	jwt := func(subject string) string {
+		return "e30." + base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"sub":%q,"email":"seat@example.test"}`, subject))) + ".SYNTHETIC"
+	}
+	for _, tc := range []struct {
+		name, saved, live string
+		wantOK            bool
+	}{
+		{"identical opaque grant", `{"access_token":"SYNTHETIC-SAME"}`, `{"access_token":"SYNTHETIC-SAME"}`, true},
+		{"native renewal", `{"token":{"access_token":"SYNTHETIC-OLD","refresh_token":"SYNTHETIC-RENEWAL","expiry":"2000-01-01T00:00:00Z"}}`, `{"token":{"access_token":"SYNTHETIC-NEW","refresh_token":"SYNTHETIC-RENEWAL","expiry":"2099-01-01T00:00:00Z"}}`, true},
+		{"flat and nested aliases", `{"accessToken":"SYNTHETIC-OLD","refreshToken":"SYNTHETIC-RENEWAL","id_token_email":"Seat@example.test"}`, `{"token":{"access_token":"SYNTHETIC-NEW","refresh_token":"SYNTHETIC-RENEWAL"},"id_token_email":"seat@example.test"}`, true},
+		{"native OAuth method aliases", `{"access_token":"SYNTHETIC-OLD","refresh_token":"SYNTHETIC-RENEWAL"}`, `{"auth_method":"oauth-personal","token":{"auth_method":"oauth","access_token":"SYNTHETIC-NEW","refresh_token":"SYNTHETIC-RENEWAL"}}`, true},
+		{"labels do not prove ownership", `{"access_token":"SYNTHETIC-OLD","id_token_email":"seat@example.test"}`, `{"access_token":"SYNTHETIC-OTHER","id_token_email":"seat@example.test"}`, false},
+		{"renewal family changed", `{"access_token":"SYNTHETIC-OLD","refresh_token":"SYNTHETIC-OLD-RENEWAL","id_token_email":"seat@example.test"}`, `{"access_token":"SYNTHETIC-NEW","refresh_token":"SYNTHETIC-NEW-RENEWAL","id_token_email":"seat@example.test"}`, false},
+		{"unsigned claims cannot prove ownership", fmt.Sprintf(`{"access_token":%q}`, jwt("same")), fmt.Sprintf(`{"access_token":%q}`, jwt("same")+"OTHER"), false},
+		{"conflicting emails", `{"access_token":"SYNTHETIC-OLD","refresh_token":"SYNTHETIC-RENEWAL","id_token_email":"first@example.test"}`, `{"access_token":"SYNTHETIC-NEW","refresh_token":"SYNTHETIC-RENEWAL","id_token_email":"other@example.test"}`, false},
+		{"conflicting token subjects", fmt.Sprintf(`{"access_token":%q,"refresh_token":"SYNTHETIC-RENEWAL"}`, jwt("first")), fmt.Sprintf(`{"access_token":%q,"refresh_token":"SYNTHETIC-RENEWAL"}`, jwt("other")), false},
+		{"conflicting OAuth clients", `{"access_token":"SYNTHETIC-OLD","refresh_token":"SYNTHETIC-RENEWAL","client_id":"client-A"}`, `{"access_token":"SYNTHETIC-NEW","refresh_token":"SYNTHETIC-RENEWAL","client_id":"client-B"}`, false},
+		{"unknown saved OAuth client", `{"access_token":"SYNTHETIC-OLD","refresh_token":"SYNTHETIC-RENEWAL"}`, `{"access_token":"SYNTHETIC-NEW","refresh_token":"SYNTHETIC-RENEWAL","client_id":"client-B"}`, false},
+		{"unknown live OAuth client", `{"access_token":"SYNTHETIC-OLD","refresh_token":"SYNTHETIC-RENEWAL","client_id":"client-A"}`, `{"access_token":"SYNTHETIC-NEW","refresh_token":"SYNTHETIC-RENEWAL"}`, false},
+		{"conflicting methods", `{"access_token":"SYNTHETIC-OLD","refresh_token":"SYNTHETIC-RENEWAL","auth_method":"oauth-personal"}`, `{"access_token":"SYNTHETIC-NEW","refresh_token":"SYNTHETIC-RENEWAL","auth_method":"oauth-other"}`, false},
+		{"missing native grant", `{"access_token":"SYNTHETIC-OLD"}`, `{}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			savedPath, livePath := filepath.Join(dir, "saved", agyCredentialName), filepath.Join(dir, "live", agyCredentialName)
+			writeNativeLiveFixture(t, savedPath, []byte(tc.saved))
+			writeNativeLiveFixture(t, livePath, []byte(tc.live))
+			locator, err := NativeLiveCredentialLocator("agy", livePath, savedPath)
+			if (err == nil) != tc.wantOK {
+				t.Fatalf("live selection accepted=%t, want %t: %v", err == nil, tc.wantOK, err)
+			}
+			if err != nil && strings.Contains(err.Error(), "SYNTHETIC") {
+				t.Fatal("source error disclosed credential contents")
+			}
+			if tc.wantOK {
+				encoded, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(locator, agyLivePrefix))
+				if err != nil || strings.Contains(string(encoded), "SYNTHETIC") {
+					t.Fatal("source locator contains credentials")
+				}
+				data, check, err := captureAgyLiveCredential(locator)
+				if err != nil || string(data) != tc.live || check() != nil {
+					t.Fatalf("live capture selected another grant: %v", err)
+				}
+			}
+			for path, want := range map[string]string{savedPath: tc.saved, livePath: tc.live} {
+				data, err := os.ReadFile(path)
+				if err != nil || string(data) != want {
+					t.Fatal("source selection modified saved or native authentication")
+				}
+			}
+		})
+	}
+}
+
+func TestAgyLiveCredentialRejectsAmbiguousGrant(t *testing.T) {
+	for _, body := range []string{
+		`{"access_token":"SYNTHETIC-A","accessToken":"SYNTHETIC-B"}`,
+		`{"token":{"access_token":"SYNTHETIC-A","refresh_token":"SYNTHETIC-R"},"access_token":"SYNTHETIC-B"}`,
+		`{"token":{"access_token":"SYNTHETIC-A","refresh_token":"SYNTHETIC-R"},"refresh_token":"SYNTHETIC-OTHER"}`,
+		`{"access_token":"SYNTHETIC-A","refresh_token":"SYNTHETIC-R","refreshToken":"SYNTHETIC-OTHER"}`,
+		`{"access_token":"SYNTHETIC-A","access_token":"SYNTHETIC-A"}`,
+		`{"token":{"access_token":"SYNTHETIC-A","access_token":"SYNTHETIC-A"}}`,
+		`{"access_token":"SYNTHETIC-A","id_token":"malformed"}`,
+		`{"access_token":"SYNTHETIC-A","id_token_email":42}`,
+		`{"token":{"access_token":"SYNTHETIC-A","email":"other@example.test"},"id_token_email":"first@example.test"}`,
+		`{"token":{"access_token":"SYNTHETIC-A","auth_method":"different"},"auth_method":"oauth-personal"}`,
+	} {
+		if _, err := parseAgyLiveGrant([]byte(body)); err == nil {
+			t.Fatalf("ambiguous local grant was accepted: %s", body)
+		} else if strings.Contains(err.Error(), "SYNTHETIC") {
+			t.Fatal("invalid grant error disclosed a credential")
+		}
+	}
+}
+
+func TestAgyLiveCredentialRejectsChangedSourcesAndKeychainAuthority(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("native quota probes require Linux file-backed credential isolation")
+	}
+	for _, change := range []string{"native account", "native renewal", "saved account", "saved symlink", "native symlink", "keychain authority"} {
+		t.Run(change, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("GEMINI_HOME", "")
+			t.Setenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
+			t.Setenv("CAAM_KEYCHAIN", "0")
+			savedPath, livePath := filepath.Join(home, "saved", agyCredentialName), filepath.Join(home, ".gemini", "antigravity-cli", agyCredentialName)
+			original := []byte(`{"token":{"access_token":"SYNTHETIC-OLD","refresh_token":"SYNTHETIC-RENEWAL"}}`)
+			writeNativeLiveFixture(t, savedPath, original)
+			writeNativeLiveFixture(t, livePath, original)
+			locator, err := NativeLiveCredentialLocator("agy", livePath, savedPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, check, err := captureAgyLiveCredential(locator)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch change {
+			case "native account":
+				writeNativeLiveFixture(t, livePath, []byte(`{"access_token":"SYNTHETIC-OTHER","refresh_token":"SYNTHETIC-OTHER-RENEWAL"}`))
+			case "native renewal":
+				writeNativeLiveFixture(t, livePath, []byte(`{"access_token":"SYNTHETIC-NEW","refresh_token":"SYNTHETIC-RENEWAL"}`))
+			case "saved account":
+				writeNativeLiveFixture(t, savedPath, []byte(`{"access_token":"SYNTHETIC-OTHER","refresh_token":"SYNTHETIC-OTHER-RENEWAL"}`))
+			case "saved symlink", "native symlink":
+				path := savedPath
+				if change == "native symlink" {
+					path = livePath
+				}
+				if err := os.Rename(path, path+".original"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(path+".original", path); err != nil {
+					t.Fatal(err)
+				}
+			case "keychain authority":
+				t.Setenv("CAAM_KEYCHAIN", "1")
+				t.Setenv("CAAM_KEYCHAIN_BIN", filepath.Join(home, "must-not-run"))
+				t.Setenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "0")
+			}
+			if check() == nil {
+				t.Fatal("changed credential source retained a valid capture")
+			}
+			_, _, err = captureAgyLiveCredential(locator)
+			if change == "native renewal" {
+				if err != nil {
+					t.Fatalf("a fresh read could not follow the same native renewal family: %v", err)
+				}
+			} else if err == nil {
+				t.Fatal("new capture accepted changed ownership or authority")
+			}
+		})
 	}
 }
 
@@ -402,8 +542,15 @@ func TestCodexUsageReaderHonorsSelectedAuthMethod(t *testing.T) {
 		{"explicit OAuth with unused key", `{"auth_mode":"chatgpt","OPENAI_API_KEY":"SYNTHETIC-UNUSED","tokens":{"access_token":"SYNTHETIC-SELECTED","account_id":"selected-seat"}}`, "SYNTHETIC-SELECTED", "selected-seat", ""},
 		{"legacy nested OAuth", `{"tokens":{"access_token":"SYNTHETIC-SELECTED","account_id":"selected-seat"}}`, "SYNTHETIC-SELECTED", "selected-seat", ""},
 		{"legacy root OAuth", `{"access_token":"SYNTHETIC-SELECTED","account_id":"selected-seat"}`, "SYNTHETIC-SELECTED", "selected-seat", ""},
-		{"implicit mixed preserves native OAuth precedence", `{"OPENAI_API_KEY":"SYNTHETIC-UNUSED","tokens":{"access_token":"SYNTHETIC-SELECTED","account_id":"selected-seat"}}`, "SYNTHETIC-SELECTED", "selected-seat", ""},
-		{"nested OAuth precedes old root", `{"tokens":{"access_token":"SYNTHETIC-SELECTED","account_id":"selected-seat"},"access_token":"SYNTHETIC-OLD","account_id":"old-seat"}`, "SYNTHETIC-SELECTED", "selected-seat", ""},
+		{"implicit mixed methods require selection", `{"OPENAI_API_KEY":"SYNTHETIC-UNUSED","tokens":{"access_token":"SYNTHETIC-SELECTED","account_id":"selected-seat"}}`, "", "", "invalid Codex credential selection"},
+		{"nested and root credentials conflict", `{"tokens":{"access_token":"SYNTHETIC-SELECTED","account_id":"selected-seat"},"access_token":"SYNTHETIC-OLD","account_id":"old-seat"}`, "", "", "invalid Codex credential selection"},
+		{"nested identity ignores root label", `{"tokens":{"accessToken":"SYNTHETIC-SELECTED","accountId":"selected-seat"},"account_id":"old-seat"}`, "SYNTHETIC-SELECTED", "selected-seat", ""},
+		{"native access aliases", `{"token":"SYNTHETIC-SELECTED","accountId":"selected-seat"}`, "SYNTHETIC-SELECTED", "selected-seat", ""},
+		{"identical aliases", `{"accessToken":"SYNTHETIC-SELECTED","access_token":"SYNTHETIC-SELECTED","accountId":"selected-seat","account_id":"selected-seat"}`, "SYNTHETIC-SELECTED", "selected-seat", ""},
+		{"access aliases conflict", `{"access_token":"SYNTHETIC-SELECTED","accessToken":"SYNTHETIC-OTHER"}`, "", "", "invalid Codex credential selection"},
+		{"workspace aliases conflict", `{"access_token":"SYNTHETIC-SELECTED","account_id":"selected-seat","accountId":"other-seat"}`, "", "", "invalid Codex credential selection"},
+		{"empty nested credential cannot use root", `{"tokens":{},"access_token":"SYNTHETIC-OLD"}`, "", "", "invalid Codex credential selection"},
+		{"opaque token without scope remains supported", `{"accessToken":"SYNTHETIC-SELECTED"}`, "SYNTHETIC-SELECTED", "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "auth.json")
@@ -448,7 +595,7 @@ func TestCodexUsagePoolExcludesSelectedKeysWithLeftoverOAuth(t *testing.T) {
 		writeNativeLiveFixture(t, filepath.Join(root, "codex", name, "auth.json"), []byte(data))
 	}
 	credentials, err := LoadProfileCredentials(root, "codex")
-	if err != nil || len(credentials) != 1 || credentials["oauth"] != "SYNTHETIC-SELECTED" {
+	if err != nil || len(credentials) != 1 || credentials["oauth"].AccessToken != "SYNTHETIC-SELECTED" {
 		t.Fatalf("quota pool included an unselected account: count=%d, error=%v", len(credentials), err)
 	}
 	for name, want := range fixtures {

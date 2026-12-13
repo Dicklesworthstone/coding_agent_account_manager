@@ -493,6 +493,60 @@ func TestLoggedOutRecoveryDistinguishesMissingAndEmptySettings(t *testing.T) {
 	}
 }
 
+func TestRefreshSemanticNoOpPreservesMissingFilesButDetachesLinks(t *testing.T) {
+	for name, prepare := range map[string]func(string, string, Policy) (*Update, error){
+		"settings": PrepareRefresh,
+		"legacy":   PrepareLegacyRefresh,
+	} {
+		for _, linked := range []bool{false, true} {
+			scenario := name + "/missing"
+			if linked {
+				scenario = name + "/dangling link"
+			}
+			t.Run(scenario, func(t *testing.T) {
+				dir := t.TempDir()
+				shared := filepath.Join(dir, "shared.json")
+				profile := filepath.Join(dir, "profile.json")
+				missing := filepath.Join(dir, "not-created.json")
+				writeSettings(t, shared, `{}`)
+				if linked {
+					if err := os.Symlink(missing, profile); err != nil {
+						t.Skipf("fixture symlinks unavailable: %v", err)
+					}
+				}
+				update, err := prepare(shared, profile, Policy{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if update.Changed() != linked {
+					t.Fatalf("wrong no-op/detachment result: changed=%v", update.Changed())
+				}
+				if err := update.Apply(); err != nil {
+					t.Fatal(err)
+				}
+				info, err := os.Lstat(profile)
+				if !linked {
+					if !os.IsNotExist(err) {
+						t.Fatalf("empty refresh created a private file: %v", err)
+					}
+					return
+				}
+				if err != nil || !info.Mode().IsRegular() {
+					t.Fatalf("dangling settings link was not detached: %v", err)
+				}
+				data, err := os.ReadFile(profile)
+				if err != nil {
+					t.Fatal(err)
+				}
+				assertJSON(t, data, `{}`)
+				if _, err := os.Lstat(missing); !os.IsNotExist(err) {
+					t.Fatalf("refresh touched the dangling referent: %v", err)
+				}
+			})
+		}
+	}
+}
+
 func TestLoggedOutRecoveryRefusesMalformedOrChangedSettings(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "settings.json")
 	const current = `{"model":"current","apiKeyHelper":"synthetic-current"}`

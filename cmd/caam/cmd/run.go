@@ -2,7 +2,6 @@ package cmd
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -15,9 +14,7 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authpool"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/config"
-	caamdb "github.com/Dicklesworthstone/coding_agent_account_manager/internal/db"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/exec"
-	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/rotation"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/usage"
@@ -47,15 +44,29 @@ then explicit CLI flags. --max-retries 0 disables retries. An observable
 Retry-After header sets a minimum wait. Successful commands and other failures
 are not retried. A retry repeats the command; any completed work remains.
 
+Interactive Codex has no in-session login command. On a detected limit, caam
+records the cooldown and leaves the running account unchanged. Exit Codex,
+run 'caam activate codex <profile>' in your shell, then use 'codex resume' to
+choose the session. Headless Codex commands still support automatic retries.
+
+Interactive Antigravity records its individual-quota reset as an account
+cooldown, including multi-day resets. Exit agy, use 'caam next agy --dry-run' and
+'caam activate agy <profile>' in your shell, then restart agy. Headless
+'agy -p' runs can retry on a different account after the configured backoff;
+an account's quota reset does not delay trying a different account.
+
 Use --precheck for proactive switching and quota-aware recovery:
   When enabled, caam checks real-time usage levels BEFORE running and
   automatically switches to a healthier profile if current usage is near
   the limit. The explicit initial account remains advisory when quota is
   unknown or no replacement is below the proactive threshold.
-  Supported for claude, codex, grok and cursor. Automatic retries and supported
+  Supported for claude, codex, agy, grok and cursor. Automatic retries and supported
   interactive handoffs require fresh, measured quota with headroom. The chosen
   backup is checked again after backoff, before changing accounts. Weekly and
   applicable model limits remain binding when no session limit is reported.
+  On Linux, Antigravity checks the current native grant after same-account
+  renewal; saved alternatives keep their own credentials. Neither quota read
+  renews credentials or updates the saved current account.
 
 Examples:
   caam run claude -- -p "explain this code"
@@ -156,18 +167,20 @@ func runWrap(cmd *cobra.Command, args []string) error {
 		vault = authfile.NewVault(authfile.DefaultVaultPath())
 	}
 
-	// Initialize database
-	db, err := getDB()
-	if err != nil {
-		// Non-fatal: cooldowns won't be recorded but execution can continue
-		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: database unavailable, cooldowns will not be recorded\n")
-		db = nil
-	}
-
 	// Load global config
 	spmCfg, err := config.LoadSPMConfig()
 	if err != nil {
 		return fmt.Errorf("load run settings: %w", err)
+	}
+
+	db, err := getDB()
+	if err != nil {
+		if spmCfg.Stealth.Cooldown.Enabled {
+			return fmt.Errorf("open database for cooldown enforcement: %w", err)
+		}
+		// With optional tracking the run still excludes locally exhausted accounts.
+		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: database unavailable, cooldowns will not be recorded\n")
+		db = nil
 	}
 
 	// CLI --policy overrides the configured rotation policy
@@ -181,11 +194,20 @@ func runWrap(cmd *cobra.Command, args []string) error {
 		cwd, _ = os.Getwd()
 	}
 
+	selector := rotation.NewSelector(algorithm, healthStore, db)
+	bindRotationVault(selector)
+	applyRotationPolicy(selector, spmCfg, "")
+
 	// Precheck: switch profile if near limit before running
+	var precheckSwitched bool
 	precheck, _ := cmd.Flags().GetBool("precheck")
 	precheckThreshold, _ := cmd.Flags().GetFloat64("precheck-threshold")
 	if precheck && isLimitsProvider(tool) {
-		if switched := runPrecheck(ctx, tool, precheckThreshold, quiet, db, algorithm, spmCfg, modelFromArgs(cliArgs)); switched && !quiet {
+		precheckSwitched, err = runPrecheck(ctx, cmd.ErrOrStderr(), tool, precheckThreshold, quiet, selector, spmCfg, modelFromArgs(cliArgs))
+		if err != nil {
+			return err
+		}
+		if precheckSwitched && !quiet {
 			fmt.Fprintf(cmd.ErrOrStderr(), "caam: switched profile before running (usage was near limit)\n")
 		}
 	} else if precheck {
@@ -206,10 +228,6 @@ func runWrap(cmd *cobra.Command, args []string) error {
 		_ = pool.Load(authpool.PersistOptions{})
 	}
 
-	// Initialize Rotation Selector
-	selector := rotation.NewSelector(algorithm, healthStore, db)
-	bindRotationVault(selector)
-	applyRotationPolicy(selector, spmCfg, "")
 	var beforeSelection func(context.Context, []string) error
 	if precheck && isLimitsProvider(tool) {
 		beforeSelection = newRunQuotaRefresher(vault.BasePath(), tool, modelFromArgs(cliArgs), selector)
@@ -256,6 +274,9 @@ func runWrap(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("read current auth: %w", err)
 	}
+	if precheckSwitched && tool == "agy" && activeProfileName == "" {
+		return fmt.Errorf("prechecked Antigravity login changed before launch; retry the run")
+	}
 	stdin := cmd.InOrStdin()
 	stdinTerminal := runInputIsTerminal(stdin)
 	if runUsesHeadless(tool, cliArgs, stdinTerminal) {
@@ -278,6 +299,7 @@ func runWrap(cmd *cobra.Command, args []string) error {
 			NotifyOnSwitch:    !quiet,
 			Algorithm:         algorithm,
 			InitialProfile:    activeProfileName,
+			UseCurrentProfile: activeProfileName != "",
 			Selector:          selector,
 			BeforeSelection:   beforeSelection,
 			SwitchOptions:     &switchOptions,
@@ -315,7 +337,10 @@ func runWrap(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("no profile selected for %s", tool)
 		}
 		activeProfileName = res.Selected
-		switched, err := vault.Switch(fileSet, activeProfileName, switchOptionsFromConfig(spmCfg))
+		switchOptions := switchOptionsFromConfig(spmCfg)
+		switchOptions.ExpectedIncoming = res.QuotaIdentity
+		switchOptions.QuotaValidUntil = res.QuotaValidUntil
+		switched, err := vault.Switch(fileSet, activeProfileName, switchOptions)
 		if err != nil {
 			return fmt.Errorf("activate profile: %w", err)
 		}
@@ -323,33 +348,17 @@ func runWrap(cmd *cobra.Command, args []string) error {
 			printSwitchPreservation(os.Stderr, tool, switched)
 		}
 	}
-	if err := checkInteractiveRunCredential(ctx, fileSet, activeProfileName, selector); err != nil {
+	nativeSelection, err := selector.SelectNative(ctx, fileSet, activeProfileName)
+	if err != nil {
 		return err
 	}
 
-	// Load profile object
-	if profileStore == nil {
-		profileStore = profile.NewStore(profile.DefaultStorePath())
-	}
-	prof, err := profileStore.Load(tool, activeProfileName)
-	if err != nil {
-		// If profile object doesn't exist (only in vault), create a transient one.
-		// We need a proper BasePath for locking to work correctly - otherwise
-		// the lock file ends up in the current directory which causes issues
-		// when multiple runs use the same profile.
-		var basePath string
-		if profileStore != nil {
-			basePath = profileStore.ProfilePath(tool, activeProfileName)
-		} else {
-			// Fallback: use default store path
-			basePath = filepath.Join(profile.DefaultStorePath(), tool, activeProfileName)
-		}
-		prof = &profile.Profile{
-			Name:     activeProfileName,
-			Provider: tool,
-			AuthMode: "oauth", // Assumption
-			BasePath: basePath,
-		}
+	// Vault accounts and isolated profiles have independent namespaces. This
+	// identity is only for vault rotation and session tracking; loading or saving
+	// an isolated profile here would mutate a potentially different account.
+	prof := &profile.Profile{
+		Name:     activeProfileName,
+		Provider: tool,
 	}
 
 	// Set CLI overrides
@@ -357,12 +366,13 @@ func runWrap(cmd *cobra.Command, args []string) error {
 
 	// Run
 	runOptions := exec.RunOptions{
-		Profile:      prof,
-		Provider:     prov,
-		Args:         cliArgs,
-		WorkDir:      cwd,
-		Env:          nil,  // Inherit
-		UseGlobalEnv: true, // Force global environment for vault-based switching
+		Profile:         prof,
+		Provider:        prov,
+		Args:            cliArgs,
+		WorkDir:         cwd,
+		Env:             nil,  // Inherit
+		UseGlobalEnv:    true, // Force global environment for vault-based switching
+		NativeSelection: nativeSelection,
 	}
 
 	return smartRunner.Run(ctx, runOptions)
@@ -372,7 +382,7 @@ func runWrap(cmd *cobra.Command, args []string) error {
 // Constructing the hook leaves the explicit first attempt advisory. Once called,
 // even an empty or failed read must keep quota checks enabled: nil would opt out.
 func newRunQuotaRefresher(vaultDir, tool, model string, selector *rotation.Selector) func(context.Context, []string) error {
-	fetcher := usage.NewMultiProfileFetcher()
+	vaultInst := authfile.NewVault(vaultDir)
 	return func(ctx context.Context, candidates []string) error {
 		selector.SetUsageData(make(map[string]*rotation.UsageInfo))
 		if err := ctx.Err(); err != nil {
@@ -381,19 +391,15 @@ func newRunQuotaRefresher(vaultDir, tool, model string, selector *rotation.Selec
 		if len(candidates) == 0 {
 			return nil
 		}
-		credentials, err := usage.LoadProfileCredentials(vaultDir, tool)
-		if err != nil {
-			return fmt.Errorf("load %s quota credentials: %w", tool, err)
-		}
-		selected := make(map[string]string, len(candidates))
+		selected := make([]string, 0, len(candidates))
 		for _, name := range candidates {
-			if token := credentials[name]; token != "" && authfile.IsAutoSelectableProfile(name) {
-				selected[name] = token
+			if authfile.IsAutoSelectableProfile(name) {
+				selected = append(selected, name)
 			}
 		}
 		queryCtx, cancel := context.WithTimeout(ctx, runQuotaTimeout(tool))
 		defer cancel()
-		results := fetcher.FetchAllProfiles(queryCtx, tool, selected)
+		results := fetchSavedProfileUsage(queryCtx, vaultInst, tool, selected)
 		// Never mutate the map already installed in the selector. Publish the
 		// complete new snapshot once all bounded reads have returned.
 		measured := make(map[string]*rotation.UsageInfo, len(results))
@@ -408,50 +414,13 @@ func newRunQuotaRefresher(vaultDir, tool, model string, selector *rotation.Selec
 }
 
 func runQuotaTimeout(tool string) time.Duration {
+	if tool == "agy" {
+		return 40 * time.Second // Allow the version check plus the native 30s quota probe.
+	}
 	if tool == "grok" || tool == "cursor" {
 		return 30 * time.Second // Native billing probes have their own 25s bound.
 	}
 	return 15 * time.Second
-}
-
-// A recognized owner is not necessarily a usable credential. Global execution
-// deliberately skips isolated-profile preflight, so check the actual live grant
-// before loading/locking a profile or giving it to the native CLI. In particular,
-// Cursor may discard a hard-expired browser session when it tries to use it.
-func checkInteractiveRunCredential(ctx context.Context, fileSet authfile.AuthFileSet, name string, selector *rotation.Selector) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	store := healthStore
-	if store == nil {
-		store = health.NewStorage(filepath.Join(filepath.Dir(vault.BasePath()), "health.json"))
-		store.SetVaultPath(vault.BasePath())
-	}
-	ph, err := store.GetProfile(fileSet.Tool, name)
-	if err != nil {
-		return fmt.Errorf("read active credential health: %w", err)
-	}
-	if ph == nil {
-		ph = &health.ProfileHealth{}
-	}
-	// Keep provider-verification evidence, but discard every property derived
-	// from the saved grant. The CLI will use live auth, which may have rotated
-	// since backup or belong to a newly authenticated grant of the same account.
-	applyExpiryInfo(ph, &health.ExpiryInfo{})
-	info, err := health.ParseLiveExpiry(fileSet)
-	if err != nil && !errors.Is(err, health.ErrNoExpiry) && !errors.Is(err, health.ErrNoAuthFile) {
-		return fmt.Errorf("read live %s credential: %w", fileSet.Tool, err)
-	}
-	if info != nil {
-		applyExpiryInfo(ph, info)
-	}
-	selector.SetProfileHealth(map[string]*health.ProfileHealth{name: ph})
-	// Later handoffs must hydrate their own saved credentials normally.
-	defer selector.SetProfileHealth(nil)
-	if err := selector.CheckExplicit(fileSet.Tool, name); err != nil {
-		return fmt.Errorf("active %s profile %q cannot launch: %w", fileSet.Tool, name, err)
-	}
-	return ctx.Err()
 }
 
 // loadRunRetryConfig applies explicit flags last. Changed is essential: the
@@ -517,7 +486,7 @@ func runUsesHeadless(tool string, args []string, stdinTerminal bool) bool {
 		if arg == "--" {
 			break
 		}
-		if tool == "gemini" && (arg == "-i" || arg == "--prompt-interactive" || strings.HasPrefix(arg, "--prompt-interactive=")) {
+		if (tool == "gemini" || tool == "agy") && (arg == "-i" || arg == "--prompt-interactive" || strings.HasPrefix(arg, "--prompt-interactive=")) {
 			return false
 		}
 	}
@@ -533,8 +502,11 @@ func runUsesHeadless(tool string, args []string, stdinTerminal bool) bool {
 			if arg == "-p" || arg == "--print" || arg == "--print=true" {
 				return true
 			}
-		case "gemini":
+		case "gemini", "agy":
 			if arg == "-p" || arg == "--prompt" || strings.HasPrefix(arg, "--prompt=") {
+				return true
+			}
+			if tool == "agy" && (arg == "--print" || strings.HasPrefix(arg, "--print=")) {
 				return true
 			}
 		}
@@ -557,30 +529,39 @@ func runUsesHeadless(tool string, args []string, stdinTerminal bool) bool {
 // arguments, so a spent per-model quota counts as "near limit" even when the
 // account's general windows are idle (issue #97); "" means unknown, and then
 // every model-scoped quota counts.
-func runPrecheck(ctx context.Context, tool string, threshold float64, quiet bool, db *caamdb.DB, algorithm rotation.Algorithm, spmCfg *config.SPMConfig, model string) bool {
+func runPrecheck(ctx context.Context, stderr io.Writer, tool string, threshold float64, quiet bool, selector *rotation.Selector, spmCfg *config.SPMConfig, model string) (didSwitch bool, err error) {
 	// Get current profile's access token
 	vaultDir := authfile.DefaultVaultPath()
 	if vault != nil {
 		vaultDir = vault.BasePath()
 	}
+	vaultInst := authfile.NewVault(vaultDir)
 
-	// Get the currently active profile
+	// Bind the decision to the native login observed before any quota probes.
 	fileSet := tools[tool]()
-	currentProfile, err := vault.CurrentProfile(fileSet)
+	original, err := authfile.CaptureLiveAuth(fileSet)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "caam: precheck could not read current %s auth: %v\n", tool, err)
-		return false
+		return false, fmt.Errorf("capture native %s authentication for quota precheck: %w", tool, err)
+	}
+	var checkCurrentSource func() error
+	defer func() {
+		// An advisory fallback may otherwise launch under another login or
+		// automatically select a saved account over a new, unnamed login.
+		if !didSwitch && err == nil {
+			if changed := original.CheckUnchanged(fileSet); changed != nil {
+				err = fmt.Errorf("native %s authentication changed during quota precheck; retry the run: %w", tool, changed)
+			} else if checkCurrentSource != nil {
+				err = checkCurrentSource()
+			}
+		}
+	}()
+	currentProfile, err := vaultInst.CurrentProfile(fileSet)
+	if err != nil {
+		fmt.Fprintf(stderr, "caam: precheck could not read current %s auth: %v\n", tool, err)
+		return false, nil
 	}
 	if currentProfile == "" {
-		return false // No active profile
-	}
-
-	// Load credentials for current profile
-	credentials, err := usage.LoadProfileCredentials(vaultDir, tool)
-	token, ok := credentials[currentProfile]
-	if err != nil || !ok {
-		fmt.Fprintf(os.Stderr, "caam: precheck found no readable %s credential for %s; running without switching\n", tool, currentProfile)
-		return false
+		return false, nil // No active profile
 	}
 
 	// Fetch current usage. A Grok billing read starts the grok CLI, which
@@ -589,53 +570,69 @@ func runPrecheck(ctx context.Context, tool string, threshold float64, quiet bool
 	queryCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	fetcher := usage.NewMultiProfileFetcher()
-	results := fetcher.FetchAllProfiles(queryCtx, tool, map[string]string{currentProfile: token})
-
-	if len(results) == 0 || results[0].Usage == nil {
-		fmt.Fprintf(os.Stderr, "caam: precheck could not read %s/%s quota; running without switching\n", tool, currentProfile)
-		return false
+	var currentUsage *usage.UsageInfo
+	if tool == "agy" {
+		currentUsage, checkCurrentSource = fetchAgyCurrentQuota(queryCtx, vaultInst, fileSet, currentProfile, original)
+	} else {
+		results := fetchSavedProfileUsage(queryCtx, vaultInst, tool, []string{currentProfile})
+		if len(results) != 0 {
+			currentUsage = results[0].Usage
+		}
+	}
+	if ctx.Err() != nil {
+		return false, nil
 	}
 
-	currentUsage := results[0].Usage
+	if currentUsage == nil {
+		fmt.Fprintf(stderr, "caam: precheck could not read %s/%s quota; running without switching\n", tool, currentProfile)
+		return false, nil
+	}
 
 	nearLimit, measured := precheckNearLimit(tool, currentUsage, threshold, model)
 	if !measured {
 		// Unknown is neither "near limit" nor "fine". Keep the current
 		// account (the historical behaviour) but say so, rather than letting
 		// the flag look like it checked something.
-		fmt.Fprintf(os.Stderr, "caam: precheck could not measure %s/%s quota (status %s); running without switching\n",
-			tool, currentProfile, precheckQuotaStatus(currentUsage))
-		return false
+		fmt.Fprintf(stderr, "caam: precheck could not measure %s/%s quota (status %s); running without switching\n",
+			tool, currentProfile, precheckQuotaStatus(currentUsage, model))
+		return false, nil
 	}
 	if !nearLimit {
-		return false // All good, no switch needed
+		return false, nil // All good, no switch needed
+	}
+
+	// The saved name can be independently replaced between owner lookup and
+	// quota capture. Its measurement may only trigger a switch for that owner.
+	if !original.MatchesAccount(currentUsage.CredentialIdentity) {
+		fmt.Fprintf(stderr, "caam: precheck could not confirm the measured %s/%s account is still active; running without switching\n", tool, currentProfile)
+		return false, nil
 	}
 
 	// Need to switch - find all profiles
-	allProfiles, err := vault.ListCandidates(tool)
-	if err != nil || len(allProfiles) <= 1 {
-		return false // Can't switch
+	allProfiles, err := vaultInst.ListCandidates(tool)
+	if err != nil {
+		fmt.Fprintf(stderr, "caam: precheck could not list saved %s profiles; running without switching\n", tool)
+		return false, nil
 	}
-
-	// Find best alternative using usage-aware selection
-	allCredentials, err := usage.LoadProfileCredentials(vaultDir, tool)
-	if err != nil || len(allCredentials) == 0 {
-		fmt.Fprintf(os.Stderr, "caam: precheck could not read alternative %s credentials; running without switching\n", tool)
-		return false
-	}
-	selectedCredentials := make(map[string]string, len(allProfiles))
+	alternatives := make([]string, 0, len(allProfiles))
 	for _, name := range allProfiles {
-		if token := allCredentials[name]; token != "" && authfile.IsAutoSelectableProfile(name) {
-			selectedCredentials[name] = token
+		if name != currentProfile && authfile.IsAutoSelectableProfile(name) {
+			alternatives = append(alternatives, name)
 		}
+	}
+	if len(alternatives) == 0 {
+		fmt.Fprintf(stderr, "caam: precheck found no other selectable %s profile; running without switching\n", tool)
+		return false, nil
 	}
 
 	// Fetch usage for all profiles, on a fresh deadline: the read above may
 	// have used most of the first one.
 	allCtx, allCancel := context.WithTimeout(ctx, timeout)
 	defer allCancel()
-	allResults := fetcher.FetchAllProfiles(allCtx, tool, selectedCredentials)
+	allResults := fetchSavedProfileUsage(allCtx, vaultInst, tool, alternatives)
+	if ctx.Err() != nil {
+		return false, nil
+	}
 
 	// Convert to rotation.UsageInfo format
 	usageData := make(map[string]*rotation.UsageInfo)
@@ -652,51 +649,130 @@ func runPrecheck(ctx context.Context, tool string, threshold float64, quiet bool
 	// measured, is not spent, and is itself below the precheck threshold;
 	// the selector's scoring alone would still pick an unknown one. If
 	// nothing qualifies, stay put and say so.
-	eligible, _ := rotation.QuotaCandidates(tool, allProfiles, usageData)
-	candidates := make([]string, 0, len(eligible))
-	for _, name := range eligible {
-		if name == currentProfile {
-			continue
+	var candidates, excluded []string
+	for _, name := range alternatives {
+		reason := rotation.QuotaIneligibilityReason(usageData[name])
+		if reason == "" {
+			near, measured := precheckNearLimit(tool, rawUsage[name], threshold, model)
+			if !measured {
+				reason = "quota unavailable"
+			} else if near {
+				reason = fmt.Sprintf("at or above the %.1f%% precheck threshold", 100*threshold)
+			}
 		}
-		if near, measured := precheckNearLimit(tool, rawUsage[name], threshold, model); near || !measured {
-			continue
+		if reason == "" {
+			candidates = append(candidates, name)
+		} else {
+			excluded = append(excluded, fmt.Sprintf("  %q: %s\n", name, reason))
 		}
-		candidates = append(candidates, name)
 	}
 	if len(candidates) == 0 {
-		fmt.Fprintf(os.Stderr, "caam: %s/%s is near its quota limit, but no other %s profile has measured quota below the precheck threshold; not switching\n",
+		fmt.Fprintf(stderr, "caam: %s/%s is near its quota limit, but no other %s profile has measured quota below the precheck threshold; not switching\n",
 			tool, currentProfile, tool)
-		return false
+		fmt.Fprint(stderr, strings.Join(excluded, ""))
+		return false, nil
 	}
 
-	// Use rotation selector with usage data
-	selector := rotation.NewSelector(algorithm, healthStore, db)
-	bindRotationVault(selector)
-	applyRotationPolicy(selector, spmCfg, "")
+	// Target eligibility is temporary unless a measured AGY account is
+	// actually installed. Unsuccessful probes leave the explicit run advisory.
+	var launchQuota map[string]*rotation.UsageInfo
+	selector.SetVaultPath(vaultInst.BasePath())
 	selector.SetUsageData(usageData)
+	defer func() { selector.SetUsageData(launchQuota) }()
 
 	result, err := selector.Select(tool, candidates, currentProfile)
-	if err != nil || result == nil || result.Selected == "" || result.Selected == currentProfile {
-		return false // Couldn't find better alternative
+	if err != nil {
+		fmt.Fprintf(stderr, "caam: precheck could not select a replacement: %v\n%s", err, strings.Join(excluded, ""))
+		return false, nil
+	}
+	if result == nil || result.Selected == "" || result.Selected == currentProfile {
+		return false, nil // Couldn't find better alternative
 	}
 
 	// Switch to the better profile
 	if ctx.Err() != nil {
-		return false
+		return false, nil
 	}
-	switched, err := vault.Switch(fileSet, result.Selected, switchOptionsFromConfig(spmCfg))
+	if checkCurrentSource != nil {
+		if err := checkCurrentSource(); err != nil {
+			return false, err
+		}
+	}
+	switchOptions := switchOptionsFromConfig(spmCfg)
+	switchOptions.ExpectedIncoming = result.QuotaIdentity
+	switchOptions.ExpectedLive = original
+	switchOptions.QuotaValidUntil = result.QuotaValidUntil
+	// Both readings authorize a proactive switch. Slow sibling probes may
+	// have carried the current account into its next window as well.
+	if until := currentUsage.QuotaValidUntil(model); !until.IsZero() &&
+		(switchOptions.QuotaValidUntil.IsZero() || until.Before(switchOptions.QuotaValidUntil)) {
+		switchOptions.QuotaValidUntil = until
+	}
+	switched, err := vaultInst.Switch(fileSet, result.Selected, switchOptions)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "caam: precheck could not switch %s to %s: %v\n", tool, result.Selected, err)
-		return false
+		if switched != nil && switched.RestoreStarted {
+			return false, fmt.Errorf("precheck could not finish activating %s/%s: %w", tool, result.Selected, err)
+		}
+		fmt.Fprintf(stderr, "caam: precheck could not switch %s to %s: %v\n", tool, result.Selected, err)
+		return false, nil
 	}
 
+	if tool == "agy" {
+		// The same selector admits the first headless or interactive child.
+		// Carry only the installed account's measurement beyond this switch.
+		launchQuota = map[string]*rotation.UsageInfo{result.Selected: usageData[result.Selected]}
+	}
 	if !quiet {
-		printSwitchPreservation(os.Stderr, tool, switched)
-		fmt.Fprintf(os.Stderr, "caam: precheck switched %s/%s -> %s/%s\n",
+		printSwitchPreservation(stderr, tool, switched)
+		fmt.Fprintf(stderr, "caam: precheck switched %s/%s -> %s/%s\n",
 			tool, currentProfile, tool, result.Selected)
 	}
 
-	return true
+	return true, nil
+}
+
+// fetchAgyCurrentQuota measures the captured native login after a renewal,
+// while the saved account supplies only the strict grant-continuity anchor.
+// Keep its source guard until the precheck finishes: if that name is replaced,
+// an advisory fallback could otherwise launch a newly selected saved account.
+func fetchAgyCurrentQuota(ctx context.Context, v *authfile.Vault, fileSet authfile.AuthFileSet, name string, original *authfile.LiveAuthSnapshot) (*usage.UsageInfo, func() error) {
+	unavailable := func() *usage.UsageInfo {
+		return &usage.UsageInfo{Provider: "agy", QuotaStatus: usage.QuotaUnavailable, Error: "current Antigravity quota is unavailable for the captured native and saved credentials"}
+	}
+	savedPath := filepath.Join(v.ProfilePath("agy", name), "antigravity-oauth-token")
+	saved, unchanged, err := authfile.CaptureIsolatedFile(savedPath, authfile.MaxDiscoveryFileBytes)
+	checkSaved := func() error {
+		if err != nil || len(saved) == 0 || unchanged() != nil {
+			return fmt.Errorf("saved agy/%s credential changed or became unavailable during quota precheck; retry the run", name)
+		}
+		return nil
+	}
+	if checkSaved() != nil {
+		return unavailable(), checkSaved
+	}
+	var livePath string
+	for _, spec := range fileSet.Files {
+		if filepath.Base(spec.Path) == "antigravity-oauth-token" {
+			livePath = spec.Path
+			break
+		}
+	}
+	locator, locatorErr := usage.NativeLiveCredentialLocator("agy", livePath, savedPath)
+	if locatorErr != nil {
+		return unavailable(), checkSaved
+	}
+	account, identityErr := authfile.CaptureLiveIdentity(fileSet)
+	if identityErr != nil || !original.MatchesAccount(account) || original.CheckUnchanged(fileSet) != nil || checkSaved() != nil {
+		return unavailable(), checkSaved
+	}
+	info, fetchErr := usage.NewAgyFetcher().Fetch(ctx, locator)
+	if fetchErr != nil || info == nil || original.CheckUnchanged(fileSet) != nil || checkSaved() != nil {
+		return unavailable(), checkSaved
+	}
+	// Quota belongs to the actual access grant used by the probe, not the old
+	// saved grant or a later lookup of the same profile name.
+	info.CredentialIdentity = account
+	return info, checkSaved
 }
 
 // precheckNearLimit decides whether the account about to run is near its
@@ -706,7 +782,7 @@ func precheckNearLimit(tool string, u *usage.UsageInfo, threshold float64, model
 	if u != nil && (tool == "grok" || tool == "cursor") && u.LimitStage != "" {
 		return true, true
 	}
-	if !u.NumericQuotaKnown() {
+	if !u.QuotaKnownForModel(model, time.Now()) {
 		return false, false
 	}
 	return u.IsNearLimitForModel(threshold, model), true
@@ -714,9 +790,15 @@ func precheckNearLimit(tool string, u *usage.UsageInfo, threshold float64, model
 
 // precheckQuotaStatus names a quota row's state for a notice without
 // repeating provider error text, which can carry credential material.
-func precheckQuotaStatus(u *usage.UsageInfo) string {
+func precheckQuotaStatus(u *usage.UsageInfo, model string) string {
 	if u == nil || u.QuotaStatus == "" {
 		return usage.QuotaUnavailable
+	}
+	if u.Provider == "agy" && u.QuotaStatus == usage.QuotaOK && u.ScopedLimit(model) == nil {
+		return "model group unavailable"
+	}
+	if until := u.QuotaValidUntil(model); !until.IsZero() && !time.Now().Before(until) {
+		return "model quota reset since measurement"
 	}
 	return u.QuotaStatus
 }
