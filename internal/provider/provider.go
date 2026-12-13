@@ -332,6 +332,14 @@ func credentialEnvironmentForOS(providerID string, mode AuthMode, set map[string
 				"GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID", "GCLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT",
 				"GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_CLOUD_LOCATION")
 		}
+	case "opencode":
+		// Let OpenCode select its channel's database under the private data
+		// root. A host override can redirect even a standalone server. Keep
+		// native launches on the user's own service and database.
+		if changes.Set["XDG_DATA_HOME"] != "" {
+			unset = append(unset, "OPENCODE_DB", "OPENCODE_TEST_HOME", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG",
+				"OPENCODE_CONFIG_CONTENT", "OPENCODE_AUTH_CONTENT", "OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD")
+		}
 	case "grok":
 		unset = append(unset, "GROK_AUTH", "GROK_AUTH_PATH", "GROK_API_KEY", "GROK_DEPLOYMENT_KEY",
 			"XAI_API_KEY", "XAI_API_TOKEN", "GROK_BASE_URL", "GROK_API_BASE_URL", "XAI_BASE_URL")

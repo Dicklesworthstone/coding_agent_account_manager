@@ -670,6 +670,10 @@ func newEnvironmentRootFixture(t *testing.T, layout string) environmentRootFixtu
 	t.Setenv("XDG_CACHE_HOME", "")
 	t.Setenv("CODEX_HOME", filepath.Join(root, "original-codex"))
 	t.Setenv("CODEX_SQLITE_HOME", "relative host database")
+	t.Setenv("OPENCODE_DB", filepath.Join(root, "host db"))
+	t.Setenv("OPENCODE_CONFIG_DIR", "relative host config")
+	t.Setenv("OPENCODE_CONFIG", "")
+	t.Setenv("XDG_STATE_HOME", filepath.Join(root, "host services"))
 	t.Setenv("CURSOR_CONFIG_DIR", "")
 	firstTool, nextTool := "codex", "opencode"
 	switch layout {
@@ -683,6 +687,8 @@ func newEnvironmentRootFixture(t *testing.T, layout string) environmentRootFixtu
 	}
 	t.Setenv("CAAM_TEST_ENV_ROOT", "1")
 	t.Setenv("CAAM_TEST_ENV_SECRET", "SYNTHETIC-AMBIENT-SECRET-NEVER-COPY")
+	t.Setenv("OPENCODE_CONFIG_CONTENT", os.Getenv("CAAM_TEST_ENV_SECRET"))
+	t.Setenv("OPENCODE_PASSWORD", os.Getenv("CAAM_TEST_ENV_SECRET"))
 	t.Setenv("OPENAI_API_KEY", os.Getenv("CAAM_TEST_ENV_SECRET"))
 	t.Setenv("ANTHROPIC_API_KEY", os.Getenv("CAAM_TEST_ENV_SECRET"))
 	store := profile.NewStore(profile.DefaultStorePath())
@@ -836,6 +842,22 @@ eval "$leave"; or exit 39
 						sqlite := observation.Paths["CODEX_SQLITE_HOME"]
 						if prof.Provider == "codex" && sqlite.Present || prof.Provider != "codex" && sqlite != fixture.Original["CODEX_SQLITE_HOME"] {
 							t.Fatalf("%s selected the wrong SQLite home for %s: %+v", step, prof.Provider, sqlite)
+						}
+						for _, key := range openCodePathKeys {
+							want := fixture.Original[key]
+							if prof.Provider == "opencode" {
+								want = environmentPathValue{}
+							}
+							if observation.Paths[key] != want {
+								t.Fatalf("%s used the wrong %s override for %s", step, key, prof.Provider)
+							}
+						}
+						state := fixture.Original["XDG_STATE_HOME"].Value
+						if prof.Provider == "opencode" {
+							state = filepath.Join(prof.HomePath(), ".local", "state")
+						}
+						if observation.Paths["XDG_STATE_HOME"].Value != state {
+							t.Fatalf("%s selected the wrong service directory for %s", step, prof.Provider)
 						}
 					} else if observation.Context || !reflect.DeepEqual(observation.Paths, fixture.Original) || observation.OpenAIKey || !observation.OtherKey {
 						t.Fatal("cleanup lost original path presence/values or mishandled credentials")
@@ -1044,6 +1066,9 @@ func TestEnvLegacyContextPreservesSQLiteHome(t *testing.T) {
 		Paths: observeEnvironmentPaths(), Keys: []string{"CODEX_HOME", "HOME"},
 	}
 	delete(scope.Paths, "CODEX_SQLITE_HOME")
+	for _, key := range openCodePathKeys {
+		delete(scope.Paths, key)
+	}
 	raw, err := json.Marshal(scope)
 	if err != nil {
 		t.Fatal(err)
@@ -1068,6 +1093,47 @@ func TestEnvLegacyContextPreservesSQLiteHome(t *testing.T) {
 	}
 	if !slices.Contains(env, "CODEX_SQLITE_HOME="+fixture.Original["CODEX_SQLITE_HOME"].Value) {
 		t.Fatal("leaving the profile lost the original SQLite home")
+	}
+}
+
+func TestEnvV2ContextPreservesOpenCodeOverrides(t *testing.T) {
+	fixture := newEnvironmentRootFixture(t, "default")
+	scope := environmentContext{
+		Version: 2, Tool: "codex", Profile: "work", Store: profile.DefaultStorePath(), Directory: fixture.Root,
+		Paths: observeEnvironmentPaths(), Keys: []string{"CODEX_HOME", "HOME", "CODEX_SQLITE_HOME"},
+	}
+	for _, key := range openCodePathKeys {
+		delete(scope.Paths, key)
+	}
+	raw, err := json.Marshal(scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(environmentContextKey, string(raw))
+	env := os.Environ()
+	for _, args := range [][]string{{"env", "opencode", "other", "--json"}, {"env", "opencode", "other", "--unset", "--json"}} {
+		out, diagnostics, err := runEnvironmentRoot(env, args...)
+		if err != nil || diagnostics != "" || strings.Contains(out, os.Getenv("CAAM_TEST_ENV_SECRET")) {
+			t.Fatalf("%v failed or exposed a secret: %v", args, err)
+		}
+		var changes provider.EnvironmentChanges
+		if err := json.Unmarshal([]byte(out), &changes); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(args, "--unset") {
+			for _, key := range []string{"OPENCODE_DB", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_TEST_HOME", "OPENCODE_PASSWORD", "OPENCODE_CONFIG_CONTENT"} {
+				if !slices.Contains(changes.Unset, key) {
+					t.Fatalf("legacy selection retained %s", key)
+				}
+			}
+		}
+		env = provider.MergeEnvironment(env, changes, nil)
+	}
+	for _, key := range openCodePathKeys {
+		want := fixture.Original[key]
+		if slices.Contains(env, key+"="+want.Value) != want.Present {
+			t.Fatalf("leaving the profile lost the original %s", key)
+		}
 	}
 }
 

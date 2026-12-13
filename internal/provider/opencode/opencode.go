@@ -1,12 +1,8 @@
 // Package opencode implements the provider adapter for OpenCode CLI.
 //
-// Authentication mechanics:
-// - OpenCode stores auth in $XDG_DATA_HOME/opencode/auth.json (default ~/.local/share/opencode/auth.json).
-// - Binary name: opencode
-//
-// Auth file swapping (PRIMARY use case):
-// - Backup auth.json after logging in with each account
-// - Restore to instantly switch accounts without browser login flows
+// OpenCode V2 stores accounts in the server's database and discovers a
+// running server via its state directory. File operations on auth.json
+// below refer only to the legacy credential format.
 package opencode
 
 import (
@@ -69,7 +65,7 @@ func (p *Provider) AuthFiles() []provider.AuthFileSpec {
 	return []provider.AuthFileSpec{
 		{
 			Path:        filepath.Join(opencodeDataHome(), "auth.json"),
-			Description: "OpenCode auth credentials",
+			Description: "Legacy OpenCode auth credentials",
 			Required:    true,
 		},
 	}
@@ -87,10 +83,21 @@ func (p *Provider) PrepareProfile(ctx context.Context, prof *profile.Profile) er
 
 // Env returns the environment variables for running OpenCode in this profile's context.
 func (p *Provider) Env(ctx context.Context, prof *profile.Profile) (map[string]string, error) {
+	if prof == nil || prof.Provider != p.ID() || strings.TrimSpace(prof.BasePath) == "" {
+		return nil, fmt.Errorf("invalid OpenCode profile")
+	}
+	// OpenCode's server may start in another working directory. Relative XDG
+	// paths can also be ignored, allowing a fallback to the user's service.
+	home, err := filepath.Abs(prof.HomePath())
+	if err != nil {
+		return nil, fmt.Errorf("resolve OpenCode home: %w", err)
+	}
 	env := map[string]string{
-		"HOME":            prof.HomePath(),
-		"XDG_DATA_HOME":   filepath.Join(prof.HomePath(), ".local", "share"),
-		"XDG_CONFIG_HOME": filepath.Join(prof.HomePath(), ".config"),
+		"HOME":            home,
+		"XDG_DATA_HOME":   filepath.Join(home, ".local", "share"),
+		"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+		"XDG_STATE_HOME":  filepath.Join(home, ".local", "state"),
+		"XDG_CACHE_HOME":  filepath.Join(home, ".cache"),
 	}
 	return env, nil
 }

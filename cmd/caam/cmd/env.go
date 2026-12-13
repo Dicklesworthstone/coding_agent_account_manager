@@ -157,18 +157,20 @@ Use --export-prefix to change the export syntax (default: "export").`,
 }
 
 const environmentContextKey = "CAAM_ENV_CONTEXT"
-const environmentContextVersion = 2
+const environmentContextVersion = 3
 const maxEnvironmentContextBytes = 32 << 10
+
+var openCodePathKeys = []string{"OPENCODE_DB", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_TEST_HOME"}
 
 // This allowlist contains paths, never API keys, tokens, headers, or arbitrary
 // inherited variables. Presence is separate from value so empty stays empty.
-var environmentPathKeys = []string{
+var environmentPathKeys = append([]string{
 	"HOME", "USERPROFILE", "CAAM_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
 	"XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "APPDATA", "LOCALAPPDATA",
 	"HOMEDRIVE", "HOMEPATH", "CODEX_HOME", "CODEX_SQLITE_HOME", "CLAUDE_CONFIG_DIR",
 	"CLAUDE_SECURESTORAGE_CONFIG_DIR", "GEMINI_HOME", "GEMINI_CLI_HOME",
 	"CURSOR_CONFIG_DIR", "GROK_HOME", "CLOUDSDK_CONFIG", "GOOGLE_APPLICATION_CREDENTIALS",
-}
+}, openCodePathKeys...)
 
 type environmentPathValue struct {
 	Present bool   `json:"present"`
@@ -263,12 +265,24 @@ func readEnvironmentContext() (*environmentContext, error) {
 	if err := decoder.Decode(&scope); err != nil {
 		return nil, invalid // Decoder errors can include untrusted secret values.
 	}
-	// Version 1 selections left the SQLite home untouched. Capture its live
-	// value before a new selection can clear it in an already active shell.
-	if scope.Version == 1 && len(scope.Paths) == len(environmentPathKeys)-1 && !slices.Contains(scope.Keys, "CODEX_SQLITE_HOME") {
-		value, present := os.LookupEnv("CODEX_SQLITE_HOME")
-		scope.Paths["CODEX_SQLITE_HOME"] = environmentPathValue{Present: present, Value: value}
-		scope.Version = 2
+	// Older selections never touched these paths. Capture their live values
+	// before a new selection can clear them in an already active shell.
+	if scope.Version == 1 || scope.Version == 2 {
+		missing := openCodePathKeys
+		if scope.Version == 1 {
+			missing = append([]string{"CODEX_SQLITE_HOME"}, missing...)
+		}
+		if len(scope.Paths) != len(environmentPathKeys)-len(missing) {
+			return nil, invalid
+		}
+		for _, key := range missing {
+			if _, recorded := scope.Paths[key]; recorded || slices.Contains(scope.Keys, key) {
+				return nil, invalid
+			}
+			value, present := os.LookupEnv(key)
+			scope.Paths[key] = environmentPathValue{Present: present, Value: value}
+		}
+		scope.Version = environmentContextVersion
 	}
 	if !validEnvironmentContext(&scope) {
 		return nil, invalid

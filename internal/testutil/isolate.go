@@ -24,6 +24,7 @@ var homeEnv = []string{
 	"CAAM_HOME", "CAAM_ENV_CONTEXT", "CAAM_SHALLOW_HOMES_DIR",
 	"CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "CODEX_HOME", "GEMINI_HOME", "GEMINI_CLI_HOME", "GROK_HOME",
 	"AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+	"OPENCODE_DB", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG", "OPENCODE_TEST_HOME",
 }
 
 // secretEnv lists ambient credentials a test must never pick up from the
@@ -31,6 +32,7 @@ var homeEnv = []string{
 var secretEnv = []string{
 	"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "XAI_API_KEY",
 	"CURSOR_API_KEY", "CURSOR_AUTH_TOKEN",
+	"OPENCODE_CONFIG_CONTENT", "OPENCODE_AUTH_CONTENT", "OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD",
 }
 
 // stubbedBinaries are the agent CLIs, desktop openers, and notification
