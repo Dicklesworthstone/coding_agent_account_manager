@@ -90,6 +90,9 @@ func (h *Handlers) stateChangeSources() []stateChangeSource {
 		fileSet := getFileSet()
 		for _, file := range fileSet.Files {
 			sources = append(sources, stateChangeSource{path: file.Path})
+			if fileSet.Tool == "codex" && filepath.Base(file.Path) == "auth.json" {
+				sources = append(sources, stateChangeSource{path: filepath.Join(filepath.Dir(file.Path), "config.toml")})
+			}
 			if fileSet.Tool == "claude" && filepath.Base(file.Path) == ".credentials.json" {
 				directory := filepath.Dir(file.Path)
 				for _, name := range []string{identity.ClaudeIdentityCacheFile, "meta.json"} {
@@ -205,18 +208,22 @@ type UsageEntry struct {
 }
 
 // Quota reads are explicit, bounded provider requests, separate from the local
-// recorded-activity endpoint. The source namespace is mandatory.
+// recorded-activity endpoint. The source namespace is mandatory. A live
+// credential must be explicitly requested and prove ownership of the selected
+// saved account; the default always reads the saved credential.
 type QuotaRequest struct {
-	Source   string   `json:"source"`
-	Tool     string   `json:"tool"`
-	Profiles []string `json:"profiles"`
+	Source           string   `json:"source"`
+	CredentialSource string   `json:"credential_source,omitempty"`
+	Tool             string   `json:"tool"`
+	Profiles         []string `json:"profiles"`
 }
 
 type QuotaResponse struct {
-	Source    string        `json:"source"`
-	Tool      string        `json:"tool"`
-	CheckedAt string        `json:"checked_at"`
-	Results   []QuotaResult `json:"results"`
+	Source           string        `json:"source"`
+	CredentialSource string        `json:"credential_source"`
+	Tool             string        `json:"tool"`
+	CheckedAt        string        `json:"checked_at"`
+	Results          []QuotaResult `json:"results"`
 }
 
 type QuotaResult struct {
@@ -242,11 +249,24 @@ const quotaRequestTimeout = 15 * time.Second
 
 var errInvalidQuotaRequest = errors.New("invalid quota request")
 
+type quotaCredential interface {
+	Check() error
+	Fetch(context.Context) (*usage.UsageInfo, error)
+}
+
 // QueryQuota never writes a credential, health verdict, cache, or activity
 // event. The shared semaphore bounds provider traffic across all API clients;
-// queue waits and provider requests share the same request deadline.
+// queue waits, native identity verification and provider requests share the
+// same request deadline.
 func (h *Handlers) QueryQuota(ctx context.Context, req QuotaRequest) (*QuotaResponse, error) {
+	if req.CredentialSource == "" {
+		req.CredentialSource = "saved"
+	}
 	if req.Source != "vault" || !usage.SupportsSavedQuota(req.Tool) || len(req.Profiles) == 0 || len(req.Profiles) > quotaBatchLimit {
+		return nil, errInvalidQuotaRequest
+	}
+	if req.CredentialSource != "saved" && req.CredentialSource != "live" ||
+		req.CredentialSource == "live" && (len(req.Profiles) != 1 || req.Tool != "claude" && req.Tool != "codex") {
 		return nil, errInvalidQuotaRequest
 	}
 	seen := make(map[string]bool, len(req.Profiles))
@@ -259,8 +279,8 @@ func (h *Handlers) QueryQuota(ctx context.Context, req QuotaRequest) (*QuotaResp
 	ctx, cancel := context.WithTimeout(ctx, quotaRequestTimeout)
 	defer cancel()
 	h.quotaOnce.Do(func() { h.quotaSlots = make(chan struct{}, quotaConcurrency) })
-	response := &QuotaResponse{Source: "vault", Tool: req.Tool, CheckedAt: time.Now().UTC().Format(time.RFC3339Nano), Results: make([]QuotaResult, len(req.Profiles))}
-	sources := make([]*usage.SavedQuotaCredential, len(req.Profiles))
+	response := &QuotaResponse{Source: "vault", CredentialSource: req.CredentialSource, Tool: req.Tool, CheckedAt: time.Now().UTC().Format(time.RFC3339Nano), Results: make([]QuotaResult, len(req.Profiles))}
+	sources := make([]quotaCredential, len(req.Profiles))
 	var pending sync.WaitGroup
 	for index, name := range req.Profiles {
 		pending.Add(1)
@@ -279,7 +299,13 @@ func (h *Handlers) QueryQuota(ctx context.Context, req QuotaRequest) (*QuotaResp
 				quotaFailure(&row, ctx.Err())
 				return
 			}
-			source, err := usage.CaptureSavedQuotaCredential(h.vault, req.Tool, name)
+			var source quotaCredential
+			var err error
+			if req.CredentialSource == "live" {
+				source, err = usage.CaptureLiveQuotaCredential(ctx, h.vault, tools[req.Tool](), name)
+			} else {
+				source, err = usage.CaptureSavedQuotaCredential(h.vault, req.Tool, name)
+			}
 			if err != nil {
 				quotaFailure(&row, err)
 				return
@@ -290,8 +316,8 @@ func (h *Handlers) QueryQuota(ctx context.Context, req QuotaRequest) (*QuotaResp
 				return
 			}
 			var info *usage.UsageInfo
-			if h.quotaFetch != nil {
-				info, err = h.quotaFetch(ctx, source)
+			if saved, ok := source.(*usage.SavedQuotaCredential); ok && h.quotaFetch != nil {
+				info, err = h.quotaFetch(ctx, saved)
 			} else {
 				info, err = source.Fetch(ctx)
 			}
@@ -324,7 +350,8 @@ func (h *Handlers) QueryQuota(ctx context.Context, req QuotaRequest) (*QuotaResp
 	}
 	pending.Wait()
 	// A fast account may have finished while another request was still
-	// waiting on its provider. Its saved name can now refer to a new login.
+	// waiting on its provider. Its saved name or native source can now refer
+	// to a new login.
 	// Recheck every measured source at the batch publication boundary, just
 	// as the monitor does, and discard all numeric evidence after cancellation.
 	for index, source := range sources {
@@ -356,6 +383,14 @@ func quotaFailure(row *QuotaResult, err error) {
 	row.HeadroomPercent = nil
 	row.Windows = []QuotaWindow{}
 	switch {
+	case errors.Is(err, usage.ErrLiveQuotaUnsupported):
+		row.Status, row.Code, row.Message = "unsupported", "authentication_unsupported", "The current native login does not select a supported subscription session with the standard provider endpoint."
+	case errors.Is(err, usage.ErrLiveQuotaMismatch):
+		row.Code, row.Message = "credential_mismatch", "The current native login could not be proven to belong to the selected saved account. Confirm the account in its CLI and explicitly back it up before retrying."
+	case errors.Is(err, usage.ErrLiveQuotaChanged):
+		row.Status, row.Code, row.Message = "changed", "credential_changed", "The native login or its authentication policy changed during the request. Finish login or renewal in its CLI, then refresh quota."
+	case errors.Is(err, usage.ErrLiveQuotaExpired):
+		row.Code, row.Message = "credential_expired", "The current native access credential has expired. Renew it in its owning CLI, then refresh quota."
 	case errors.Is(err, usage.ErrSavedQuotaUnsupported):
 		row.Status, row.Code, row.Message = "unsupported", "authentication_unsupported", "This saved login does not select a supported subscription session with the standard provider endpoint."
 	case errors.Is(err, usage.ErrSavedQuotaChanged):

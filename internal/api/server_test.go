@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -23,11 +24,16 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 	caamsync "github.com/Dicklesworthstone/coding_agent_account_manager/internal/sync"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/usage"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/vaulttransfer"
 	"github.com/fsnotify/fsnotify"
 )
 
 func TestQuotaRouteRequiresExplicitBoundedAuthorizedRequest(t *testing.T) {
 	h := apiQuotaFixture(t, "codex", "work")
+	setAPIQuotaTransport(t, func(*http.Request) (*http.Response, error) {
+		t.Error("invalid live request attempted provider work")
+		return nil, errors.New("unexpected provider request")
+	})
 	requests := 0
 	h.quotaFetch = func(context.Context, *usage.SavedQuotaCredential) (*usage.UsageInfo, error) {
 		requests++
@@ -63,6 +69,13 @@ func TestQuotaRouteRequiresExplicitBoundedAuthorizedRequest(t *testing.T) {
 		`{"source":"vault","tool":"codex","profiles":["../work"]}`,
 		`{"source":"vault","tool":"codex","profiles":["_original"]}`,
 		`{"source":"vault","tool":"codex","profiles":[".hidden"]}`,
+		`{"source":"live","credential_source":"live","tool":"codex","profiles":["work"]}`,
+		`{"source":"vault","credential_source":"ambient","tool":"codex","profiles":["work"]}`,
+		`{"source":"vault","credential_source":true,"tool":"codex","profiles":["work"]}`,
+		`{"source":"vault","credential_source":"live","tool":"codex","profiles":["work","other"]}`,
+		`{"source":"vault","credential_source":"live","tool":"grok","profiles":["work"]}`,
+		`{"source":"vault","credential_source":"live","tool":"cursor","profiles":["work"]}`,
+		`{"source":"vault","credential_source":"live","tool":"agy","profiles":["work"]}`,
 		`{"source":"vault","tool":"codex","profiles":["work"],"token":"synthetic-secret"}`,
 		valid + ` {}`,
 		`{"source":"vault","tool":"codex","profiles":["` + strings.Repeat("x", 17000) + `"]}`,
@@ -87,11 +100,86 @@ func TestQuotaRouteRequiresExplicitBoundedAuthorizedRequest(t *testing.T) {
 	}
 	got := request(http.MethodPost, valid, true)
 	var result QuotaResponse
-	if got.Code != http.StatusOK || got.Header().Get("Cache-Control") != "no-store" || json.Unmarshal(got.Body.Bytes(), &result) != nil || len(result.Results) != 1 || result.Results[0].HeadroomPercent == nil || *result.Results[0].HeadroomPercent != 40 || requests != 1 {
+	if got.Code != http.StatusOK || got.Header().Get("Cache-Control") != "no-store" || json.Unmarshal(got.Body.Bytes(), &result) != nil || result.CredentialSource != "saved" || len(result.Results) != 1 || result.Results[0].HeadroomPercent == nil || *result.Results[0].HeadroomPercent != 40 || requests != 1 {
 		t.Fatalf("valid quota route: status=%d body=%s requests=%d", got.Code, got.Body.String(), requests)
 	}
 	if len(server.eventCh) != 0 {
 		t.Fatal("read-only quota falsely emitted a mutation event")
+	}
+}
+
+func TestQuotaRouteUsesExplicitLiveCredentialAndRejectsMismatch(t *testing.T) {
+	h, files := apiLiveQuotaFixture(t, "codex")
+	server, err := NewServer(Config{TokenPath: filepath.Join(t.TempDir(), "api-token")}, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requests := 0
+	setAPIQuotaTransport(t, func(req *http.Request) (*http.Response, error) {
+		requests++
+		if req.Method != http.MethodGet || req.URL.String() != "https://chatgpt.com/backend-api/wham/usage" || req.Header.Get("Authorization") != "Bearer synthetic-live-access" || req.Header.Get("ChatGPT-Account-Id") != "saved-workspace" {
+			t.Error("HTTP live quota request used an unrelated grant, endpoint, or account")
+		}
+		return apiQuotaHTTPResponse(req, `{"rate_limit":{"primary_window":{"used_percent":25,"reset_at":4070908800,"limit_window_seconds":18000}}}`), nil
+	})
+	for _, mismatch := range []bool{false, true} {
+		if mismatch {
+			writeAPIActivationFile(t, files.Files[0].Path, []byte(`{"auth_mode":"chatgpt","tokens":{"access_token":"synthetic-other-access","refresh_token":"synthetic-other-renewal","account_id":"saved-workspace"}}`))
+		}
+		before, err := vaulttransfer.Capture(filepath.Dir(h.vault.BasePath()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/actions/quota", strings.NewReader(`{"source":"vault","credential_source":"live","tool":"codex","profiles":["work"]}`))
+		r.Header.Set("Authorization", "Bearer "+server.Token())
+		w := httptest.NewRecorder()
+		server.handler().ServeHTTP(w, r)
+		var result QuotaResponse
+		if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" || json.Unmarshal(w.Body.Bytes(), &result) != nil || result.Source != "vault" || result.CredentialSource != "live" || result.Tool != "codex" || len(result.Results) != 1 {
+			t.Fatalf("HTTP live response lost source provenance: %d %s", w.Code, w.Body.String())
+		}
+		row := result.Results[0]
+		if mismatch {
+			if row.Status != "unavailable" || row.Code != "credential_mismatch" || row.HeadroomPercent != nil || len(row.Windows) != 0 {
+				t.Fatalf("native account mismatch was not visible: %+v", row)
+			}
+		} else if row.Status != "ok" || row.HeadroomPercent == nil || *row.HeadroomPercent != 75 {
+			t.Fatalf("renewed native quota missing from HTTP result: %+v", row)
+		}
+		if requests != 1 || len(server.eventCh) != 0 || strings.Contains(w.Body.String(), "synthetic-") || before.Check() != nil {
+			t.Fatal("read-only HTTP quota wrote local state, leaked a grant, or fell back after mismatch")
+		}
+	}
+}
+
+func TestQuotaRoutePropagatesLiveRequestCancellation(t *testing.T) {
+	h, _ := apiLiveQuotaFixture(t, "codex")
+	server, err := NewServer(Config{TokenPath: filepath.Join(t.TempDir(), "api-token")}, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	requests := 0
+	setAPIQuotaTransport(t, func(req *http.Request) (*http.Response, error) {
+		requests++
+		cancel()
+		if req.Context().Err() != context.Canceled {
+			t.Error("provider request did not inherit HTTP cancellation")
+		}
+		return apiQuotaHTTPResponse(req, `{"rate_limit":{"primary_window":{"used_percent":0,"reset_at":4070908800,"limit_window_seconds":18000}}}`), nil
+	})
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/actions/quota", strings.NewReader(`{"source":"vault","credential_source":"live","tool":"codex","profiles":["work"]}`)).WithContext(ctx)
+	r.Header.Set("Authorization", "Bearer "+server.Token())
+	w := httptest.NewRecorder()
+	server.handler().ServeHTTP(w, r)
+	var result QuotaResponse
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &result) != nil || result.CredentialSource != "live" || len(result.Results) != 1 || requests != 1 {
+		t.Fatalf("canceled live response missing: %d %s, requests=%d", w.Code, w.Body.String(), requests)
+	}
+	row := result.Results[0]
+	if row.Code != "quota_canceled" || row.Status != "unavailable" || row.HeadroomPercent != nil || len(row.Windows) != 0 || len(h.quotaSlots) != 0 || len(server.eventCh) != 0 {
+		t.Fatalf("HTTP cancellation retained capacity or leaked work: %+v", row)
 	}
 }
 
@@ -1235,6 +1323,27 @@ func TestStateNotificationsRearmNativeParentAndAtomicFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	awaitStateResync(t, server)
+}
+
+func TestQuotaNativePolicyChangesInvalidateMeasurements(t *testing.T) {
+	h, files := apiLiveQuotaFixture(t, "codex")
+	requests := 0
+	setAPIQuotaTransport(t, func(req *http.Request) (*http.Response, error) {
+		requests++
+		return apiQuotaHTTPResponse(req, `{"rate_limit":{"primary_window":{"used_percent":25,"reset_at":4070908800,"limit_window_seconds":18000}}}`), nil
+	})
+	req := QuotaRequest{Source: "vault", CredentialSource: "live", Tool: "codex", Profiles: []string{"work"}}
+	result, err := h.QueryQuota(context.Background(), req)
+	if err != nil || result == nil || len(result.Results) != 1 || result.Results[0].Status != "ok" {
+		t.Fatalf("initial native quota was not measured: %+v, %v", result, err)
+	}
+	server := stateNotificationServer(t, h)
+	writeStateFixture(t, filepath.Join(filepath.Dir(files.Files[0].Path), "config.toml"), "cli_auth_credentials_store = \"keyring\"\n")
+	awaitStateResync(t, server)
+	result, err = h.QueryQuota(context.Background(), req)
+	if err != nil || result == nil || len(result.Results) != 1 || result.Results[0].Status != "unsupported" || result.Results[0].HeadroomPercent != nil || len(result.Results[0].Windows) != 0 || requests != 1 {
+		t.Fatalf("changed native policy still measured the ignored file login: %+v, %v, requests=%d", result, err, requests)
+	}
 }
 
 func TestStateNotificationsObserveHealthIdentityAndAgentConfig(t *testing.T) {

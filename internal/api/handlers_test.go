@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -59,6 +60,394 @@ func apiQuotaFixture(t *testing.T, tool string, names ...string) *Handlers {
 	return NewHandlers(vault, health.NewStorage(filepath.Join(root, "health.json")), nil, profile.NewStore(filepath.Join(root, "profiles")))
 }
 
+func apiLiveQuotaFixture(t *testing.T, tool string) (*Handlers, authfile.AuthFileSet) {
+	t.Helper()
+	h := apiQuotaFixture(t, tool, "work")
+	root := filepath.Join(filepath.Dir(h.vault.BasePath()), "native")
+	t.Setenv("HOME", root)
+	t.Setenv("USERPROFILE", root)
+	t.Setenv("CODEX_HOME", filepath.Join(root, "codex"))
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(root, "claude"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
+	files := tools[tool]()
+	saved := []byte(`{"auth_mode":"chatgpt","tokens":{"access_token":"synthetic-saved-access","refresh_token":"synthetic-saved-renewal","account_id":"saved-workspace","expires_at":"2000-01-01T00:00:00Z"}}`)
+	live := []byte(`{"auth_mode":"chatgpt","tokens":{"access_token":"synthetic-live-access","refresh_token":"synthetic-saved-renewal","account_id":"saved-workspace","expires_at":"2099-01-01T00:00:00Z"}}`)
+	if tool == "claude" {
+		saved = apiActivationCredentials("synthetic-saved-access", 946684800000)
+		live = apiActivationCredentials("synthetic-live-access", 4070908800000)
+		writeAPIActivationBinding(t, h.vault.BackupPath(tool, "work", "meta.json"), saved, "work")
+	}
+	writeAPIActivationFile(t, h.vault.BackupPath(tool, "work", filepath.Base(files.Files[0].Path)), saved)
+	writeAPIActivationFile(t, files.Files[0].Path, live)
+	return h, files
+}
+
+type apiQuotaTransport func(*http.Request) (*http.Response, error)
+
+func (f apiQuotaTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func setAPIQuotaTransport(t *testing.T, transport apiQuotaTransport) {
+	t.Helper()
+	previous := http.DefaultTransport
+	http.DefaultTransport = transport
+	t.Cleanup(func() { http.DefaultTransport = previous })
+}
+
+func apiQuotaHTTPResponse(req *http.Request, body string) *http.Response {
+	return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}
+}
+
+func TestQuotaLiveUsesRenewedGrantWithoutMutation(t *testing.T) {
+	for _, tool := range []string{"claude", "codex"} {
+		t.Run(tool, func(t *testing.T) {
+			h, _ := apiLiveQuotaFixture(t, tool)
+			isolated, err := h.profiles.Create(tool, "work", "api-key")
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeAPIActivationFile(t, filepath.Join(isolated.BasePath, "auth.json"), []byte(`{"api_key":"synthetic-isolated-decoy"}`))
+			h.quotaFetch = func(context.Context, *usage.SavedQuotaCredential) (*usage.UsageInfo, error) {
+				t.Error("explicit native quota fell back to saved access")
+				return nil, errors.New("unexpected saved fetch")
+			}
+			before, err := vaulttransfer.Capture(filepath.Dir(h.vault.BasePath()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var requests []string
+			setAPIQuotaTransport(t, func(req *http.Request) (*http.Response, error) {
+				requests = append(requests, req.URL.Path)
+				if req.Method != http.MethodGet || req.URL.Scheme != "https" || req.Header.Get("Authorization") != "Bearer synthetic-live-access" {
+					t.Error("quota did not use only the selected native access in a read-only request")
+				}
+				if deadline, ok := req.Context().Deadline(); !ok || time.Until(deadline) > quotaRequestTimeout {
+					t.Error("identity or quota work escaped the request deadline")
+				}
+				if tool == "codex" {
+					if req.URL.Host != "chatgpt.com" || req.URL.Path != "/backend-api/wham/usage" || req.Header.Get("ChatGPT-Account-Id") != "saved-workspace" {
+						t.Error("native Codex quota lost its fixed endpoint or selected workspace")
+					}
+					return apiQuotaHTTPResponse(req, `{"rate_limit":{"primary_window":{"used_percent":25,"reset_at":4070908800,"limit_window_seconds":18000}}}`), nil
+				}
+				if req.URL.Host != "api.anthropic.com" {
+					t.Error("native Claude quota used an untrusted endpoint")
+				}
+				if req.URL.Path == "/api/oauth/profile" {
+					return apiQuotaHTTPResponse(req, `{"account":{"uuid":"account-work"},"organization":{"uuid":"organization-work"}}`), nil
+				}
+				if req.URL.Path != "/api/oauth/usage" {
+					t.Error("native quota attempted an unexpected endpoint")
+				}
+				return apiQuotaHTTPResponse(req, `{"five_hour":{"utilization":25,"resets_at":"2099-01-01T00:00:00Z"}}`), nil
+			})
+			result, err := h.QueryQuota(context.Background(), QuotaRequest{Source: "vault", CredentialSource: "live", Tool: tool, Profiles: []string{"work"}})
+			if err != nil || result == nil || result.Source != "vault" || result.CredentialSource != "live" || result.Tool != tool || len(result.Results) != 1 {
+				t.Fatalf("native quota response lost its source: %+v, %v", result, err)
+			}
+			row := result.Results[0]
+			if row.Profile != "work" || row.Status != "ok" || row.HeadroomPercent == nil || *row.HeadroomPercent != 75 || len(row.Windows) != 1 || row.Windows[0].UsedPercent == nil || *row.Windows[0].UsedPercent != 25 || row.Windows[0].ResetsAt == "" {
+				t.Fatalf("renewed native quota was not measured: %+v", row)
+			}
+			wantCalls := 1
+			if tool == "claude" {
+				wantCalls = 2
+			}
+			if len(requests) != wantCalls || before.Check() != nil {
+				t.Fatalf("quota contacted extra endpoints or wrote saved/native/health state: %v", requests)
+			}
+			encoded, err := json.Marshal(result)
+			if err != nil || bytes.Contains(encoded, []byte("synthetic-")) || bytes.Contains(encoded, []byte("saved-workspace")) || bytes.Contains(encoded, []byte(h.vault.BasePath())) {
+				t.Fatal("native quota response disclosed credentials or local paths")
+			}
+		})
+	}
+}
+
+func TestQuotaLiveRejectsUnprovenOrUnsupportedNativeSources(t *testing.T) {
+	for _, tc := range []struct {
+		name, tool, change, status, code string
+		identityCalls                    int
+	}{
+		{"different renewal grant", "codex", "renewal", "unavailable", "credential_mismatch", 0},
+		{"different selected workspace", "codex", "workspace", "unavailable", "credential_mismatch", 0},
+		{"Codex selected API key", "codex", "key", "unsupported", "authentication_unsupported", 0},
+		{"Codex keyring policy", "codex", "keyring", "unsupported", "authentication_unsupported", 0},
+		{"Codex custom backend", "codex", "endpoint", "unsupported", "authentication_unsupported", 0},
+		{"Codex expired access", "codex", "expired", "unavailable", "credential_expired", 0},
+		{"Claude selected API key", "claude", "key", "unsupported", "authentication_unsupported", 0},
+		{"Claude credential helper", "claude", "helper", "unsupported", "authentication_unsupported", 0},
+		{"Claude custom backend", "claude", "endpoint", "unsupported", "authentication_unsupported", 0},
+		{"Claude expired access", "claude", "expired", "unavailable", "credential_expired", 0},
+		{"Claude missing ownership proof", "claude", "proof", "unavailable", "credential_mismatch", 0},
+		{"Claude different organization", "claude", "organization", "unavailable", "credential_mismatch", 1},
+		{"missing native authority", "codex", "missing native", "unsupported", "authentication_unsupported", 0},
+		{"isolated names cannot replace vault ownership", "codex", "missing saved", "unavailable", "credential_unavailable", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, files := apiLiveQuotaFixture(t, tc.tool)
+			nativePath := files.Files[0].Path
+			body, err := os.ReadFile(nativePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch tc.change {
+			case "renewal":
+				writeAPIActivationFile(t, nativePath, bytes.ReplaceAll(body, []byte("synthetic-saved-renewal"), []byte("synthetic-other-renewal")))
+			case "workspace":
+				writeAPIActivationFile(t, nativePath, bytes.ReplaceAll(body, []byte("saved-workspace"), []byte("different-workspace")))
+			case "key":
+				if tc.tool == "codex" {
+					writeAPIActivationFile(t, nativePath, []byte(`{"auth_mode":"apikey","OPENAI_API_KEY":"synthetic-selected-key","tokens":{"access_token":"synthetic-ignored-cached-access","refresh_token":"synthetic-saved-renewal","account_id":"saved-workspace"}}`))
+				} else {
+					writeAPIActivationFile(t, filepath.Join(filepath.Dir(nativePath), "settings.json"), []byte(`{"env":{"ANTHROPIC_API_KEY":"synthetic-selected-key"}}`))
+				}
+			case "keyring":
+				writeAPIActivationFile(t, filepath.Join(filepath.Dir(nativePath), "config.toml"), []byte("cli_auth_credentials_store = \"keyring\"\n"))
+			case "helper":
+				writeAPIActivationFile(t, filepath.Join(filepath.Dir(nativePath), "settings.json"), []byte(`{"apiKeyHelper":"must-not-run"}`))
+			case "endpoint":
+				if tc.tool == "codex" {
+					writeAPIActivationFile(t, filepath.Join(filepath.Dir(nativePath), "config.toml"), []byte("chatgpt_base_url = \"https://untrusted.example.test\"\n"))
+				} else {
+					writeAPIActivationFile(t, filepath.Join(filepath.Dir(nativePath), "settings.json"), []byte(`{"env":{"ANTHROPIC_BASE_URL":"https://untrusted.example.test"}}`))
+				}
+			case "expired":
+				if tc.tool == "codex" {
+					writeAPIActivationFile(t, nativePath, bytes.ReplaceAll(body, []byte("2099-01-01"), []byte("2000-01-01")))
+				} else {
+					writeAPIActivationFile(t, nativePath, apiActivationCredentials("synthetic-live-access", 946684800000))
+				}
+			case "proof":
+				writeAPIActivationFile(t, h.vault.BackupPath(tc.tool, "work", "meta.json"), []byte(`{}`))
+			case "missing native":
+				if err := os.Rename(nativePath, nativePath+".previous"); err != nil {
+					t.Fatal(err)
+				}
+			case "missing saved":
+				dir := filepath.Dir(h.vault.BackupPath(tc.tool, "work", "auth.json"))
+				if err := os.Rename(dir, dir+"-previous"); err != nil {
+					t.Fatal(err)
+				}
+				isolated, err := h.profiles.Create(tc.tool, "work", "oauth")
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeAPIActivationFile(t, filepath.Join(isolated.BasePath, "codex_home", "auth.json"), body)
+			}
+			t.Setenv("OPENAI_API_KEY", "synthetic-ambient-key")
+			t.Setenv("ANTHROPIC_API_KEY", "synthetic-ambient-key")
+			t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "synthetic-ambient-access")
+			before, err := vaulttransfer.Capture(filepath.Dir(h.vault.BasePath()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			requests := 0
+			setAPIQuotaTransport(t, func(req *http.Request) (*http.Response, error) {
+				requests++
+				if tc.change != "organization" || req.URL.Host != "api.anthropic.com" || req.URL.Path != "/api/oauth/profile" || req.Header.Get("Authorization") != "Bearer synthetic-live-access" {
+					t.Error("unusable native source reached quota, refresh or unrelated identity work")
+					return nil, errors.New("synthetic-provider-secret")
+				}
+				return apiQuotaHTTPResponse(req, `{"account":{"uuid":"account-work"},"organization":{"uuid":"another-organization"}}`), nil
+			})
+			h.quotaFetch = func(context.Context, *usage.SavedQuotaCredential) (*usage.UsageInfo, error) {
+				t.Error("rejected native source fell back to the saved login")
+				return nil, errors.New("synthetic-saved-secret")
+			}
+			result, err := h.QueryQuota(context.Background(), QuotaRequest{Source: "vault", CredentialSource: "live", Tool: tc.tool, Profiles: []string{"work"}})
+			if err != nil || result == nil || result.CredentialSource != "live" || len(result.Results) != 1 {
+				t.Fatalf("invalid native result: %+v, %v", result, err)
+			}
+			row := result.Results[0]
+			if row.Status != tc.status || row.Code != tc.code || row.HeadroomPercent != nil || len(row.Windows) != 0 || requests != tc.identityCalls {
+				t.Fatalf("native failure was not isolated: %+v, requests=%d", row, requests)
+			}
+			encoded, err := json.Marshal(result)
+			if err != nil || bytes.Contains(encoded, []byte("synthetic-")) || before.Check() != nil {
+				t.Fatal("rejected quota disclosed credentials or wrote native/saved state")
+			}
+		})
+	}
+}
+
+func TestQuotaCredentialSourceNeverFallsBack(t *testing.T) {
+	for _, source := range []string{"", "saved", "live"} {
+		for _, status := range []int{http.StatusOK, http.StatusUnauthorized} {
+			t.Run(fmt.Sprintf("source=%s/status=%d", source, status), func(t *testing.T) {
+				h, _ := apiLiveQuotaFixture(t, "codex")
+				before, err := vaulttransfer.Capture(filepath.Dir(h.vault.BasePath()))
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantSource, wantToken := "saved", "Bearer synthetic-saved-access"
+				if source == "live" {
+					wantSource, wantToken = "live", "Bearer synthetic-live-access"
+				}
+				requests := 0
+				setAPIQuotaTransport(t, func(req *http.Request) (*http.Response, error) {
+					requests++
+					if req.Method != http.MethodGet || req.URL.Host != "chatgpt.com" || req.URL.Path != "/backend-api/wham/usage" || req.Header.Get("Authorization") != wantToken {
+						t.Error("quota used a different source or attempted renewal")
+					}
+					response := apiQuotaHTTPResponse(req, `{"rate_limit":{"primary_window":{"used_percent":60,"reset_at":4070908800,"limit_window_seconds":18000}}}`)
+					if status != http.StatusOK {
+						response = apiQuotaHTTPResponse(req, `{"error":"synthetic-provider-secret"}`)
+					}
+					response.StatusCode = status
+					return response, nil
+				})
+				result, err := h.QueryQuota(context.Background(), QuotaRequest{Source: "vault", CredentialSource: source, Tool: "codex", Profiles: []string{"work"}})
+				if err != nil || result == nil || result.Source != "vault" || result.CredentialSource != wantSource || len(result.Results) != 1 || requests != 1 {
+					t.Fatalf("quota source was not explicit and stable: %+v, %v, requests=%d", result, err, requests)
+				}
+				row := result.Results[0]
+				if status == http.StatusOK {
+					if row.Status != "ok" || row.HeadroomPercent == nil || *row.HeadroomPercent != 40 {
+						t.Fatalf("selected source not measured: %+v", row)
+					}
+				} else if row.Status != "unavailable" || row.HeadroomPercent != nil || len(row.Windows) != 0 {
+					t.Fatalf("rejected access retained quota: %+v", row)
+				}
+				encoded, err := json.Marshal(result)
+				if err != nil || bytes.Contains(encoded, []byte("synthetic-")) || before.Check() != nil {
+					t.Fatal("selected source failure disclosed credentials or mutated stored state")
+				}
+			})
+		}
+	}
+}
+
+func TestQuotaLiveDiscardsChangedSourcesDuringIdentityAndQuota(t *testing.T) {
+	for _, tool := range []string{"claude", "codex"} {
+		for _, change := range []string{"saved credentials", "saved directory", "native credentials", "native policy"} {
+			for _, phase := range []string{"identity", "quota"} {
+				if tool == "codex" && phase == "identity" {
+					continue
+				}
+				t.Run(tool+"/"+change+"/"+phase, func(t *testing.T) {
+					h, files := apiLiveQuotaFixture(t, tool)
+					requests := 0
+					setAPIQuotaTransport(t, func(req *http.Request) (*http.Response, error) {
+						requests++
+						identityRequest := req.URL.Path == "/api/oauth/profile"
+						if identityRequest == (phase == "identity") {
+							path := files.Files[0].Path
+							switch change {
+							case "saved credentials":
+								path = h.vault.BackupPath(tool, "work", filepath.Base(path))
+								writeAPIActivationFile(t, path, []byte(`{"token":"synthetic-new-saved-account"}`))
+							case "saved directory":
+								dir := filepath.Dir(h.vault.BackupPath(tool, "work", filepath.Base(path)))
+								if err := os.Rename(dir, dir+"-previous"); err != nil {
+									return nil, err
+								}
+								writeAPIActivationFile(t, filepath.Join(dir, filepath.Base(path)), []byte(`{"token":"synthetic-new-saved-account"}`))
+							case "native credentials":
+								writeAPIActivationFile(t, path, []byte(`{"token":"synthetic-new-native-account"}`))
+							case "native policy":
+								if tool == "codex" {
+									writeAPIActivationFile(t, filepath.Join(filepath.Dir(path), "config.toml"), []byte("cli_auth_credentials_store = \"keyring\"\n"))
+								} else {
+									writeAPIActivationFile(t, filepath.Join(filepath.Dir(path), "settings.json"), []byte(`{"apiKeyHelper":"must-not-run"}`))
+								}
+							}
+						}
+						if identityRequest {
+							return apiQuotaHTTPResponse(req, `{"account":{"uuid":"account-work"},"organization":{"uuid":"organization-work"}}`), nil
+						}
+						if tool == "codex" {
+							return apiQuotaHTTPResponse(req, `{"rate_limit":{"primary_window":{"used_percent":0,"reset_at":4070908800,"limit_window_seconds":18000}}}`), nil
+						}
+						return apiQuotaHTTPResponse(req, `{"five_hour":{"utilization":0,"resets_at":"2099-01-01T00:00:00Z"}}`), nil
+					})
+					result, err := h.QueryQuota(context.Background(), QuotaRequest{Source: "vault", CredentialSource: "live", Tool: tool, Profiles: []string{"work"}})
+					if err != nil || result == nil || len(result.Results) != 1 {
+						t.Fatalf("quota response missing: %+v, %v", result, err)
+					}
+					wantCalls := 1
+					if tool == "claude" && phase == "quota" {
+						wantCalls = 2
+					}
+					row := result.Results[0]
+					if row.Status != "changed" || row.Code != "credential_changed" || row.HeadroomPercent != nil || len(row.Windows) != 0 || requests != wantCalls {
+						t.Fatalf("changed source retained quota or continued after identity drift: %+v, requests=%d", row, requests)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestQuotaLiveIdentitySharesSlotsAndQueuedCancellation(t *testing.T) {
+	h, _ := apiLiveQuotaFixture(t, "claude")
+	before, err := vaulttransfer.Capture(filepath.Dir(h.vault.BasePath()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	entered := make(chan string, quotaConcurrency)
+	var savedCalls, identityCalls, quotaCalls atomic.Int32
+	h.quotaFetch = func(ctx context.Context, _ *usage.SavedQuotaCredential) (*usage.UsageInfo, error) {
+		savedCalls.Add(1)
+		entered <- "saved"
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	setAPIQuotaTransport(t, func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path != "/api/oauth/profile" {
+			quotaCalls.Add(1)
+			return nil, errors.New("quota must not run after canceled ownership verification")
+		}
+		identityCalls.Add(1)
+		if deadline, ok := req.Context().Deadline(); !ok || time.Until(deadline) > 5*time.Second {
+			t.Error("native identity verification lost its bounded context")
+		}
+		entered <- "live"
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	})
+	done := make(chan *QuotaResponse, quotaConcurrency)
+	for _, source := range []string{"saved", "live", "saved", "live"} {
+		go func(source string) {
+			response, _ := h.QueryQuota(ctx, QuotaRequest{Source: "vault", CredentialSource: source, Tool: "claude", Profiles: []string{"work"}})
+			done <- response
+		}(source)
+	}
+	for range quotaConcurrency {
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("saved and native requests did not fill shared slots")
+		}
+	}
+	queued, cancelQueued := context.WithCancel(context.Background())
+	defer cancelQueued()
+	timer := time.AfterFunc(25*time.Millisecond, cancelQueued)
+	defer timer.Stop()
+	result, err := h.QueryQuota(queued, QuotaRequest{Source: "vault", CredentialSource: "live", Tool: "claude", Profiles: []string{"work"}})
+	if err != nil || result == nil || result.CredentialSource != "live" || len(result.Results) != 1 || result.Results[0].Code != "quota_canceled" || result.Results[0].HeadroomPercent != nil {
+		t.Fatalf("queued native request did not cancel: %+v, %v", result, err)
+	}
+	if savedCalls.Load() != 2 || identityCalls.Load() != 2 || quotaCalls.Load() != 0 || len(h.quotaSlots) != quotaConcurrency {
+		t.Fatalf("native identity escaped shared slot limit: saved=%d identity=%d quota=%d slots=%d", savedCalls.Load(), identityCalls.Load(), quotaCalls.Load(), len(h.quotaSlots))
+	}
+	cancel()
+	for range quotaConcurrency {
+		select {
+		case result := <-done:
+			if result == nil || len(result.Results) != 1 || result.Results[0].Code != "quota_canceled" || result.Results[0].HeadroomPercent != nil || len(result.Results[0].Windows) != 0 {
+				t.Fatalf("canceled identity/provider work retained a measurement: %+v", result)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("cancellation did not join native identity and saved provider work")
+		}
+	}
+	if len(h.quotaSlots) != 0 || quotaCalls.Load() != 0 || before.Check() != nil {
+		t.Fatal("cancellation leaked provider slots, continued to quota, or wrote source state")
+	}
+}
+
 func TestQuotaMeasuresSelectedVaultWithoutMutation(t *testing.T) {
 	for _, tool := range []string{"claude", "codex", "grok", "cursor", "agy"} {
 		t.Run(tool, func(t *testing.T) {
@@ -75,7 +464,7 @@ func TestQuotaMeasuresSelectedVaultWithoutMutation(t *testing.T) {
 				}, nil
 			}
 			result, err := h.QueryQuota(context.Background(), QuotaRequest{Source: "vault", Tool: tool, Profiles: []string{"work"}})
-			if err != nil || result.Source != "vault" || result.Tool != tool || len(result.Results) != 1 {
+			if err != nil || result.Source != "vault" || result.CredentialSource != "saved" || result.Tool != tool || len(result.Results) != 1 {
 				t.Fatalf("quota = %+v, %v", result, err)
 			}
 			row := result.Results[0]
