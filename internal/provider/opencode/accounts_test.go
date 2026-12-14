@@ -1,6 +1,7 @@
 package opencode
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -391,6 +392,17 @@ func runOpenCodeCloneFixture() error {
 		return err
 	}
 	mode := os.Getenv("CAAM_TEST_CLONE_MODE")
+	if mode == "changed-output" {
+		files, err := filepath.Glob(filepath.Join(trace, ".caam-opencode-backup-*"))
+		if err != nil {
+			return err
+		}
+		for _, path := range files {
+			if err := os.WriteFile(path, []byte("INDEPENDENT-OUTPUT"), 0600); err != nil {
+				return err
+			}
+		}
+	}
 	db := filepath.Join(home, ".local", "share", "opencode", "opencode.db")
 	var entries []credential
 	if data, err := os.ReadFile(db); err == nil {
@@ -459,6 +471,18 @@ func runOpenCodeCloneFixture() error {
 					return err
 				}
 				if err := os.WriteFile(path, []byte(strings.ReplaceAll(string(data), "SYNTHETIC-KEY", "REPLACED-KEY")), 0600); err != nil {
+					return err
+				}
+			}
+		}
+		if mode == "changed-backup" && home != origin {
+			if _, err := os.Stat(filepath.Join(home, "..", "profile.json")); err == nil {
+				path := os.Getenv("CAAM_TEST_BACKUP_PATH")
+				data, err := os.ReadFile(path)
+				if err != nil {
+					return err
+				}
+				if err := os.WriteFile(path, append(data, '\n'), 0600); err != nil {
 					return err
 				}
 			}
@@ -626,6 +650,304 @@ func TestCloneProfileUsesNativeAccounts(t *testing.T) {
 				if err != nil || string(data) != "PREVIOUS-PROFILE" {
 					t.Fatal("forced clone did not retain the prior profile")
 				}
+			}
+		})
+	}
+}
+
+type accountBackupFixture struct {
+	store     *profile.Store
+	source    *profile.Profile
+	root      string
+	database  string
+	backup    string
+	inventory string
+}
+
+func newAccountBackupFixture(t *testing.T) accountBackupFixture {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX native account helper")
+	}
+	f := accountBackupFixture{root: t.TempDir()}
+	f.store = profile.NewStore(filepath.Join(f.root, "profiles"))
+	var err error
+	f.source, err = f.store.Create("opencode", "source", "oauth")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.source.Description, f.source.Tags = "Portable work account", []string{"work"}
+	f.source.BrowserCommand = "DO-NOT-TRANSFER"
+	f.source.Metadata["local-script"] = "DO-NOT-TRANSFER"
+	if err := f.source.Save(); err != nil {
+		t.Fatal(err)
+	}
+	f.inventory = `[{"id":"a_key","integrationID":"ai","label":"PRIVATE-A","active":false,"value":{"type":"key","key":"SYNTHETIC-KEY"}},{"id":"z_oauth","integrationID":"ai","label":"PRIVATE-B","active":true,"value":{"type":"oauth","methodID":"browser","access":"SYNTHETIC-ACCESS","refresh":"SYNTHETIC-REFRESH","expires":1893456000000,"metadata":{"tenant":"PRIVATE-TENANT"}}},{"id":"other","integrationID":"other","label":"PRIVATE-C","active":true,"value":{"type":"key","key":"SYNTHETIC-OTHER"}}]`
+	f.database = filepath.Join(f.source.HomePath(), ".local", "share", "opencode", "opencode.db")
+	if err := os.MkdirAll(filepath.Dir(f.database), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f.database, []byte(f.inventory), 0600); err != nil {
+		t.Fatal(err)
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := "#!/bin/sh\nexec '" + strings.ReplaceAll(executable, "'", "'\\''") + "' -test.run=^TestOpenCodeCloneFixture$ -- \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(f.root, "opencode"), []byte(body), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", f.root+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("CAAM_TEST_OPENCODE_CLONE", "1")
+	t.Setenv("CAAM_TEST_CLONE_SOURCE", f.source.HomePath())
+	t.Setenv("CAAM_TEST_CLONE_TRACE", f.root)
+	t.Setenv("CAAM_TEST_CLONE_MODE", "success")
+	t.Setenv("OPENCODE_DB", "HOST-DATABASE-MUST-STAY-CLOSED")
+	f.backup = filepath.Join(f.root, "accounts.json")
+	t.Setenv("CAAM_TEST_BACKUP_PATH", f.backup)
+	return f
+}
+
+func TestAccountBackupRoundTrip(t *testing.T) {
+	f := newAccountBackupFixture(t)
+	count, err := ExportProfile(t.Context(), f.store, "source", f.backup, nil)
+	if err != nil || count != 3 {
+		t.Fatalf("export failed: %d %v", count, err)
+	}
+	info, err := os.Stat(f.backup)
+	if err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("backup not private: %v", err)
+	}
+	data, err := os.ReadFile(f.backup)
+	if err != nil || bytes.Contains(data, []byte("DO-NOT-TRANSFER")) || !bytes.Contains(data, []byte("SYNTHETIC-REFRESH")) {
+		t.Fatal("backup lost credentials or copied executable profile settings")
+	}
+	other := profile.NewStore(filepath.Join(t.TempDir(), "profiles"))
+	result, err := ImportProfile(t.Context(), other, "restored", f.backup, false, nil)
+	if err != nil || result.Accounts != 3 || result.Profile.IsLocked() {
+		t.Fatalf("restore failed: %+v %v", result, err)
+	}
+	restored, err := other.Load("opencode", "restored")
+	if err != nil || restored.AuthMode != "oauth" || restored.Description != f.source.Description ||
+		!reflect.DeepEqual(restored.Tags, f.source.Tags) || restored.BrowserCommand != "" || len(restored.Metadata) != 0 {
+		t.Fatal("restore did not retain only portable metadata")
+	}
+	actual, err := os.ReadFile(filepath.Join(restored.HomePath(), ".local", "share", "opencode", "opencode.db"))
+	var want, got []credential
+	if err != nil || json.Unmarshal([]byte(f.inventory), &want) != nil || json.Unmarshal(actual, &got) != nil || !reflect.DeepEqual(want, got) {
+		t.Fatal("restored database lost an inactive account, OAuth metadata or the original selection")
+	}
+	for _, path := range []string{f.database, f.backup} {
+		current, err := os.ReadFile(path)
+		expected := data
+		if path == f.database {
+			expected = []byte(f.inventory)
+		}
+		if err != nil || !bytes.Equal(current, expected) {
+			t.Fatal("backup or restore modified its source")
+		}
+	}
+	calls, err := os.ReadFile(filepath.Join(f.root, "calls"))
+	if err != nil || strings.Count(string(calls), "import\n") != 1 || !strings.Contains(string(calls), "switch ai z_oauth\n") {
+		t.Fatal("restore did not import and restore the native selection")
+	}
+}
+
+func TestAccountBackupExportRefusesChangedSourcesAndOutput(t *testing.T) {
+	for _, scenario := range []string{"existing", "claimed", "credential", "registration", "directory", "prepared-output", "canceled", "encoded-limit", "encoded-empty", "inside-store", "locked"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newAccountBackupFixture(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if scenario == "existing" {
+				if err := os.WriteFile(f.backup, []byte("PREVIOUS-BACKUP"), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if scenario == "inside-store" {
+				f.backup = filepath.Join(f.source.HomePath(), "backup.json")
+			}
+			if scenario == "locked" {
+				if err := f.source.Lock(); err != nil {
+					t.Fatal(err)
+				}
+				defer f.source.Unlock()
+			}
+			if scenario == "directory" {
+				parent := filepath.Join(f.root, "destination")
+				if err := os.Mkdir(parent, 0700); err != nil {
+					t.Fatal(err)
+				}
+				f.backup = filepath.Join(parent, "accounts.json")
+			}
+			if scenario == "prepared-output" {
+				t.Setenv("CAAM_TEST_CLONE_MODE", "changed-output")
+			}
+			encode := func(data []byte) ([]byte, error) {
+				switch scenario {
+				case "claimed":
+					return data, os.WriteFile(f.backup, []byte("PREVIOUS-BACKUP"), 0644)
+				case "credential":
+					return data, os.WriteFile(f.database, []byte(strings.ReplaceAll(f.inventory, "SYNTHETIC-KEY", "REPLACED-KEY")), 0600)
+				case "registration":
+					f.source.Description = "independent change"
+					return data, f.source.Save()
+				case "directory":
+					parent := filepath.Dir(f.backup)
+					if err := os.Rename(parent, parent+"-previous"); err != nil {
+						return nil, err
+					}
+					return data, os.Mkdir(parent, 0700)
+				case "canceled":
+					cancel()
+				case "encoded-limit":
+					return make([]byte, accountBackupMaxFile+1), nil
+				case "encoded-empty":
+					return nil, nil
+				}
+				return data, nil
+			}
+			count, err := ExportProfile(ctx, f.store, "source", f.backup, encode)
+			if err == nil || count != 0 || strings.Contains(err.Error(), "SYNTHETIC") || strings.Contains(err.Error(), "PRIVATE") {
+				t.Fatalf("unsafe export accepted or leaked a credential: %d %v", count, err)
+			}
+			if scenario == "canceled" && !errors.Is(err, context.Canceled) {
+				t.Fatalf("cancellation lost: %v", err)
+			}
+			data, readErr := os.ReadFile(f.backup)
+			if scenario == "existing" || scenario == "claimed" {
+				if readErr != nil || string(data) != "PREVIOUS-BACKUP" {
+					t.Fatal("export replaced the existing output")
+				}
+			} else if !errors.Is(readErr, os.ErrNotExist) {
+				t.Fatal("failed export published an output")
+			}
+			if scenario != "locked" && f.source.IsLocked() {
+				t.Fatal("export left the source locked")
+			}
+		})
+	}
+}
+
+func TestAccountBackupImportPreservesPreviousProfile(t *testing.T) {
+	for _, scenario := range []string{"occupied", "forced", "locked", "interrupted", "altered-account", "wrong-selection", "changed-backup", "canceled"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newAccountBackupFixture(t)
+			if _, err := ExportProfile(t.Context(), f.store, "source", f.backup, nil); err != nil {
+				t.Fatal(err)
+			}
+			previous, err := f.store.Create("opencode", "target", "api-key")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(previous.HomePath(), "sentinel"), []byte("PREVIOUS-PROFILE"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "locked" {
+				if err := previous.Lock(); err != nil {
+					t.Fatal(err)
+				}
+				defer previous.Unlock()
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if scenario == "canceled" {
+				cancel()
+			}
+			t.Setenv("CAAM_TEST_CLONE_MODE", scenario)
+			result, err := ImportProfile(ctx, f.store, "target", f.backup, scenario != "occupied", nil)
+			location := previous.HomePath()
+			if scenario == "forced" {
+				if err != nil || result.Accounts != 3 || result.BackupPath == "" || result.Profile.IsLocked() {
+					t.Fatalf("forced restore failed: %+v %v", result, err)
+				}
+				location = filepath.Join(result.BackupPath, "home")
+			} else if err == nil || result != nil || strings.Contains(err.Error(), "PRIVATE") || strings.Contains(err.Error(), "SYNTHETIC") {
+				t.Fatalf("failed restore was published or exposed credentials: %+v %v", result, err)
+			}
+			data, err := os.ReadFile(filepath.Join(location, "sentinel"))
+			if err != nil || string(data) != "PREVIOUS-PROFILE" {
+				t.Fatal("restore lost the complete prior profile")
+			}
+		})
+	}
+}
+
+func TestAccountBackupRejectsInvalidInputBeforeNativeWork(t *testing.T) {
+	const valid = `{"format":"caam-opencode-accounts","version":1,"accounts":[{"id":"one","integrationID":"ai","label":"PRIVATE","active":true,"value":{"type":"key","key":"SYNTHETIC"}}]}`
+	for name, input := range map[string]string{
+		"not-json":         "PRIVATE",
+		"empty":            "",
+		"unsupported":      strings.Replace(valid, `"version":1`, `"version":2`, 1),
+		"wrong-format":     strings.Replace(valid, `caam-opencode-accounts`, `native-export`, 1),
+		"duplicate-field":  strings.Replace(valid, `"version":1`, `"version":1,"VERSION":1`, 1),
+		"unknown-field":    strings.Replace(valid, `"version":1`, `"version":1,"command":"PRIVATE"`, 1),
+		"empty-accounts":   `{"format":"caam-opencode-accounts","version":1,"accounts":[]}`,
+		"duplicate-id":     strings.Replace(valid, `}]}`, `},{"id":"one","integrationID":"other","label":"PRIVATE","active":true,"value":{"type":"key","key":"OTHER"}}]}`, 1),
+		"no-selection":     strings.Replace(valid, `"active":true`, `"active":false`, 1),
+		"null-selection":   strings.Replace(valid, `"active":true`, `"active":null`, 1),
+		"two-selections":   strings.Replace(valid, `}]}`, `},{"id":"two","integrationID":"ai","label":"PRIVATE","active":true,"value":{"type":"key","key":"OTHER"}}]}`, 1),
+		"ambiguous-value":  strings.Replace(valid, `"key":"SYNTHETIC"`, `"key":"SYNTHETIC","KEY":"OTHER"`, 1),
+		"external-account": strings.Replace(valid, `"type":"key"`, `"type":"external"`, 1),
+		"option-id":        strings.Replace(valid, `"id":"one"`, `"id":"--help"`, 1),
+		"invalid-tags":     strings.Replace(valid, `"version":1`, `"version":1,"tags":["invalid/tag"]`, 1),
+		"duplicate-tags":   strings.Replace(valid, `"version":1`, `"version":1,"tags":["work","work"]`, 1),
+		"plain-limit":      valid + strings.Repeat(" ", accountBackupMaxPlain),
+		"file-limit":       valid + strings.Repeat(" ", accountBackupMaxFile),
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, "input.json")
+			if err := os.WriteFile(path, []byte(input), 0600); err != nil {
+				t.Fatal(err)
+			}
+			store := profile.NewStore(filepath.Join(root, "profiles"))
+			if result, err := ImportProfile(t.Context(), store, "restored", path, false, nil); err == nil || result != nil || strings.Contains(err.Error(), "PRIVATE") || strings.Contains(err.Error(), "SYNTHETIC") {
+				t.Fatalf("invalid input accepted or exposed: %+v %v", result, err)
+			}
+			if _, err := os.Stat(store.BasePath()); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("invalid backup reached native work or profile preparation")
+			}
+		})
+	}
+}
+
+func TestAccountBackupTransformHooksRemainBoundToSource(t *testing.T) {
+	for _, scenario := range []string{"roundtrip", "file-change", "decoded-limit", "decode-error", "symlink"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newAccountBackupFixture(t)
+			encode := func(data []byte) ([]byte, error) { return append([]byte("fixture-wrapper\n"), data...), nil }
+			if _, err := ExportProfile(t.Context(), f.store, "source", f.backup, encode); err != nil {
+				t.Fatal(err)
+			}
+			input := f.backup
+			if scenario == "symlink" {
+				input = filepath.Join(f.root, "linked.json")
+				if err := os.Symlink(f.backup, input); err != nil {
+					t.Fatal(err)
+				}
+			}
+			decode := func(data []byte) ([]byte, error) {
+				switch scenario {
+				case "file-change":
+					if err := os.WriteFile(f.backup, append(data, '\n'), 0600); err != nil {
+						return nil, err
+					}
+				case "decoded-limit":
+					return make([]byte, accountBackupMaxPlain+1), nil
+				case "decode-error":
+					return nil, errors.New("invalid wrapper")
+				}
+				return bytes.TrimPrefix(data, []byte("fixture-wrapper\n")), nil
+			}
+			result, err := ImportProfile(t.Context(), f.store, "target", input, false, decode)
+			if scenario == "roundtrip" {
+				if err != nil || result.Accounts != 3 {
+					t.Fatalf("bounded transform failed: %+v %v", result, err)
+				}
+			} else if err == nil || result != nil || f.store.Exists("opencode", "target") {
+				t.Fatalf("invalid transformed backup was published: %+v %v", result, err)
 			}
 		})
 	}

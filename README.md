@@ -2189,6 +2189,38 @@ If the same ID already has different credentials, CAAM stops. A failed
 switch after import can leave the new account stored but inactive. Inspect
 both lists before retrying. CAAM never attempts logout to undo an import.
 
+Back up a stopped isolated V2 profile or restore it on another machine with:
+
+```bash
+caam opencode export work --output work-opencode.json
+caam opencode import work-opencode.json restored
+caam opencode list --profile restored
+
+# Encrypt all accounts and their labels; enter the passphrase at the terminal.
+caam opencode export work --output work-opencode.enc.json --encrypt
+caam opencode import work-opencode.enc.json restored-encrypted
+
+# For automation, provide a passphrase through an explicitly named variable.
+caam opencode export work --output scheduled-opencode.enc.json --encrypt --password-env CAAM_BACKUP_PASSWORD
+caam opencode import scheduled-opencode.enc.json restored --password-env CAAM_BACKUP_PASSWORD
+```
+
+The private backup contains every stored API-key and OAuth account, including
+inactive accounts, the selected ID for each integration, description and tags.
+Plaintext exports contain reusable credentials. `--encrypt` protects the entire
+backup with AES-256-GCM and Argon2id in one file, including its metadata; no
+sidecar is needed. Import detects encryption from the contents and rejects
+wrong passphrases, tampering and unsupported encryption parameters before
+starting OpenCode. Passphrases are never printed or included in child command
+arguments, and a named passphrase environment variable is removed from the
+native child's inherited environment. Export refuses an existing output file. Import
+creates a fresh native database and verifies its complete account inventory
+before publishing the profile. `--force` retains the complete previous profile
+and prints its recovery path; a running profile cannot be replaced. Service
+registrations, SQLite files, native configuration, caches and sessions do not
+travel with the backup. The host database is not activated, and the restored
+OAuth credentials still share the original grant.
+
 File-backed OpenCode vault commands apply only to legacy `auth.json`.
 When a database is present or `OPENCODE_DB` is set, CAAM refuses to treat
 that file as the live selection. For a verified legacy client that still

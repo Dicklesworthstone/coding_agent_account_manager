@@ -28,6 +28,15 @@ type Accounts struct {
 	check  func() error
 }
 
+type backupSecretEnvironmentKey struct{}
+
+// WithBackupSecretEnvironment keeps an explicitly named backup passphrase
+// variable out of isolated native subprocesses. The CAAM process environment
+// is unchanged, and the profile's own required paths are still applied last.
+func WithBackupSecretEnvironment(ctx context.Context, name string) context.Context {
+	return context.WithValue(ctx, backupSecretEnvironmentKey{}, name)
+}
+
 // NativeAccounts uses the caller's native data directory and database.
 func NativeAccounts() (*Accounts, error) {
 	home, err := os.UserHomeDir()
@@ -57,7 +66,11 @@ func ProfileAccounts(ctx context.Context, p *profile.Profile, check func() error
 		return nil, err
 	}
 	home := changes.Set["HOME"]
-	return newAccounts(home, provider.MergeEnvironment(os.Environ(), changes, nil), func() error {
+	inherited := os.Environ()
+	if name, _ := ctx.Value(backupSecretEnvironmentKey{}).(string); name != "" {
+		inherited = provider.MergeEnvironment(inherited, provider.EnvironmentChanges{Unset: []string{name}}, nil)
+	}
+	return newAccounts(home, provider.MergeEnvironment(inherited, changes, nil), func() error {
 		if err := check(); err != nil {
 			return err
 		}

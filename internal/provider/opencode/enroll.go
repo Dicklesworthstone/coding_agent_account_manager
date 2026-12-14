@@ -1,6 +1,7 @@
 package opencode
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,10 +10,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"strings"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/fsutil"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
 )
@@ -217,35 +220,20 @@ func CloneProfile(ctx context.Context, store *profile.Store, sourceName, targetN
 		if err != nil {
 			return err
 		}
-		captured, err := from.cloneInventory(ctx)
+		captured, err := from.portableInventory(ctx)
 		if err != nil {
 			return fmt.Errorf("inspect OpenCode clone source: %w", err)
 		}
 		if len(captured) == 0 {
 			return errors.New("OpenCode source has no stored accounts to clone")
 		}
-		integrations := make([]string, 0, len(captured))
-		for integration := range captured {
-			integrations = append(integrations, integration)
-		}
-		sort.Strings(integrations)
-		var credentials []credential
-		for _, integration := range integrations {
-			ids := make([]string, 0, len(captured[integration].byID))
-			for id := range captured[integration].byID {
-				ids = append(ids, id)
-			}
-			sort.Strings(ids)
-			for _, id := range ids {
-				credentials = append(credentials, captured[integration].byID[id])
-			}
-		}
+		credentials := inventoryCredentials(captured)
 		payload, err := json.Marshal(credentials)
 		if err != nil || len(payload) > 2<<20 {
 			return errors.New("OpenCode clone account inventory is too large or invalid")
 		}
 		unchangedSource := func() error {
-			current, err := from.cloneInventory(ctx)
+			current, err := from.portableInventory(ctx)
 			if err != nil {
 				return err
 			}
@@ -267,51 +255,7 @@ func CloneProfile(ctx context.Context, store *profile.Store, sourceName, targetN
 				target.Metadata[key] = value
 			}
 
-			to, _, err := stagingAccounts(ctx, target)
-			if err != nil {
-				return err
-			}
-			existing, err := to.List(ctx)
-			if err != nil {
-				return err
-			}
-			for _, account := range existing {
-				if account.ID != "" {
-					return errors.New("OpenCode clone destination already contains accounts")
-				}
-			}
-			if err := unchangedSource(); err != nil {
-				return err
-			}
-			if _, err := to.run(ctx, payload, "import"); err != nil {
-				return err
-			}
-			for _, integration := range integrations {
-				current, err := to.inspect(ctx, integration)
-				if err != nil {
-					return err
-				}
-				if current.active != captured[integration].active {
-					if err := to.SwitchIfCurrent(ctx, integration, captured[integration].active, current.active); err != nil {
-						return err
-					}
-				}
-			}
-			verify := func() error {
-				current, err := to.cloneInventory(ctx)
-				if err != nil {
-					return err
-				}
-				if !reflect.DeepEqual(current, captured) {
-					return errors.New("OpenCode did not clone the exact stored accounts and selections")
-				}
-				if err := unchangedSource(); err != nil {
-					return err
-				}
-				return checkEnrollmentDatabase(to.home)
-			}
-			target.GuardImportSource(verify)
-			return verify()
+			return restoreInventory(ctx, target, captured, payload, unchangedSource)
 		})
 		if err != nil {
 			return err
@@ -325,10 +269,10 @@ func CloneProfile(ctx context.Context, store *profile.Store, sourceName, targetN
 	return result, nil
 }
 
-// cloneInventory includes every stored account, including inactive accounts.
+// portableInventory includes every stored account, including inactive accounts.
 // Environment-only integrations are not saved credentials. Shared identities
 // and external commands cannot be cloned independently and fail before import.
-func (a *Accounts) cloneInventory(ctx context.Context) (map[string]selection, error) {
+func (a *Accounts) portableInventory(ctx context.Context) (map[string]selection, error) {
 	rows, err := a.List(ctx)
 	if err != nil {
 		return nil, err
@@ -347,7 +291,7 @@ func (a *Accounts) cloneInventory(ctx context.Context) (map[string]selection, er
 		}
 		for _, account := range selected.byID {
 			if !account.portable() {
-				return nil, errors.New("OpenCode clone requires stored API keys or OAuth logins; external accounts cannot be copied")
+				return nil, errors.New("OpenCode transfer requires stored API keys or OAuth logins; external accounts cannot be copied")
 			}
 		}
 		result[integration] = selected
@@ -360,6 +304,399 @@ func (a *Accounts) cloneInventory(ctx context.Context) (map[string]selection, er
 		return nil, ErrSelectionChanged
 	}
 	return result, nil
+}
+
+func inventoryCredentials(captured map[string]selection) []credential {
+	integrations := make([]string, 0, len(captured))
+	for integration := range captured {
+		integrations = append(integrations, integration)
+	}
+	sort.Strings(integrations)
+	var credentials []credential
+	for _, integration := range integrations {
+		ids := make([]string, 0, len(captured[integration].byID))
+		for id := range captured[integration].byID {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		for _, id := range ids {
+			credentials = append(credentials, captured[integration].byID[id])
+		}
+	}
+	return credentials
+}
+
+// restoreInventory is shared by cloning and portable restores. Import alone
+// does not preserve the selected ID, so every integration is checked and its
+// original selection restored before the unpublished profile can be registered.
+func restoreInventory(ctx context.Context, target *profile.Profile, captured map[string]selection, payload []byte, checkSource func() error) error {
+	to, _, err := stagingAccounts(ctx, target)
+	if err != nil {
+		return err
+	}
+	existing, err := to.List(ctx)
+	if err != nil {
+		return err
+	}
+	for _, account := range existing {
+		if account.ID != "" {
+			return errors.New("OpenCode restore destination already contains accounts")
+		}
+	}
+	if err := checkSource(); err != nil {
+		return err
+	}
+	if _, err := to.run(ctx, payload, "import"); err != nil {
+		return err
+	}
+	for _, account := range inventoryCredentials(captured) {
+		if !*account.Active {
+			continue
+		}
+		current, err := to.inspect(ctx, account.Integration)
+		if err != nil {
+			return err
+		}
+		if current.active != account.ID {
+			if err := to.SwitchIfCurrent(ctx, account.Integration, account.ID, current.active); err != nil {
+				return err
+			}
+		}
+	}
+	verify := func() error {
+		current, err := to.portableInventory(ctx)
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(current, captured) {
+			return errors.New("OpenCode did not restore the exact stored accounts and selections")
+		}
+		if err := checkSource(); err != nil {
+			return err
+		}
+		return checkEnrollmentDatabase(to.home)
+	}
+	target.GuardImportSource(verify)
+	return verify()
+}
+
+const (
+	accountBackupFormat   = "caam-opencode-accounts"
+	accountBackupMaxPlain = 2 << 20
+	accountBackupMaxFile  = 4 << 20
+)
+
+// The portable format contains credentials, never database pages, service
+// registrations, executable configuration, cached identities or machine paths.
+type accountBackup struct {
+	Format      string       `json:"format"`
+	Version     int          `json:"version"`
+	Description string       `json:"description,omitempty"`
+	Tags        []string     `json:"tags,omitempty"`
+	Accounts    []credential `json:"accounts"`
+}
+
+func decodeAccountBackup(data []byte) (*accountBackup, map[string]selection, error) {
+	invalid := errors.New("invalid or unsupported OpenCode account backup")
+	if len(data) == 0 || len(data) > accountBackupMaxPlain || !validAccountJSON(data) {
+		return nil, nil, invalid
+	}
+	var saved accountBackup
+	d := json.NewDecoder(bytes.NewReader(data))
+	d.UseNumber()
+	d.DisallowUnknownFields()
+	if d.Decode(&saved) != nil || saved.Format != accountBackupFormat || saved.Version != 1 ||
+		len(saved.Accounts) == 0 || len(saved.Accounts) > 1024 || len(saved.Tags) > profile.MaxTagCount {
+		return nil, nil, invalid
+	}
+	tags := make(map[string]bool)
+	for _, tag := range saved.Tags {
+		if profile.ValidateTag(tag) != nil || tags[tag] {
+			return nil, nil, invalid
+		}
+		tags[tag] = true
+	}
+	captured := make(map[string]selection)
+	ids := make(map[string]bool)
+	for _, c := range saved.Accounts {
+		if !accountID.MatchString(c.ID) || !accountID.MatchString(c.Integration) || ids[c.ID] ||
+			c.Label == nil || c.Active == nil || !c.portable() {
+			return nil, nil, invalid
+		}
+		ids[c.ID] = true
+		selected := captured[c.Integration]
+		if selected.byID == nil {
+			selected.byID = make(map[string]credential)
+		}
+		selected.byID[c.ID] = c
+		if *c.Active {
+			if selected.active != "" {
+				return nil, nil, invalid
+			}
+			selected.active = c.ID
+		}
+		captured[c.Integration] = selected
+	}
+	for _, selected := range captured {
+		if selected.active == "" {
+			return nil, nil, invalid
+		}
+	}
+	return &saved, captured, nil
+}
+
+// ExportProfile writes a complete native-account backup to an unused explicit
+// path. encode may encrypt the bounded JSON before publication; it receives
+// reusable credentials and must never log them. Nil preserves plaintext JSON.
+// No source database, service state or native selection is modified by CAAM.
+func ExportProfile(ctx context.Context, store *profile.Store, name, output string, encode func([]byte) ([]byte, error)) (int, error) {
+	path, checkLocation, err := accountBackupLocation(store, output)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := os.Lstat(path); err == nil {
+		return 0, errors.New("OpenCode backup output already exists; choose a new file")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return 0, err
+	}
+	count := 0
+	err = store.WithStoppedProfile(ctx, "opencode", name, func(source *profile.Profile, checkSource func() error) error {
+		if err := checkPersistentDatabase(source.HomePath(), true); err != nil {
+			return err
+		}
+		from, err := ProfileAccounts(ctx, source, checkSource)
+		if err != nil {
+			return err
+		}
+		captured, err := from.portableInventory(ctx)
+		if err != nil {
+			return err
+		}
+		accounts := inventoryCredentials(captured)
+		data, err := json.Marshal(accountBackup{
+			Format: accountBackupFormat, Version: 1, Description: source.Description,
+			Tags: source.Tags, Accounts: accounts,
+		})
+		if err != nil {
+			return errors.New("could not prepare OpenCode account backup")
+		}
+		if _, _, err := decodeAccountBackup(data); err != nil {
+			return err
+		}
+		if encode != nil {
+			data, err = encode(data)
+			if err != nil {
+				return err
+			}
+		}
+		if len(data) == 0 || len(data) > accountBackupMaxFile {
+			return errors.New("encoded OpenCode backup exceeds the 4 MiB limit or is empty")
+		}
+		check := func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := checkLocation(); err != nil {
+				return err
+			}
+			current, err := from.portableInventory(ctx)
+			if err != nil {
+				return err
+			}
+			if !reflect.DeepEqual(current, captured) {
+				return ErrSelectionChanged
+			}
+			return checkSource()
+		}
+		if err := publishAccountBackup(path, data, checkLocation, check); err != nil {
+			return err
+		}
+		count = len(accounts)
+		return nil
+	})
+	return count, err
+}
+
+// ImportProfile restores every account and selection into a fresh private
+// database. The entire backup is checked before any native CLI is started.
+// decode may decrypt a captured bounded file and must not log its contents.
+// A forced replacement retains the complete previous profile in BackupPath.
+func ImportProfile(ctx context.Context, store *profile.Store, name, input string, force bool, decode func([]byte) ([]byte, error)) (*CloneResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	path, checkLocation, err := accountBackupLocation(store, input)
+	if err != nil {
+		return nil, err
+	}
+	data, checkFile, err := authfile.CaptureIsolatedFile(path, accountBackupMaxFile)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) == 0 {
+		return nil, errors.New("OpenCode account backup is missing or empty")
+	}
+	if decode != nil {
+		data, err = decode(data)
+		if err != nil {
+			return nil, err
+		}
+	}
+	saved, captured, err := decodeAccountBackup(data)
+	if err != nil {
+		return nil, err
+	}
+	payload, err := json.Marshal(inventoryCredentials(captured))
+	if err != nil || len(payload) > accountBackupMaxPlain {
+		return nil, errors.New("OpenCode backup account inventory is too large or invalid")
+	}
+	checkSource := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := checkLocation(); err != nil {
+			return err
+		}
+		return checkFile()
+	}
+	if err := checkSource(); err != nil {
+		return nil, err
+	}
+	mode := string(provider.AuthModeAPIKey)
+	for _, account := range saved.Accounts {
+		if account.Value["type"] == "oauth" {
+			mode = string(provider.AuthModeOAuth)
+		}
+	}
+	published, err := store.Import(ctx, "opencode", name, mode, force, func(target *profile.Profile) error {
+		target.Description = saved.Description
+		target.Tags = append([]string(nil), saved.Tags...)
+		return restoreInventory(ctx, target, captured, payload, checkSource)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &CloneResult{Profile: published.Profile, BackupPath: published.BackupPath, Accounts: len(saved.Accounts)}, nil
+}
+
+// Keep a user-selected file's resolved parent chain stable for the entire
+// operation. Parent symlinks are allowed only while they keep the same target;
+// the credential file itself is never followed through a symlink.
+func accountBackupLocation(store *profile.Store, path string) (string, func() error, error) {
+	if store == nil || strings.TrimSpace(store.BasePath()) == "" || strings.TrimSpace(path) == "" || path == "-" {
+		return "", nil, errors.New("OpenCode account backup requires a profile store and an explicit file path")
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", nil, err
+	}
+	logicalParent := filepath.Dir(abs)
+	parent, err := filepath.EvalSymlinks(logicalParent)
+	if err != nil {
+		return "", nil, fmt.Errorf("resolve backup directory: %w", err)
+	}
+	resolved := filepath.Join(parent, filepath.Base(abs))
+	base, err := filepath.EvalSymlinks(store.BasePath())
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", nil, err
+	}
+	if err == nil {
+		base, err = filepath.Abs(base)
+		if err != nil {
+			return "", nil, err
+		}
+		if strings.EqualFold(filepath.VolumeName(base), filepath.VolumeName(resolved)) {
+			rel, err := filepath.Rel(base, resolved)
+			if err != nil {
+				return "", nil, err
+			}
+			if rel == "." || rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+				return "", nil, errors.New("OpenCode backup file must be outside the profile store")
+			}
+		}
+	}
+	dirs := make(map[string]os.FileInfo)
+	for dir := parent; ; dir = filepath.Dir(dir) {
+		info, err := os.Lstat(dir)
+		if err != nil || !info.IsDir() {
+			return "", nil, errors.New("OpenCode backup parent must be an existing directory")
+		}
+		dirs[dir] = info
+		if filepath.Dir(dir) == dir {
+			break
+		}
+	}
+	check := func() error {
+		current, err := filepath.EvalSymlinks(logicalParent)
+		if err != nil || current != parent {
+			return errors.New("OpenCode backup directory changed")
+		}
+		for dir, original := range dirs {
+			info, err := os.Lstat(dir)
+			if err != nil || !info.IsDir() || !os.SameFile(original, info) {
+				return errors.New("OpenCode backup directory changed")
+			}
+		}
+		return nil
+	}
+	return resolved, check, check()
+}
+
+func publishAccountBackup(path string, data []byte, checkLocation, checkSource func() error) error {
+	if err := checkLocation(); err != nil {
+		return err
+	}
+	temp, err := os.CreateTemp(filepath.Dir(path), ".caam-opencode-backup-")
+	if err != nil {
+		return err
+	}
+	owned, err := temp.Stat()
+	if err != nil {
+		temp.Close()
+		return err
+	}
+	defer func() {
+		if current, err := os.Lstat(temp.Name()); err == nil && os.SameFile(owned, current) && checkLocation() == nil {
+			_ = os.Remove(temp.Name())
+		}
+	}()
+	_, writeErr := temp.Write(data)
+	if writeErr == nil {
+		writeErr = temp.Sync()
+	}
+	if err := errors.Join(writeErr, temp.Close()); err != nil {
+		return err
+	}
+	if err := checkSource(); err != nil {
+		return err
+	}
+	current, err := os.Lstat(temp.Name())
+	if err != nil || !os.SameFile(owned, current) || !current.Mode().IsRegular() ||
+		runtime.GOOS != "windows" && current.Mode().Perm() != 0600 || authfile.CheckSingleFileLink(temp.Name(), current) != nil {
+		return errors.New("prepared OpenCode backup file changed")
+	}
+	prepared, _, err := authfile.CaptureIsolatedFile(temp.Name(), accountBackupMaxFile)
+	if err != nil || !bytes.Equal(prepared, data) {
+		return errors.New("prepared OpenCode backup contents changed")
+	}
+	if err := checkLocation(); err != nil {
+		return err
+	}
+	if err := fsutil.RenameNoReplace(temp.Name(), path); err != nil {
+		return fmt.Errorf("publish OpenCode account backup without replacing an existing file: %w", err)
+	}
+	// Windows does not support syncing a directory handle; the file itself
+	// has already been synced on every platform before publication.
+	if runtime.GOOS != "windows" {
+		dir, err := os.Open(filepath.Dir(path))
+		if err == nil {
+			err = errors.Join(dir.Sync(), dir.Close())
+		}
+		if err != nil {
+			return fmt.Errorf("OpenCode backup published at %s but directory sync failed: %w", path, err)
+		}
+	}
+	return nil
 }
 
 // A successful export alone cannot prove that the selection will move with

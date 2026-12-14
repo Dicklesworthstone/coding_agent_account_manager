@@ -43,6 +43,15 @@ func TestProfileCloneOpenCodeUsesNativeAccounts(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(dir, "opencode.db"), []byte("SOURCE-DATABASE"), 0600); err != nil {
 				t.Fatal(err)
 			}
+			for _, path := range []string{".local/share/opencode/auth.json", ".local/state/opencode/service.json", ".config/opencode/service.json"} {
+				path = filepath.Join(source.HomePath(), filepath.FromSlash(path))
+				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte("SOURCE-ONLY"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			t.Setenv("SOURCE_HOME", source.HomePath())
 			t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
 			const script = `#!/bin/sh
@@ -93,15 +102,14 @@ fi
 			if err != nil {
 				t.Fatal(err)
 			}
-			// The native database is itself a regular file and therefore belongs
-			// in CountAuthFiles. Verify the actual legacy artifact stays absent.
-			legacy := filepath.Join(cloned.HomePath(), ".local", "share", "opencode", "auth.json")
-			if _, err := os.Lstat(legacy); !os.IsNotExist(err) {
-				t.Fatal("V2 clone created legacy credential files")
+			for _, path := range []string{".local/share/opencode/auth.json", ".local/state/opencode/service.json", ".config/opencode/service.json"} {
+				if _, err := os.Lstat(filepath.Join(cloned.HomePath(), filepath.FromSlash(path))); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("V2 clone copied legacy credentials or source service identity")
+				}
 			}
 			data, err := os.ReadFile(filepath.Join(cloned.HomePath(), ".local", "share", "opencode", "opencode.db"))
-			if err != nil || string(data) == "SOURCE-DATABASE" {
-				t.Fatal("clone copied the raw source database")
+			if err != nil || string(data) == "SOURCE-DATABASE" || !strings.Contains(string(data), "PRIVATE-KEY") {
+				t.Fatal("clone did not persist imported accounts in a new native database")
 			}
 		})
 	}

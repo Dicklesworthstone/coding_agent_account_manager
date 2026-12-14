@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/bundle"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/opencode"
@@ -353,5 +354,229 @@ esac
 				t.Fatal("existing login was overwritten")
 			}
 		})
+	}
+}
+
+func TestOpenCodePortableAccountCommands(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX native account fixture")
+	}
+	root := t.TempDir()
+	oldStore := profileStore
+	t.Cleanup(func() { profileStore = oldStore })
+	profileStore = profile.NewStore(filepath.Join(root, "profiles"))
+	source, err := profileStore.Create("opencode", "source", "api-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(source.HomePath(), ".local", "share", "opencode")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "opencode.db"), []byte("SOURCE-DATABASE"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SOURCE_HOME", source.HomePath())
+	callsPath := filepath.Join(root, "native-calls")
+	t.Setenv("BACKUP_CALLS", callsPath)
+	t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("OPENCODE_DB", "HOST-DB-MUST-STAY-CLOSED")
+	const script = `#!/bin/sh
+set -eu
+test "$1" = --standalone && test "$2" = auth
+test -z "${OPENCODE_DB+set}"
+test -z "${CAAM_TEST_OPENCODE_BACKUP_PASSWORD+set}"
+shift 2
+printf '%s\n' "$*" >> "$BACKUP_CALLS"
+db="$XDG_DATA_HOME/opencode/opencode.db"
+case "$*" in
+  'list --format json')
+    if test -f "$db"; then
+      echo '[{"id":"ai","connections":[{"type":"credential","id":"key1","method":"key"}]}]'
+    else echo '[]'; fi;;
+  'export ai')
+    test -f "$db"
+    echo '[{"id":"key1","integrationID":"ai","label":"PRIVATE-LABEL","active":true,"value":{"type":"key","key":"PRIVATE-KEY"}}]';;
+  import)
+    test "$HOME" != "$SOURCE_HOME"
+    test ! -f "$db"
+    mkdir -p "${db%/*}"
+    cat > "$db";;
+  *) exit 2;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(root, "opencode"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) (string, error) {
+		t.Helper()
+		cmd := newOpenCodeCommand()
+		cmd.SilenceUsage, cmd.SilenceErrors = true, true
+		var output bytes.Buffer
+		cmd.SetOut(&output)
+		cmd.SetErr(&output)
+		cmd.SetIn(strings.NewReader(""))
+		cmd.SetArgs(args)
+		err := cmd.ExecuteContext(t.Context())
+		if strings.Contains(output.String(), "PRIVATE") || err != nil && strings.Contains(err.Error(), "PRIVATE") {
+			t.Fatal("command exposed account labels or credentials")
+		}
+		return output.String(), err
+	}
+	backup := filepath.Join(root, "accounts.json")
+	if _, err := run("export", "source"); err == nil {
+		t.Fatal("export did not require an explicit file")
+	}
+	if output, err := run("export", "source", "--output", backup); err != nil || !strings.Contains(output, "Exported 1 OpenCode account(s)") || !strings.Contains(output, "reusable credentials") {
+		t.Fatalf("export report: %q %v", output, err)
+	}
+	before, err := os.ReadFile(backup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := run("export", "source", "--output", backup); err == nil {
+		t.Fatal("export replaced an existing backup")
+	}
+	if after, err := os.ReadFile(backup); err != nil || !bytes.Equal(before, after) {
+		t.Fatal("existing backup changed")
+	}
+	if output, err := run("import", backup, "target"); err != nil || !strings.Contains(output, "Restored 1 OpenCode account(s)") || !strings.Contains(output, "opencode/target") {
+		t.Fatalf("import report: %q %v", output, err)
+	}
+	target, err := profileStore.Load("opencode", "target")
+	if err != nil || target.AuthMode != "api-key" || target.IsLocked() {
+		t.Fatalf("restored profile unavailable: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(target.HomePath(), "sentinel"), []byte("PRESERVE-ME"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := run("import", backup, "target"); err == nil {
+		t.Fatal("import replaced an existing profile without force")
+	}
+	output, err := run("import", backup, "target", "--force")
+	if err != nil || !strings.Contains(output, "Previous profile retained at:") {
+		t.Fatalf("forced import recovery report: %q %v", output, err)
+	}
+	_, recovery, found := strings.Cut(output, "Previous profile retained at: ")
+	if !found {
+		t.Fatal("missing retained path")
+	}
+	data, err := os.ReadFile(filepath.Join(strings.TrimSpace(recovery), "home", "sentinel"))
+	if err != nil || string(data) != "PRESERVE-ME" {
+		t.Fatal("forced import did not retain the old profile")
+	}
+
+	const passwordEnv = "CAAM_TEST_OPENCODE_BACKUP_PASSWORD"
+	t.Setenv(passwordEnv, "PRIVATE-PASSPHRASE")
+	encryptedPath := filepath.Join(root, "encrypted-accounts.json")
+	if _, err := run("export", "source", "--output", encryptedPath, "--password-env", passwordEnv); err == nil {
+		t.Fatal("accepted a password while exporting without encryption")
+	}
+	if _, err := os.Stat(encryptedPath); !os.IsNotExist(err) {
+		t.Fatal("invalid encryption flags published an output")
+	}
+	output, err = run("export", "source", "--output", encryptedPath, "--encrypt", "--password-env", passwordEnv)
+	if err != nil || !strings.Contains(output, "passphrase encryption") {
+		t.Fatalf("encrypted export report: %q %v", output, err)
+	}
+	sealed, err := os.ReadFile(encryptedPath)
+	if err != nil || bytes.Contains(sealed, []byte("PRIVATE-KEY")) || bytes.Contains(sealed, []byte("PRIVATE-LABEL")) || bytes.Contains(sealed, []byte("PRIVATE-PASSPHRASE")) {
+		t.Fatal("encrypted backup contains plaintext credential material")
+	}
+	if info, err := os.Stat(encryptedPath); err != nil || info.Mode().Perm() != 0600 {
+		t.Fatal("encrypted backup did not remain private")
+	}
+	if _, err := os.Stat(encryptedPath + ".meta"); !os.IsNotExist(err) {
+		t.Fatal("encrypted backup unexpectedly needs a separate metadata file")
+	}
+	beforeCalls, err := os.ReadFile(callsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := run("import", encryptedPath, "missing-password"); err == nil {
+		t.Fatal("encrypted import without a passphrase succeeded")
+	}
+	t.Setenv(passwordEnv, "PRIVATE-WRONG-PASSPHRASE")
+	if _, err := run("import", encryptedPath, "wrong-password", "--password-env", passwordEnv); err == nil {
+		t.Fatal("wrong password was accepted")
+	}
+	t.Setenv(passwordEnv, "PRIVATE-PASSPHRASE")
+	var envelope openCodeEncryptedBackup
+	if err := json.Unmarshal(sealed, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	envelope.Payload[0] ^= 1
+	corrupt, err := json.Marshal(envelope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	corruptPath := filepath.Join(root, "damaged.json")
+	if err := os.WriteFile(corruptPath, corrupt, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := run("import", corruptPath, "damaged", "--password-env", passwordEnv); err == nil {
+		t.Fatal("modified encrypted account data was accepted")
+	}
+	if _, err := run("import", backup, "unexpected-plaintext", "--password-env", passwordEnv); err == nil {
+		t.Fatal("password option silently accepted a plaintext backup")
+	}
+	if afterCalls, err := os.ReadFile(callsPath); err != nil || !bytes.Equal(beforeCalls, afterCalls) {
+		t.Fatal("failed decryption or encryption selection invoked native OpenCode")
+	}
+	for _, name := range []string{"missing-password", "wrong-password", "damaged", "unexpected-plaintext"} {
+		if profileStore.Exists("opencode", name) {
+			t.Fatalf("failed encrypted import published %s", name)
+		}
+	}
+	output, err = run("import", encryptedPath, "encrypted-target", "--password-env", passwordEnv)
+	if err != nil || !strings.Contains(output, "Restored 1 OpenCode account(s)") {
+		t.Fatalf("encrypted restore report: %q %v", output, err)
+	}
+	if !profileStore.Exists("opencode", "encrypted-target") {
+		t.Fatal("verified encrypted backup did not publish the restored profile")
+	}
+}
+
+func TestOpenCodeEncryptedBackupRejectsMalformedEnvelopeBeforePassword(t *testing.T) {
+	cases := []struct {
+		name   string
+		change func(*openCodeEncryptedBackup)
+	}{
+		{"future envelope version", func(s *openCodeEncryptedBackup) { s.Version++ }},
+		{"private algorithm diagnostic", func(s *openCodeEncryptedBackup) { s.Encryption.Algorithm = "PRIVATE-ALGORITHM" }},
+		{"absent encryption metadata", func(s *openCodeEncryptedBackup) { s.Encryption = nil }},
+		{"short nonce", func(s *openCodeEncryptedBackup) { s.Encryption.Nonce = "YQ==" }},
+		{"unbounded memory", func(s *openCodeEncryptedBackup) { s.Encryption.Argon2Params.Memory = ^uint32(0) }},
+		{"truncated ciphertext", func(s *openCodeEncryptedBackup) { s.Payload = s.Payload[:15] }},
+		{"oversized ciphertext", func(s *openCodeEncryptedBackup) { s.Payload = make([]byte, (2<<20)+17) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			saved := openCodeEncryptedBackup{Format: openCodeEncryptedBackupFormat, Version: 1,
+				Encryption: bundle.NewEncryptionMetadata(make([]byte, bundle.SaltSize), make([]byte, bundle.NonceSize)), Payload: make([]byte, 16)}
+			tc.change(&saved)
+			data, err := json.Marshal(saved)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := &cobra.Command{}
+			cmd.SetContext(t.Context())
+			cmd.SetIn(strings.NewReader(""))
+			cmd.Flags().String("password-env", "", "")
+			plain, err := decryptOpenCodeBackup(cmd, data)
+			if err == nil || len(plain) != 0 || strings.Contains(err.Error(), "passphrase is required") || strings.Contains(err.Error(), "PRIVATE") {
+				t.Fatalf("malformed encryption reached password handling: %v", err)
+			}
+		})
+	}
+	for _, data := range []string{
+		`{"format":"caam-opencode-encrypted-accounts","format":"caam-opencode-accounts"}`,
+		`{"format":"caam-opencode-encrypted-accounts","FORMAT":"caam-opencode-accounts"}`,
+		`{"encryption":{"argon2_params":{"memory":65536,"memory":4294967295}}}`,
+		`{"format":"caam-opencode-encrypted-accounts"} {}`,
+	} {
+		if uniqueOpenCodeBackupJSON([]byte(data)) {
+			t.Fatal("accepted ambiguous encrypted backup JSON")
+		}
 	}
 }
