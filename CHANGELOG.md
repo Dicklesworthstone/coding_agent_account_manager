@@ -10,6 +10,21 @@ Repository: <https://github.com/Dicklesworthstone/coding_agent_account_manager>
 
 ## [Unreleased]
 
+## [0.1.28] - 2026-12-14
+
+### Added
+
+- **macOS opt-in host Keychain for Claude shallow sessions (#138, `e57287f`, `9273541`).** Added `--host-keychain` to `caam shallow-profile create` and `caam shallow-profile keychain <name> --host-keychain` for explicit host login Keychain access (requiring `CLAUDE_CODE_OAUTH_TOKEN`), enabling `gh` and `git-credential-osxkeychain` inside shallow seats while keeping default seats isolated.
+- **Version-gated macOS `caam limits agy` isolated quota probing (#145, `9056fb0`, `d82afc7`).** `caam limits agy` now runs isolated per-profile quota probes on both Linux and macOS (requiring a recognized `agy >= 1.5.22` binary on macOS with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, `CAAM_KEYCHAIN=0`, access-only credential staging, and fail-closed rejection of older or unrecognized binaries so the host login Keychain is never touched).
+- **Antigravity (`agy`) quota detection, auto-cooldown, status drift warnings, and `run --precheck` diagnostics (#145, `8519b12`, `12ca822`, `dde05ae`, `7eb8f8a`).** `caam status agy` matches active seats by account identity and flags activation drift; `run --precheck` reports per-profile rejection diagnostics.
+- **Claude banked/stashed reset credits in `caam limits claude` (#144, `7ffaff8`, `c68e6ed`).**
+- **OpenCode V2 isolated account management, encrypted portable backups, and scoped credential leases (`f6fefdb`, `a0131ae`, `814040e`, `458f1fd`).**
+
+### Fixed
+
+- **macOS `agy` `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` override and exit-36 locked-Keychain SSH guidance (#148, `6d80db7`, `e0ae79a`).** The macOS Keychain bridge now honors `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` (bypassing locked or stale Keychains cleanly) and prints actionable SSH/locked-Keychain guidance when `security` exits 36.
+- **Read-only SQLite WAL cooldown reads (`57eb6a6`).** `caam status agy` reads live SQLite cooldowns (including uncheckpointed WAL frames) without creating or mutating `caam.db-shm` sidecar files.
+
 ## [0.1.27] - 2026-11-24
 
 Dependency and security maintenance. caam's own behaviour is unchanged from 0.1.26.
@@ -745,7 +760,8 @@ Everything on `main` since 0.1.18.
 ---
 
 <!-- Link definitions -->
-[Unreleased]: https://github.com/Dicklesworthstone/coding_agent_account_manager/compare/v0.1.27...HEAD
+[Unreleased]: https://github.com/Dicklesworthstone/coding_agent_account_manager/compare/v0.1.28...HEAD
+[0.1.28]: https://github.com/Dicklesworthstone/coding_agent_account_manager/compare/v0.1.27...v0.1.28
 [0.1.27]: https://github.com/Dicklesworthstone/coding_agent_account_manager/compare/v0.1.26...v0.1.27
 [0.1.26]: https://github.com/Dicklesworthstone/coding_agent_account_manager/compare/v0.1.25...v0.1.26
 [0.1.25]: https://github.com/Dicklesworthstone/coding_agent_account_manager/compare/v0.1.24...v0.1.25
