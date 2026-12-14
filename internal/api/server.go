@@ -29,13 +29,15 @@ import (
 
 // Server is the local HTTP API server.
 type Server struct {
-	port        int
-	token       string
-	tokenPath   string
-	logger      *slog.Logger
-	httpServer  *http.Server
-	handlers    *Handlers
-	lifecycleMu sync.Mutex
+	port          int
+	token         string
+	tokenPath     string
+	logger        *slog.Logger
+	httpServer    *http.Server
+	handlers      *Handlers
+	lifecycleMu   sync.Mutex
+	openCodeMu    sync.Mutex
+	openCodeViews []openCodeView
 
 	// SSE clients for live updates. A resync request survives either queue
 	// overflowing so clients can recover by refetching authoritative state.
@@ -158,6 +160,8 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/api/v1/actions/backup", s.authMiddleware(s.handleBackup))
 	mux.HandleFunc("/api/v1/actions/backup-isolated", s.authMiddleware(s.handleIsolatedBackup))
 	mux.HandleFunc("/api/v1/actions/quota", s.authMiddleware(s.handleQuota))
+	mux.HandleFunc("/api/v1/opencode/profiles", s.authMiddleware(s.handleOpenCodeProfiles))
+	mux.HandleFunc("/api/v1/actions/opencode", s.authMiddleware(s.handleOpenCode))
 	mux.HandleFunc("/api/v1/events", s.authMiddleware(s.handleSSE))
 
 	return s.corsMiddleware(mux)

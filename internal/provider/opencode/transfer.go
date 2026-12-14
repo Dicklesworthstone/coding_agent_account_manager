@@ -105,6 +105,15 @@ func (s selection) matches(c credential) bool {
 	return ok && other.Integration == c.Integration && reflect.DeepEqual(other.Value, c.Value)
 }
 
+func (s selection) preserves(prior selection) error {
+	for key, c := range prior.byID {
+		if !s.matches(c) {
+			return fmt.Errorf("existing OpenCode account changed during transfer (%s)", key)
+		}
+	}
+	return nil
+}
+
 // TransferSelected imports only the current credential and makes it active.
 // OpenCode skips ID collisions, and import alone preserves the destination's
 // previous selection. Verify both steps through the native API. Never use
@@ -196,10 +205,8 @@ func transferSelected(ctx context.Context, from, to *Accounts, integration strin
 	if !current.matches(selected) {
 		return "", errors.New("OpenCode did not store the exact selected credential")
 	}
-	for key, prior := range dest.byID {
-		if !current.matches(prior) {
-			return "", fmt.Errorf("existing OpenCode account changed during transfer (%s)", key)
-		}
+	if err := current.preserves(dest); err != nil {
+		return "", err
 	}
 	if current.active != selected.ID {
 		if current.active != dest.active {
@@ -218,6 +225,9 @@ func transferSelected(ctx context.Context, from, to *Accounts, integration strin
 		}
 		if current.active != selected.ID || !current.matches(selected) {
 			return "", errors.New("OpenCode did not activate the exact selected credential")
+		}
+		if err := current.preserves(dest); err != nil {
+			return "", err
 		}
 	}
 	if err := checkSource(); err != nil {

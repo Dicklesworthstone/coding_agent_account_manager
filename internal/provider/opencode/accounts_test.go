@@ -132,12 +132,30 @@ func TestAccountSelectionRequiresConfirmation(t *testing.T) {
 		`[{"id":"openai","connections":[{"type":"credential","id":"cred_new","id":"cred_old","method":"key"}]}]`,
 		`[{"id":"openai","connections":[{"type":"credential","id":"cred_new","method":"oauth","status":{"status":"needs_auth"}}]}]`,
 		`[{"id":"openai","connections":[{"type":"credential","id":"cred_new","method":"oauth","experimental":{"identity":"shared"}}]}]`,
+		`[{"id":"openai","connections":[{"type":"credential","id":"cred_new","method":"key"},{"type":"credential","id":"another","method":"oauth","experimental":{"identity":"shared"}}]}]`,
 		`[{"id":"openai","connections":[{"type":"credential","id":"cred_old","method":"key"},{"type":"credential","id":"cred_new","method":"key"}]}]`,
 	} {
 		a := fakeAccounts(t, "echo PRIVATE >&2\necho '"+data+"'\n")
 		if err := a.Switch(t.Context(), "openai", "cred_new"); err == nil || strings.Contains(err.Error(), "PRIVATE") {
 			t.Fatalf("invalid, shared or unconfirmed selection: %v", err)
 		}
+	}
+}
+
+func TestSwitchRejectsCollateralChanges(t *testing.T) {
+	a := fakeAccounts(t, `
+case "$*" in
+  'list --format json')
+    if test -e switched; then
+      echo '[{"id":"ai","connections":[{"type":"credential","id":"two","method":"key"},{"type":"credential","id":"one","method":"key"}]}]'
+    else
+      echo '[{"id":"ai","connections":[{"type":"credential","id":"one","method":"key"},{"type":"credential","id":"two","method":"key"}]},{"id":"other","connections":[{"type":"credential","id":"one","method":"key"}]}]'
+    fi;;
+  'switch ai two') : > switched;;
+  *) exit 1;;
+esac`)
+	if err := a.Switch(t.Context(), "ai", "two"); err == nil || !strings.Contains(err.Error(), "another OpenCode account") {
+		t.Fatalf("lost unrelated integration: %v", err)
 	}
 }
 
@@ -221,6 +239,15 @@ import)
 *) exit 1;;
 esac`
 	from, to := fakeAccounts(t, source), fakeAccounts(t, destination)
+	t.Run("prior key changed by switch", func(t *testing.T) {
+		script := strings.Replace(destination, "old=true; new=false", "old=true; new=false; key=OLD", 1)
+		script = strings.Replace(script, "old=false; new=true", "old=false; new=true; key=REPLACED", 1)
+		script = strings.Replace(script, `"key":"OLD"}}' "$old"`, `"key":"%s"}}' "$old" "$key"`, 1)
+		if _, err := TransferSelected(t.Context(), from, fakeAccounts(t, script), "ai"); err == nil ||
+			!strings.Contains(err.Error(), "existing OpenCode account changed") || !strings.Contains(err.Error(), "may have changed") {
+			t.Fatalf("failed to detect changed key after switch: %v", err)
+		}
+	})
 	for _, stale := range []AccountSelection{
 		{SourceID: "new"},
 		{SourceID: "unused", DestinationID: "old"},

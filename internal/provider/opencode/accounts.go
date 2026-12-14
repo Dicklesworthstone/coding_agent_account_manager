@@ -250,6 +250,7 @@ func selectable(accounts []Account, integration, id string) (Account, error) {
 	if !accountID.MatchString(integration) || !accountID.MatchString(id) {
 		return Account{}, errors.New("expected exact OpenCode integration and credential IDs")
 	}
+	var target Account
 	for _, account := range accounts {
 		if account.Integration != integration {
 			continue
@@ -261,8 +262,11 @@ func selectable(accounts []Account, integration, id string) (Account, error) {
 			if account.NeedsAuth {
 				return Account{}, errors.New("OpenCode account requires login")
 			}
-			return account, nil
+			target = account
 		}
+	}
+	if target.ID != "" {
+		return target, nil
 	}
 	return Account{}, errors.New("OpenCode credential ID not found for this integration")
 }
@@ -309,6 +313,22 @@ func (a *Accounts) switchAccount(ctx context.Context, integration, id string, ex
 	selected, err := selectable(after, integration, id)
 	if err != nil || !selected.Active || selected.Method != target.Method {
 		return errors.New("OpenCode did not confirm the requested account after switch, inspect the current selection")
+	}
+	// Confirm that the switch preserved all other stored logins, including
+	// the effective selections for integrations we didn't ask to change.
+	remaining := make(map[[2]string]Account, len(after))
+	for _, account := range after {
+		remaining[[2]string{account.Integration, account.ID}] = account
+	}
+	for _, prior := range accounts {
+		if prior.ID == "" {
+			continue
+		}
+		now := remaining[[2]string{prior.Integration, prior.ID}]
+		if now.Method != prior.Method || now.Shared != prior.Shared ||
+			prior.Integration != integration && now.Active != prior.Active {
+			return errors.New("another OpenCode account changed during switch, inspect the current selections")
+		}
 	}
 	return nil
 }
