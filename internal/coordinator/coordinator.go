@@ -1320,6 +1320,8 @@ func (c *Coordinator) handleAwaitingURLState(ctx context.Context, tracker *PaneT
 		if c.OnAuthRequest != nil {
 			c.OnAuthRequest(&snapshot)
 		}
+		// The pending state owns timeout handling after publication.
+		return
 	}
 
 	// Check timeout

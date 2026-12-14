@@ -860,6 +860,84 @@ func TestE2EPaneDisappears(t *testing.T) {
 
 const codePromptTestURL = "https://claude.ai/oauth/authorize?code=true&state=code-prompt"
 
+func TestPublishedAuthRequestSurvivesBlockedCallback(t *testing.T) {
+	client := &fakePaneClient{
+		panes:  []Pane{{PaneID: 1}},
+		output: "Browse to " + codePromptTestURL + "\nPaste code here if prompted >",
+	}
+	cfg := DefaultConfig()
+	cfg.PaneClient = client
+	coord := New(cfg)
+	tracker := NewPaneTracker(1)
+	tracker.SetState(StateAwaitingURL)
+	coord.trackers[1] = tracker
+
+	published := make(chan *AuthRequest, 1)
+	release := make(chan struct{})
+	coord.OnAuthRequest = func(req *AuthRequest) {
+		published <- req
+		<-release
+	}
+	done := make(chan struct{})
+	finish := sync.OnceFunc(func() {
+		close(release)
+		<-done
+	})
+	t.Cleanup(finish)
+	go func() {
+		defer close(done)
+		coord.pollPanes(context.Background())
+	}()
+
+	var req *AuthRequest
+	select {
+	case req = <-published:
+	case <-time.After(5 * time.Second):
+		t.Fatal("auth request callback was never reached")
+	}
+	queued := coord.GetQueuedRequests()
+	if len(queued) != 1 || queued[0].ID != req.ID || !queued[0].ClaimedAt.IsZero() {
+		t.Fatalf("queue while callback is blocked = %+v, want the unclaimed request", queued)
+	}
+
+	// Model a callback that outlasts the intermediate-state timeout without
+	// relying on scheduler timing. The request is already AUTH_PENDING.
+	tracker.mu.Lock()
+	tracker.StateEntered = time.Now().Add(-cfg.StateTimeout - time.Second)
+	tracker.mu.Unlock()
+	finish()
+
+	remaining, err := coord.ClaimAuthRequest(context.Background(), req.ID, req.URL, "browser-owner")
+	if err != nil {
+		t.Fatalf("published request became unclaimable after callback: %v (state=%v)", err, tracker.GetState())
+	}
+	if remaining <= 0 || remaining > cfg.AuthTimeout {
+		t.Fatalf("claim duration = %v, want a fresh browser timeout", remaining)
+	}
+}
+
+func TestAwaitingURLTimesOutWithoutChallenge(t *testing.T) {
+	client := &fakePaneClient{panes: []Pane{{PaneID: 1}}, output: "Waiting for login URL"}
+	cfg := DefaultConfig()
+	cfg.PaneClient = client
+	coord := New(cfg)
+	tracker := NewPaneTracker(1)
+	tracker.SetState(StateAwaitingURL)
+	coord.trackers[1] = tracker
+
+	coord.pollPanes(context.Background())
+	if tracker.GetState() != StateAwaitingURL {
+		t.Fatalf("state = %v, want to keep waiting for the URL before timeout", tracker.GetState())
+	}
+	tracker.mu.Lock()
+	tracker.StateEntered = time.Now().Add(-cfg.StateTimeout - time.Second)
+	tracker.mu.Unlock()
+	coord.pollPanes(context.Background())
+	if tracker.GetState() != StateIdle || tracker.GetRequestID() != "" || len(coord.GetQueuedRequests()) != 0 {
+		t.Fatalf("waiting for a missing URL did not time out: state=%v request=%q", tracker.GetState(), tracker.GetRequestID())
+	}
+}
+
 // TestE2EAuthTimeout tests handling of auth timeout.
 func TestE2EAuthTimeout(t *testing.T) {
 	client := &fakePaneClient{
