@@ -1,6 +1,7 @@
 package setup
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/agent"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/deploy"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/sync"
 )
 
@@ -461,7 +463,7 @@ func TestGenerateLocalConfigMergesAndPreservesUserSettings(t *testing.T) {
 	}
 
 	orch := setupWithRemotes(t, path)
-	if _, err := orch.generateLocalConfig([]*agent.CoordinatorEndpoint{orch.coordinatorEndpoint(orch.remoteMachines[0], "new")}); err != nil {
+	if _, err := orch.generateLocalConfig(context.Background(), []*agent.CoordinatorEndpoint{orch.coordinatorEndpoint(orch.remoteMachines[0], "new")}); err != nil {
 		t.Fatalf("generateLocalConfig: %v", err)
 	}
 
@@ -488,7 +490,7 @@ func TestGenerateLocalConfigMergesAndPreservesUserSettings(t *testing.T) {
 func TestGenerateLocalConfigCreatesPrivateFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "caam", "agent.json")
 	orch := setupWithRemotes(t, path)
-	if _, err := orch.generateLocalConfig([]*agent.CoordinatorEndpoint{orch.coordinatorEndpoint(orch.remoteMachines[0], "tok")}); err != nil {
+	if _, err := orch.generateLocalConfig(context.Background(), []*agent.CoordinatorEndpoint{orch.coordinatorEndpoint(orch.remoteMachines[0], "tok")}); err != nil {
 		t.Fatal(err)
 	}
 	info, err := os.Stat(path)
@@ -513,7 +515,7 @@ func TestGenerateLocalConfigRefusesUnreadableExisting(t *testing.T) {
 		t.Fatal(err)
 	}
 	orch := setupWithRemotes(t, path)
-	if _, err := orch.generateLocalConfig([]*agent.CoordinatorEndpoint{orch.coordinatorEndpoint(orch.remoteMachines[0], "tok")}); err == nil {
+	if _, err := orch.generateLocalConfig(context.Background(), []*agent.CoordinatorEndpoint{orch.coordinatorEndpoint(orch.remoteMachines[0], "tok")}); err == nil {
 		t.Fatal("a corrupt existing config must not be overwritten")
 	}
 	data, _ := os.ReadFile(path)
@@ -798,5 +800,210 @@ func TestSetupDryRunTouchesNothing(t *testing.T) {
 	}
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("dry run wrote the agent config (stat: %v)", err)
+	}
+}
+
+func TestSetupReportsFailuresAndKeepsVerifiedHosts(t *testing.T) {
+	for _, partial := range []bool{false, true} {
+		t.Run(map[bool]string{false: "all_failed", true: "partial_success"}[partial], func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "agent.json")
+			original := agent.FileConfig{
+				Accounts: []string{"configured@example.com"}, Strategy: "round_robin",
+				Coordinators: []*agent.CoordinatorEndpoint{
+					{Name: "failed", URL: "http://127.0.0.1:7890", Token: strings.Repeat("f", 64)},
+					{Name: "unrelated", URL: "http://127.0.0.1:7890", Token: strings.Repeat("u", 64)},
+				},
+			}
+			if err := agent.WriteFileConfig(path, original); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			orch := setupWithRemotes(t, path)
+			orch.remoteMachines = []*DiscoveredMachine{{Name: "failed"}, {Name: "ready"}}
+			failure := errors.New("fixture deployment failed")
+			var called []string
+			var selectedToken string
+			orch.deploy = func(ctx context.Context, machine *DiscoveredMachine, token string) (*deploy.DeployResult, error) {
+				called = append(called, machine.Name)
+				if partial && machine.Name == "ready" {
+					selectedToken = token
+					return &deploy.DeployResult{Machine: machine.Name, Success: true, Verified: true}, nil
+				}
+				return nil, failure // Connection failures have no deploy result yet.
+			}
+			result, err := orch.Setup(context.Background(), nil)
+			if !errors.Is(err, failure) || len(called) != 2 || len(result.DeployResults) != 2 {
+				t.Fatalf("result = %+v, err = %v, calls = %v", result, err, called)
+			}
+			if result.DeployResults[0].Machine != "failed" || !errors.Is(result.DeployResults[0].Error, failure) {
+				t.Fatalf("failed host is missing from the result: %+v", result.DeployResults[0])
+			}
+			after, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !partial {
+				if !bytes.Equal(before, after) || result.LocalConfigPath != "" || len(result.Errors) != 2 {
+					t.Fatalf("total failure changed the config or lost failures: %+v", result)
+				}
+				return
+			}
+			got, err := agent.LoadFileConfig(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.LocalConfigPath != path || len(result.Errors) != 1 || len(got.Coordinators) != 3 ||
+				got.Strategy != original.Strategy || len(got.Accounts) != 1 || got.Accounts[0] != original.Accounts[0] {
+				t.Fatalf("partial success lost configuration: %+v", result)
+			}
+			for i := 0; i < 2; i++ {
+				gotJSON, _ := json.Marshal(got.Coordinators[i])
+				originalJSON, _ := json.Marshal(original.Coordinators[i])
+				if !bytes.Equal(gotJSON, originalJSON) {
+					t.Fatalf("existing coordinator %d changed after a failed deployment", i)
+				}
+			}
+			if got.Coordinators[2].Name != "ready" || got.Coordinators[2].Token != selectedToken {
+				t.Fatal("verified coordinator was not saved with its deployed token")
+			}
+		})
+	}
+}
+
+func TestSetupRejectsUnverifiedDeploymentResults(t *testing.T) {
+	failure := errors.New("fixture verification failure")
+	for _, tc := range []struct {
+		name     string
+		verified bool
+		err      error
+	}{
+		{name: "unverified"},
+		{name: "result_error", verified: true, err: failure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "agent.json")
+			orch := setupWithRemotes(t, path)
+			orch.remoteMachines = orch.remoteMachines[:1]
+			orch.deploy = func(ctx context.Context, machine *DiscoveredMachine, token string) (*deploy.DeployResult, error) {
+				return &deploy.DeployResult{Machine: machine.Name, Success: true, Verified: tc.verified, Error: tc.err}, nil
+			}
+			result, err := orch.Setup(context.Background(), nil)
+			if err == nil || len(result.Errors) != 1 || len(result.DeployResults) != 1 || result.DeployResults[0].Error == nil || result.LocalConfigPath != "" {
+				t.Fatalf("inconsistent deployment result was accepted: %+v, %v", result, err)
+			}
+			if tc.err != nil && !errors.Is(err, tc.err) {
+				t.Fatalf("deployment result error was lost: %v", err)
+			}
+			if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unverified deployment changed local configuration: %v", err)
+			}
+		})
+	}
+}
+
+func TestSetupReportsConfigFailureWithoutDiscardingDeployment(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "agent.json")
+	orch := setupWithRemotes(t, path)
+	orch.remoteMachines = []*DiscoveredMachine{{Name: "ready"}, {Name: "must-not-start"}}
+	calls := 0
+	orch.deploy = func(ctx context.Context, machine *DiscoveredMachine, token string) (*deploy.DeployResult, error) {
+		calls++
+		// A separate writer replaces the local config during deployment.
+		if err := os.WriteFile(path, []byte("{incomplete independent edit"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return &deploy.DeployResult{Machine: machine.Name, Success: true, Verified: true, ConfigWritten: true}, nil
+	}
+	result, err := orch.Setup(context.Background(), nil)
+	if err == nil || !strings.Contains(err.Error(), "local config after deploying ready") || calls != 1 ||
+		len(result.DeployResults) != 1 || !result.DeployResults[0].Success || result.LocalConfigPath != "" {
+		t.Fatalf("configuration failure did not retain the actual deployment: %+v, %v, calls=%d", result, err, calls)
+	}
+	data, readErr := os.ReadFile(path)
+	if readErr != nil || string(data) != "{incomplete independent edit" {
+		t.Fatalf("independent local edit changed: %q, %v", data, readErr)
+	}
+
+	// An already invalid config is refused before any remote changes.
+	result, err = orch.Setup(context.Background(), nil)
+	if err == nil || calls != 1 || len(result.DeployResults) != 0 {
+		t.Fatalf("invalid existing configuration admitted a deployment: %+v, %v", result, err)
+	}
+}
+
+func TestSetupCancellationPreservesCompletedHosts(t *testing.T) {
+	for _, duringDeploy := range []bool{false, true} {
+		t.Run(map[bool]string{false: "after_checkpoint", true: "during_next_deployment"}[duringDeploy], func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "agent.json")
+			orch := setupWithRemotes(t, path)
+			orch.remoteMachines = []*DiscoveredMachine{{Name: "ready"}, {Name: "pending"}, {Name: "must-not-start"}}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			calls := 0
+			var firstToken string
+			orch.deploy = func(ctx context.Context, machine *DiscoveredMachine, token string) (*deploy.DeployResult, error) {
+				calls++
+				if machine.Name == "ready" {
+					firstToken = token
+					return &deploy.DeployResult{Machine: machine.Name, Success: true, Verified: true}, nil
+				}
+				current, err := agent.LoadFileConfig(path)
+				if err != nil || len(current.Coordinators) != 1 || current.Coordinators[0].Token != firstToken {
+					t.Fatalf("next deployment started before checkpointing its predecessor: %v", err)
+				}
+				cancel()
+				return &deploy.DeployResult{Machine: machine.Name, ConfigWritten: true}, ctx.Err()
+			}
+			result, err := orch.Setup(ctx, func(progress *SetupProgress) {
+				if !duringDeploy && progress.Machine == "ready" && progress.Status == "success" {
+					cancel()
+				}
+			})
+			wantCalls := 1
+			if duringDeploy {
+				wantCalls = 2
+			}
+			if !errors.Is(err, context.Canceled) || calls != wantCalls || result.LocalConfigPath != path {
+				t.Fatalf("cancellation = %+v, %v, calls=%d", result, err, calls)
+			}
+			current, loadErr := agent.LoadFileConfig(path)
+			if loadErr != nil || len(current.Coordinators) != 1 || current.Coordinators[0].Name != "ready" || current.Coordinators[0].Token != firstToken {
+				t.Fatalf("cancellation lost the completed host: %v", loadErr)
+			}
+			if duringDeploy && (!result.DeployResults[1].ConfigWritten || result.DeployResults[1].Success) {
+				t.Fatal("partial remote changes were hidden or reported as a completed deployment")
+			}
+		})
+	}
+}
+
+func TestSetupPreCanceledOperationsHaveNoEffects(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "agent.json")
+	orch := setupWithRemotes(t, path)
+	orch.opts.Hosts = []string{"fixture.invalid"}
+	orch.opts.UseTailscale = false
+	orch.deploy = func(context.Context, *DiscoveredMachine, string) (*deploy.DeployResult, error) {
+		t.Fatal("canceled setup started deployment")
+		return nil, nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := orch.Discover(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("discovery ignored cancellation: %v", err)
+	}
+	if _, err := orch.Setup(ctx, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("setup ignored cancellation: %v", err)
+	}
+	if err := orch.TestConnectivity(ctx, orch.remoteMachines[0]); !errors.Is(err, context.Canceled) {
+		t.Fatalf("connectivity check ignored cancellation: %v", err)
+	}
+	if _, err := orch.generateLocalConfig(ctx, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("configuration ignored cancellation: %v", err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("canceled operation wrote configuration: %v", err)
 	}
 }

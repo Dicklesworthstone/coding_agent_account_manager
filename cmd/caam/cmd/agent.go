@@ -783,7 +783,11 @@ func editAgentAccounts(cmd *cobra.Command, edit func([]string) (accounts, change
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if restartInstalledAgentService(ctx, path) {
+	restarted, restartErr := restartInstalledAgentService(ctx, path)
+	if restartErr != nil {
+		return fmt.Errorf("accounts saved to %s, but restarting the auth-agent service failed: %w", path, restartErr)
+	}
+	if restarted {
 		fmt.Fprintln(out, "Restarted the auth-agent service.")
 	}
 	return nil

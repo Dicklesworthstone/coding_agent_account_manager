@@ -143,6 +143,7 @@ type Orchestrator struct {
 	localMachine      *DiscoveredMachine
 	remoteMachines    []*DiscoveredMachine
 	discoveryWarnings []DiscoveryWarning
+	deploy            func(context.Context, *DiscoveredMachine, string) (*deploy.DeployResult, error)
 }
 
 // ScriptOptions controls the generated setup script.
@@ -160,14 +161,19 @@ func NewOrchestrator(opts Options) *Orchestrator {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
-	return &Orchestrator{
+	orchestrator := &Orchestrator{
 		opts:   opts,
 		logger: opts.Logger,
 	}
+	orchestrator.deploy = orchestrator.deployCoordinator
+	return orchestrator
 }
 
 // Discover discovers all machines from WezTerm config and Tailscale.
 func (o *Orchestrator) Discover(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	o.logger.Info("discovering machines...")
 
 	// Find WezTerm config. It is optional when hosts are given explicitly.
@@ -212,6 +218,9 @@ func (o *Orchestrator) Discover(ctx context.Context) error {
 			o.logger.Info("Tailscale available", "cli_version", o.tailscaleVersion)
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	// Discover local machine
 	if err := o.discoverLocal(ctx); err != nil {
@@ -223,11 +232,14 @@ func (o *Orchestrator) Discover(ctx context.Context) error {
 		return err
 	}
 
-	return nil
+	return ctx.Err()
 }
 
 // discoverLocal identifies the local machine.
 func (o *Orchestrator) discoverLocal(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	hostname, _ := os.Hostname()
 	o.logger.Info("local hostname", "hostname", hostname)
 
@@ -249,12 +261,18 @@ func (o *Orchestrator) discoverLocal(ctx context.Context) error {
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	o.localMachine = local
 	return nil
 }
 
 // discoverRemotes discovers remote machines from WezTerm domains.
 func (o *Orchestrator) discoverRemotes(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var machines []*DiscoveredMachine
 
 	// Get Tailscale peers for cross-referencing
@@ -280,6 +298,9 @@ func (o *Orchestrator) discoverRemotes(ctx context.Context) error {
 	}
 
 	for _, domain := range o.weztermConfig.SSHDomains {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		// Skip if not in remotes filter
 		if len(o.opts.Remotes) > 0 && !contains(o.opts.Remotes, domain.Name) {
 			continue
@@ -397,6 +418,9 @@ func (o *Orchestrator) discoverRemotes(ctx context.Context) error {
 		o.logger.Info("remote from --host", "name", m.Name, "address", m.PublicIP, "user", m.Username, "port", m.Port)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	o.remoteMachines = machines
 	return nil
 }
@@ -579,13 +603,14 @@ func (o *Orchestrator) TestConnectivity(ctx context.Context, m *DiscoveredMachin
 		UseAgent: true,
 	}
 
-	result := sync.TestMachineConnectivity(machine, opts)
-	m.IsReachable = result.Success
-
-	if !result.Success {
-		return result.Error
+	client := sync.NewSSHClient(machine)
+	defer client.Disconnect()
+	err := client.ConnectContext(ctx, opts)
+	if err == nil {
+		err = ctx.Err()
 	}
-	return nil
+	m.IsReachable = err == nil
+	return err
 }
 
 // toSyncMachine converts a DiscoveredMachine to a sync.Machine.
@@ -628,15 +653,32 @@ type SetupResult struct {
 // in the local agent config with that token and an SSH tunnel endpoint.
 func (o *Orchestrator) Setup(ctx context.Context, progress func(*SetupProgress)) (*SetupResult, error) {
 	result := &SetupResult{}
+	finish := func(err error) (*SetupResult, error) {
+		if err != nil {
+			result.Errors = append(result.Errors, err)
+		}
+		return result, errors.Join(result.Errors...)
+	}
+	if err := ctx.Err(); err != nil {
+		return finish(err)
+	}
 
 	if len(o.remoteMachines) == 0 {
-		return nil, fmt.Errorf("no remote machines to setup")
+		return finish(fmt.Errorf("no remote machines to setup"))
+	}
+	// Refuse an unreadable existing config before changing any remote token.
+	// Later publications re-read it to preserve edits made during deployment.
+	if _, err := agent.LoadFileConfig(o.agentConfigPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return finish(fmt.Errorf("local config: %w", err))
 	}
 
 	var endpoints []*agent.CoordinatorEndpoint
 
 	// Deploy coordinators to remote machines
 	for _, machine := range o.remoteMachines {
+		if err := ctx.Err(); err != nil {
+			return finish(err)
+		}
 		p := &SetupProgress{
 			Machine: machine.Name,
 			Step:    "deploy",
@@ -645,6 +687,9 @@ func (o *Orchestrator) Setup(ctx context.Context, progress func(*SetupProgress))
 		}
 		if progress != nil {
 			progress(p)
+		}
+		if err := ctx.Err(); err != nil {
+			return finish(err)
 		}
 
 		if o.opts.DryRun {
@@ -662,47 +707,72 @@ func (o *Orchestrator) Setup(ctx context.Context, progress func(*SetupProgress))
 		}
 
 		token, err := o.coordinatorToken(machine)
-		if err != nil {
-			return nil, err
+		var deployResult *deploy.DeployResult
+		if err == nil {
+			deployResult, err = o.deploy(ctx, machine, token)
 		}
-		deployResult, err := o.deployCoordinator(ctx, machine, token)
+		if deployResult == nil {
+			deployResult = &deploy.DeployResult{Machine: machine.Name}
+		}
+		if err == nil {
+			err = deployResult.Error
+		}
+		if err == nil && (!deployResult.Success || !deployResult.Verified) {
+			err = errors.New("deployment did not verify the coordinator")
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+			err = errors.Join(err, ctxErr)
+		}
+		result.DeployResults = append(result.DeployResults, deployResult)
 		if err != nil {
 			p.Status = "failed"
 			p.Message = err.Error()
+			deployResult.Error = err
 			result.Errors = append(result.Errors, fmt.Errorf("%s: %w", machine.Name, err))
 			o.logger.Error("deployment failed",
 				"machine", machine.Name,
 				"error", err)
 		} else {
-			p.Status = "success"
-			p.Message = "deployed and verified"
-			o.logger.Info("deployment succeeded", "machine", machine.Name)
 			endpoints = append(endpoints, o.coordinatorEndpoint(machine, token))
+			// Checkpoint each verified host before starting the next one. A
+			// later failure or cancellation must not lose its deployed token.
+			localConfigPath, configErr := o.generateLocalConfig(ctx, endpoints)
+			if configErr != nil {
+				p.Status = "failed"
+				p.Message = "coordinator deployed, but local config could not be saved"
+				p.Finished = time.Now()
+				if progress != nil {
+					progress(p)
+				}
+				return finish(fmt.Errorf("local config after deploying %s: %w", machine.Name, configErr))
+			}
+			result.LocalConfigPath = localConfigPath
+			p.Status = "success"
+			p.Message = "deployed, verified and configured"
+			o.logger.Info("deployment succeeded", "machine", machine.Name)
 		}
 		p.Finished = time.Now()
-
-		if deployResult != nil {
-			result.DeployResults = append(result.DeployResults, deployResult)
-		}
 
 		if progress != nil {
 			progress(p)
 		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if errors.Is(err, ctxErr) {
+				return finish(nil) // The attempted host already records cancellation.
+			}
+			return finish(ctxErr)
+		}
 	}
 
-	// Record verified coordinators in the local agent config. A failed
-	// deployment keeps whatever entry that host already had.
-	if len(endpoints) == 0 {
-		return result, nil
-	}
-	localConfigPath, err := o.generateLocalConfig(endpoints)
-	if err != nil {
-		result.Errors = append(result.Errors, fmt.Errorf("local config: %w", err))
-	} else {
+	if o.opts.DryRun && len(endpoints) != 0 {
+		localConfigPath, err := o.generateLocalConfig(ctx, endpoints)
+		if err != nil {
+			return finish(fmt.Errorf("local config: %w", err))
+		}
 		result.LocalConfigPath = localConfigPath
 	}
 
-	return result, nil
+	return finish(ctx.Err())
 }
 
 // dryRunTokenPlaceholder stands in for tokens that a real run generates.
@@ -756,7 +826,7 @@ func (o *Orchestrator) deployCoordinator(ctx context.Context, m *DiscoveredMachi
 	syncMachine := o.toSyncMachine(m)
 
 	deployer := deploy.NewDeployer(syncMachine, o.logger)
-	if err := deployer.Connect(); err != nil {
+	if err := deployer.Connect(ctx); err != nil {
 		return nil, fmt.Errorf("connect failed: %w", err)
 	}
 	defer deployer.Disconnect()
@@ -772,7 +842,10 @@ func (o *Orchestrator) deployCoordinator(ctx context.Context, m *DiscoveredMachi
 // config. Endpoints replace existing entries with the same name; other
 // coordinators and user settings (accounts, Chrome profile, strategy) are
 // preserved.
-func (o *Orchestrator) generateLocalConfig(endpoints []*agent.CoordinatorEndpoint) (string, error) {
+func (o *Orchestrator) generateLocalConfig(ctx context.Context, endpoints []*agent.CoordinatorEndpoint) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	configPath := o.agentConfigPath()
 
 	fc := agent.FileConfig{
@@ -796,6 +869,9 @@ func (o *Orchestrator) generateLocalConfig(endpoints []*agent.CoordinatorEndpoin
 		return "", fmt.Errorf("existing agent config %s: %w", configPath, err)
 	}
 	fc.Coordinators = mergeEndpoints(fc.Coordinators, endpoints)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 
 	if o.opts.DryRun {
 		o.logger.Info("[dry-run] would write local agent config",

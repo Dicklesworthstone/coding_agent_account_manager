@@ -24,7 +24,6 @@ import (
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/coordinator"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/sync"
-	"golang.org/x/crypto/ssh"
 )
 
 // CoordinatorServiceName is the systemd user unit that runs the coordinator.
@@ -66,13 +65,13 @@ func NewDeployer(m *sync.Machine, logger *slog.Logger) *Deployer {
 // and verifying the deployed coordinator. It uses the same authentication
 // (ssh-agent, configured identity, default keys) and known_hosts checking as
 // every other caam SSH operation.
-func (d *Deployer) Connect() error {
+func (d *Deployer) Connect(ctx context.Context) error {
 	opts := sync.ConnectOptions{
 		Timeout:  30 * time.Second,
 		UseAgent: true,
 	}
 
-	if err := d.sshClient.Connect(opts); err != nil {
+	if err := d.sshClient.ConnectContext(ctx, opts); err != nil {
 		return fmt.Errorf("SSH connection failed: %w", err)
 	}
 	return nil
@@ -83,10 +82,37 @@ func (d *Deployer) Disconnect() error {
 	return d.sshClient.Disconnect()
 }
 
+// cancelTransport bounds SSH channel setup and SFTP requests as well as
+// remote commands. Close only the captured transport; Disconnect releases
+// mutable client state after the operation and this callback have finished.
+func (d *Deployer) cancelTransport(ctx context.Context) func() {
+	transport := d.sshClient.Conn()
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		if transport != nil {
+			_ = transport.Close()
+		}
+		close(done)
+	})
+	return func() {
+		if !stop() {
+			<-done
+		}
+	}
+}
+
 // RunCommand executes a command on the remote machine.
 func (d *Deployer) RunCommand(ctx context.Context, cmd string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	stop := d.cancelTransport(ctx)
+	defer stop()
 	session, err := d.sshClient.NewSession()
 	if err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		return "", fmt.Errorf("failed to create session: %w", err)
 	}
 	defer session.Close()
@@ -95,22 +121,14 @@ func (d *Deployer) RunCommand(ctx context.Context, cmd string) (string, error) {
 	session.Stdout = &stdout
 	session.Stderr = &stderr
 
-	// Set up context cancellation
-	done := make(chan error, 1)
-	go func() {
-		done <- session.Run(cmd)
-	}()
-
-	select {
-	case <-ctx.Done():
-		session.Signal(ssh.SIGTERM)
+	err = session.Run(cmd)
+	if ctx.Err() != nil {
 		return "", ctx.Err()
-	case err := <-done:
-		if err != nil {
-			return stdout.String(), fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
-		}
-		return stdout.String(), nil
 	}
+	if err != nil {
+		return stdout.String(), fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.String(), nil
 }
 
 // sha256Command prints a file's SHA-256 with whichever tool the host has.
@@ -168,18 +186,27 @@ func (d *Deployer) RemoteHome(ctx context.Context) (string, error) {
 func (d *Deployer) GetRemoteVersion(ctx context.Context) (string, error) {
 	binaryPath, ok := d.existingBinary(ctx)
 	if !ok {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		return "", nil // caam not installed
 	}
 
 	output, err := d.RunCommand(ctx, shellEscape(binaryPath)+" --version 2>/dev/null || echo ''")
 	if err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		return "", nil
 	}
 	return strings.TrimSpace(output), nil
 }
 
 // GetLocalVersion gets the local caam version.
-func (d *Deployer) GetLocalVersion() (string, error) {
+func (d *Deployer) GetLocalVersion(ctx context.Context) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if d.localVersion != "" {
 		return d.localVersion, nil
 	}
@@ -189,8 +216,14 @@ func (d *Deployer) GetLocalVersion() (string, error) {
 		return "", err
 	}
 
-	cmd := exec.Command(binary, "--version")
+	cmd := exec.CommandContext(ctx, binary, "--version")
+	// A wrapper may leave descendants holding its output pipes open after
+	// cancellation kills the parent. Bound that final pipe drain as well.
+	cmd.WaitDelay = time.Second
 	output, err := cmd.Output()
+	if ctx.Err() != nil {
+		return "", fmt.Errorf("failed to get local version: %w", ctx.Err())
+	}
 	if err != nil {
 		return "", fmt.Errorf("failed to get local version: %w", err)
 	}
@@ -250,13 +283,16 @@ func releaseTag(versionOutput string) string {
 
 // NeedsUpdate checks if the remote needs a binary update.
 func (d *Deployer) NeedsUpdate(ctx context.Context) (bool, string, string, error) {
-	localVer, err := d.GetLocalVersion()
+	localVer, err := d.GetLocalVersion(ctx)
 	if err != nil {
 		return false, "", "", err
 	}
 
 	remoteVer, err := d.GetRemoteVersion(ctx)
 	if err != nil {
+		if ctx.Err() != nil {
+			return false, localVer, "", ctx.Err()
+		}
 		return true, localVer, "", nil // Assume needs update if can't get version
 	}
 
@@ -858,10 +894,16 @@ type DeployResult struct {
 // otherwise an existing install is reused or the published release installed.
 func (d *Deployer) ensureBinary(ctx context.Context, result *DeployResult) (string, error) {
 	canUpload, reason := d.CanDeploy(ctx)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if !canUpload {
 		// The local binary cannot run there: install the release matching
 		// this caam (any release when this is a development build).
-		localVer, _ := d.GetLocalVersion()
+		localVer, _ := d.GetLocalVersion(ctx)
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		result.LocalVersion = localVer
 		tag := releaseTag(localVer)
 		if path, ok := d.existingBinary(ctx); ok {
@@ -909,9 +951,17 @@ func (d *Deployer) DeployCoordinator(ctx context.Context, config coordinator.Fil
 		Machine: d.machine.Name,
 	}
 	fail := func(err error) (*DeployResult, error) {
+		if ctx.Err() != nil && !errors.Is(err, ctx.Err()) {
+			err = errors.Join(err, ctx.Err())
+		}
 		result.Error = err
 		return result, err
 	}
+	if err := ctx.Err(); err != nil {
+		return fail(err)
+	}
+	stop := d.cancelTransport(ctx)
+	defer stop()
 
 	// The coordinator runs as a systemd user service; say so before
 	// installing anything on a host without one (macOS, say).
@@ -970,6 +1020,9 @@ func (d *Deployer) DeployCoordinator(ctx context.Context, config coordinator.Fil
 	if verifyErr != nil {
 		return fail(fmt.Errorf("coordinator verification failed: %w", verifyErr))
 	}
+	if err := ctx.Err(); err != nil {
+		return fail(err)
+	}
 	result.Verified = true
 	result.Success = true
 
@@ -1023,8 +1076,15 @@ func (d *Deployer) ReadCoordinatorConfig(ctx context.Context) (coordinator.FileC
 // the versions involved, using the same rules as ensureBinary.
 func (d *Deployer) binaryPlan(ctx context.Context) (needs bool, from, to string, err error) {
 	from, _ = d.GetRemoteVersion(ctx)
-	local, localErr := d.GetLocalVersion()
-	if canUpload, _ := d.CanDeploy(ctx); !canUpload {
+	local, localErr := d.GetLocalVersion(ctx)
+	if err := ctx.Err(); err != nil {
+		return false, from, "", err
+	}
+	canUpload, _ := d.CanDeploy(ctx)
+	if err := ctx.Err(); err != nil {
+		return false, from, "", err
+	}
+	if !canUpload {
 		tag := releaseTag(local)
 		switch {
 		case from == "":

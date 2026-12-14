@@ -301,7 +301,7 @@ var upgradeCoordinatorHost = func(ctx context.Context, ep *agent.CoordinatorEndp
 		SSHUser:    ep.SSH.User,
 		SSHKeyPath: ep.SSH.IdentityFile,
 	}, logger)
-	if err := d.Connect(); err != nil {
+	if err := d.Connect(ctx); err != nil {
 		return deploy.UpgradeResult{Machine: ep.Name, Action: deploy.UpgradeFailed, Error: err.Error()}
 	}
 	defer d.Disconnect()

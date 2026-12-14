@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -402,6 +403,11 @@ type fakeRemote struct {
 	// systemPath follows the stubs on PATH (default /usr/bin:/bin).
 	systemPath string
 	noSystemd  bool // no systemctl anywhere on PATH
+	// Optional gates exercise cancellation before SSH/SFTP can answer.
+	sessionRequested chan struct{}
+	sessionRelease   <-chan struct{}
+	sftpRequested    chan struct{}
+	sftpRelease      <-chan struct{}
 }
 
 // withoutSystemd makes a fake remote that has no systemctl, like macOS.
@@ -540,6 +546,10 @@ func (r *fakeRemote) serve(nc net.Conn, config *ssh.ServerConfig) {
 	for newCh := range chans {
 		switch newCh.ChannelType() {
 		case "session":
+			if r.sessionRequested != nil {
+				close(r.sessionRequested)
+				<-r.sessionRelease
+			}
 			ch, chReqs, err := newCh.Accept()
 			if err != nil {
 				continue
@@ -613,6 +623,11 @@ func (r *fakeRemote) session(ch ssh.Channel, reqs <-chan *ssh.Request) {
 				return
 			}
 			req.Reply(true, nil)
+			if r.sftpRequested != nil {
+				close(r.sftpRequested)
+				<-r.sftpRelease
+				return
+			}
 			server, err := sftp.NewServer(ch)
 			if err != nil {
 				return
@@ -678,11 +693,174 @@ func (r *fakeRemote) deployer(t *testing.T, localVersion string) *Deployer {
 	d.localBinary = filepath.Join(t.TempDir(), "caam")
 	writeExecutable(t, d.localBinary, localVersion)
 	d.verifyTimeout = 2 * time.Second
-	if err := d.Connect(); err != nil {
+	if err := d.Connect(context.Background()); err != nil {
 		t.Fatalf("connect to fake remote: %v", err)
 	}
 	t.Cleanup(func() { d.Disconnect() })
 	return d
+}
+
+func TestNeedsUpdateCancelsLocalVersionProbe(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture requires a POSIX shell")
+	}
+	started := filepath.Join(t.TempDir(), "version-started")
+	t.Setenv("CAAM_DEPLOY_VERSION_STARTED", started)
+	d := NewDeployer(&caamsync.Machine{Name: "local-version-fixture"}, nil)
+	d.localBinary = filepath.Join(t.TempDir(), "caam")
+	fixture := "#!/bin/sh\n: > \"$CAAM_DEPLOY_VERSION_STARTED\"\nexec sleep 30\n"
+	if err := os.WriteFile(d.localBinary, []byte(fixture), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, _, _, err := d.NeedsUpdate(ctx)
+		done <- err
+	}()
+	deadline := time.After(5 * time.Second)
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	waiting := true
+	for waiting {
+		select {
+		case err := <-done:
+			t.Fatalf("version probe exited before the fixture started: %v", err)
+		case <-deadline:
+			t.Fatal("version fixture did not start")
+		case <-ticker.C:
+			_, err := os.Stat(started)
+			waiting = err != nil
+		}
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("local version cancellation = %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("local caam --version ignored deployment cancellation")
+	}
+	if d.localVersion != "" {
+		t.Fatalf("canceled probe cached a version: %q", d.localVersion)
+	}
+	writeExecutable(t, d.localBinary, "v1.2.3")
+	if version, err := d.GetLocalVersion(context.Background()); err != nil || version != "caam v1.2.3 (test) built on today" {
+		t.Fatalf("fresh probe after cancellation = %q, %v", version, err)
+	}
+	if _, err := d.GetLocalVersion(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cached version hid cancellation: %v", err)
+	}
+}
+
+func TestDeployerConnectHonorsCancellationDuringSSHHandshake(t *testing.T) {
+	r := startFakeRemote(t, "")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		connection, err := listener.Accept()
+		if err == nil {
+			accepted <- connection
+		}
+	}()
+	host, port, _ := net.SplitHostPort(listener.Addr().String())
+	portNum, _ := strconv.Atoi(port)
+	d := NewDeployer(&caamsync.Machine{Name: "stalled", Address: host, Port: portNum, SSHUser: "tester", SSHKeyPath: r.keyPath}, nil)
+	defer d.Disconnect()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- d.Connect(ctx) }()
+	select {
+	case connection := <-accepted:
+		defer connection.Close() // No SSH greeting is sent by this fixture.
+	case <-time.After(3 * time.Second):
+		t.Fatal("fixture did not receive the SSH connection")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("connect cancellation = %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("SSH handshake ignored cancellation")
+	}
+}
+
+func TestDeployerRunCommandCancelsBlockedSessionOpen(t *testing.T) {
+	requested, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	r := startFakeRemote(t, "", func(r *fakeRemote) {
+		r.sessionRequested, r.sessionRelease = requested, release
+	})
+	d := r.deployer(t, "v1.0.0")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := d.RunCommand(ctx, "printf fixture")
+		done <- err
+	}()
+	select {
+	case <-requested:
+	case <-time.After(3 * time.Second):
+		t.Fatal("SSH session was not requested")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("session cancellation = %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("blocked SSH channel ignored cancellation")
+	}
+}
+
+func TestDeployCoordinatorCancellationInterruptsSFTP(t *testing.T) {
+	requested, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	r := startFakeRemote(t, "", func(r *fakeRemote) {
+		r.sftpRequested, r.sftpRelease = requested, release
+	})
+	d := r.deployer(t, "v1.0.0")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	type outcome struct {
+		result *DeployResult
+		err    error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		result, err := d.DeployCoordinator(ctx, DefaultCoordinatorConfig())
+		done <- outcome{result, err}
+	}()
+	select {
+	case <-requested:
+	case result := <-done:
+		t.Fatalf("deployment exited before reaching SFTP: %+v, %v", result.result, result.err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("deployment did not reach the SFTP fixture")
+	}
+	cancel()
+	select {
+	case result := <-done:
+		if !errors.Is(result.err, context.Canceled) || result.result == nil || result.result.Success || result.result.ConfigWritten {
+			t.Fatalf("canceled upload = %+v, %v", result.result, result.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("SFTP initialization ignored deployment cancellation")
+	}
+	if _, err := os.Stat(r.path(".config/caam/coordinator.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("canceled upload continued into configuration: %v", err)
+	}
 }
 
 func TestUpgradeCoordinatorReplacesVerifiesAndKeepsLastKnownGood(t *testing.T) {

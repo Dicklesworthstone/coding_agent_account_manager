@@ -1,9 +1,12 @@
 package cmd
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/deploy"
@@ -98,10 +101,13 @@ with Codex after switching stores if necessary.
 }
 
 // setupDistributedCmd configures the distributed auth recovery system.
-var setupDistributedCmd = &cobra.Command{
-	Use:   "distributed",
-	Short: "Auto-configure distributed auth recovery",
-	Long: `Automatically configures the distributed auth recovery system across machines.
+var setupDistributedCmd = newSetupDistributedCommand()
+
+func newSetupDistributedCommand() *cobra.Command {
+	command := &cobra.Command{
+		Use:   "distributed",
+		Short: "Auto-configure distributed auth recovery",
+		Long: `Automatically configures the distributed auth recovery system across machines.
 
 This command:
 1. Discovers SSH domains in your WezTerm config, plus any --host machines
@@ -119,25 +125,31 @@ Examples:
   caam setup distributed --remotes css,csd   # Only setup specific domains
   caam setup distributed --host ubuntu@build1 --host gpu:2222   # Hosts outside WezTerm
   caam setup distributed --no-tailscale      # Use public IPs only`,
-	RunE: runSetupDistributed,
-}
-
-func init() {
-	setupDistributedCmd.Flags().String("wezterm-config", "", "path to wezterm.lua (default: auto-detect)")
-	setupDistributedCmd.Flags().Bool("use-tailscale", true, "prefer Tailscale IPs when available")
-	setupDistributedCmd.Flags().Bool("dry-run", false, "show what would be done without making changes")
-	setupDistributedCmd.Flags().Bool("force", false, "skip confirmation prompt")
-	setupDistributedCmd.Flags().Bool("yes", false, "skip confirmation prompt (alias for --force)")
-	setupDistributedCmd.Flags().Bool("print-script", false, "print a pasteable setup script and exit")
-	setupDistributedCmd.Flags().Int("local-port", 7891, "port for local auth-agent")
-	setupDistributedCmd.Flags().Int("remote-port", 7890, "port for remote coordinators")
-	setupDistributedCmd.Flags().StringSlice("remotes", nil, "limit setup to these WezTerm domain names")
-	setupDistributedCmd.Flags().StringArray("host", nil, "coordinator host as [user@]host[:port] or a ~/.ssh/config alias (repeatable; no WezTerm config needed)")
-	setupDistributedCmd.Flags().Bool("no-tailscale", false, "disable Tailscale (use public IPs)")
-	setupDistributedCmd.Flags().Bool("rotate-tokens", false, "issue new coordinator API tokens instead of keeping existing ones")
+		RunE: runSetupDistributed,
+	}
+	command.Flags().String("wezterm-config", "", "path to wezterm.lua (default: auto-detect)")
+	command.Flags().Bool("use-tailscale", true, "prefer Tailscale IPs when available")
+	command.Flags().Bool("dry-run", false, "show what would be done without making changes")
+	command.Flags().Bool("force", false, "skip confirmation prompt")
+	command.Flags().Bool("yes", false, "skip confirmation prompt (alias for --force)")
+	command.Flags().Bool("print-script", false, "print a pasteable setup script and exit")
+	command.Flags().Int("local-port", 7891, "port for local auth-agent")
+	command.Flags().Int("remote-port", 7890, "port for remote coordinators")
+	command.Flags().StringSlice("remotes", nil, "limit setup to these WezTerm domain names")
+	command.Flags().StringArray("host", nil, "coordinator host as [user@]host[:port] or a ~/.ssh/config alias (repeatable; no WezTerm config needed)")
+	command.Flags().Bool("no-tailscale", false, "disable Tailscale (use public IPs)")
+	command.Flags().Bool("rotate-tokens", false, "issue new coordinator API tokens instead of keeping existing ones")
+	return command
 }
 
 func runSetupDistributed(cmd *cobra.Command, args []string) error {
+	requestCtx := cmd.Context()
+	if requestCtx == nil {
+		requestCtx = context.Background()
+	}
+	if err := requestCtx.Err(); err != nil {
+		return err
+	}
 	// Parse flags
 	weztermConfig, _ := cmd.Flags().GetString("wezterm-config")
 	useTailscale, _ := cmd.Flags().GetBool("use-tailscale")
@@ -171,18 +183,13 @@ func runSetupDistributed(cmd *cobra.Command, args []string) error {
 	orch := setup.NewOrchestrator(opts)
 
 	// Discovery phase
-	fmt.Println("Discovering machines...")
-	discoverCtx, cancelDiscover := context.WithTimeout(context.Background(), 30*time.Second)
+	cmd.Println("Discovering machines...")
+	discoverCtx, cancelDiscover := context.WithTimeout(requestCtx, 30*time.Second)
 	defer cancelDiscover()
 
 	if err := orch.Discover(discoverCtx); err != nil {
 		return fmt.Errorf("discovery failed: %w", err)
 	}
-
-	// Deployment uploads or installs binaries, starts services, and verifies
-	// each host in turn; it gets its own, longer budget.
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
-	defer cancel()
 
 	// Print discovery results
 	orch.PrintDiscoveryResults()
@@ -204,27 +211,40 @@ func runSetupDistributed(cmd *cobra.Command, args []string) error {
 		if err != nil {
 			return err
 		}
-		fmt.Println("=== Pasteable Setup Script ===")
-		fmt.Println(script)
-		return nil
+		cmd.Println("=== Pasteable Setup Script ===")
+		cmd.Println(script)
+		return requestCtx.Err()
 	}
 
 	// Confirm before proceeding
 	if !dryRun && !assumeYes {
-		fmt.Printf("\nReady to deploy coordinators to %d remote machine(s).\n", len(remoteMachines))
-		fmt.Print("Continue? [y/N]: ")
-		var confirm string
-		fmt.Scanln(&confirm)
+		if err := requestCtx.Err(); err != nil {
+			return err
+		}
+		cmd.Printf("\nReady to deploy coordinators to %d remote machine(s).\n", len(remoteMachines))
+		cmd.Print("Continue? [y/N]: ")
+		line, scanErr := bufio.NewReader(cmd.InOrStdin()).ReadString('\n')
+		if err := requestCtx.Err(); err != nil {
+			return err
+		}
+		if scanErr != nil && len(line) == 0 {
+			return fmt.Errorf("read setup confirmation (use --yes for unattended setup): %w", scanErr)
+		}
+		confirm := strings.TrimSpace(line)
 		if confirm != "y" && confirm != "Y" {
-			fmt.Println("Cancelled")
+			cmd.Println("Cancelled")
 			return nil
 		}
 	}
 
-	fmt.Println()
+	cmd.Println()
+	// Start the deployment budget after confirmation, and keep caller
+	// cancellation attached through configuration and the local restart.
+	ctx, cancel := context.WithTimeout(requestCtx, 15*time.Minute)
+	defer cancel()
 
 	// Setup phase
-	result, err := orch.Setup(ctx, func(p *setup.SetupProgress) {
+	result, setupErr := orch.Setup(ctx, func(p *setup.SetupProgress) {
 		var status string
 		switch p.Status {
 		case "running":
@@ -236,86 +256,121 @@ func runSetupDistributed(cmd *cobra.Command, args []string) error {
 		default:
 			status = " "
 		}
-		fmt.Printf("  %s %s: %s %s\n", status, p.Machine, p.Step, p.Message)
+		cmd.Printf("  %s %s: %s %s\n", status, p.Machine, p.Step, p.Message)
 	})
 
-	if err != nil && result == nil {
-		return err
+	if result == nil {
+		return setupErr
+	}
+	if setupErr == nil {
+		setupErr = errors.Join(result.Errors...)
 	}
 
 	// Print summary
-	fmt.Println()
-	fmt.Println("=== Setup Summary ===")
+	cmd.Println()
+	cmd.Println("=== Setup Summary ===")
 
 	successCount := 0
 	for _, dr := range result.DeployResults {
-		if dr.Success {
+		if dr.Success && dr.Verified && dr.Error == nil {
 			successCount++
-			fmt.Printf("  ✓ %s: deployed successfully\n", dr.Machine)
+			cmd.Printf("  ✓ %s: deployed successfully\n", dr.Machine)
 			if dr.BinaryUpdated {
-				fmt.Printf("      Binary: %s -> %s\n", dr.RemoteVersion, dr.LocalVersion)
+				cmd.Printf("      Binary: %s -> %s\n", dr.RemoteVersion, dr.LocalVersion)
 			}
 		} else {
-			fmt.Printf("  ✗ %s: %v\n", dr.Machine, dr.Error)
+			cmd.Printf("  ✗ %s: %v\n", dr.Machine, dr.Error)
 		}
 		for _, w := range dr.Warnings {
-			fmt.Printf("      ⚠ %s\n", w)
+			cmd.Printf("      ⚠ %s\n", w)
 		}
 	}
 
 	if result.LocalConfigPath != "" {
-		fmt.Printf("\n  Local agent config: %s\n", result.LocalConfigPath)
+		cmd.Printf("\n  Local agent config: %s\n", result.LocalConfigPath)
 	}
 
 	if len(result.Errors) > 0 {
-		fmt.Printf("\n  Errors: %d\n", len(result.Errors))
+		cmd.Printf("\n  Errors: %d\n", len(result.Errors))
 		for _, err := range result.Errors {
-			fmt.Printf("    - %v\n", err)
+			cmd.Printf("    - %v\n", err)
 		}
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		if errors.Is(setupErr, ctxErr) {
+			return setupErr
+		}
+		return errors.Join(setupErr, ctxErr)
 	}
 
 	// Instructions
-	fmt.Println()
-	fmt.Println("=== Next Steps ===")
-	fmt.Println()
+	cmd.Println()
+	cmd.Println("=== Next Steps ===")
+	cmd.Println()
+	restarted := false
+	if !dryRun && successCount > 0 && result.LocalConfigPath != "" {
+		var restartErr error
+		restarted, restartErr = restartInstalledAgentService(ctx, result.LocalConfigPath)
+		if restartErr != nil {
+			cmd.Printf("Could not restart the auth-agent service: %v\n", restartErr)
+			cmd.Println("Restart it with: caam auth-agent service install")
+			setupErr = errors.Join(setupErr, restartErr)
+		}
+	}
 	if dryRun {
-		fmt.Println("Run without --dry-run to apply these changes.")
-	} else if successCount > 0 && restartInstalledAgentService(ctx, result.LocalConfigPath) {
-		fmt.Println("The auth-agent service was restarted with the updated configuration.")
-		fmt.Println("Check it with: caam auth-agent service status")
-	} else if successCount > 0 {
-		fmt.Println("1. Sign in to the Google accounts the agent should use (once per machine):")
-		fmt.Println("     caam auth-agent signin")
-		fmt.Println("   and add them to the rotation:")
-		fmt.Printf("     caam auth-agent accounts add --config %s <email>...\n", result.LocalConfigPath)
-		fmt.Println("2. Run the local agent as a login service:")
-		fmt.Println("     caam auth-agent service install")
-		fmt.Println("   or in the foreground:")
-		fmt.Printf("     caam auth-agent --config %s\n", result.LocalConfigPath)
+		cmd.Println("Run without --dry-run to apply these changes.")
+	} else if restarted {
+		cmd.Println("The auth-agent service was restarted with the updated configuration.")
+		cmd.Println("Check it with: caam auth-agent service status")
+	} else if successCount > 0 && result.LocalConfigPath != "" {
+		cmd.Println("1. Sign in to the Google accounts the agent should use (once per machine):")
+		cmd.Println("     caam auth-agent signin")
+		cmd.Println("   and add them to the rotation:")
+		cmd.Printf("     caam auth-agent accounts add --config %s <email>...\n", result.LocalConfigPath)
+		cmd.Println("2. Run the local agent as a login service:")
+		cmd.Println("     caam auth-agent service install")
+		cmd.Println("   or in the foreground:")
+		cmd.Printf("     caam auth-agent --config %s\n", result.LocalConfigPath)
 	}
 
-	return nil
+	if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(setupErr, ctxErr) {
+		setupErr = errors.Join(setupErr, ctxErr)
+	}
+	return setupErr
 }
 
 // restartInstalledAgentService restarts an installed auth-agent service so it
 // loads the coordinators and tokens setup just wrote. It reports whether a
 // service was restarted.
-func restartInstalledAgentService(ctx context.Context, configPath string) bool {
+func restartInstalledAgentService(ctx context.Context, configPath string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	if configPath == "" {
-		return false
+		return false, nil
 	}
 	svc, err := deploy.NewAgentService(configPath)
 	if err != nil {
-		return false
+		return false, err
+	}
+	if svc.GOOS != "linux" && svc.GOOS != "darwin" {
+		return false, nil // This platform has no managed agent service to restart.
 	}
 	st, err := svc.Status(ctx)
-	if err != nil || !st.Installed {
-		return false
+	if err != nil {
+		return false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if !st.Installed {
+		return false, nil
 	}
 	if _, err := svc.Install(ctx); err != nil {
-		fmt.Printf("Warning: could not restart the auth-agent service: %v\n", err)
-		fmt.Println("Restart it with: caam auth-agent service install")
-		return false
+		return false, err
 	}
-	return true
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
