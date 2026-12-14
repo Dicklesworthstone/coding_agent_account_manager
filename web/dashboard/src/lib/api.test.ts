@@ -16,6 +16,39 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe("OpenCode V2 selector contract", () => {
+  const conn = { baseUrl: DEFAULT_API_BASE, token: "opencode-fixture-token" };
+  const account = { integration: "provider", id: "cred_active", method: "oauth", active: true };
+  const inventory = { action: "list", revision: "de".repeat(32), native: [account], isolated: [] };
+
+  it("projects public selectors and never retains provider values from replies", async () => {
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ profiles: [{ name: "work", locked: false, secrets: "opaque" }] })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ...inventory, profile: "work", native: [
+        { ...account, label: "opaque", value: { access: "opaque" } },
+      ] })));
+    vi.stubGlobal("fetch", fetcher);
+    const profiles = await api.openCodeProfiles(conn);
+    const result = await api.openCodeList(conn, "work");
+    expect(profiles).toEqual([{ name: "work", locked: false }]);
+    expect(result.native).toEqual([account]);
+    expect(JSON.stringify(result)).not.toContain("opaque");
+    expect(fetcher.mock.calls[0][1]).toMatchObject({ method: "GET" });
+    expect(fetcher.mock.calls[1][1]).toMatchObject({ method: "POST", cache: "no-store", redirect: "error" });
+    expect(JSON.parse(fetcher.mock.calls[1][1].body)).toEqual({ action: "list", profile: "work" });
+  });
+
+  it.each([
+    { action: "switch" }, { profile: "another" }, { isolated: [account] }, { revision: "stale" },
+    { native: [{ ...account, id: undefined }] }, { native: [{ ...account, method: "env" }] },
+    { native: [{ ...account, active: false }] }, { native: [{ ...account, shared: "false" }] },
+    { native: [account, { ...account, id: "another" }] }, { native: [account, { ...account, active: false }] },
+  ])("rejects mismatched, malformed or ambiguous inventory %j", async (change) => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ ...inventory, ...change }))));
+    await expect(api.openCodeList(conn)).rejects.toBeInstanceOf(ApiError);
+  });
+});
+
 describe("explicit saved quota contract", () => {
   const conn = { baseUrl: "http://127.0.0.1:7892", token: "quota-fixture-token" };
   const result = { source: "vault", tool: "codex", checked_at: "2026-12-08T18:00:00Z", results: [

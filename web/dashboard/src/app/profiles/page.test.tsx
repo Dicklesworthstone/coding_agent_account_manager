@@ -67,6 +67,7 @@ beforeEach(() => {
       tools: ["claude", "codex", "cursor", "gemini", "grok", "opencode", "agy"].map((tool) => ({ tool, logged_in: tool === "claude" })) });
     if (path === "/api/v1/isolated-profiles") return isolatedFailure ? json({ error: "isolated store unavailable" }, 503)
       : json({ available: true, supported_tools: ["claude", "codex", "gemini", "agy", "grok", "cursor"], count: isolatedSaved.length, profiles: isolatedSaved });
+    if (path === "/api/v1/opencode/profiles") return json({ profiles: [{ name: "work", locked: false }, { name: "running", locked: true }] });
     profileReads += 1;
     return profileFailure ? json({ error: "vault unavailable" }, 503) : json({ count: saved.length, profiles: saved });
   }));
@@ -84,6 +85,118 @@ async function loaded() {
   render(<ProfilesPage />);
   return screen.findByRole("table", { name: "Saved profiles" });
 }
+
+describe("OpenCode V2 accounts", () => {
+  const path = "/api/v1/actions/opencode";
+  const revision = "49".repeat(32);
+  const native = [
+    { integration: "provider", id: "cred_primary", active: true, method: "key" },
+    { integration: "provider", id: "cred_spare", active: false, method: "oauth" },
+    { integration: "provider", id: "cred_expired", active: false, method: "oauth", needs_auth: true },
+    { integration: "shared", id: "cred_shared", active: true, method: "oauth", shared: true },
+    { integration: "shared", id: "cred_local", active: false, method: "key" },
+    { integration: "external", id: "cred_external", active: true, method: "external" },
+    { integration: "ambient", active: true, method: "env" },
+  ];
+  const isolated = [
+    { integration: "provider", id: "cred_personal", active: true, method: "oauth" },
+    { integration: "provider", id: "cred_second", active: false, method: "key" },
+  ];
+  const inventory = { action: "list", revision, native, isolated, profile: "work" };
+
+  async function loadBoth() {
+    postReply = () => json(inventory);
+    await loaded();
+    expect(await screen.findByRole("option", { name: "Native + running (locked)" })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("OpenCode account sources"), { target: { value: "work" } });
+    expect(posts).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: "Load OpenCode accounts" }));
+    await screen.findByRole("table", { name: "OpenCode · Isolated profile work" });
+    expect(posts[0]).toMatchObject({ path, body: { action: "list", profile: "work" } });
+  }
+
+  it("loads only on request and keeps shared, environment and unavailable accounts out of transfer actions", async () => {
+    await loadBoth();
+    const host = screen.getByRole("table", { name: "OpenCode · Native database" });
+    expect(within(host).getByText("Login required")).toBeVisible();
+    expect(within(host).getByText("Environment managed")).toBeVisible();
+    expect(within(host).getByText("Externally managed")).toBeVisible();
+    expect(within(host).getAllByText("Shared sign-in")).toHaveLength(2);
+    expect(within(host).getAllByRole("button")).toHaveLength(2);
+    fireEvent.change(screen.getByLabelText("OpenCode account sources"), { target: { value: "" } });
+    expect(host).not.toBeInTheDocument();
+    postReply = () => json({ action: "list", revision, native, isolated: [] });
+    fireEvent.click(screen.getByRole("button", { name: "Load OpenCode accounts" }));
+    const only = await screen.findByRole("table", { name: "OpenCode · Native database" });
+    expect(within(only).getAllByRole("button")).toHaveLength(1);
+    expect(posts[1].body).toEqual({ action: "list" });
+  });
+
+  it.each([
+    ["switch", "native", "cred_spare", "Switch", "Native database"],
+    ["switch", "isolated", "cred_second", "Switch", "Isolated profile work"],
+    ["capture", "native", "cred_primary", "Capture in profile", "Isolated profile work"],
+    ["activate", "isolated", "cred_personal", "Activate on host", "Native database"],
+  ])("confirms %s and binds the requested credential to the loaded inventory", async (action, source, id, label, destination) => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+    await loadBoth();
+    const selection = { action, source, integration: "provider", id, profile: "work" };
+    postReply = () => json({ ...selection, success: true, message: "private server diagnostic" });
+    const button = screen.getByRole("button", { name: new RegExp(`^${label} .* ${id}$`) });
+    fireEvent.click(button);
+    expect(posts).toHaveLength(1);
+    expect(confirm).toHaveBeenLastCalledWith(expect.stringContaining(id));
+    expect(confirm).toHaveBeenLastCalledWith(expect.stringContaining(destination));
+    if (action !== "switch") expect(confirm).toHaveBeenLastCalledWith(expect.stringContaining("share one login"));
+    fireEvent.click(button);
+    await screen.findByText(new RegExp(`${destination} now uses ${id}`));
+    expect(posts).toHaveLength(2);
+    expect(posts[1].path).toBe(path);
+    expect(posts[1].body).toEqual({ ...selection, revision });
+    expect(screen.queryByText(/private server diagnostic/)).not.toBeInTheDocument();
+    expect(button).not.toBeInTheDocument();
+  });
+
+  it.each([200, 409, 503])("does not replay an unconfirmed change or display server text (%s)", async (status) => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    await loadBoth();
+    postReply = (_path, body) => json({ ...body, id: "wrong", success: true, error: "sensitive reply" }, status);
+    fireEvent.click(screen.getByRole("button", { name: /^Capture in profile/ }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("destination may have changed");
+    expect(screen.queryByText(/sensitive reply|now uses/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Capture in profile/ })).not.toBeInTheDocument();
+    expect(posts).toHaveLength(2);
+  });
+
+  it("discards an in-flight native list when the requested profile changes", async () => {
+    let resolve!: (response: Response) => void;
+    postReply = () => new Promise<Response>((complete) => { resolve = complete; });
+    await loaded();
+    await screen.findByRole("option", { name: "Native + work" });
+    fireEvent.click(screen.getByRole("button", { name: "Load OpenCode accounts" }));
+    fireEvent.change(screen.getByLabelText("OpenCode account sources"), { target: { value: "work" } });
+    expect(posts[0].signal?.aborted).toBe(true);
+    await act(async () => { resolve(json({ action: "list", revision, native, isolated: [] })); });
+    expect(screen.queryByText("cred_primary")).not.toBeInTheDocument();
+    expect(posts).toHaveLength(1);
+  });
+
+  it("discards a pending transfer on reconnection, even if the same endpoint acknowledges it later", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    await loadBoth();
+    let resolve!: (response: Response) => void;
+    postReply = () => new Promise<Response>((complete) => { resolve = complete; });
+    fireEvent.click(screen.getByRole("button", { name: /^Activate on host/ }));
+    expect(screen.getByLabelText("OpenCode account sources")).toBeDisabled();
+    await act(async () => { disconnect(); connect(conn); });
+    await screen.findByRole("option", { name: "Native + work" });
+    expect(posts[1].signal?.aborted).toBe(true);
+    await act(async () => { resolve(json({ ...posts[1].body, success: true })); });
+    expect(screen.queryByText(/now uses cred_personal/)).not.toBeInTheDocument();
+    expect(screen.getByLabelText("OpenCode account sources")).toHaveValue("");
+    expect(posts).toHaveLength(2);
+  });
+});
 
 describe("ProfilesPage", () => {
   it("finds labeled profiles by purpose or exact tag and combines filters", async () => {

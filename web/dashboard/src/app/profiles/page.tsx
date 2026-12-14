@@ -7,6 +7,7 @@ import { DashboardLayout } from "@/components";
 import { EmptyState, ErrorBanner, Loading, PageHeader, Panel, RefreshButton, StatusChip } from "@/components/ui";
 import { ApiError, api, claudeOwnership, type IsolatedProfileInfo, type ProfileInfo } from "@/lib/api";
 import { isCurrentConnection, rejectConnection, useApi, useConnection } from "@/lib/connection";
+import { OpenCodePanel } from "./opencode";
 
 interface Notice {
   tone: "good" | "bad";
@@ -36,6 +37,7 @@ function Profiles() {
   // Both inventories change with the profiles resource, but retain distinct
   // responses and actions. A same-named vault login is never an isolated source.
   const isolated = useApi("profiles", api.isolatedProfiles);
+  const openCode = useApi("profiles", api.openCodeProfiles);
   const status = useApi("status", api.status);
   const params = useSearchParams();
   const fromSearch = params.get("q") ?? "";
@@ -138,7 +140,8 @@ function Profiles() {
   function activate(profile: ProfileInfo) {
     if (!actionsAvailable || profile.active || profile.system) return;
     const owner = profile.tool === "claude" ? `\n${claudeOwnership(profile.identity)}\n` : "";
-    if (!window.confirm(`Switch ${profile.tool} to profile "${profile.name}" on this machine? ${owner}CAAM will preserve the previous live credentials according to your safety settings.`)) return;
+    const target = profile.tool === "opencode" ? "the legacy OpenCode auth.json file" : profile.tool;
+    if (!window.confirm(`Switch ${target} to profile "${profile.name}" on this machine? ${owner}CAAM will preserve the previous live credentials according to your safety settings.`)) return;
     void perform({ kind: "activate", tool: profile.tool, name: profile.name });
   }
 
@@ -148,7 +151,8 @@ function Profiles() {
     const name = backupName.trim();
     const overwrite = !!existing && replaceBackup;
     const replacement = overwrite ? " This replaces the credentials already saved under that name." : "";
-    if (!window.confirm(`Copy the current live ${tool} login into the saved snapshot ${tool}/${name}?${replacement}`)) return;
+    const login = tool === "opencode" ? "the legacy OpenCode auth.json file" : `the current live ${tool} login`;
+    if (!window.confirm(`Copy ${login} into the saved snapshot ${tool}/${name}?${replacement}`)) return;
     void perform({ kind: "backup", tool, name, overwrite });
   }
 
@@ -162,8 +166,8 @@ function Profiles() {
 
   return <div className="space-y-6">
     <PageHeader title="Profiles" subtitle="Vault snapshots and isolated accounts"
-      action={<RefreshButton loading={profiles.loading || status.loading || isolated.loading}
-        reload={() => { profiles.reload(); status.reload(); isolated.reload(); }} />} />
+      action={<RefreshButton loading={profiles.loading || status.loading || isolated.loading || openCode.loading}
+        reload={() => { profiles.reload(); status.reload(); isolated.reload(); openCode.reload(); }} />} />
     <ErrorBanner error={profiles.error} stale={!!profiles.data} />
     <ErrorBanner error={status.error} stale={!!status.data} />
     {notice && <div role={notice.tone === "good" ? "status" : "alert"}
@@ -208,7 +212,9 @@ function Profiles() {
           <tbody className="divide-y divide-border">{shown.map((profile) => {
             const key = `vault/${profile.tool}/${profile.name}`;
             return <tr key={key}>
-              <td className="px-6 py-3 capitalize">{profile.tool}</td>
+              <td className="px-6 py-3 capitalize">{profile.tool}
+                {profile.tool === "opencode" && <p className="text-xs normal-case text-muted">Legacy auth.json</p>}
+              </td>
               <td className="px-6 py-3 font-medium">{profile.name}{profile.system && <p className="text-xs text-muted">Recovery snapshot</p>}
                 {profile.description && <p className="mt-1 max-w-sm break-words text-xs font-normal text-muted">{profile.description}</p>}
                 {!!profile.tags?.length && <ul aria-label="Tags" className="mt-1 flex flex-wrap gap-1 text-xs font-normal text-muted">
@@ -287,6 +293,7 @@ function Profiles() {
         {!snapshotSource.snapshot_available && <p className="text-sm text-warning">{snapshotSource.snapshot_reason || "This source is unavailable."}</p>}
       </form>}
     </Panel>
+    <OpenCodePanel registrations={openCode} />
     <Panel title="Save the current login">
       <p className="px-6 pt-4 text-sm text-muted">Copy the selected tool&apos;s current live login into a named saved snapshot. Use a new name unless you intend to replace its saved credentials.</p>
       <form onSubmit={backup} className="space-y-4 px-6 py-4">
@@ -295,7 +302,7 @@ function Profiles() {
             <select value={tool} onChange={(event) => { setBackupTool(event.target.value); setReplaceBackup(false); }}
               disabled={!actionsAvailable || !!status.error} className="mt-1 block h-10 rounded-lg border border-border bg-background px-3 text-sm">
               {loggedInTools.length === 0 && <option value="">no tool logged in</option>}
-              {loggedInTools.map((entry) => <option key={entry} value={entry}>{entry}</option>)}
+              {loggedInTools.map((entry) => <option key={entry} value={entry}>{entry === "opencode" ? "OpenCode (legacy auth.json)" : entry}</option>)}
             </select>
           </label>
           <label className="text-sm font-medium">Profile name

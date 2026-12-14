@@ -102,6 +102,36 @@ export interface IsolatedProfilesResponse {
   count: number;
 }
 
+export interface OpenCodeProfile {
+  name: string;
+  locked: boolean;
+}
+
+export interface OpenCodeAccount {
+  integration: string;
+  id?: string;
+  method: "key" | "oauth" | "external" | "env";
+  active: boolean;
+  shared?: boolean;
+  needs_auth?: boolean;
+}
+
+export interface OpenCodeInventory {
+  profile?: string;
+  revision: string;
+  native: OpenCodeAccount[];
+  isolated: OpenCodeAccount[];
+}
+
+export interface OpenCodeChange {
+  action: "switch" | "capture" | "activate";
+  profile?: string;
+  source: "native" | "isolated";
+  integration: string;
+  id: string;
+  revision: string;
+}
+
 export type Period = "1h" | "24h" | "7d" | "30d";
 
 export interface UsageEntry {
@@ -500,6 +530,54 @@ export function parseIsolatedBackup(value: unknown): IsolatedBackupResponse {
   return value as unknown as IsolatedBackupResponse;
 }
 
+// Only copy public selectors into dashboard state. Native labels, account
+// values, diagnostic fields and provider messages never reach a confirmation.
+function parseOpenCodeProfiles(value: unknown): OpenCodeProfile[] {
+  if (!record(value) || !Array.isArray(value.profiles)) invalid("OpenCode profile");
+  const names = new Set<string>();
+  return value.profiles.map((row: unknown) => {
+    if (!record(row) || typeof row.name !== "string" || !/^[a-zA-Z0-9_@+-][a-zA-Z0-9_.@+-]*$/.test(row.name) ||
+      names.has(row.name) || typeof row.locked !== "boolean") invalid("OpenCode profile");
+    names.add(row.name);
+    return { name: row.name, locked: row.locked };
+  });
+}
+
+function parseOpenCodeAccounts(value: unknown): OpenCodeAccount[] {
+  if (!Array.isArray(value)) invalid("OpenCode account");
+  const selector = /^[a-zA-Z0-9_][a-zA-Z0-9._:-]{0,255}$/;
+  const ids = new Set<string>();
+  const integrations = new Set<string>();
+  const selected = new Set<string>();
+  const accounts = value.map((row: unknown): OpenCodeAccount => {
+    if (!record(row) || typeof row.integration !== "string" || !selector.test(row.integration) ||
+      typeof row.active !== "boolean" || (row.shared !== undefined && typeof row.shared !== "boolean") ||
+      (row.needs_auth !== undefined && typeof row.needs_auth !== "boolean")) invalid("OpenCode account");
+    const { integration, active, id, method, shared, needs_auth } = row;
+    integrations.add(integration);
+    if (active) {
+      if (selected.has(integration)) invalid("OpenCode selection");
+      selected.add(integration);
+    }
+    if (method === "env" && id === undefined && !shared && !needs_auth) return { integration, active, method };
+    if ((method !== "key" && method !== "oauth" && method !== "external") ||
+      typeof id !== "string" || !selector.test(id) || ids.has(`${integration}/${id}`)) invalid("OpenCode account");
+    ids.add(`${integration}/${id}`);
+    return { integration, active, method, id, shared, needs_auth };
+  });
+  if (integrations.size !== selected.size) invalid("OpenCode selection");
+  return accounts;
+}
+
+function parseOpenCodeInventory(value: unknown, profile?: string): OpenCodeInventory {
+  if (!record(value) || value.action !== "list" || value.profile !== profile ||
+    typeof value.revision !== "string" || !/^[a-f0-9]{64}$/i.test(value.revision)) invalid("OpenCode inventory");
+  const native = parseOpenCodeAccounts(value.native);
+  const isolated = parseOpenCodeAccounts(value.isolated);
+  if (!profile && isolated.length) invalid("OpenCode inventory");
+  return { profile, revision: value.revision, native, isolated };
+}
+
 export function parseUsage(value: unknown): UsageResponse {
   if (!record(value) || typeof value.available !== "boolean" ||
     !["1h", "24h", "7d", "30d"].includes(String(value.period)) ||
@@ -558,6 +636,16 @@ export const api = {
   status: (conn: Connection, signal?: AbortSignal) => request(conn, "/api/v1/status", signal, parseStatus),
   profiles: (conn: Connection, signal?: AbortSignal) => request(conn, "/api/v1/profiles", signal, parseProfiles),
   isolatedProfiles: (conn: Connection, signal?: AbortSignal) => request(conn, "/api/v1/isolated-profiles", signal, parseIsolatedProfiles),
+  openCodeProfiles: (conn: Connection, signal?: AbortSignal) => request(conn, "/api/v1/opencode/profiles", signal, parseOpenCodeProfiles),
+  openCodeList: (conn: Connection, profile?: string, signal?: AbortSignal) =>
+    request(conn, "/api/v1/actions/opencode", signal, (value) => parseOpenCodeInventory(value, profile), { action: "list", profile }),
+  openCodeChange: (conn: Connection, change: OpenCodeChange, signal?: AbortSignal) => {
+    const { action, profile, source, integration, id, revision } = change;
+    return request(conn, "/api/v1/actions/opencode", signal, (value) => {
+      if (!record(value) || value.success !== true || value.action !== action || value.profile !== profile ||
+        value.source !== source || value.integration !== integration || value.id !== id) invalid("OpenCode acknowledgement");
+    }, { action, profile, source, integration, id, revision });
+  },
   usage: (conn: Connection, period: Period = "24h", signal?: AbortSignal) =>
     request(conn, `/api/v1/usage?period=${period}`, signal, (value) => {
       const result = parseUsage(value);

@@ -66,6 +66,26 @@ that its saved credentials will be replaced. Recovery snapshots are hidden by
 default and cannot be activated or replaced from the dashboard. The API also
 protects names created after the latest read.
 
+### Manage OpenCode V2 accounts
+
+On **Profiles**, choose **Native only** or add a stopped isolated profile
+under **OpenCode V2 accounts**. The picker reads registration names and locks.
+Choose **Load OpenCode accounts** to run the installed CLI in standalone mode.
+Review the integration and exact credential ID before confirming an action.
+
+- **Switch** selects a stored account in the indicated database.
+- **Capture in profile** copies the active native login to the isolated profile
+  and selects it there.
+- **Activate on host** copies the active isolated login to the native database
+  and selects it there.
+
+Stop both sessions before copying a login. Both copies share one grant, and
+renewing either OAuth copy can invalidate the other. A conflicting credential
+with the same ID is preserved. If an action cannot be confirmed, load accounts
+again and inspect both selections before retrying. Opening or refreshing the
+page never starts the OpenCode CLI. OpenCode vault snapshots cover the legacy
+`auth.json` file only.
+
 ### Save an isolated account to the vault
 
 `caam setup` and `caam auth import` create isolated registrations. The Profiles
