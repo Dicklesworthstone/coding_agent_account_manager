@@ -33,7 +33,7 @@ type RunResult struct {
 // RunArgs ensures a managed launch cannot attach to a service with a different
 // database or cached login. Tokens following -- are literal native input.
 func RunArgs(args []string) ([]string, error) {
-	for _, arg := range args {
+	for i, arg := range args {
 		if arg == "--" {
 			break
 		}
@@ -42,7 +42,12 @@ func RunArgs(args []string) ([]string, error) {
 		case "--server", "--attach", "--no-standalone":
 			return nil, errors.New("managed OpenCode runs require a private server; omit server attachment options")
 		case "--standalone":
-			if hasValue && value != "true" {
+			if !hasValue && i+1 < len(args) {
+				if _, ok := nativeBooleanValue(args[i+1]); ok {
+					value, hasValue = args[i+1], true
+				}
+			}
+			if enabled, ok := nativeBooleanValue(value); hasValue && (!ok || !enabled) {
 				return nil, errors.New("managed OpenCode runs require standalone mode")
 			}
 		}
@@ -51,6 +56,19 @@ func RunArgs(args []string) ([]string, error) {
 		return nil, err
 	}
 	return append([]string{"--standalone"}, args...), nil
+}
+
+// nativeBooleanValue matches Effect CLI's boolean literals, including the
+// optional separate values accepted after a native boolean flag.
+func nativeBooleanValue(value string) (enabled, ok bool) {
+	switch value {
+	case "true", "yes", "on", "1", "y":
+		return true, true
+	case "false", "no", "off", "0", "n":
+		return false, true
+	default:
+		return false, false
+	}
 }
 
 // RunCommand recognizes native session commands even when global flags come
@@ -84,11 +102,14 @@ func RunCommand(args []string) (command string, index int, err error) {
 		}
 		boolean := boolFlags[name] || strings.HasPrefix(name, "--no-") && boolFlags["--"+strings.TrimPrefix(name, "--no-")]
 		if boolean {
-			if !hasValue && i+1 < len(args) && (args[i+1] == "true" || args[i+1] == "false") {
-				i++
-				value, hasValue = args[i], true
+			if !hasValue && i+1 < len(args) {
+				if _, ok := nativeBooleanValue(args[i+1]); ok {
+					i++
+					value, hasValue = args[i], true
+				}
 			}
-			if name == "--no-standalone" || name == "--standalone" && hasValue && value != "true" {
+			enabled, valid := nativeBooleanValue(value)
+			if name == "--no-standalone" || name == "--standalone" && hasValue && (!valid || !enabled) {
 				return "", -1, errors.New("managed OpenCode runs require standalone mode")
 			}
 			continue

@@ -121,6 +121,8 @@ func TestManagedRunRecognizesSessionAfterGlobalOptions(t *testing.T) {
 		index   int
 	}{
 		{[]string{"--print-logs", "run", "prompt"}, "run", 1},
+		{[]string{"--print-logs", "off", "run", "prompt"}, "run", 2},
+		{[]string{"--standalone", "yes", "mini"}, "mini", 2},
 		{[]string{"--log-level", "debug", "run", "--model", "openai/test", "service"}, "run", 2},
 		{[]string{"--log-level=debug", "mini"}, "mini", 1},
 		{[]string{"--prompt", "service", "./project"}, "", -1},
@@ -133,6 +135,44 @@ func TestManagedRunRecognizesSessionAfterGlobalOptions(t *testing.T) {
 		if _, err := RunArgs(test.args); err != nil {
 			t.Fatalf("valid session rejected: %q, %v", test.args, err)
 		}
+	}
+}
+
+func TestManagedRunRequiresStandaloneBeforeLiteralInput(t *testing.T) {
+	for _, command := range []string{"run", "mini"} {
+		t.Run(command, func(t *testing.T) {
+			for _, value := range []string{"false", "no", "off", "0", "n"} {
+				for _, args := range [][]string{
+					{command, "--standalone", value, "prompt"},
+					{command, "--standalone=" + value, "prompt"},
+					{"--standalone=true", command, "--standalone", value, "--", "literal"},
+					{"--standalone", value, command, "prompt"},
+				} {
+					if _, err := RunArgs(args); err == nil {
+						t.Fatalf("accepted disabled standalone mode: %q", args)
+					}
+				}
+			}
+			for _, value := range []string{"true", "yes", "on", "1", "y"} {
+				for _, args := range [][]string{
+					{command, "--standalone", value, "prompt"},
+					{command, "--standalone=" + value, "prompt"},
+					{"--standalone", value, command, "prompt"},
+				} {
+					got, err := RunArgs(args)
+					want := append([]string{"--standalone"}, args...)
+					if err != nil || !reflect.DeepEqual(got, want) {
+						t.Fatalf("enabled native input changed: %q, %v", got, err)
+					}
+				}
+			}
+			args := []string{command, "--standalone", "--", "--standalone", "false", "--standalone=off", "--no-standalone", "--server=http://prompt.invalid"}
+			got, err := RunArgs(args)
+			want := append([]string{"--standalone"}, args...)
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("literal native input changed: %q, %v", got, err)
+			}
+		})
 	}
 }
 
