@@ -173,6 +173,12 @@ func (p *Provider) CaptureEnvironment(ctx context.Context, prof *profile.Profile
 		env, err := geminiProfileEnvironment(prof)
 		return env, nil, err
 	}
+	return p.captureAPIKey(ctx, prof)
+}
+
+// captureAPIKey validates registration and the selected files without using
+// the caller's ambient credentials, workspace or network.
+func (p *Provider) captureAPIKey(ctx context.Context, prof *profile.Profile) (map[string]string, func() error, error) {
 	if prof.Provider != p.ID() {
 		return nil, nil, fmt.Errorf("selected profile is not a Gemini account")
 	}
@@ -1275,11 +1281,21 @@ func (p *Provider) validateTokenPassive(ctx context.Context, prof *profile.Profi
 	var source string
 	switch authMode {
 	case provider.AuthModeAPIKey:
-		source = filepath.Join(dir, ".env")
-		if _, err := os.Stat(source); os.IsNotExist(err) && strings.TrimSpace(os.Getenv("GEMINI_API_KEY")) != "" {
-			result.Valid = true
+		env, _, err := p.captureAPIKey(ctx, prof)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			result.Error = "invalid Gemini API-key profile or saved credential"
 			return result, nil
 		}
+		// Enrollment may use the ambient key only when no saved dotenv
+		// exists. A malformed or redirected source failed capture above.
+		result.Valid = env["GEMINI_API_KEY"] != "" || strings.TrimSpace(os.Getenv("GEMINI_API_KEY")) != ""
+		if !result.Valid {
+			result.Error = "no Gemini API key found"
+		}
+		return result, nil
 	case provider.AuthModeVertexADC:
 		source = filepath.Join(prof.BasePath, "gcloud", "application_default_credentials.json")
 	case provider.AuthModeOAuth, "":
@@ -1390,30 +1406,56 @@ type geminiVerificationCapture struct {
 // cache or changing settings while an older token is in flight changes its owner.
 func captureGeminiVerification(dir string, prof *profile.Profile) (*geminiVerificationCapture, error) {
 	source := &geminiVerificationCapture{dirs: map[string]os.FileInfo{}, files: map[string]geminiVerificationFile{}}
-	paths := []string{}
-	for _, name := range []string{"settings.json", ".env", "oauth_creds.json", "oauth_credentials.json"} {
-		paths = append(paths, filepath.Join(dir, name))
-	}
+	paths := []string{filepath.Join(dir, "settings.json"), filepath.Join(dir, ".env")}
 	if prof != nil {
 		paths = append(paths, prof.MetaPath())
+		// A symlinked pseudo-home can redirect an otherwise regular
+		// credential directory to an independent account.
+		home, err := os.Lstat(prof.HomePath())
+		if err != nil && !os.IsNotExist(err) || home != nil && !home.IsDir() {
+			return nil, errors.New("invalid Gemini profile home")
+		}
+		source.dirs[prof.HomePath()] = home
 	}
-	for _, path := range paths {
+	capture := func(path string) error {
 		parent := filepath.Dir(path)
 		if _, seen := source.dirs[parent]; !seen {
 			info, err := os.Lstat(parent)
 			if err != nil && !os.IsNotExist(err) {
-				return nil, errors.New("cannot inspect Gemini credential directory")
+				return errors.New("cannot inspect Gemini credential directory")
 			}
 			if info != nil && (!info.IsDir() || info.Mode()&os.ModeSymlink != 0) {
-				return nil, errors.New("Gemini credential directory must not be a symlink")
+				return errors.New("Gemini credential directory must not be a symlink")
 			}
 			source.dirs[parent] = info
 		}
 		file, err := readGeminiVerificationFile(path)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		source.files[path] = file
+		return nil
+	}
+	for _, path := range paths {
+		if err := capture(path); err != nil {
+			return nil, err
+		}
+	}
+	// A selected API key has no dependency on the OAuth cache. Do not
+	// open it or discard an API-key verdict when an unused cache changes.
+	if prof != nil && provider.AuthMode(prof.AuthMode) == provider.AuthModeAPIKey {
+		return source, nil
+	}
+	if prof == nil || prof.AuthMode == "" {
+		method, err := authfile.GeminiEffectiveAuthType(source.files[paths[0]].data, source.files[paths[1]].data)
+		if err == nil && method == "gemini-api-key" {
+			return source, nil
+		}
+	}
+	for _, name := range []string{"oauth_creds.json", "oauth_credentials.json"} {
+		if err := capture(filepath.Join(dir, name)); err != nil {
+			return nil, err
+		}
 	}
 	return source, nil
 }
@@ -1494,6 +1536,9 @@ func verifyGeminiCredential(ctx context.Context, dir string, prof *profile.Profi
 	var mode provider.AuthMode
 	if prof != nil {
 		mode = provider.AuthMode(prof.AuthMode)
+		if source.files[prof.MetaPath()].info == nil && filepath.Base(prof.BasePath) == prof.Name && filepath.Base(filepath.Dir(prof.BasePath)) == "gemini" {
+			return geminiVerificationFailure(result, provider.VerificationChanged, "credential_changed", "Gemini profile registration disappeared before verification"), nil
+		}
 		if captured := source.files[prof.MetaPath()]; captured.info != nil {
 			var metadata struct {
 				Name     string `json:"name"`
@@ -1571,6 +1616,9 @@ func selectGeminiVerificationCredential(source *geminiVerificationCapture, dir s
 	}
 	var token, refresh string
 	if mode == provider.AuthModeAPIKey {
+		if method, err := authfile.ValidateGeminiCapturedAuth(settings, envData); err != nil || method != "gemini-api-key" {
+			return invalid("Gemini saved settings or dotenv conflict with API-key authentication")
+		}
 		token, err = authfile.GeminiSelectedAPIKey(envData)
 		if err != nil {
 			return invalid("Gemini selected API key is missing, malformed, or conflicts with another authentication method")

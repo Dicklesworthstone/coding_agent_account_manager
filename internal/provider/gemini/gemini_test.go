@@ -2513,6 +2513,67 @@ func TestGeminiSavedKeyEnvironmentRejectsAmbiguousSources(t *testing.T) {
 	}
 }
 
+func TestGeminiSavedKeyVerificationMatchesLaunchSelection(t *testing.T) {
+	for _, scenario := range []string{"conflicting route", "external policy", "missing registration", "redirected home", "ignored OAuth", "new OAuth", "replaced key"} {
+		t.Run(scenario, func(t *testing.T) {
+			prof, dir := geminiKeyEnvironmentProfile(t, true)
+			t.Setenv("GEMINI_API_KEY", "SYNTHETIC-UNRELATED")
+			dotenv := filepath.Join(dir, ".env")
+			cache := filepath.Join(dir, "oauth_creds.json")
+			want := provider.VerificationInvalid
+			shouldProbe := false
+			switch scenario {
+			case "conflicting route":
+				writeGeminiFixture(t, dotenv, "GEMINI_API_KEY=SYNTHETIC-SAVED-KEY\nGOOGLE_GEMINI_BASE_URL=https://external.invalid")
+			case "external policy":
+				writeGeminiFixture(t, filepath.Join(dir, "settings.json"), `{"security":{"auth":{"useExternal":true}}}`)
+			case "missing registration":
+				if err := os.Rename(prof.MetaPath(), prof.MetaPath()+".retained"); err != nil {
+					t.Fatal(err)
+				}
+				want = provider.VerificationChanged
+			case "redirected home":
+				if err := os.Rename(prof.HomePath(), prof.HomePath()+".retained"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(prof.HomePath()+".retained", prof.HomePath()); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+			case "ignored OAuth":
+				if err := os.Mkdir(cache, 0700); err != nil {
+					t.Fatal(err)
+				}
+				shouldProbe, want = true, provider.VerificationAccepted
+			case "new OAuth":
+				shouldProbe, want = true, provider.VerificationAccepted
+			case "replaced key":
+				shouldProbe, want = true, provider.VerificationChanged
+			}
+			calls := 0
+			setGeminiVerificationTransport(t, func(req *http.Request) (*http.Response, error) {
+				calls++
+				if !shouldProbe || req.Header.Get("x-goog-api-key") != "SYNTHETIC-SAVED-KEY" {
+					t.Error("verification queried an unselected account")
+				}
+				if scenario == "new OAuth" {
+					writeGeminiFixture(t, cache, `{"access_token":"unrelated"}`)
+				} else if scenario == "replaced key" {
+					writeGeminiFixture(t, dotenv, "GEMINI_API_KEY=SYNTHETIC-REPLACEMENT")
+				}
+				return geminiVerificationResponse(req, 200, `{"models":[]}`), nil
+			})
+			passive, err := New().ValidateToken(context.Background(), prof, true)
+			if err != nil || passive.Valid != shouldProbe || calls != 0 {
+				t.Fatalf("passive verification selected the wrong source: %+v, %v", passive, err)
+			}
+			result, err := New().VerifyCredential(context.Background(), prof)
+			if err != nil || result.Outcome != want || (calls == 1) != shouldProbe || calls > 1 || strings.Contains(result.Error, "SYNTHETIC") {
+				t.Fatalf("credential verification outcome=%s, calls=%d, error=%v", result.Outcome, calls, err)
+			}
+		})
+	}
+}
+
 func TestGeminiSavedKeyEnvironmentGuardsCapturedGeneration(t *testing.T) {
 	for _, scenario := range []string{"key bytes", "key inode", "key removal", "new settings",
 		"registration", "redirected directory", "ignored OAuth", "canceled"} {
