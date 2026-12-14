@@ -81,6 +81,64 @@ health-file path. When supplied, current grant-bound provider rejections are
 checked again before and after use. An empty path disables that optional
 evidence source; it does not fall back to the user's global health store.
 
+## Use a registered isolated account directly
+
+Accounts imported with `caam auth import` or created with `caam profile add`
+can supply the same scoped pool without an intermediate vault snapshot:
+
+```go
+// profileStoreRoot is the explicit absolute directory containing
+// provider/profile/profile.json registrations, authorized by the host.
+source, err := credentiallease.NewIsolatedSource(profileStoreRoot,
+    map[string]credentiallease.IsolatedAccount{
+        "account-a": {Provider: "codex", Profile: "tenant17-primary"},
+        "account-b": {Provider: "codex", Profile: "tenant17-backup"},
+    }, "")
+if err != nil {
+    return err
+}
+// Pass source to credentiallease.New with the same scope, account allowlist,
+// purposes, and lifecycle limits shown above.
+```
+
+This source supports the same six file-backed providers and access payloads
+listed below. The account map is copied at construction. Each selected
+registration must name its exact provider and profile, declare a supported
+authentication mode, and belong to the configured root. Native provider
+selection still decides which saved access material is active. A same-named
+vault account or another isolated root cannot substitute for this registration.
+
+Stop the managed account session first. Any session lock, even one that looks
+stale, refuses capture; the source neither creates nor clears locks. Starting
+a session, replacing credentials or registration, changing an authority selector,
+or introducing a hard link invalidates the captured generation. The source
+uses the existing isolated layout selection, guards optional and alternate
+locations, and validates Claude ownership proofs. Selected files remain in
+memory; it does not create a temporary credential directory or a second copy
+in the vault.
+
+The source validates Gemini's original authentication selectors before its
+in-memory projection removes unrelated settings or environment values. An
+external-credential selector cannot become eligible merely through that
+projection.
+
+The third argument of `NewIsolatedSource` is an optional explicit absolute
+**renewal vault root**, used only to check Codex/Gemini consumed-token receipts.
+Pass the vault that coordinates renewal of these grants when that evidence
+should participate in admission. An empty argument disables receipt checks
+without discovering a default vault. The selected OAuth receipt-provider
+directory must be a direct entry; its replacement or creation invalidates an
+earlier capture, including one that observed the directory's absence. A selected
+API key does not inspect a cached OAuth grant's receipt route. This differs from `NewVaultSource`'s
+third argument, which is a health-file path. Isolated accounts do not inherit
+a vault health record merely because their names match; report upstream
+rate limits and rejection through the pool's cooldown and revocation APIs.
+
+Known expired access is unavailable even when a native CLI could renew it.
+Renewal, login and isolated execution remain separate operations. Source
+checks detect changes around use but do not lock out independent native writers
+or undo an upstream request already sent by the trusted callback.
+
 A custom `Source` can implement another trusted storage backend. Its snapshots
 must capture one immutable credential generation, enforce their own access
 selection, provide the known access expiry, reject changed or unavailable
@@ -152,7 +210,7 @@ scope lifetime and preserve any durable rate-limit policy it needs.
 
 ## Saved-source support
 
-The built-in vault source emits a small access-only JSON document through
+The built-in vault and isolated sources emit a small access-only JSON document through
 `Credential.Bytes()`:
 
 | Saved authority | Method | Private payload |
@@ -196,8 +254,8 @@ Provider rejection checks retain the existing health fingerprint semantics;
 an opaque Antigravity grant with an unknown fingerprint cannot clear a stored
 rejection merely because it cannot be fingerprinted.
 
-Unsupported selections fail closed. This initial adapter does not serve
-legacy Claude OAuth sources or helpers, external Vertex ADC, native keychain-only accounts,
+Unsupported selections fail closed. These sources do not serve
+legacy-format Claude OAuth sources or helpers, external Vertex ADC, native keychain-only accounts,
 Grok API/deployment keys, or OpenCode's database. Those providers' existing CLI
 features remain available through their established routes.
 

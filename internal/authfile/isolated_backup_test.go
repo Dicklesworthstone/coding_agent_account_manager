@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/config"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 )
 
@@ -91,6 +92,381 @@ func isolatedCursorFixture(t *testing.T, mode, auth string) (string, *Vault, str
 	}
 	putIsolatedTestFile(t, path, auth)
 	return root, NewVault(filepath.Join(t.TempDir(), "vault")), path
+}
+
+func TestCaptureIsolatedCredentialIsReadOnlyAndIndependent(t *testing.T) {
+	for _, provider := range []string{"claude", "codex", "gemini", "cursor", "grok", "agy"} {
+		t.Run(provider, func(t *testing.T) {
+			ambient := t.TempDir()
+			for _, key := range []string{"CAAM_HOME", "CODEX_HOME", "GEMINI_HOME", "GROK_HOME"} {
+				t.Setenv(key, ambient)
+			}
+			t.Setenv("ANTHROPIC_API_KEY", "synthetic-ambient-secret")
+			var root, selected string
+			switch provider {
+			case "claude":
+				root, _, _ = isolatedClaudeFixture(t)
+				selected = ".credentials.json"
+			case "codex":
+				root, _ = isolatedCodexFixture(t, "api-key", `{"OPENAI_API_KEY":"synthetic-isolated-key"}`)
+				putIsolatedTestFile(t, filepath.Join(root, "codex_home", "config.toml"), "cli_auth_credentials_store = \"file\"\n")
+				selected = "auth.json"
+			case "gemini":
+				root, _ = isolatedGeminiFixture(t, "oauth", map[string]string{
+					"oauth_credentials.json": `{"access_token":"synthetic-isolated-access","refresh_token":"synthetic-isolated-refresh","expiry_date":1600000000000}`,
+				})
+				selected = "oauth_creds.json"
+			case "cursor":
+				root, _, _ = isolatedCursorFixture(t, "api-key", `{"apiKey":"synthetic-isolated-key"}`)
+				selected = "auth.json"
+			case "grok":
+				root, _ = isolatedGrokFixture(t, `{"native":{"key":"synthetic-isolated-access","refresh_token":"synthetic-isolated-refresh"}}`)
+				selected = "auth.json"
+			case "agy":
+				root, _ = isolatedAgyFixture(t, `{"token":{"access_token":"synthetic-isolated-access","refresh_token":"synthetic-isolated-refresh"}}`)
+				selected = agyTokenFile
+			}
+			before := make(map[string]*isolatedSourceFile)
+			if err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+				if err != nil || entry.IsDir() {
+					return err
+				}
+				file, err := readIsolatedSourceFile(path, true, 1<<20)
+				if err == nil {
+					before[path] = file
+				}
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			captured, err := CaptureIsolatedCredential(provider, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			original := captured.Files()
+			if len(original[selected]) == 0 || original["profile.json"] != nil {
+				t.Fatal("capture must contain the selected credential and omit registration metadata")
+			}
+			switch provider {
+			case "claude":
+				if _, present := original["config.json"]; present {
+					t.Fatal("absent optional files must not be materialized")
+				}
+			case "codex":
+				if len(original["config.toml"]) == 0 {
+					t.Fatal("captured credential-store selection was omitted")
+				}
+			case "gemini":
+				if len(original["settings.json"]) == 0 || original["oauth_credentials.json"] != nil {
+					t.Fatal("Gemini capture must project canonical selected settings and cache")
+				}
+			}
+			mutable := captured.Files()
+			for name, data := range mutable {
+				for i := range data {
+					data[i] = 0
+				}
+				delete(mutable, name)
+			}
+			if !reflect.DeepEqual(captured.Files(), original) {
+				t.Fatal("caller mutation changed the captured generation")
+			}
+			var workers sync.WaitGroup
+			failures := make(chan error, 8)
+			for range 8 {
+				workers.Add(1)
+				go func() {
+					defer workers.Done()
+					files := captured.Files()
+					files[selected][0] ^= 1
+					failures <- captured.Check()
+				}()
+			}
+			workers.Wait()
+			close(failures)
+			for err := range failures {
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, file := range before {
+				if err := file.unchanged(); err != nil {
+					t.Fatal("read-only capture changed its source:", err)
+				}
+			}
+			entries, err := os.ReadDir(ambient)
+			if err != nil || len(entries) != 0 {
+				t.Fatalf("capture initialized ambient stores: %v", err)
+			}
+			for _, value := range []any{captured, *captured} {
+				for _, format := range []string{"%v", "%+v", "%#v"} {
+					rendered := fmt.Sprintf(format, value)
+					if strings.Contains(rendered, root) || strings.Contains(rendered, "synthetic-isolated") || strings.Contains(rendered, "isolated-access") {
+						t.Fatal("default formatting disclosed a source path or credential")
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestCaptureIsolatedCredentialRequiresExactRegistration(t *testing.T) {
+	for _, field := range []string{"name", "provider", "auth_mode", "base_path"} {
+		for _, fault := range []string{"duplicate", "case-shadow", "null", "wrong-type"} {
+			t.Run(field+"/"+fault, func(t *testing.T) {
+				root, _ := isolatedCodexFixture(t, "api-key", `{"OPENAI_API_KEY":"synthetic-key"}`)
+				values := map[string]any{"name": "isolated", "provider": "codex", "auth_mode": "api-key", "base_path": root, "note": "synthetic-private-metadata"}
+				original := values[field]
+				switch fault {
+				case "case-shadow":
+					values[strings.ToUpper(field)] = original
+				case "null":
+					values[field] = nil
+				case "wrong-type":
+					values[field] = []string{"synthetic-private-metadata"}
+				}
+				data, err := json.Marshal(values)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if fault == "duplicate" {
+					extra, err := json.Marshal(original)
+					if err != nil {
+						t.Fatal(err)
+					}
+					data = []byte(strings.TrimSuffix(string(data), "}") + fmt.Sprintf(",%q:%s}", field, extra))
+				}
+				putIsolatedTestFile(t, filepath.Join(root, "profile.json"), string(data))
+				_, err = CaptureIsolatedCredential("codex", root)
+				if err == nil || !strings.Contains(err.Error(), "registration") || strings.Contains(err.Error(), "synthetic-private-metadata") {
+					t.Fatalf("ambiguous registration must fail without disclosing metadata: %v", err)
+				}
+			})
+		}
+	}
+	for _, fault := range []string{"missing-mode", "unsupported-mode", "wrong-provider", "wrong-name", "relative-root", "relative-base", "wrong-base", "ambient-migration"} {
+		t.Run(fault, func(t *testing.T) {
+			root, _ := isolatedCodexFixture(t, "api-key", `{"OPENAI_API_KEY":"synthetic-key"}`)
+			values := map[string]string{"name": "isolated", "provider": "codex", "auth_mode": "api-key", "base_path": root}
+			switch fault {
+			case "missing-mode":
+				delete(values, "auth_mode")
+			case "unsupported-mode":
+				values["auth_mode"] = "device-code"
+			case "wrong-provider":
+				values["provider"] = "gemini"
+			case "wrong-name":
+				values["name"] = "different"
+			case "relative-base":
+				values["base_path"] = "isolated"
+			case "wrong-base":
+				values["base_path"] = filepath.Join(filepath.Dir(root), "different")
+			case "ambient-migration":
+				ambient := t.TempDir()
+				t.Setenv("CAAM_HOME", ambient)
+				root = filepath.Join(ambient, "data", "profiles", "codex", "isolated")
+				values["base_path"] = filepath.Join(config.LegacyDataPath(), "profiles", "codex", "isolated")
+				putIsolatedTestFile(t, filepath.Join(root, "codex_home", "auth.json"), `{"OPENAI_API_KEY":"synthetic-key"}`)
+				if !MatchesIsolatedRegistrationPath(root, values["base_path"]) {
+					t.Fatal("fixture does not exercise the ambient migration allowance")
+				}
+			}
+			data, err := json.Marshal(values)
+			if err != nil {
+				t.Fatal(err)
+			}
+			putIsolatedTestFile(t, filepath.Join(root, "profile.json"), string(data))
+			if fault == "relative-root" {
+				root = "isolated"
+			}
+			if _, err := CaptureIsolatedCredential("codex", root); err == nil {
+				t.Fatal("nonexplicit or mismatched registration was admitted")
+			}
+		})
+	}
+	for _, base := range []string{"absent", "empty", "clean-equivalent"} {
+		t.Run(base, func(t *testing.T) {
+			root, _ := isolatedCodexFixture(t, "api-key", `{"OPENAI_API_KEY":"synthetic-key"}`)
+			values := map[string]string{"name": "isolated", "provider": "codex", "auth_mode": "api-key"}
+			if base == "empty" {
+				values["base_path"] = ""
+			} else if base == "clean-equivalent" {
+				values["base_path"] = root + string(filepath.Separator) + "."
+			}
+			data, err := json.Marshal(values)
+			if err != nil {
+				t.Fatal(err)
+			}
+			putIsolatedTestFile(t, filepath.Join(root, "profile.json"), string(data))
+			if _, err := CaptureIsolatedCredential("codex", root); err != nil {
+				t.Fatal("explicit same-root registration was rejected:", err)
+			}
+		})
+	}
+}
+
+func TestCaptureIsolatedCredentialGuardsObservedFileLinks(t *testing.T) {
+	for _, target := range []string{"registration", "codex-credential", "codex-selector", "claude-credential", "claude-selector", "claude-proof", "claude-alternative", "claude-home-state"} {
+		for _, afterCapture := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/after=%t", target, afterCapture), func(t *testing.T) {
+				var root, provider, path string
+				if strings.HasPrefix(target, "claude-") {
+					var files map[string]string
+					root, _, files = isolatedClaudeFixture(t)
+					provider = "claude"
+					configDir := filepath.Join(root, "xdg_config", "claude-code")
+					cache, err := json.Marshal(map[string]any{"claude_identity": isolatedClaudeTeamBinding(t, files[".credentials.json"])})
+					if err != nil {
+						t.Fatal(err)
+					}
+					putIsolatedTestFile(t, filepath.Join(configDir, identity.ClaudeIdentityCacheFile), string(cache))
+					putIsolatedTestFile(t, filepath.Join(root, "home", ".claude", "settings.json"), `{"model":"sonnet"}`)
+					putIsolatedTestFile(t, filepath.Join(root, "home", ".claude.json"), `{"numStartups":7}`)
+					switch target {
+					case "claude-credential":
+						path = filepath.Join(configDir, ".credentials.json")
+					case "claude-selector":
+						path = filepath.Join(configDir, "settings.json")
+					case "claude-proof":
+						path = filepath.Join(configDir, identity.ClaudeIdentityCacheFile)
+					case "claude-alternative":
+						path = filepath.Join(root, "home", ".claude", "settings.json")
+					case "claude-home-state":
+						path = filepath.Join(root, "home", ".claude.json")
+					}
+				} else {
+					root, _ = isolatedCodexFixture(t, "api-key", `{"OPENAI_API_KEY":"synthetic-key"}`)
+					provider = "codex"
+					putIsolatedTestFile(t, filepath.Join(root, "codex_home", "config.toml"), "cli_auth_credentials_store = \"file\"\n")
+					switch target {
+					case "registration":
+						path = filepath.Join(root, "profile.json")
+					case "codex-credential":
+						path = filepath.Join(root, "codex_home", "auth.json")
+					case "codex-selector":
+						path = filepath.Join(root, "codex_home", "config.toml")
+					}
+				}
+				var captured *CapturedIsolatedCredential
+				if afterCapture {
+					var err error
+					captured, err = CaptureIsolatedCredential(provider, root)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if provider == "claude" && len(captured.Files()[identity.ClaudeIdentityCacheFile]) == 0 {
+						t.Fatal("verified ownership proof was omitted from the read-only projection")
+					}
+				}
+				if err := os.Link(path, filepath.Join(t.TempDir(), "foreign-alias")); err != nil {
+					t.Skipf("hard links unavailable: %v", err)
+				}
+				if afterCapture {
+					if err := captured.Check(); err == nil {
+						t.Fatal("new alias of an observed file did not invalidate capture")
+					}
+				} else if _, err := CaptureIsolatedCredential(provider, root); err == nil {
+					t.Fatal("linked observed file was admitted")
+				}
+			})
+		}
+	}
+}
+
+func TestCaptureIsolatedCredentialChecksRegistrationAndSession(t *testing.T) {
+	for _, change := range []string{"session-start", "registration-replaced", "credential-replaced", "selector-created", "directory-replaced"} {
+		t.Run(change, func(t *testing.T) {
+			root, _ := isolatedCodexFixture(t, "api-key", `{"OPENAI_API_KEY":"synthetic-key"}`)
+			captured, err := CaptureIsolatedCredential("codex", root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			original := captured.Files()["auth.json"]
+			switch change {
+			case "session-start":
+				putIsolatedTestFile(t, filepath.Join(root, ".lock"), "synthetic-running-session")
+			case "registration-replaced", "credential-replaced":
+				path := filepath.Join(root, "profile.json")
+				if change == "credential-replaced" {
+					path = filepath.Join(root, "codex_home", "auth.json")
+				}
+				data, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				putIsolatedTestFile(t, path+".replacement", string(data))
+				if err := os.Rename(path+".replacement", path); err != nil {
+					t.Fatal(err)
+				}
+			case "selector-created":
+				putIsolatedTestFile(t, filepath.Join(root, "codex_home", "config.toml"), "cli_auth_credentials_store = \"file\"\n")
+			case "directory-replaced":
+				if err := os.Rename(root, root+".previous"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(root, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := captured.Check(); err == nil {
+				t.Fatal("changed registration, selector, credential or session did not invalidate capture")
+			}
+			if !bytes.Equal(original, captured.Files()["auth.json"]) {
+				t.Fatal("source replacement changed the retained file view")
+			}
+		})
+	}
+}
+
+func TestCaptureIsolatedCredentialValidatesOriginalGeminiSelectors(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, settings, dotenv string
+		allowed                      bool
+	}{
+		{"api-key-external-adc", "api-key", "", "GEMINI_API_KEY=synthetic-key\nGOOGLE_APPLICATION_CREDENTIALS=/external/credentials.json\n", false},
+		{"api-key-external-store", "api-key", "", "GEMINI_API_KEY=synthetic-key\nCLOUDSDK_CONFIG=/external/store\n", false},
+		{"api-key-external-route", "api-key", "", "GEMINI_API_KEY=synthetic-key\nGOOGLE_VERTEX_BASE_URL=https://external.invalid\n", false},
+		{"api-key-case-shadow", "api-key", "", "GEMINI_API_KEY=synthetic-key\ngemini_api_key=synthetic-other-key\n", false},
+		{"oauth-external-adc", "oauth", "", "GOOGLE_APPLICATION_CREDENTIALS=/external/credentials.json\n", false},
+		{"explicit-selector-external-adc", "api-key", `{"selectedAuthType":"gemini-api-key"}`, "GEMINI_API_KEY=synthetic-key\nGOOGLE_APPLICATION_CREDENTIALS=/external/credentials.json\n", false},
+		{"default-api-key", "api-key", "", "GEMINI_API_KEY=synthetic-key\n", true},
+		{"default-oauth-with-unused-key", "oauth", "", "GEMINI_API_KEY=synthetic-unused-key\n", true},
+		{"policy-without-selector", "api-key", `{"model":"gemini-pro","security":{"auth":{"enforcedType":"gemini-api-key","useExternal":false}}}`, "GEMINI_API_KEY=synthetic-key\n", true},
+		{"explicit-api-key", "api-key", `{"security":{"auth":{"selectedType":"gemini-api-key"}}}`, "GEMINI_API_KEY=synthetic-key\n", true},
+		{"explicit-oauth-with-unused-key", "oauth", `{"selectedAuthType":"oauth-personal"}`, "GEMINI_API_KEY=synthetic-unused-key\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]string{
+				"oauth_creds.json": `{"access_token":"synthetic-selected-access","refresh_token":"synthetic-refresh"}`,
+				".env":             tc.dotenv,
+			}
+			if tc.settings != "" {
+				files["settings.json"] = tc.settings
+			}
+			root, _ := isolatedGeminiFixture(t, tc.mode, files)
+			// These fixtures remain valid for backup's existing projection.
+			// Only direct access admission applies the original-route check.
+			backupSource, err := captureIsolatedGemini(root)
+			if err != nil {
+				t.Fatal("fixture must exercise the existing backup projection:", err)
+			}
+			captured, err := CaptureIsolatedCredential("gemini", root)
+			if tc.allowed {
+				if err != nil || captured == nil {
+					t.Fatalf("explicit registered selection was rejected: %v", err)
+				}
+				_, method, _, err := ReadCapturedCredential("gemini", captured.Files())
+				if err != nil || method != tc.mode {
+					t.Fatalf("registration lost its selected method: %q, %v", method, err)
+				}
+			} else if !errors.Is(err, ErrInvalidCredentials) || captured != nil {
+				t.Fatalf("original external or ambiguous selector was erased before admission: %v", err)
+			}
+			if err := backupSource.unchanged(); err != nil {
+				t.Fatal("direct admission changed the captured original files:", err)
+			}
+		})
+	}
 }
 
 func TestIsolatedCursorVaultHandoff(t *testing.T) {

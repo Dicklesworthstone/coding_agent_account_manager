@@ -1,6 +1,7 @@
 package authfile
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -9,11 +10,248 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/codexconfig"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/fsutil"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 )
+
+// CapturedIsolatedCredential holds one immutable projection of a stopped,
+// explicitly registered account. It does not reserve the profile: Check must
+// be repeated before and after consuming its files. Starting a managed session
+// or changing any captured selector, credential or registration invalidates it.
+type CapturedIsolatedCredential struct {
+	registration *isolatedBackupSource
+	source       *isolatedBackupSource
+	files        map[string][]byte
+}
+
+func (CapturedIsolatedCredential) String() string     { return "<captured isolated credential>" }
+func (c CapturedIsolatedCredential) GoString() string { return c.String() }
+
+// CaptureIsolatedCredential reads an explicitly selected absolute profile
+// directory without creating a snapshot, lock, identity proof or native store.
+// It reuses isolated backup's provider selection while requiring an exact
+// registration; ambient CAAM_HOME migration rules cannot authorize another
+// path. Claude, Codex, Gemini and Cursor admit explicit OAuth or stored-key
+// profiles; Grok and Antigravity admit explicit OAuth profiles only.
+//
+// Files are canonical/projected saved-account documents. Their selected access
+// expiry and upstream acceptance remain the caller's responsibility. External
+// helpers, keychains and ADC are not captured, and no login or renewal occurs.
+func CaptureIsolatedCredential(provider, absoluteProfileRoot string) (*CapturedIsolatedCredential, error) {
+	switch provider {
+	case "claude", "codex", "gemini", "cursor", "grok", "agy":
+	default:
+		return nil, fmt.Errorf("unsupported isolated credential provider")
+	}
+	if !filepath.IsAbs(absoluteProfileRoot) {
+		return nil, fmt.Errorf("isolated credential root must be absolute")
+	}
+	root := filepath.Clean(absoluteProfileRoot)
+	registration, err := readIsolatedBackupRegistration(root)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateCapturedIsolatedRegistration(registration.metadata.data, root, provider); err != nil {
+		return nil, err
+	}
+	if err := checkCapturedIsolatedLinks(registration); err != nil {
+		return nil, err
+	}
+	var source *isolatedBackupSource
+	switch provider {
+	case "claude":
+		source, err = captureIsolatedClaude(root)
+	case "codex":
+		source, err = captureIsolatedCodex(root)
+	case "gemini":
+		source, err = captureIsolatedGemini(root)
+	case "cursor":
+		source, err = captureIsolatedCursor(root)
+	case "grok":
+		source, err = captureIsolatedGrok(root)
+	case "agy":
+		source, err = captureIsolatedAgy(root)
+	}
+	if err != nil {
+		return nil, err
+	}
+	// A temporary registration replacement cannot lend its mode to the
+	// captured grant, even if the original metadata returns before Check.
+	if !sameIsolatedFileInfo(registration.metadata.info, source.metadata.info) ||
+		!bytes.Equal(registration.metadata.data, source.metadata.data) {
+		return nil, fmt.Errorf("isolated registration changed during credential capture")
+	}
+	if provider == "gemini" {
+		if err := validateCapturedIsolatedGeminiSelection(source); err != nil {
+			return nil, err
+		}
+	}
+	captured := &CapturedIsolatedCredential{
+		registration: registration, source: source, files: make(map[string][]byte),
+	}
+	for _, file := range source.files {
+		if file.data != nil {
+			captured.files[file.name] = file.data
+		}
+	}
+	if provider == "codex" {
+		for _, file := range source.observed {
+			if filepath.Base(file.path) == "config.toml" && file.info != nil {
+				captured.files["config.toml"] = file.data
+			}
+		}
+	}
+	// Preserve present ownership evidence even when it no longer binds this
+	// grant. The shared inspector must reject that mismatch instead of seeing
+	// the changed grant as an account with no previous ownership evidence.
+	if source.identityCache != nil && source.identityCache.info != nil {
+		captured.files[identity.ClaudeIdentityCacheFile] = source.identityCache.data
+	}
+	if err := captured.Check(); err != nil {
+		return nil, err
+	}
+	return captured, nil
+}
+
+// Files returns independent copies. Mutating either the map or its bytes does
+// not alter later reads or the private generation retained by Check.
+func (c *CapturedIsolatedCredential) Files() map[string][]byte {
+	if c == nil {
+		return nil
+	}
+	files := make(map[string][]byte, len(c.files))
+	for name, data := range c.files {
+		files[name] = bytes.Clone(data)
+	}
+	return files
+}
+
+// Check is safe to call concurrently. It reads only captured locations and
+// refuses linked credentials, replaced sources and a newly started session.
+func (c *CapturedIsolatedCredential) Check() error {
+	if c == nil || c.source == nil || c.registration == nil {
+		return fmt.Errorf("isolated credential capture is unavailable")
+	}
+	if err := c.registration.unchanged(); err != nil {
+		return err
+	}
+	if err := checkCapturedIsolatedLinks(c.source); err != nil {
+		return err
+	}
+	if err := c.source.unchanged(); err != nil {
+		return err
+	}
+	return c.registration.unchanged()
+}
+
+func validateCapturedIsolatedRegistration(data []byte, root, provider string) error {
+	invalid := fmt.Errorf("invalid or ambiguous isolated credential registration")
+	if !utf8.Valid(data) {
+		return invalid
+	}
+	fields, err := strictCredentialObject(data)
+	if err != nil {
+		return invalid
+	}
+	values := make(map[string]string, 4)
+	for _, name := range []string{"name", "provider", "auth_mode", "base_path"} {
+		for key := range fields {
+			if key != name && strings.EqualFold(key, name) {
+				return invalid
+			}
+		}
+		raw, present := fields[name]
+		if !present && name == "base_path" {
+			continue
+		}
+		var value *string
+		if !present || json.Unmarshal(raw, &value) != nil || value == nil {
+			return invalid
+		}
+		values[name] = *value
+	}
+	basePath := values["base_path"]
+	if values["provider"] != provider || values["name"] != filepath.Base(root) ||
+		basePath != "" && (!filepath.IsAbs(basePath) || filepath.Clean(basePath) != root) {
+		return invalid
+	}
+	mode := values["auth_mode"]
+	if mode != "oauth" && (mode != "api-key" || provider == "grok" || provider == "agy") {
+		return invalid
+	}
+	return nil
+}
+
+// Backup projection can omit external routes and machine configuration. A
+// direct credential read must validate the original captured selectors before
+// that projection hides them. The registration supplies an absent selector,
+// as it does for an isolated launch; no source file is modified.
+func validateCapturedIsolatedGeminiSelection(source *isolatedBackupSource) error {
+	invalid := fmt.Errorf("%w: isolated Gemini source selects unsupported authentication", ErrInvalidCredentials)
+	var registration struct {
+		AuthMode string `json:"auth_mode"`
+	}
+	if json.Unmarshal(source.metadata.data, &registration) != nil {
+		return invalid
+	}
+	registered := map[string]string{"oauth": "oauth-personal", "api-key": "gemini-api-key"}[registration.AuthMode]
+	if registered == "" {
+		return invalid
+	}
+	var settings, dotenv []byte
+	for _, file := range source.observed {
+		switch filepath.Base(file.path) {
+		case "settings.json":
+			settings = file.data
+		case ".env":
+			dotenv = file.data
+		}
+	}
+	selected, err := GeminiSelectedAuthType(settings)
+	if err != nil {
+		return invalid
+	}
+	if selected == "" {
+		fields := make(map[string]json.RawMessage)
+		if settings != nil {
+			fields, err = discoveryObject(settings)
+			if err != nil {
+				return invalid
+			}
+		}
+		fields["selectedAuthType"], _ = json.Marshal(registered)
+		settings, err = json.Marshal(fields)
+		if err != nil {
+			return invalid
+		}
+	}
+	selected, err = ValidateGeminiCapturedAuth(settings, dotenv)
+	if err != nil || selected != registered {
+		return invalid
+	}
+	return nil
+}
+
+func checkCapturedIsolatedLinks(source *isolatedBackupSource) error {
+	files := []*isolatedSourceFile{source.metadata, source.identityCache}
+	files = append(files, source.observed...)
+	for _, layout := range source.layouts {
+		files = append(files, layout.files...)
+		files = append(files, layout.guards...)
+	}
+	for _, file := range files {
+		if file == nil || file.info == nil {
+			continue // Absence is guarded by the source's unchanged check.
+		}
+		if err := CheckSingleFileLink(file.path, file.info); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 // BackupIsolatedClaude saves a registered isolated OAuth login or stored API key to a NEW vault
 // name. It never reads the native login, changes environment

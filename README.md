@@ -182,8 +182,12 @@ cooldowns, and availability remain inside that sharing scope. This route reads
 captured credentials without switching native authentication files or changing
 the process environment.
 
-The saved-source adapter supports Claude, Codex and Gemini OAuth/API keys,
+The built-in sources support Claude, Codex and Gemini OAuth/API keys,
 Cursor sessions/API keys, Grok OAuth grants, and Antigravity native tokens.
+Use `NewVaultSource` for saved vault accounts or `NewIsolatedSource` to read
+stopped, registered isolated accounts directly, including imported logins.
+The isolated source keeps selected files in memory and refuses running sessions;
+it does not require a second vault copy of a rotating OAuth grant.
 It delivers only the selected access material,
 checks source generations before and after use, and supports replay protection,
 revocation, and cancellation-aware shutdown. See the

@@ -1004,6 +1004,16 @@ a captured issuance time. Machine configuration and shared Google caches cannot
 choose another account. These providers participate in the same scoped replay,
 cooldown, failover and source-generation checks as the other saved accounts.
 
+The direct isolated source connects imported and registered accounts to that
+same lease lifecycle without first copying a rotating grant into the vault.
+An explicit profile-store root and copied host account map identify stopped
+registrations for all six supported providers. Registration, native selection,
+Claude ownership, file generations, alternate layouts and session-lock absence
+are checked around use; hard-linked sources are refused. Selected files are
+projected only in memory and share the vault adapter's access-only normalization.
+Optional explicit Codex/Gemini renewal receipts can block a consumed grant.
+Same-named vault health rows do not cross the isolated account namespace.
+
 This route does not activate or renew accounts, read ambient credentials or
 keychains, or mutate shared native state. Existing CLI profile modes retain
 their established paths. Hosts remain responsible for authenticating callers,

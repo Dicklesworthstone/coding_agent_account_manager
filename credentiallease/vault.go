@@ -398,7 +398,7 @@ func vaultJSONObject(data []byte) (map[string]json.RawMessage, error) {
 	return fields, nil
 }
 
-func selectedVaultCredential(tool, name, method string, data []byte, files map[string][]byte, tree *vaulttransfer.Snapshot) (Credential, time.Time, string, error) {
+func selectedVaultCredential(tool, name, method string, data []byte, files map[string][]byte, tree vaulttransfer.CredentialFiles) (Credential, time.Time, string, error) {
 	var expiry time.Time
 	var key, access, accountID, fingerprint string
 	switch tool {

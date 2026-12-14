@@ -19,6 +19,15 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 )
 
+// CredentialFiles is the read-only file view consumed by credential
+// inspectors. It may describe a captured vault tree or an immutable projection
+// of a registered isolated account. Callers own generation checks; inspection
+// never writes, publishes, or resolves an external credential location.
+type CredentialFiles interface {
+	Entries() []Entry
+	ReadFile(string) ([]byte, bool, error)
+}
+
 // ClaudeIdentity assesses the selected native credential source offline. A
 // fingerprint compares the complete access/refresh pair, never email or labels.
 type ClaudeIdentity struct {
@@ -33,11 +42,12 @@ type ClaudeIdentity struct {
 // InspectClaude selects the same credential authority as the native runtime.
 // Canonical vault ownership takes precedence over a redundant native cache.
 // Expiry does not invalidate previously verified ownership of an exact pair.
-func InspectClaude(snapshot *Snapshot) (*ClaudeIdentity, error) {
+func InspectClaude(snapshot CredentialFiles) (*ClaudeIdentity, error) {
 	// Native lookups may be case-insensitive on the receiving machine. A
 	// differently cased auth/proof filename must not silently become a new
 	// authoritative source after inspection on another platform.
-	for name := range snapshot.entries {
+	for _, entry := range snapshot.Entries() {
+		name := entry.Name
 		for _, canonical := range []string{".credentials.json", "auth.json", ".claude.json", "settings.json", "meta.json", identity.ClaudeIdentityCacheFile} {
 			if name != canonical && strings.EqualFold(name, canonical) {
 				return nil, fmt.Errorf("claude account file has noncanonical filename casing")
@@ -145,7 +155,7 @@ func InspectClaude(snapshot *Snapshot) (*ClaudeIdentity, error) {
 	return result, nil
 }
 
-func readClaudeFile(snapshot *Snapshot, name string) ([]byte, bool, error) {
+func readClaudeFile(snapshot CredentialFiles, name string) ([]byte, bool, error) {
 	limit := authfile.MaxDiscoveryFileBytes
 	switch name {
 	case ".claude.json", "settings.json":
@@ -153,10 +163,7 @@ func readClaudeFile(snapshot *Snapshot, name string) ([]byte, bool, error) {
 	case "meta.json", identity.ClaudeIdentityCacheFile:
 		limit = identity.MaxClaudeIdentityBytes
 	}
-	if captured, exists := snapshot.entries[name]; exists && captured.info.Size() > limit {
-		return nil, true, fmt.Errorf("claude account file exceeds its supported size: %s", name)
-	}
-	return snapshot.ReadFile(name)
+	return readCredentialFile(snapshot, "claude", name, limit)
 }
 
 // CheckClaudeReplacement authorizes unattended replacement by account and
@@ -202,8 +209,9 @@ func (g *GeminiIdentity) GoString() string { return g.String() }
 // InspectGemini resolves the native selector using only captured saved files.
 // A present native OAuth cache is authoritative even when malformed. Vertex
 // cannot be replicated as a credential because the saved files exclude ADC.
-func InspectGemini(snapshot *Snapshot) (*GeminiIdentity, error) {
-	for name := range snapshot.entries {
+func InspectGemini(snapshot CredentialFiles) (*GeminiIdentity, error) {
+	for _, entry := range snapshot.Entries() {
+		name := entry.Name
 		for _, canonical := range []string{"settings.json", ".env", "oauth_creds.json", "oauth_credentials.json"} {
 			if name != canonical && strings.EqualFold(name, canonical) {
 				return nil, fmt.Errorf("gemini account file has noncanonical filename casing")
@@ -324,11 +332,8 @@ func geminiTransferOAuth(credentials []byte) (map[string]json.RawMessage, error)
 	return fields, nil
 }
 
-func readGeminiFile(snapshot *Snapshot, name string) ([]byte, bool, error) {
-	if captured, exists := snapshot.entries[name]; exists && captured.info.Size() > authfile.MaxDiscoveryFileBytes {
-		return nil, true, fmt.Errorf("gemini account file exceeds its supported size: %s", name)
-	}
-	return snapshot.ReadFile(name)
+func readGeminiFile(snapshot CredentialFiles, name string) ([]byte, bool, error) {
+	return readCredentialFile(snapshot, "gemini", name, authfile.MaxDiscoveryFileBytes)
 }
 
 func geminiDigest(parts ...string) string {
@@ -395,8 +400,9 @@ func (c *CodexIdentity) GoString() string { return c.String() }
 // or ephemeral store cannot lend its identity to an unused auth.json file;
 // missing config selects the native file-store default. Host config and
 // environment variables never participate in inspecting a peer's snapshot.
-func InspectCodex(snapshot *Snapshot) (*CodexIdentity, error) {
-	for name := range snapshot.entries {
+func InspectCodex(snapshot CredentialFiles) (*CodexIdentity, error) {
+	for _, entry := range snapshot.Entries() {
+		name := entry.Name
 		for _, canonical := range []string{"auth.json", "config.toml"} {
 			if name != canonical && strings.EqualFold(name, canonical) {
 				return nil, fmt.Errorf("codex account file has noncanonical filename casing")
@@ -438,15 +444,31 @@ func InspectCodex(snapshot *Snapshot) (*CodexIdentity, error) {
 	return result, nil
 }
 
-func readCodexFile(snapshot *Snapshot, name string) ([]byte, bool, error) {
+func readCodexFile(snapshot CredentialFiles, name string) ([]byte, bool, error) {
 	limit := authfile.MaxDiscoveryFileBytes
 	if name == "config.toml" {
 		limit = codexconfig.MaxConfigBytes
 	}
-	if captured, exists := snapshot.entries[name]; exists && captured.info.Size() > limit {
-		return nil, true, fmt.Errorf("codex account file exceeds its supported size: %s", name)
+	return readCredentialFile(snapshot, "codex", name, limit)
+}
+
+func readCredentialFile(snapshot CredentialFiles, provider, name string, limit int64) ([]byte, bool, error) {
+	for _, entry := range snapshot.Entries() {
+		if entry.Name != name {
+			continue
+		}
+		if entry.Dir || !entry.Mode.IsRegular() || entry.Size < 0 {
+			return nil, true, fmt.Errorf("%s account file is not a regular file: %s", provider, name)
+		}
+		if entry.Size > limit {
+			return nil, true, fmt.Errorf("%s account file exceeds its supported size: %s", provider, name)
+		}
 	}
-	return snapshot.ReadFile(name)
+	data, present, err := snapshot.ReadFile(name)
+	if err == nil && present && int64(len(data)) > limit {
+		return nil, true, fmt.Errorf("%s account file exceeds its supported size: %s", provider, name)
+	}
+	return data, present, err
 }
 
 func codexDigest(parts ...string) string {
@@ -494,21 +516,20 @@ func (c *CursorIdentity) GoString() string { return c.String() }
 // InspectCursor admits only the captured native auth.json credential. Native
 // keychain metadata and machine configuration cannot supply a transferable
 // login. A saved apiKey owns the selection even beside a cached accessToken.
-func InspectCursor(snapshot *Snapshot) (*CursorIdentity, error) {
-	if snapshot == nil {
+func InspectCursor(snapshot CredentialFiles) (*CursorIdentity, error) {
+	saved, isSnapshot := snapshot.(*Snapshot)
+	if snapshot == nil || isSnapshot && saved == nil {
 		return nil, fmt.Errorf("cursor credential snapshot is unavailable")
 	}
-	for name := range snapshot.entries {
+	for _, entry := range snapshot.Entries() {
+		name := entry.Name
 		for _, canonical := range []string{"auth.json", "cli-config.json", "settings.json", "meta.json"} {
 			if name != canonical && strings.EqualFold(name, canonical) {
 				return nil, fmt.Errorf("cursor account file has noncanonical filename casing")
 			}
 		}
 	}
-	if captured, exists := snapshot.entries["auth.json"]; exists && captured.info.Size() > authfile.MaxDiscoveryFileBytes {
-		return nil, fmt.Errorf("cursor auth.json exceeds its supported size")
-	}
-	data, present, err := snapshot.ReadFile("auth.json")
+	data, present, err := readCredentialFile(snapshot, "cursor", "auth.json", authfile.MaxDiscoveryFileBytes)
 	if err != nil {
 		return nil, err
 	}
