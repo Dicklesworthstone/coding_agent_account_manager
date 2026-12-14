@@ -65,6 +65,7 @@ func EncryptBundle(plainData []byte, password string) ([]byte, *EncryptionMetada
 		params.Threads,
 		params.KeyLen,
 	)
+	defer SecureWipe(key)
 
 	// Create AES cipher
 	block, err := aes.NewCipher(key)
@@ -97,6 +98,11 @@ func DecryptBundle(ciphertext []byte, meta *EncryptionMetadata, password string)
 	if len(password) == 0 {
 		return nil, fmt.Errorf("password is required")
 	}
+	// AES-GCM appends a 16-byte authentication tag, even to empty plaintext.
+	// Refuse incomplete payloads before spending memory or CPU on the KDF.
+	if len(ciphertext) < 16 {
+		return nil, fmt.Errorf("encrypted payload is shorter than its authentication tag")
+	}
 
 	// Decode salt
 	salt, err := base64.StdEncoding.DecodeString(meta.Salt)
@@ -125,6 +131,7 @@ func DecryptBundle(ciphertext []byte, meta *EncryptionMetadata, password string)
 		params.Threads,
 		params.KeyLen,
 	)
+	defer SecureWipe(key)
 
 	// Create AES cipher
 	block, err := aes.NewCipher(key)

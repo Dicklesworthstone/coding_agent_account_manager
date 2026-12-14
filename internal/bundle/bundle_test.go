@@ -1,6 +1,9 @@
 package bundle
 
 import (
+	"bytes"
+	"encoding/base64"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -473,8 +476,8 @@ func TestValidateEncryptionMetadata(t *testing.T) {
 				Version:      1,
 				Algorithm:    "aes-256-gcm",
 				KDF:          "argon2id",
-				Salt:         "dGVzdHNhbHQ=",
-				Nonce:        "dGVzdG5vbmNl",
+				Salt:         base64.StdEncoding.EncodeToString(make([]byte, SaltSize)),
+				Nonce:        base64.StdEncoding.EncodeToString(make([]byte, NonceSize)),
 				Argon2Params: DefaultArgon2Params(),
 			},
 			wantErr: false,
@@ -617,8 +620,8 @@ func TestSaveAndLoadEncryptionMetadata(t *testing.T) {
 		Version:      1,
 		Algorithm:    "aes-256-gcm",
 		KDF:          "argon2id",
-		Salt:         "dGVzdHNhbHQ=",
-		Nonce:        "dGVzdG5vbmNl",
+		Salt:         base64.StdEncoding.EncodeToString(make([]byte, SaltSize)),
+		Nonce:        base64.StdEncoding.EncodeToString(make([]byte, NonceSize)),
 		Argon2Params: DefaultArgon2Params(),
 	}
 
@@ -985,14 +988,14 @@ func TestValidateArgon2ParamsEdgeCases(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name: "valid min key length",
+			name: "AES-128 key cannot claim AES-256 encryption",
 			params: &Argon2Params{
 				Time:    3,
 				Memory:  64 * 1024,
 				Threads: 4,
-				KeyLen:  16, // Minimum valid
+				KeyLen:  16,
 			},
-			wantErr: false,
+			wantErr: true,
 		},
 		{
 			name:    "valid default params",
@@ -1008,8 +1011,8 @@ func TestValidateArgon2ParamsEdgeCases(t *testing.T) {
 				Version:      1,
 				Algorithm:    "aes-256-gcm",
 				KDF:          "argon2id",
-				Salt:         "dGVzdHNhbHQ=",
-				Nonce:        "dGVzdG5vbmNl",
+				Salt:         base64.StdEncoding.EncodeToString(make([]byte, SaltSize)),
+				Nonce:        base64.StdEncoding.EncodeToString(make([]byte, NonceSize)),
 				Argon2Params: tt.params,
 			}
 
@@ -1056,8 +1059,8 @@ func TestDecryptBundleEdgeCases(t *testing.T) {
 			Version:      1,
 			Algorithm:    "aes-256-gcm",
 			KDF:          "argon2id",
-			Salt:         "dGVzdHNhbHQ=",
-			Nonce:        "dGVzdG5vbmNl",
+			Salt:         base64.StdEncoding.EncodeToString(make([]byte, SaltSize)),
+			Nonce:        base64.StdEncoding.EncodeToString(make([]byte, NonceSize)),
 			Argon2Params: DefaultArgon2Params(),
 		}
 
@@ -1073,7 +1076,7 @@ func TestDecryptBundleEdgeCases(t *testing.T) {
 			Algorithm:    "aes-256-gcm",
 			KDF:          "argon2id",
 			Salt:         "!!!invalid-base64!!!",
-			Nonce:        "dGVzdG5vbmNl",
+			Nonce:        base64.StdEncoding.EncodeToString(make([]byte, NonceSize)),
 			Argon2Params: DefaultArgon2Params(),
 		}
 
@@ -1088,7 +1091,7 @@ func TestDecryptBundleEdgeCases(t *testing.T) {
 			Version:      1,
 			Algorithm:    "aes-256-gcm",
 			KDF:          "argon2id",
-			Salt:         "dGVzdHNhbHQ=",
+			Salt:         base64.StdEncoding.EncodeToString(make([]byte, SaltSize)),
 			Nonce:        "!!!invalid-base64!!!",
 			Argon2Params: DefaultArgon2Params(),
 		}
@@ -1128,6 +1131,79 @@ func TestDecryptBundleEdgeCases(t *testing.T) {
 			t.Errorf("Decrypted = %q, want %q", decrypted, plainData)
 		}
 	})
+}
+
+// These inputs must be rejected before Argon2 allocation or GCM.Open. In
+// particular, malformed nonce lengths previously panicked and unbounded KDF
+// parameters could exhaust the importing machine before password verification.
+func TestDecryptBundleRejectsUnsafeMetadata(t *testing.T) {
+	cases := []struct {
+		name, field string
+		change      func(*EncryptionMetadata)
+	}{
+		{"future version", "version", func(m *EncryptionMetadata) { m.Version = 2 }},
+		{"short salt", "salt", func(m *EncryptionMetadata) { m.Salt = base64.StdEncoding.EncodeToString(make([]byte, SaltSize-1)) }},
+		{"long salt", "salt", func(m *EncryptionMetadata) { m.Salt = base64.StdEncoding.EncodeToString(make([]byte, SaltSize+1)) }},
+		{"invalid salt encoding", "salt", func(m *EncryptionMetadata) { m.Salt = strings.Repeat("!", 44) }},
+		{"short nonce", "nonce", func(m *EncryptionMetadata) { m.Nonce = base64.StdEncoding.EncodeToString(make([]byte, NonceSize-1)) }},
+		{"long nonce", "nonce", func(m *EncryptionMetadata) { m.Nonce = base64.StdEncoding.EncodeToString(make([]byte, NonceSize+1)) }},
+		{"invalid nonce encoding", "nonce", func(m *EncryptionMetadata) { m.Nonce = strings.Repeat("!", 16) }},
+		{"zero iterations", "argon2_params.time", func(m *EncryptionMetadata) { m.Argon2Params.Time = 0 }},
+		{"excessive iterations", "argon2_params.time", func(m *EncryptionMetadata) { m.Argon2Params.Time = ^uint32(0) }},
+		{"excessive memory", "argon2_params.memory", func(m *EncryptionMetadata) { m.Argon2Params.Memory = ^uint32(0) }},
+		{"excessive combined work", "argon2_params", func(m *EncryptionMetadata) {
+			m.Argon2Params.Time = maxArgon2Time
+			m.Argon2Params.Memory = maxArgon2Memory
+		}},
+		{"zero threads", "argon2_params.threads", func(m *EncryptionMetadata) { m.Argon2Params.Threads = 0 }},
+		{"excessive threads", "argon2_params.threads", func(m *EncryptionMetadata) { m.Argon2Params.Threads = 255 }},
+		{"AES-192 key", "argon2_params.key_len", func(m *EncryptionMetadata) { m.Argon2Params.KeyLen = 24 }},
+		{"oversized key", "argon2_params.key_len", func(m *EncryptionMetadata) { m.Argon2Params.KeyLen = ^uint32(0) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			meta := NewEncryptionMetadata(make([]byte, SaltSize), make([]byte, NonceSize))
+			tc.change(meta)
+			plain, err := DecryptBundle(make([]byte, 16), meta, "synthetic-password")
+			var invalid *ValidationError
+			if len(plain) != 0 || !errors.As(err, &invalid) || invalid.Field != tc.field {
+				t.Fatalf("unsafe metadata reached decryption: field=%s, error=%v", tc.field, err)
+			}
+		})
+	}
+}
+
+func TestDecryptBundleRejectsIncompleteAndTamperedPayload(t *testing.T) {
+	meta := NewEncryptionMetadata(make([]byte, SaltSize), make([]byte, NonceSize))
+	for _, size := range []int{0, 1, 15} {
+		plain, err := DecryptBundle(make([]byte, size), meta, "synthetic-password")
+		if len(plain) != 0 || err == nil || !strings.Contains(err.Error(), "authentication tag") {
+			t.Fatalf("truncated payload size %d: %v", size, err)
+		}
+	}
+	ciphertext, meta, err := EncryptBundle([]byte("synthetic-secret-account"), "synthetic-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ciphertext[0] ^= 1
+	plain, err := DecryptBundle(ciphertext, meta, "synthetic-password")
+	if err == nil || len(plain) != 0 {
+		t.Fatal("modified ciphertext returned unverified account data")
+	}
+	if strings.Contains(err.Error(), "synthetic-password") || strings.Contains(err.Error(), "synthetic-secret-account") {
+		t.Fatal("decryption error disclosed secret data")
+	}
+}
+
+func TestEncryptionAcceptsEmptyAuthenticatedPayload(t *testing.T) {
+	ciphertext, meta, err := EncryptBundle(nil, "synthetic-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := DecryptBundle(ciphertext, meta, "synthetic-password")
+	if err != nil || !bytes.Equal(plain, []byte{}) {
+		t.Fatalf("empty authenticated payload: %v", err)
+	}
 }
 
 // Tests for LoadManifest edge cases

@@ -1,6 +1,7 @@
 package bundle
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -280,10 +281,10 @@ func ValidateEncryptionMetadata(e *EncryptionMetadata) error {
 		return &ValidationError{Message: "encryption metadata is nil"}
 	}
 
-	if e.Version < 1 {
+	if e.Version != 1 {
 		return &ValidationError{
 			Field:   "version",
-			Message: "must be >= 1",
+			Message: "only encryption version 1 is supported",
 		}
 	}
 
@@ -301,18 +302,23 @@ func ValidateEncryptionMetadata(e *EncryptionMetadata) error {
 		}
 	}
 
-	if e.Salt == "" {
+	if len(e.Salt) != base64.StdEncoding.EncodedLen(SaltSize) {
 		return &ValidationError{
 			Field:   "salt",
-			Message: "is required",
+			Message: "must encode exactly 32 bytes as base64",
 		}
 	}
-
-	if e.Nonce == "" {
+	if salt, err := base64.StdEncoding.Strict().DecodeString(e.Salt); err != nil || len(salt) != SaltSize {
+		return &ValidationError{Field: "salt", Message: "must encode exactly 32 bytes as base64"}
+	}
+	if len(e.Nonce) != base64.StdEncoding.EncodedLen(NonceSize) {
 		return &ValidationError{
 			Field:   "nonce",
-			Message: "is required",
+			Message: "must encode exactly 12 bytes as base64",
 		}
+	}
+	if nonce, err := base64.StdEncoding.Strict().DecodeString(e.Nonce); err != nil || len(nonce) != NonceSize {
+		return &ValidationError{Field: "nonce", Message: "must encode exactly 12 bytes as base64"}
 	}
 
 	if e.Argon2Params != nil {
@@ -324,33 +330,50 @@ func ValidateEncryptionMetadata(e *EncryptionMetadata) error {
 	return nil
 }
 
-// validateArgon2Params validates Argon2 parameters.
+// Import metadata is untrusted. Bound both the peak allocation and the total
+// memory passes before calling Argon2, which allocates from these values and
+// does not accept a cancellation context. Existing CAAM exports use 3 passes,
+// 64 MiB, four threads, and a 32-byte key, comfortably within these limits.
+const (
+	maxArgon2Time         = 10
+	maxArgon2Memory       = 256 * 1024 // KiB
+	maxArgon2Threads      = 16
+	maxArgon2MemoryPasses = 3 * maxArgon2Memory
+)
+
+// validateArgon2Params validates the supported AES-256 key derivation policy.
 func validateArgon2Params(p *Argon2Params) error {
-	if p.Time < 1 {
+	if p.Time < 1 || p.Time > maxArgon2Time {
 		return &ValidationError{
 			Field:   "argon2_params.time",
-			Message: "must be >= 1",
+			Message: "must be between 1 and 10",
 		}
 	}
 
-	if p.Memory < 1024 { // Minimum 1 MiB
+	if p.Memory < 1024 || p.Memory > maxArgon2Memory {
 		return &ValidationError{
 			Field:   "argon2_params.memory",
-			Message: "must be >= 1024 (1 MiB)",
+			Message: "must be between 1024 and 262144 KiB (1 to 256 MiB)",
+		}
+	}
+	if uint64(p.Time)*uint64(p.Memory) > maxArgon2MemoryPasses {
+		return &ValidationError{
+			Field:   "argon2_params",
+			Message: "combined time and memory exceed the supported import budget",
 		}
 	}
 
-	if p.Threads < 1 {
+	if p.Threads < 1 || p.Threads > maxArgon2Threads {
 		return &ValidationError{
 			Field:   "argon2_params.threads",
-			Message: "must be >= 1",
+			Message: "must be between 1 and 16",
 		}
 	}
 
-	if p.KeyLen < 16 || p.KeyLen > 64 {
+	if p.KeyLen != 32 {
 		return &ValidationError{
 			Field:   "argon2_params.key_len",
-			Message: "must be between 16 and 64 bytes",
+			Message: "must be 32 bytes for AES-256",
 		}
 	}
 
