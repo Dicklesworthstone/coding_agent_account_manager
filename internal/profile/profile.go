@@ -891,6 +891,7 @@ func (s *Store) Import(ctx context.Context, provider, name, authMode string, for
 		return nil, fmt.Errorf("inspect existing profile: %w", err)
 	}
 	var previousLock *Profile
+	var previousOwned os.FileInfo
 	if err == nil {
 		if !force {
 			return nil, fmt.Errorf("profile %s/%s already exists (use --force to overwrite)", provider, name)
@@ -906,6 +907,7 @@ func (s *Store) Import(ctx context.Context, provider, name, authMode string, for
 		if err != nil {
 			return nil, fmt.Errorf("inspect existing profile lock: %w", err)
 		}
+		previousOwned = owned
 		defer func() { unlockImportedProfile(previousLock, owned) }()
 	}
 
@@ -975,6 +977,30 @@ func (s *Store) Import(ctx context.Context, provider, name, authMode string, for
 	}
 	if err := prepared.checkImportSources(); err != nil {
 		return nil, err
+	}
+	// Source guards may invoke a native provider and take several seconds.
+	// A destination checked before that work may now be another login, or
+	// cancellation may have arrived while its credentials were being checked.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	currentParent, err = os.Lstat(parent)
+	if err != nil || !os.SameFile(parentInfo, currentParent) {
+		return nil, fmt.Errorf("provider directory changed during import; retry")
+	}
+	current, err = os.Lstat(target)
+	if previousInfo == nil {
+		if err == nil || !os.IsNotExist(err) {
+			return nil, fmt.Errorf("profile destination changed during import; retry")
+		}
+	} else if err != nil || !os.SameFile(previousInfo, current) {
+		return nil, fmt.Errorf("existing profile changed during import; retry")
+	}
+	if previousLock != nil {
+		currentLock, err := os.Lstat(previousLock.LockPath())
+		if err != nil || !currentLock.Mode().IsRegular() || !os.SameFile(previousOwned, currentLock) {
+			return nil, fmt.Errorf("existing profile lock changed during import; retry")
+		}
 	}
 
 	result := &ImportResult{Profile: prepared}

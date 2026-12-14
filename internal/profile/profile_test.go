@@ -3146,6 +3146,97 @@ func TestStoreImportRejectsChangedDestinationWithoutRemovingOtherLock(t *testing
 	}
 }
 
+func TestStoreImportRechecksDestinationAfterPublicationGuard(t *testing.T) {
+	for _, change := range []string{"target replaced", "parent replaced", "lock replaced", "lock removed", "canceled"} {
+		t.Run(change, func(t *testing.T) {
+			store := NewStore(t.TempDir())
+			previous := seedImportProfile(t, store, "work")
+			before := snapshotImportProfile(t, previous.BasePath)
+			preserved := previous.BasePath
+			var independent map[string]importProfileEntry
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			const competingLock = "independent writer's session lock"
+			guardCalled := false
+			result, err := store.Import(ctx, "codex", "work", "api-key", true, func(p *Profile) error {
+				staged := p.BasePath
+				if err := os.WriteFile(filepath.Join(p.CodexHomePath(), "auth.json"), []byte(`{"OPENAI_API_KEY":"synthetic-restored-key"}`), 0600); err != nil {
+					return err
+				}
+				p.GuardImportSource(func() error {
+					guardCalled = true
+					if _, err := os.Stat(filepath.Join(staged, "profile.json")); err != nil {
+						return fmt.Errorf("expected final publication guard: %w", err)
+					}
+					switch change {
+					case "canceled":
+						cancel()
+						return nil
+					case "lock replaced", "lock removed":
+						if err := os.Rename(previous.LockPath(), filepath.Join(previous.BasePath, ".held-lock")); err != nil {
+							return err
+						}
+						if change == "lock replaced" {
+							return os.WriteFile(previous.LockPath(), []byte(competingLock), 0600)
+						}
+						return nil
+					case "target replaced":
+						preserved = filepath.Join(store.BasePath(), "moved-original")
+						if err := os.Rename(previous.BasePath, preserved); err != nil {
+							return err
+						}
+					case "parent replaced":
+						parent := filepath.Dir(previous.BasePath)
+						moved := filepath.Join(store.BasePath(), "moved-provider")
+						preserved = filepath.Join(moved, previous.Name)
+						if err := os.Rename(parent, moved); err != nil {
+							return err
+						}
+					}
+					// Model an independent native login that does not use CAAM's
+					// mutation gate while final source verification is running.
+					replacement := &Profile{Name: "work", Provider: "codex", AuthMode: "api-key", BasePath: previous.BasePath}
+					if err := replacement.EnsureLayout(); err != nil {
+						return err
+					}
+					if err := replacement.Save(); err != nil {
+						return err
+					}
+					if err := os.WriteFile(filepath.Join(replacement.CodexHomePath(), "auth.json"), []byte(`{"OPENAI_API_KEY":"synthetic-independent-key"}`), 0600); err != nil {
+						return err
+					}
+					if err := os.WriteFile(replacement.LockPath(), []byte(competingLock), 0600); err != nil {
+						return err
+					}
+					independent = snapshotImportProfile(t, replacement.BasePath)
+					return nil
+				})
+				return nil
+			})
+			if !guardCalled || err == nil || result != nil {
+				t.Fatalf("changed publication destination was accepted: guard=%v result=%+v err=%v", guardCalled, result, err)
+			}
+			if change == "canceled" && !errors.Is(err, context.Canceled) {
+				t.Fatalf("publication cancellation was lost: %v", err)
+			}
+			if independent != nil && !reflect.DeepEqual(independent, snapshotImportProfile(t, previous.BasePath)) {
+				t.Fatal("failed restore changed or relocated the independent login")
+			}
+			if change == "lock replaced" {
+				if data, err := os.ReadFile(previous.LockPath()); err != nil || string(data) != competingLock {
+					t.Fatal("failed restore removed the independent writer's lock")
+				}
+			}
+			after := snapshotImportProfile(t, preserved)
+			delete(after, ".lock")
+			delete(after, ".held-lock")
+			if !reflect.DeepEqual(before, after) {
+				t.Fatal("failed publication lost the complete previous profile")
+			}
+		})
+	}
+}
+
 func TestStoreImportRejectsUnsafeDestinationPaths(t *testing.T) {
 	for _, kind := range []string{"target file", "target symlink", "provider symlink"} {
 		t.Run(kind, func(t *testing.T) {
