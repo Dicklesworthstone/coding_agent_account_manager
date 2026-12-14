@@ -740,10 +740,22 @@ code (at most 10 steps, 90 seconds):
    sign-up or onboarding page, say) gets no clicks and the flow fails naming
    it, so no account is ever created. Claude's authorize page
    approves whatever Claude account the profile is signed in to, without
-   asking Google, so when it names a different account than the strategy
-   chose, the agent first deletes the claude.ai cookies (Google sessions
-   stay) and signs in again through Google with the chosen account, once
-   per flow. The account the page names is reported as the one used.
+   asking Google. When that initial session names a different account than
+   the strategy chose, or does not identify its account, the agent first
+   deletes the Claude cookies (Google sessions stay) and signs in again
+   through Google's account chooser, once per flow. A matching existing
+   Claude session needs no new sign-in. After selection, a contradictory or
+   ambiguous Claude identity stops the flow before approval, even when both
+   accounts are configured. If Claude omits its label after a verified Google
+   selection, the selected account remains the one reported.
+
+Account evidence belongs to one browser attempt. With `accounts` configured,
+a direct code callback without an observed account selection or identified
+Claude session is rejected even when its OAuth state matches. An unidentified
+session after the one fresh sign-in also stops with instructions to use
+`caam auth-agent signin` or finish that login manually. A successful earlier
+attempt never supplies the identity for a later one. Canceling an attempt
+interrupts page-settling waits as well as browser operations.
 
 Each click first checks that a matching element is visible, so an absent
 selector costs one page evaluation rather than the flow's deadline. A flow
@@ -755,8 +767,9 @@ Chrome profile. Provider errors, conflicting response state and ambiguous codes
 fail the flow without delivering a code, so a stale browser response cannot be
 mistaken for another pane's login. Finish that login manually or start a new
 recovery attempt. URL logs omit user information, query strings and fragments,
-including at debug level. These checks bind the response to its challenge;
-they do not independently prove the Claude account or organization.
+including at debug level. Challenge checks and observed account selection are
+separate: browser identity evidence is not a credential-level verification of
+the Claude account or organization.
 
 `internal/agent/browser_test.go` drives this flow in real Chrome/Chromium
 against local fixture pages served at the real hostnames through a

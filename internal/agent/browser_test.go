@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -860,6 +861,12 @@ func tunnelProxy(t *testing.T, handler http.Handler) string {
 type oauthFixture struct {
 	googleSignedOut bool
 	claudeSessionAs string
+	// These variations exercise account evidence independently of the
+	// authorization code: an omitted label, competing visible labels, or a
+	// Claude session that contradicts the chosen Google account.
+	hideClaudeIdentity      bool
+	additionalClaudeAccount string
+	claudeLoginAs           string
 	// googleConsent shows Google's "Sign in to claude.ai" consent screen
 	// after an account is picked.
 	googleConsent bool
@@ -918,9 +925,16 @@ func (f *oauthFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "https://claude.ai/login?returnTo="+url.QueryEscape("/oauth/authorize?state="+q.Get("state")), http.StatusFound)
 			return
 		}
+		shown := account
+		if f.hideClaudeIdentity {
+			shown = ""
+		}
+		if f.additionalClaudeAccount != "" {
+			shown += " or " + f.additionalClaudeAccount
+		}
 		fmt.Fprintf(w, `<html><body><p>Claude Code would like to connect to your Claude account.</p>
 <p>Signed in as %s</p><p>Questions? Contact support@anthropic.com</p>
-<button type="button" aria-label="Allow access" onclick="location.href='/oauth/approve?state=%s'">Authorize</button></body></html>`, account, state)
+<button type="button" aria-label="Allow access" onclick="location.href='/oauth/approve?state=%s'">Authorize</button></body></html>`, shown, state)
 	case "claude.ai/login":
 		ret, _ := url.Parse(q.Get("returnTo"))
 		state := url.QueryEscape(ret.Query().Get("state"))
@@ -952,6 +966,9 @@ func (f *oauthFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if account == f.noClaudeAccount {
 			http.Redirect(w, r, "/onboarding?state="+state+"&account="+url.QueryEscape(account), http.StatusFound)
 			return
+		}
+		if f.claudeLoginAs != "" {
+			account = f.claudeLoginAs
 		}
 		http.SetCookie(w, &http.Cookie{Name: "sessionKey", Value: account, Path: "/", Secure: true, MaxAge: 30 * 24 * 3600})
 		http.Redirect(w, r, "/oauth/authorize?state="+state, http.StatusFound)
@@ -1267,6 +1284,215 @@ func TestCompleteOAuthInChromeKeepsMatchingClaudeSession(t *testing.T) {
 	}
 	if got := fixture.approvals(); len(got) != 1 || got[0] != "b@example.com" {
 		t.Fatalf("approvals = %q", got)
+	}
+}
+
+func TestCompleteOAuthInChromeIdentifiesUnlabelledSessionThroughGoogle(t *testing.T) {
+	fixture := &oauthFixture{claudeSessionAs: "a@example.com", hideClaudeIdentity: true}
+	b := fixtureBrowser(t, fixture)
+	code, account, err := b.CompleteOAuth(context.Background(),
+		"https://claude.ai/oauth/authorize?state=identify-session", []string{"b@example.com", "a@example.com"})
+	if err != nil || code != "fixture-code-123#identify-session" || account != "b@example.com" {
+		t.Fatalf("code=%q account=%q error=%v; want the selected Google account", code, account, err)
+	}
+	if got := fixture.choices(); len(got) != 1 || got[0] != "b@example.com" {
+		t.Fatalf("Google picks = %q; unidentified existing session must require a fresh selection", got)
+	}
+	if got := fixture.approvals(); len(got) != 1 || got[0] != "b@example.com" {
+		t.Fatalf("approvals = %q; unidentified a@example.com must not be approved", got)
+	}
+}
+
+func TestCompleteOAuthInChromeRejectsContradictoryAccountEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		fixture *oauthFixture
+		wantErr string
+	}{
+		{
+			name:    "another configured account after Google selection",
+			fixture: &oauthFixture{claudeLoginAs: "a@example.com"},
+			wantErr: "differs from the account selected",
+		},
+		{
+			name:    "an unconfigured account after Google selection",
+			fixture: &oauthFixture{claudeLoginAs: "unknown@example.com"},
+			wantErr: "differs from the account selected",
+		},
+		{
+			name:    "multiple identities on consent page",
+			fixture: &oauthFixture{additionalClaudeAccount: "a@example.com"},
+			wantErr: "multiple account identities",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := tc.fixture
+			b := fixtureBrowser(t, fixture)
+			code, account, err := b.CompleteOAuth(context.Background(),
+				"https://claude.ai/oauth/authorize?state=private-account-check", []string{"b@example.com", "a@example.com"})
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) || code != "" || account != "" {
+				t.Fatalf("code=%q account=%q error=%v; want rejection containing %q", code, account, err, tc.wantErr)
+			}
+			if got := fixture.choices(); len(got) != 1 || got[0] != "b@example.com" {
+				t.Fatalf("Google picks = %q; fixture must first select b@example.com", got)
+			}
+			if got := fixture.approvals(); len(got) != 0 {
+				t.Fatalf("approved contradictory or ambiguous account: %q", got)
+			}
+			if strings.Contains(err.Error(), "private-account-check") {
+				t.Fatal("account rejection exposed OAuth state")
+			}
+		})
+	}
+}
+
+func TestCompleteOAuthInChromeRejectsChangedGoogleSelection(t *testing.T) {
+	fixture := &oauthFixture{}
+	b := fixtureBrowser(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v3/signin/accountchooser" {
+			fmt.Fprintf(w, `<html><body><div role="link" data-email="b@example.com" data-identifier="a@example.com" onclick="location.href='https://accounts.google.com/v3/signin/picked?state=%s&amp;account=a%%40example.com'">Account</div></body></html>`, url.QueryEscape(r.URL.Query().Get("state")))
+			return
+		}
+		fixture.ServeHTTP(w, r)
+	}))
+	code, account, err := b.CompleteOAuth(context.Background(),
+		"https://claude.ai/oauth/authorize?state=changed-choice", []string{"b@example.com"})
+	if err == nil || !strings.Contains(err.Error(), "chooser changed") || code != "" || account != "" {
+		t.Fatalf("code=%q account=%q error=%v; want changed chooser rejection", code, account, err)
+	}
+	if got := fixture.approvals(); len(got) != 0 {
+		t.Fatalf("approved the changed Google selection: %q", got)
+	}
+}
+
+func TestCompleteOAuthInChromeDoesNotReuseEarlierAccountEvidence(t *testing.T) {
+	fixture := &oauthFixture{claudeSessionAs: "b@example.com"}
+	b := fixtureBrowser(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/oauth/authorize" && r.URL.Query().Get("state") == "private-unidentified-state" {
+			http.Redirect(w, r, "https://console.anthropic.com/oauth/code/callback?code=private-unidentified-code&state=private-unidentified-state", http.StatusFound)
+			return
+		}
+		fixture.ServeHTTP(w, r)
+	}))
+	if _, account, err := b.CompleteOAuth(context.Background(),
+		"https://claude.ai/oauth/authorize?state=confirmed-earlier", []string{"b@example.com"}); err != nil || account != "b@example.com" {
+		t.Fatalf("establish earlier account: account=%q error=%v", account, err)
+	}
+	var logs bytes.Buffer
+	b.logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	code, account, err := b.CompleteOAuth(context.Background(),
+		"https://claude.ai/oauth/authorize?state=private-unidentified-state", []string{"b@example.com"})
+	if err == nil || !strings.Contains(err.Error(), "without confirming a configured account") || code != "" || account != "" {
+		t.Fatalf("code=%q account=%q error=%v; a matching callback state cannot establish the account", code, account, err)
+	}
+	for _, secret := range []string{"private-unidentified-code", "private-unidentified-state"} {
+		if strings.Contains(err.Error(), secret) || strings.Contains(logs.String(), secret) {
+			t.Fatal("unidentified callback exposed authorization material")
+		}
+	}
+}
+
+func TestCompleteOAuthInChromeCancelsAccountIdentificationAndRetries(t *testing.T) {
+	fixture := &oauthFixture{claudeSessionAs: "a@example.com"}
+	seen := make(chan struct{}, 1)
+	b := fixtureBrowser(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/oauth/authorize" {
+			select {
+			case seen <- struct{}{}:
+			default:
+			}
+		}
+		fixture.ServeHTTP(w, r)
+	}))
+	b.stepDelay = time.Minute
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		code, account, err := b.CompleteOAuth(ctx,
+			"https://claude.ai/oauth/authorize?state=canceled-identification", []string{"b@example.com"})
+		if code != "" || account != "" {
+			done <- fmt.Errorf("canceled attempt returned code=%q account=%q", code, account)
+			return
+		}
+		done <- err
+	}()
+	select {
+	case <-seen:
+	case err := <-done:
+		t.Fatalf("browser stopped before account identification: %v", err)
+	case <-time.After(30 * time.Second):
+		t.Fatal("browser did not reach the account page")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled identification returned %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("cancellation waited for the one-minute page delay")
+	}
+	if got := fixture.approvals(); len(got) != 0 {
+		t.Fatalf("canceled identification approved %q", got)
+	}
+	b.stepDelay = 200 * time.Millisecond
+	code, account, err := b.CompleteOAuth(context.Background(),
+		"https://claude.ai/oauth/authorize?state=retried-identification", []string{"b@example.com"})
+	if err != nil || code != "fixture-code-123#retried-identification" || account != "b@example.com" {
+		t.Fatalf("retry code=%q account=%q error=%v", code, account, err)
+	}
+}
+
+func TestOAuthAccountSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name, text, current, wantAccount string
+		allowed                          []string
+		retried, signIn, wantErr         bool
+	}{
+		{name: "existing preferred session", text: "Signed in as B@Example.com", allowed: []string{"b@example.com"}, wantAccount: "b@example.com"},
+		{name: "switch another configured session", text: "Signed in as a@example.com", allowed: []string{"b@example.com", "a@example.com"}, signIn: true},
+		{name: "identify unknown initial session", text: "Allow access", allowed: []string{"b@example.com"}, signIn: true},
+		{name: "Google selection survives absent Claude label", text: "Allow access", current: "b@example.com", allowed: []string{"b@example.com"}, wantAccount: "b@example.com"},
+		{name: "Google selection agrees with Claude", text: "Signed in as B@Example.com", current: "b@example.com", allowed: []string{"b@example.com"}, wantAccount: "b@example.com"},
+		{name: "fallback account agrees with Claude", text: "Signed in as a@example.com", current: "a@example.com", allowed: []string{"b@example.com", "a@example.com"}, wantAccount: "a@example.com"},
+		{name: "contradictory configured identity", text: "Signed in as a@example.com", current: "b@example.com", allowed: []string{"b@example.com", "a@example.com"}, wantErr: true},
+		{name: "ambiguous configured identity", text: "b@example.com or a@example.com", current: "b@example.com", allowed: []string{"b@example.com", "a@example.com"}, wantErr: true},
+		{name: "retry still unknown", text: "Allow access", allowed: []string{"b@example.com"}, retried: true, wantErr: true},
+		{name: "retry outside configured list", text: "unknown@example.com", allowed: []string{"b@example.com"}, retried: true, wantErr: true},
+		{name: "unrestricted named session", text: "Signed in as b@example.com", wantAccount: "b@example.com"},
+		{name: "unrestricted unnamed session", text: "Allow access"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			selection := oauthAccountSelection{allowed: tc.allowed, current: tc.current, retried: tc.retried}
+			signIn, err := selection.observeClaude(tc.text)
+			if signIn != tc.signIn || (err != nil) != tc.wantErr {
+				t.Fatalf("signIn=%t error=%v; want signIn=%t error=%t", signIn, err, tc.signIn, tc.wantErr)
+			}
+			if !signIn && err == nil {
+				account, err := selection.responseAccount()
+				if err != nil || account != tc.wantAccount {
+					t.Fatalf("response account=%q error=%v; want %q", account, err, tc.wantAccount)
+				}
+			}
+		})
+	}
+	for _, current := range []string{"", "unconfigured@example.com"} {
+		selection := oauthAccountSelection{allowed: []string{"b@example.com"}, current: current}
+		if account, err := selection.responseAccount(); err == nil || account != "" {
+			t.Fatalf("unconfirmed callback returned account=%q error=%v", account, err)
+		}
+	}
+}
+
+func TestWaitOAuthStepHonorsCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := waitOAuthStep(ctx, time.Hour); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled wait returned %v", err)
+	}
+	if err := waitOAuthStep(context.Background(), 0); err != nil {
+		t.Fatalf("immediate wait returned %v", err)
 	}
 }
 

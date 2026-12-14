@@ -290,7 +290,7 @@ func (b *Browser) CompleteOAuth(ctx context.Context, oauthURL string, accounts [
 	defer cancelTimeout()
 
 	var code string
-	var usedAccount string
+	selection := oauthAccountSelection{allowed: accounts}
 
 	err = chromedp.Run(taskCtx,
 		// Navigate to OAuth URL
@@ -302,11 +302,12 @@ func (b *Browser) CompleteOAuth(ctx context.Context, oauthURL string, accounts [
 	}
 
 	// Wait a moment for redirects
-	time.Sleep(b.stepDelay)
+	if err := waitOAuthStep(taskCtx, b.stepDelay); err != nil {
+		return "", "", err
+	}
 
 	// Check current state and handle accordingly
 	var lastURL string
-	switchedClaudeAccount := false
 	for attempt := 0; attempt < 10; attempt++ {
 		var page struct {
 			URL  string `json:"url"`
@@ -335,36 +336,38 @@ func (b *Browser) CompleteOAuth(ctx context.Context, oauthURL string, accounts [
 			return "", "", err
 		}
 		if code != "" {
+			usedAccount, err := selection.responseAccount()
+			if err != nil {
+				return "", "", err
+			}
 			b.logger.Info("extracted authorization code for the current login challenge")
 			return code, usedAccount, nil
 		}
 
 		// Claude's authorize page approves whichever Claude account the
-		// profile is signed in to, without asking Google. When that is not
-		// the account the strategy chose, drop the Claude session (Google
-		// sessions stay) and sign in again through Google, once per flow.
+		// profile is signed in to, without asking Google. Observe identity
+		// from the same document as its URL, and reject any contradiction
+		// after an account was selected. A different or unidentified initial
+		// session gets one fresh sign-in through Google's account chooser.
 		if onClaudeAuthorize(currentURL) {
-			shown := b.pageAccounts(taskCtx)
-			if preferredAccount != "" && usedAccount == "" && !switchedClaudeAccount &&
-				len(shown) > 0 && !containsFold(shown, preferredAccount) {
-				err := b.signOutOf(taskCtx, currentURL)
-				if err == nil {
-					switchedClaudeAccount = true
-					b.logger.Info("Claude is signed in to another account; signing in again with the selected account")
-					if err := chromedp.Run(taskCtx, chromedp.Navigate(oauthURL)); err != nil {
-						return "", "", fmt.Errorf("navigate: %w", err)
-					}
-					time.Sleep(b.stepDelay)
-					continue
+			signIn, err := selection.observeClaude(page.Text)
+			if err != nil {
+				return "", "", err
+			}
+			if signIn {
+				if err := b.signOutOf(taskCtx, currentURL); err != nil {
+					return "", "", fmt.Errorf("cannot switch the Claude account; run 'caam auth-agent signin' and retry: %w", err)
 				}
-				b.logger.Debug("could not sign out of Claude", "error", err)
-			}
-			// Never approve a Claude account outside the configured list.
-			if len(accounts) > 0 && len(shown) > 0 && !anyContainsFold(shown, accounts) {
-				return "", "", fmt.Errorf("claude is signed in as %s, which is not among the configured accounts", shown[0])
-			}
-			if usedAccount == "" && len(shown) == 1 {
-				usedAccount = shown[0]
+				selection.retried = true
+				selection.current = ""
+				b.logger.Info("signing in again to identify the selected Claude account")
+				if err := chromedp.Run(taskCtx, chromedp.Navigate(oauthURL)); err != nil {
+					return "", "", fmt.Errorf("navigate: %w", err)
+				}
+				if err := waitOAuthStep(taskCtx, b.stepDelay); err != nil {
+					return "", "", err
+				}
+				continue
 			}
 		}
 
@@ -373,12 +376,15 @@ func (b *Browser) CompleteOAuth(ctx context.Context, oauthURL string, accounts [
 		// Checked before the consent heuristics: this page's return URL
 		// mentions "authorize", and its submit button is the email form.
 		if onClaudeLogin(currentURL) {
+			selection.current = ""
 			if err := b.clickByText(taskCtx, "button", "Continue with Google"); err == nil {
 				b.logger.Debug("continuing Claude login with Google")
 			} else {
 				b.logger.Debug("Claude login: no Google sign-in button", "error", err)
 			}
-			time.Sleep(b.stepDelay)
+			if err := waitOAuthStep(taskCtx, b.stepDelay); err != nil {
+				return "", "", err
+			}
 			continue
 		}
 
@@ -388,15 +394,20 @@ func (b *Browser) CompleteOAuth(ctx context.Context, oauthURL string, accounts [
 			if len(accounts) > 0 {
 				picked := ""
 				for _, account := range accounts {
-					if _, _, err := b.clickFirstVisible(taskCtx, preferredAccountSelectors(account)); err == nil {
-						picked = account
+					if _, identity, err := b.clickFirstVisible(taskCtx, preferredAccountSelectors(account)); err == nil {
+						if !strings.EqualFold(identity, account) {
+							return "", "", errors.New("Google account chooser changed the selected account; run 'caam auth-agent signin' and retry")
+						}
+						picked = identity
 						break
 					}
 				}
 				if picked != "" {
-					usedAccount = picked
-					b.logger.Debug("selected account", "preferred", picked == preferredAccount)
-					time.Sleep(b.stepDelay)
+					selection.current = picked
+					b.logger.Debug("selected account", "preferred", strings.EqualFold(picked, preferredAccount))
+					if err := waitOAuthStep(taskCtx, b.stepDelay); err != nil {
+						return "", "", err
+					}
 					continue
 				}
 				// Accounts are listed, none of them ours: stop rather than
@@ -405,18 +416,22 @@ func (b *Browser) CompleteOAuth(ctx context.Context, oauthURL string, accounts [
 					return "", "", fmt.Errorf("none of the configured accounts (%s) is signed in to the agent's Chrome profile; add them with 'caam auth-agent signin'",
 						strings.Join(accounts, ", "))
 				}
-				time.Sleep(b.stepDelay) // still loading, or a sign-in form
+				if err := waitOAuthStep(taskCtx, b.stepDelay); err != nil {
+					return "", "", err
+				}
 				continue
 			}
 			// No accounts configured: whichever account is offered first,
 			// reported as the account used.
 			if _, identity, err := b.clickFirstVisible(taskCtx, anyAccountSelectors); err == nil {
-				usedAccount = identity
+				selection.current = identity
 				b.logger.Debug("selected first offered account")
 			} else {
 				b.logger.Debug("account selection failed", "error", err)
 			}
-			time.Sleep(b.stepDelay)
+			if err := waitOAuthStep(taskCtx, b.stepDelay); err != nil {
+				return "", "", err
+			}
 			continue
 		}
 
@@ -430,15 +445,81 @@ func (b *Browser) CompleteOAuth(ctx context.Context, oauthURL string, accounts [
 			} else {
 				b.logger.Debug("consent click failed", "error", err)
 			}
-			time.Sleep(b.stepDelay)
+			if err := waitOAuthStep(taskCtx, b.stepDelay); err != nil {
+				return "", "", err
+			}
 			continue
 		}
 
 		// Wait and retry
-		time.Sleep(b.stepDelay)
+		if err := waitOAuthStep(taskCtx, b.stepDelay); err != nil {
+			return "", "", err
+		}
 	}
 
 	return "", "", stuckFlowError(lastURL)
+}
+
+// oauthAccountSelection belongs to one browser attempt. A callback's matching
+// OAuth state proves the challenge, not the account that approved it. Account
+// evidence comes from the selected Google account or one visible Claude
+// identity; a later contradictory or ambiguous identity invalidates it.
+type oauthAccountSelection struct {
+	allowed []string
+	current string
+	retried bool
+}
+
+// observeClaude decides whether the current consent page can be approved.
+// It requests one new sign-in when an initial session is unknown or belongs
+// to a different account than the preferred one. The caller clears Claude's
+// cookies before marking retried; Google's sessions remain available.
+func (s *oauthAccountSelection) observeClaude(text string) (signIn bool, err error) {
+	shown := shownAccounts(text)
+	if len(shown) > 1 {
+		return false, errors.New("Claude shows multiple account identities; finish this login manually instead of approving an ambiguous account")
+	}
+	if len(shown) == 0 {
+		if len(s.allowed) > 0 && s.current == "" {
+			if !s.retried {
+				return true, nil
+			}
+			return false, errors.New("Claude did not identify the signed-in account; run 'caam auth-agent signin' or finish this login manually")
+		}
+		return false, nil
+	}
+	account := shown[0]
+	if s.current != "" && !strings.EqualFold(s.current, account) {
+		return false, errors.New("Claude's account differs from the account selected for this login; run 'caam auth-agent signin' and retry")
+	}
+	if len(s.allowed) > 0 {
+		if s.current == "" && !s.retried && !strings.EqualFold(account, s.allowed[0]) {
+			return true, nil
+		}
+		if !containsFold(s.allowed, account) {
+			return false, fmt.Errorf("claude is signed in as %s, which is not among the configured accounts", account)
+		}
+	}
+	s.current = account
+	return false, nil
+}
+
+func (s *oauthAccountSelection) responseAccount() (string, error) {
+	if len(s.allowed) > 0 && (s.current == "" || !containsFold(s.allowed, s.current)) {
+		return "", errors.New("OAuth completed without confirming a configured account; run 'caam auth-agent signin' and retry, or finish this login manually")
+	}
+	return s.current, nil
+}
+
+func waitOAuthStep(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return ctx.Err()
+	}
 }
 
 // stuckFlowError explains where a flow stopped without a code. Only the host
@@ -525,16 +606,6 @@ func shownAccounts(text string) []string {
 	return out
 }
 
-// anyContainsFold reports whether any of values is in list (case-insensitive).
-func anyContainsFold(values, list []string) bool {
-	for _, v := range values {
-		if containsFold(list, v) {
-			return true
-		}
-	}
-	return false
-}
-
 func containsFold(list []string, s string) bool {
 	for _, v := range list {
 		if strings.EqualFold(v, s) {
@@ -542,15 +613,6 @@ func containsFold(list []string, s string) bool {
 		}
 	}
 	return false
-}
-
-// pageAccounts returns the account emails visible on the current page.
-func (b *Browser) pageAccounts(ctx context.Context) []string {
-	var text string
-	if err := chromedp.Run(ctx, chromedp.Evaluate(`document.body ? document.body.innerText : ""`, &text)); err != nil {
-		return nil
-	}
-	return shownAccounts(text)
 }
 
 // signOutOf deletes the cookies of rawURL's site (the Claude session), leaving
