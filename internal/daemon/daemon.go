@@ -842,7 +842,7 @@ func (d *Daemon) checkAndRefresh() {
 		d.logger.Println("Checking profiles for refresh...")
 	}
 
-	providers := []string{"claude", "codex", "gemini", "grok", "cursor"}
+	providers := []string{"claude", "codex", "gemini", "grok", "cursor", "agy"}
 	var totalChecked int64
 
 	// Use a semaphore to limit concurrency
@@ -887,6 +887,13 @@ func (d *Daemon) checkAndRefresh() {
 
 // checkProfile checks a single profile and refreshes if needed.
 func (d *Daemon) checkProfile(provider, profile string) {
+	if provider == "agy" {
+		// Antigravity owns its renewal. Saved grants still need recovery
+		// notices, but inspecting them must never start a native process or
+		// send them through CAAM's OAuth refresh machinery.
+		d.warnSavedLogin(provider, profile, d.savedLoginHealth(provider, profile), time.Now())
+		return
+	}
 	if provider != "cursor" && d.warnSavedLogin(provider, profile, d.savedLoginHealth(provider, profile), time.Now()) {
 		return // This grant needs a human, not another refresh attempt.
 	}
@@ -1056,8 +1063,14 @@ type credentialNotice struct {
 // selection snapshot. Persisted health supplies provider verdicts only; its
 // cached expiry cannot resurrect absent auth or misidentify a replacement.
 func (d *Daemon) savedLoginHealth(provider, profile string) *health.ProfileHealth {
+	if d.vault == nil || !authfile.IsAutoSelectableProfile(profile) {
+		return nil
+	}
+	if provider == "agy" {
+		return d.savedAgyLoginHealth(profile)
+	}
 	fileSet, supported := authfile.GetAuthFileSet(provider)
-	if !supported || d.vault == nil || !authfile.IsAutoSelectableProfile(profile) {
+	if !supported {
 		return nil
 	}
 	name, _, data, err := d.vault.ReadProfileCredential(fileSet, profile)
@@ -1068,6 +1081,54 @@ func (d *Daemon) savedLoginHealth(provider, profile string) *health.ProfileHealt
 	if err != nil || info == nil || info.Fingerprint == "" {
 		return nil
 	}
+	return d.healthForSavedCredential(provider, profile, info)
+}
+
+// savedAgyLoginHealth reads only the saved native token. Shared Gemini caches,
+// machine settings, GEMINI_HOME and native keychains cannot supply or relabel
+// this grant. Keep its file and owning directories pinned while loading the
+// persisted provider verdict, which may describe a different login.
+func (d *Daemon) savedAgyLoginHealth(profile string) *health.ProfileHealth {
+	if d.ctx != nil && d.ctx.Err() != nil {
+		return nil
+	}
+	root, err := filepath.Abs(d.vault.BasePath())
+	if err != nil {
+		return nil
+	}
+	dir := filepath.Join(root, "agy", profile)
+	paths := []string{root, filepath.Dir(dir), dir}
+	directories := make([]os.FileInfo, len(paths))
+	for i, path := range paths {
+		directories[i], err = os.Lstat(path)
+		if err != nil || !directories[i].IsDir() {
+			return nil
+		}
+	}
+	const name = "antigravity-oauth-token"
+	path := filepath.Join(dir, name)
+	data, check, err := authfile.CaptureIsolatedFile(path, authfile.MaxDiscoveryFileBytes)
+	if err != nil {
+		return nil
+	}
+	info, err := health.ParseCapturedExpiry("agy", name, data)
+	if err != nil || info == nil || info.Fingerprint == "" {
+		return nil
+	}
+	ph := d.healthForSavedCredential("agy", profile, info)
+	if check() != nil {
+		return nil
+	}
+	for i, path := range paths {
+		current, err := os.Lstat(path)
+		if err != nil || !current.IsDir() || !os.SameFile(directories[i], current) {
+			return nil
+		}
+	}
+	return ph
+}
+
+func (d *Daemon) healthForSavedCredential(provider, profile string, info *health.ExpiryInfo) *health.ProfileHealth {
 	var ph *health.ProfileHealth
 	if d.healthStore != nil {
 		ph, _ = d.healthStore.GetProfile(provider, profile)
@@ -1148,7 +1209,7 @@ func (d *Daemon) warnSavedLogin(provider, profile string, ph *health.ProfileHeal
 // rejected credentials are deliberately absent from its refresh candidates,
 // but still need actionable recovery notices at startup and on later checks.
 func (d *Daemon) checkLoginWarnings() {
-	for _, provider := range []string{"claude", "codex", "gemini", "grok"} {
+	for _, provider := range []string{"claude", "codex", "gemini", "grok", "agy"} {
 		profiles, err := d.vault.ListCandidates(provider)
 		if err != nil {
 			continue
@@ -1183,6 +1244,9 @@ func (d *Daemon) logRefreshSkip(provider, profile string, err error) {
 
 // getProfileHealth returns the health data for a profile.
 func (d *Daemon) getProfileHealth(provider, profile string) *health.ProfileHealth {
+	if provider == "agy" {
+		return d.savedLoginHealth(provider, profile)
+	}
 	var ph *health.ProfileHealth
 	if d.healthStore != nil {
 		ph, _ = d.healthStore.GetProfile(provider, profile)

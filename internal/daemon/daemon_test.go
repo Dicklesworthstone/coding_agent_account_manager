@@ -2610,6 +2610,9 @@ func writeDaemonSession(t *testing.T, vault *authfile.Vault, provider, profile, 
 		credential = map[string]any{"tokens": tokens, "last_refresh": time.Now().Format(time.RFC3339Nano)}
 	case "gemini":
 		filename = "oauth_creds.json"
+	case "agy":
+		filename = "antigravity-oauth-token"
+		credential = map[string]any{"auth_method": "oauth", "token": credential}
 	}
 	path := vault.BackupPath(provider, profile, filename)
 	writeDaemonAuthJSON(t, path, credential)
@@ -2618,7 +2621,7 @@ func writeDaemonSession(t *testing.T, vault *authfile.Vault, provider, profile, 
 
 func TestDaemonWarnsForNonrenewableSavedSessions(t *testing.T) {
 	for _, pooled := range []bool{false, true} {
-		for _, provider := range []string{"claude", "codex", "gemini", "grok"} {
+		for _, provider := range []string{"claude", "codex", "gemini", "grok", "agy"} {
 			for _, expired := range []bool{false, true} {
 				t.Run(fmt.Sprintf("pool=%t/%s/expired=%t", pooled, provider, expired), func(t *testing.T) {
 					t.Setenv("CAAM_HOME", t.TempDir())
@@ -2736,7 +2739,7 @@ func TestDaemonPassiveWarningsRespectCurrentEvidence(t *testing.T) {
 	d := New(vault, store, &Config{Notifier: alerts})
 	d.logger = log.New(io.Discard, "", 0)
 	expired := time.Now().Add(-time.Hour)
-	for _, provider := range []string{"claude", "codex", "gemini", "grok"} {
+	for _, provider := range []string{"claude", "codex", "gemini", "grok", "agy"} {
 		writeDaemonSession(t, vault, provider, "renewable", "native", expired, true)
 		writeDaemonSession(t, vault, provider, "fresh", "session", time.Now().Add(time.Hour), false)
 		writeDaemonSession(t, vault, provider, "_original", "recovery", expired, false)
@@ -2845,6 +2848,231 @@ func TestDaemonOpaqueRejectedLoginUsesCapturedGrant(t *testing.T) {
 			check()
 			if len(alerts.snapshot()) != 1 {
 				t.Fatal("replacement opaque credential inherited a stale rejection")
+			}
+		})
+	}
+}
+
+func TestDaemonAgyRecoveryNoticesTrackTheSavedGrant(t *testing.T) {
+	for _, pooled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pool=%t", pooled), func(t *testing.T) {
+			t.Setenv("CAAM_HOME", t.TempDir())
+			vault := authfile.NewVault(t.TempDir())
+			healthPath := filepath.Join(t.TempDir(), "health.json")
+			store := health.NewStorage(healthPath)
+			store.SetVaultPath(vault.BasePath())
+			path := writeDaemonSession(t, vault, "agy", "work", "rejected", time.Now().Add(time.Hour), true)
+			current, err := store.GetProfile("agy", "work")
+			if err != nil || current == nil || current.CredentialFingerprint == "" {
+				t.Fatalf("missing captured Antigravity grant: %v", err)
+			}
+			if err := store.RecordProviderVerification("agy", "work", health.ProviderVerification{
+				Reason: "refresh_token_invalidated", Fingerprint: current.CredentialFingerprint,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			// Reconstruct the storage/daemon so a rejected renewable grant is
+			// still reported after restart, without attempting renewal first.
+			alerts := &recordingAlerts{}
+			d := New(vault, health.NewStorage(healthPath), &Config{UseAuthPool: pooled, Notifier: alerts})
+			d.ctx = context.Background()
+			var logs bytes.Buffer
+			d.logger = log.New(&logs, "", 0)
+			check := d.checkAndRefresh
+			if pooled {
+				defer d.poolMonitor.Stop()
+				check = d.checkLoginWarnings
+			}
+			checkNotices := func(want int) {
+				t.Helper()
+				before, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if pooled {
+					if err := d.authPool.LoadFromVault(d.ctx); err != nil {
+						t.Fatal(err)
+					}
+					if len(d.authPool.GetProfilesNeedingRefresh("agy")) != 0 {
+						t.Fatal("Antigravity grant entered the CAAM renewal queue")
+					}
+				}
+				check()
+				check()
+				got := alerts.snapshot()
+				if len(got) != want {
+					t.Fatalf("got %d Antigravity notices, want %d: %s", len(got), want, logs.String())
+				}
+				for _, alert := range got {
+					if alert.Title != "Login required" || alert.Level != notify.Critical || alert.Profile != "agy/work" ||
+						!strings.Contains(alert.Action, "caam backup agy work") {
+						t.Fatalf("incorrect Antigravity recovery instruction: %+v", alert)
+					}
+				}
+				if stats := d.GetStats(); stats.RefreshCount != 0 || stats.RefreshErrors != 0 {
+					t.Fatalf("Antigravity notice counted as a refresh attempt: %+v", stats)
+				}
+				if after, err := os.ReadFile(path); err != nil || !bytes.Equal(before, after) {
+					t.Fatalf("Antigravity notice rewrote the native grant: %v", err)
+				}
+			}
+			checkNotices(1)
+			if !strings.Contains(alerts.snapshot()[0].Message, "provider rejected") {
+				t.Fatal("rejected renewable grant was diagnosed as simple access expiry")
+			}
+			// A fresh login must not inherit a rejection of the old token pair.
+			writeDaemonSession(t, vault, "agy", "work", "replacement", time.Now().Add(time.Hour), true)
+			checkNotices(1)
+			if ph := d.getProfileHealth("agy", "work"); ph == nil || ph.ProviderRejected() || !ph.SelfRefreshing || !ph.CredentialRenewable() {
+				t.Fatalf("replacement lost native renewal ownership: %+v", ph)
+			}
+			expired := time.Now().Add(-time.Minute)
+			writeDaemonSession(t, vault, "agy", "work", "expired-first", expired, false)
+			checkNotices(2)
+			// Equal expiry is not equal identity: the new unusable login needs
+			// its own notice even inside the previous alert's quiet period.
+			writeDaemonSession(t, vault, "agy", "work", "expired-second", expired, false)
+			checkNotices(3)
+			writeDaemonSession(t, vault, "agy", "work", "native-renewable", expired, true)
+			checkNotices(3)
+			ph := d.savedLoginHealth("agy", "work")
+			if ph == nil || !ph.SelfRefreshing || !ph.CredentialRenewable() {
+				t.Fatalf("expired native-renewable access was treated as a login deadline: %+v", ph)
+			}
+			if err := d.healthStore.RecordProviderVerification("agy", "work", health.ProviderVerification{
+				Reason: "refresh_token_invalidated", Fingerprint: ph.CredentialFingerprint,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			checkNotices(4)
+			if err := d.healthStore.RecordProviderVerification("agy", "work", health.ProviderVerification{
+				Accepted: true, Fingerprint: ph.CredentialFingerprint,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			checkNotices(4)
+			if err := d.healthStore.RecordProviderVerification("agy", "work", health.ProviderVerification{
+				Reason: "refresh_token_invalidated", Fingerprint: ph.CredentialFingerprint,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			checkNotices(5)
+			if strings.Contains(logs.String(), "synthetic-") || strings.Contains(logs.String(), "not refreshed by caam") {
+				t.Fatal("passive notices leaked token material or entered the refresh path")
+			}
+		})
+	}
+}
+
+func TestDaemonAgySavedHealthIgnoresNativeAndSharedCredentials(t *testing.T) {
+	t.Setenv("CAAM_HOME", t.TempDir())
+	native := t.TempDir()
+	t.Setenv("GEMINI_HOME", native)
+	t.Setenv("GEMINI_API_KEY", "synthetic-ambient-key")
+	nativePath := filepath.Join(native, "antigravity-cli", "antigravity-oauth-token")
+	writeDaemonAuthJSON(t, nativePath, map[string]any{"token": map[string]any{
+		"access_token": "synthetic-native", "refresh_token": "synthetic-native-refresh", "expires_at": time.Now().Add(time.Hour).Unix(),
+	}})
+	vault := authfile.NewVault(t.TempDir())
+	expiry := time.Now().Add(-time.Minute)
+	path := writeDaemonSession(t, vault, "agy", "work", "saved", expiry, false)
+	shared := vault.BackupPath("agy", "work", "oauth_creds.json")
+	account := vault.BackupPath("agy", "work", "google_accounts.json")
+	for _, path := range []string{shared, account} {
+		if err := os.WriteFile(path, []byte("invalid-shared-credential-must-not-be-read"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	healthPath := filepath.Join(t.TempDir(), "health.json")
+	store := health.NewStorage(healthPath)
+	if err := store.UpdateProfile("agy", "work", &health.ProfileHealth{TokenExpiresAt: time.Now().Add(24 * time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	alerts := &recordingAlerts{}
+	d := New(vault, store, &Config{Notifier: alerts})
+	d.ctx = context.Background()
+	d.logger = log.New(io.Discard, "", 0)
+	type observedFile struct {
+		path string
+		data []byte
+		info os.FileInfo
+	}
+	var observed []observedFile
+	for _, path := range []string{path, nativePath, shared, account, healthPath} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		observed = append(observed, observedFile{path, data, info})
+	}
+	ph := d.getProfileHealth("agy", "work")
+	if ph == nil || ph.TokenExpiresAt.Unix() != expiry.Unix() || ph.CredentialRenewable() || ph.SelfRefreshing {
+		t.Fatalf("saved source borrowed native, shared or cached health: %+v", ph)
+	}
+	d.checkAndRefresh()
+	d.checkLoginWarnings()
+	if got := alerts.snapshot(); len(got) != 1 || got[0].Profile != "agy/work" || got[0].Title != "Login required" {
+		t.Fatalf("saved session did not produce its own recovery notice: %+v", got)
+	}
+	if d.savedLoginHealth("agy", "missing") != nil {
+		t.Fatal("missing saved token borrowed the native Antigravity login")
+	}
+	for _, before := range observed {
+		data, readErr := os.ReadFile(before.path)
+		info, statErr := os.Stat(before.path)
+		if readErr != nil || statErr != nil || !bytes.Equal(data, before.data) || !os.SameFile(before.info, info) || !before.info.ModTime().Equal(info.ModTime()) {
+			t.Fatalf("passive notice changed a credential or evidence file: read=%v stat=%v", readErr, statErr)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	d.ctx = ctx
+	writeDaemonSession(t, vault, "agy", "work", "canceled-login", expiry, false)
+	d.checkAndRefresh()
+	d.checkLoginWarnings()
+	if len(alerts.snapshot()) != 1 {
+		t.Fatal("canceled Antigravity inspection sent a new alert")
+	}
+}
+
+func TestDaemonAgyRecoveryNoticesRejectAmbiguousSavedGrants(t *testing.T) {
+	for _, data := range []string{
+		`null`,
+		`{"expires_at":1700000000}`,
+		`{"token":{"access_token":"synthetic-first","access_token":"synthetic-second","expires_at":1700000000}}`,
+		`{"token":{"access_token":"synthetic-access","Access_Token":"synthetic-shadow","expires_at":1700000000}}`,
+		`{"token":{"access_token":"synthetic-access","expires_at":1700000000},"access_token":"synthetic-other"}`,
+		`{"auth_method":"api-key","token":{"access_token":"synthetic-access","expires_at":1700000000}}`,
+		`{"token":{"access_token":"synthetic-access","expires_at":true}}`,
+	} {
+		t.Run(fmt.Sprintf("case-%d", len(data)), func(t *testing.T) {
+			t.Setenv("CAAM_HOME", t.TempDir())
+			vault := authfile.NewVault(t.TempDir())
+			path := writeDaemonSession(t, vault, "agy", "work", "previous", time.Now().Add(-time.Hour), false)
+			if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			store := health.NewStorage(filepath.Join(t.TempDir(), "health.json"))
+			if err := store.UpdateProfile("agy", "work", &health.ProfileHealth{
+				TokenExpiresAt: time.Now().Add(-time.Hour), ProviderRejectedAt: time.Now(), RejectedFingerprint: "stale-evidence",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			alerts := &recordingAlerts{}
+			d := New(vault, store, &Config{Notifier: alerts})
+			d.ctx = context.Background()
+			d.logger = log.New(io.Discard, "", 0)
+			if d.savedLoginHealth("agy", "work") != nil {
+				t.Fatal("malformed or ambiguous selected grant became usable evidence")
+			}
+			d.checkAndRefresh()
+			d.checkLoginWarnings()
+			if len(alerts.snapshot()) != 0 || d.stats.RefreshCount != 0 || d.stats.RefreshErrors != 0 {
+				t.Fatal("unreadable selected grant acquired a provider verdict or refresh attempt")
 			}
 		})
 	}
