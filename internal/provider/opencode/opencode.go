@@ -7,6 +7,7 @@ package opencode
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -104,6 +105,26 @@ func (p *Provider) Env(ctx context.Context, prof *profile.Profile) (map[string]s
 
 // Login initiates the authentication flow.
 func (p *Provider) Login(ctx context.Context, prof *profile.Profile) error {
+	if os.Getenv("CAAM_OPENCODE_LEGACY") != "1" {
+		if prof == nil || prof.Provider != p.ID() || prof.BasePath == "" {
+			return errors.New("invalid OpenCode profile")
+		}
+		data, check, err := authfile.CaptureIsolatedRegistration(prof.BasePath)
+		if err != nil {
+			return err
+		}
+		var registered profile.Profile
+		if json.Unmarshal(data, &registered) != nil || registered.Provider != p.ID() || registered.Name != prof.Name ||
+			registered.AuthMode != prof.AuthMode || !authfile.MatchesIsolatedRegistrationPath(prof.BasePath, registered.BasePath) {
+			return errors.New("OpenCode profile registration changed before login")
+		}
+		a, err := ProfileAccounts(ctx, prof, check)
+		if err != nil {
+			return err
+		}
+		_, err = a.Login(ctx, "", os.Stdin, os.Stdout, os.Stderr)
+		return err
+	}
 	env, err := provider.ProfileEnvironment(ctx, p, prof)
 	if err != nil {
 		return err
@@ -163,6 +184,12 @@ func (p *Provider) ValidateProfile(ctx context.Context, prof *profile.Profile) e
 
 func profileDataHome(prof *profile.Profile) string {
 	return filepath.Join(prof.HomePath(), ".local", "share", "opencode")
+}
+
+// HasAccountDatabase is passive. Only an explicit request should invoke the
+// CLI to inspect a database, since opening one may perform a migration.
+func HasAccountDatabase(prof *profile.Profile) bool {
+	return errors.Is(authfile.CheckOpenCodeLegacyStore(profileDataHome(prof), false), authfile.ErrOpenCodeDatabase)
 }
 
 // DetectExistingAuth detects existing OpenCode authentication files.

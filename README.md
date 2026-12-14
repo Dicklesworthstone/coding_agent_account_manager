@@ -2115,6 +2115,17 @@ caam opencode switch openai <credential-id> --profile work
 caam opencode activate openai work
 ```
 
+You can also sign in directly inside an isolated profile. Use
+`caam login opencode work --integration openai` or omit `--integration` to
+use the native picker. CAAM checks for a new or reconnected stored account
+and reports when the previous selection remains active. If the public
+account list is unchanged, CAAM cannot confirm a fresh login. Use
+`caam profile status opencode work` to inspect each integration in a stopped
+profile. This explicit check starts OpenCode in standalone mode.
+
+On the dashboard, open **Profiles → OpenCode V2 accounts** to compare
+native and isolated selections. Load the accounts again after each change.
+
 Use the exact integration and credential IDs from the list. Stop the sessions
 before transferring a login. Capture with `--create` verifies a new private
 database before publishing the profile and refuses to overwrite a name.

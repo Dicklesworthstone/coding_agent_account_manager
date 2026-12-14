@@ -69,14 +69,36 @@ test "$HOME" = "$EXPECTED_HOME"
 test "$XDG_STATE_HOME" = "$HOME/.local/state"
 test "$XDG_DATA_HOME" = "$HOME/.local/share"
 test -z "${OPENCODE_DB+present}${OPENCODE_PASSWORD+present}${OPENCODE_CONFIG_DIR+present}"
+if test "${CAAM_OPENCODE_LEGACY:-}" = 1; then test "$#" = 0; exit; fi
+case "$*" in
+  '--standalone auth list --format json')
+    if test -e signed-in; then
+      echo '[{"id":"ai","connections":[{"type":"credential","id":"new","method":"key"}]}]'
+    else
+      echo '[]'
+    fi;;
+  '--standalone auth login') test "$PWD" = "$HOME"; : > signed-in;;
+  *) exit 1;;
+esac
 `
 		if err := os.WriteFile(filepath.Join(bin, "opencode"), []byte(script), 0700); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("PATH", bin)
 		t.Setenv("EXPECTED_HOME", prof.HomePath())
+		t.Setenv("CAAM_OPENCODE_LEGACY", "")
+		if err := prof.Save(); err != nil {
+			t.Fatal(err)
+		}
 		if err := p.Login(ctx, prof); err != nil {
 			t.Fatalf("login used the wrong OpenCode environment: %v", err)
+		}
+		if err := p.Login(ctx, prof); err == nil {
+			t.Fatal("unchanged account was reported as a fresh sign-in")
+		}
+		t.Setenv("CAAM_OPENCODE_LEGACY", "1")
+		if err := p.Login(ctx, prof); err != nil {
+			t.Fatalf("explicit legacy login lost profile isolation: %v", err)
 		}
 	}
 }

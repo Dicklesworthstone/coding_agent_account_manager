@@ -2315,6 +2315,9 @@ var profileStatusCmd = &cobra.Command{
 			return err
 		}
 
+		if tool == "opencode" && opencodeprovider.HasAccountDatabase(prof) {
+			return openCodeProfileStatus(cmd, prof.Name)
+		}
 		ctx := context.Background()
 		status, err := prov.Status(ctx, prof)
 		if err != nil {
@@ -2597,6 +2600,7 @@ type /login inside the session — the credentials land in the profile.
 
 Examples:
   caam login codex work     # Login to work profile
+  caam login opencode work --integration openai
   caam login codex work --device-code  # Device code flow (if supported)`,
 	Args: cobra.ExactArgs(2),
 	RunE: func(cmd *cobra.Command, args []string) error {
@@ -2638,11 +2642,30 @@ Examples:
 			}
 		}
 
-		err := profileStore.WithLockedProfile(ctx, tool, name, func(prof *profile.Profile) error {
+		integration, _ := cmd.Flags().GetString("integration")
+		if cmd.Flags().Changed("integration") && (tool != "opencode" || integration == "" || os.Getenv("CAAM_OPENCODE_LEGACY") == "1") {
+			return fmt.Errorf("--integration requires an OpenCode V2 integration ID")
+		}
+		err := profileStore.WithLoginProfile(ctx, tool, name, func(prof *profile.Profile, check func() error) error {
 			// Repair a registered profile's missing home only after ownership
 			// is secured, before handing it to the native login command.
 			if err := prof.EnsureLayout(); err != nil {
 				return fmt.Errorf("prepare profile layout: %w", err)
+			}
+			if tool == "opencode" && os.Getenv("CAAM_OPENCODE_LEGACY") != "1" {
+				accounts, err := opencodeprovider.ProfileAccounts(ctx, prof, check)
+				if err != nil {
+					return err
+				}
+				added, err := accounts.Login(ctx, integration, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr())
+				if err != nil {
+					return fmt.Errorf("login %s/%s: %w", tool, name, err)
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "Stored %s account %s in opencode/%s.\n", added.Integration, added.ID, prof.Name)
+				if !added.Active {
+					fmt.Fprintf(cmd.OutOrStdout(), "The existing selection is still active. To switch, run caam opencode switch %s %s --profile %q\n", added.Integration, added.ID, prof.Name)
+				}
+				return nil
 			}
 
 			// A fresh login can rotate the refresh token; remember the
@@ -2686,6 +2709,7 @@ Examples:
 
 func init() {
 	loginCmd.Flags().Bool("device-code", false, "use device code flow (if supported)")
+	loginCmd.Flags().String("integration", "", "Sign in to this OpenCode V2 integration instead of opening its picker")
 }
 
 // execCmd runs the CLI with an isolated profile.

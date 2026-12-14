@@ -1059,9 +1059,15 @@ func (s *Store) LoadRegistration(provider, name string) (*Profile, func() error,
 // mutation lock remain held until use returns; use must join any native child
 // before returning and must not call another Store mutation for this account.
 func (s *Store) WithLockedProfile(ctx context.Context, provider, name string, use func(*Profile) error) error {
-	return s.withLockedProfile(ctx, provider, name, true, func(p *Profile, _ func() error) error {
+	return s.WithLoginProfile(ctx, provider, name, func(p *Profile, _ func() error) error {
 		return use(p)
 	})
+}
+
+// WithLoginProfile also exposes the ownership check between interactive
+// login steps. Like WithLockedProfile it can recover stale session locks.
+func (s *Store) WithLoginProfile(ctx context.Context, provider, name string, use func(*Profile, func() error) error) error {
+	return s.withLockedProfile(ctx, provider, name, true, use)
 }
 
 // WithStoppedProfile reserves a registered account for a credential operation

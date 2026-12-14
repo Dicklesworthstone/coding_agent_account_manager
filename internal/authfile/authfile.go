@@ -80,6 +80,9 @@ func (s AuthFileSet) checkNativeStore() error {
 	return nil
 }
 
+// ErrOpenCodeDatabase means that auth.json cannot establish the live selection.
+var ErrOpenCodeDatabase = errors.New("OpenCode database detected, auth.json is legacy only. Use 'caam opencode list' for V2 or set CAAM_OPENCODE_LEGACY=1 for a verified file-backed client")
+
 // CheckOpenCodeLegacyStore keeps legacy snapshots separate from native V2
 // selections. A database can also belong to a V1 client, so its presence
 // means ambiguity, not proof of a V2 login. Never run a binary or migrate
@@ -88,9 +91,8 @@ func CheckOpenCodeLegacyStore(dir string, native bool) error {
 	if os.Getenv("CAAM_OPENCODE_LEGACY") == "1" {
 		return nil
 	}
-	ambiguous := errors.New("OpenCode database detected, auth.json is legacy only. Use 'caam opencode list' for V2 or set CAAM_OPENCODE_LEGACY=1 for a verified file-backed client")
 	if _, set := os.LookupEnv("OPENCODE_DB"); native && set {
-		return ambiguous
+		return ErrOpenCodeDatabase
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -99,7 +101,7 @@ func CheckOpenCodeLegacyStore(dir string, native bool) error {
 	for _, entry := range entries {
 		name := strings.ToLower(entry.Name())
 		if name == "opencode.db" || strings.HasPrefix(name, "opencode-") && strings.HasSuffix(name, ".db") {
-			return ambiguous
+			return ErrOpenCodeDatabase
 		}
 	}
 	return nil

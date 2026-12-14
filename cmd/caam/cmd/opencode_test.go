@@ -11,7 +11,111 @@ import (
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/opencode"
+	"github.com/spf13/cobra"
 )
+
+func TestOpenCodeProfileLoginAndStatus(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX executable fixture")
+	}
+	const script = `#!/bin/sh
+set -eu
+test "$1" = --standalone && test "$2" = auth || exit 2
+shift 2
+test "$HOME" = "$EXPECTED" && test "$PWD" = "$EXPECTED"
+test -z "${OPENCODE_DB+set}"
+test -z "${OPENCODE_AUTH_CONTENT+set}"
+test -f "$HOME/../.lock"
+echo "$*" >> "$HOME/calls"
+db="$XDG_DATA_HOME/opencode/opencode.db"
+case "$*" in
+  'list --format json')
+    echo PRIVATE >&2
+    first='{"type":"credential","id":"previous","method":"key","label":"PRIVATE"}'
+    second=''
+    if test -s "$db"; then second=',{"type":"credential","id":"added","method":"oauth","label":"PRIVATE"}'; fi
+    printf '[{"id":"ai","connections":[%s%s]}]' "$first" "$second";;
+  'login'|'login ai'|'login other')
+    if test "$MODE" = cancel; then exit 0; fi
+    if test "$MODE" = replaced; then mv "$HOME/../.lock" "$HOME/../.old-lock"; exit 0; fi
+    mkdir -p "$XDG_DATA_HOME/opencode"
+    echo persisted > "$db"
+    echo '{}' > "$XDG_DATA_HOME/opencode/auth.json";;
+  *) exit 2;;
+esac`
+	for _, mode := range []string{"targeted", "picker", "cancel", "replaced", "other", "unsafe"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			oldStore, oldRegistry := profileStore, registry
+			t.Cleanup(func() { profileStore, registry = oldStore, oldRegistry })
+			profileStore = profile.NewStore(filepath.Join(root, "profiles"))
+			registry = provider.NewRegistry()
+			registry.Register(opencode.New())
+			p, err := profileStore.Create("opencode", "work", "oauth")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, "opencode"), []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("CAAM_OPENCODE_LEGACY", "")
+			t.Setenv("OPENCODE_DB", filepath.Join(root, "native"))
+			t.Setenv("OPENCODE_AUTH_CONTENT", "PRIVATE")
+			t.Setenv("EXPECTED", p.HomePath())
+			t.Setenv("MODE", mode)
+			var output bytes.Buffer
+			cmd := &cobra.Command{Use: loginCmd.Use, RunE: loginCmd.RunE, Args: loginCmd.Args, SilenceErrors: true, SilenceUsage: true}
+			cmd.Flags().String("integration", "", "")
+			cmd.SetOut(&output)
+			cmd.SetErr(&output)
+			args := []string{"opencode", "work"}
+			id := "ai"
+			switch mode {
+			case "picker":
+				id = ""
+			case "other":
+				id = "other"
+			case "unsafe":
+				id = "--help"
+			}
+			if id != "" {
+				args = append(args, "--integration", id)
+			}
+			cmd.SetArgs(args)
+			err = cmd.ExecuteContext(t.Context())
+			if p.IsLocked() || strings.Contains(output.String(), "PRIVATE") {
+				t.Fatalf("lost lease or exposed diagnostics: %v", err)
+			}
+			calls, _ := os.ReadFile(filepath.Join(p.HomePath(), "calls"))
+			if mode != "targeted" && mode != "picker" {
+				if err == nil || output.Len() != 0 || mode == "unsafe" && len(calls) != 0 {
+					t.Fatalf("false login confirmation: %v %q %q", err, output.String(), calls)
+				}
+				return
+			}
+			want := "list --format json\n" + strings.TrimSpace("login "+id) + "\nlist --format json\n"
+			if err != nil || string(calls) != want || !strings.Contains(output.String(), "opencode switch ai added") {
+				t.Fatalf("login: %v %q %q", err, output.String(), calls)
+			}
+			output.Reset()
+			if err := profileStatusCmd.RunE(cmd, []string{"opencode", "work"}); err != nil ||
+				!strings.Contains(output.String(), "previous") || !strings.Contains(output.String(), "added") ||
+				strings.Contains(output.String(), "PRIVATE") || strings.Contains(output.String(), "Logged in: false") {
+				t.Fatalf("profile status did not use the native account list: %v %q", err, output.String())
+			}
+			if err := p.Lock(); err != nil {
+				t.Fatal(err)
+			}
+			defer p.Unlock()
+			if err := profileStatusCmd.RunE(cmd, []string{"opencode", "work"}); err == nil {
+				t.Fatal("opened a busy account")
+			}
+		})
+	}
+}
 
 func TestOpenCodeCaptureNewProfile(t *testing.T) {
 	if runtime.GOOS == "windows" {

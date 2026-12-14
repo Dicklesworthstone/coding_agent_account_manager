@@ -1,9 +1,11 @@
 package cmd
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"text/tabwriter"
 
@@ -38,12 +40,7 @@ profile. These commands never read or replace legacy auth.json snapshots.`,
 				if asJSON, _ := cmd.Flags().GetBool("json"); asJSON {
 					return json.NewEncoder(out).Encode(rows)
 				}
-				w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-				fmt.Fprintln(w, "INTEGRATION\tCREDENTIAL ID\tMETHOD\tACTIVE\tSHARED\tNEEDS LOGIN")
-				for _, row := range rows {
-					fmt.Fprintf(w, "%s\t%s\t%s\t%t\t%t\t%t\n", row.Integration, row.ID, row.Method, row.Active, row.Shared, row.NeedsAuth)
-				}
-				return w.Flush()
+				return writeOpenCodeAccounts(out, rows)
 			})
 		},
 	}
@@ -95,6 +92,44 @@ selection stays unchanged.`
 		parent.AddCommand(sub)
 	}
 	return parent
+}
+
+func writeOpenCodeAccounts(out io.Writer, rows []opencode.Account) error {
+	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "INTEGRATION\tCREDENTIAL ID\tMETHOD\tACTIVE\tSHARED\tNEEDS LOGIN")
+	for _, row := range rows {
+		fmt.Fprintf(w, "%s\t%s\t%s\t%t\t%t\t%t\n", row.Integration, row.ID, row.Method, row.Active, row.Shared, row.NeedsAuth)
+	}
+	return w.Flush()
+}
+
+// A database can hold several independent selections. Report them directly
+// instead of attributing a legacy file's login state to every integration.
+func openCodeProfileStatus(cmd *cobra.Command, name string) error {
+	ctx := cmd.Context()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return profileStore.WithStoppedProfile(ctx, "opencode", name, func(p *profile.Profile, check func() error) error {
+		if !opencode.HasAccountDatabase(p) {
+			return opencode.ErrSelectionChanged
+		}
+		accounts, err := opencode.ProfileAccounts(ctx, p, check)
+		if err != nil {
+			return err
+		}
+		rows, err := accounts.List(ctx)
+		if err != nil {
+			return err
+		}
+		out := cmd.OutOrStdout()
+		fmt.Fprintf(out, "Profile: opencode/%s\n  Path: %s\n  Locked: false\n", p.Name, p.BasePath)
+		if len(rows) == 0 {
+			_, err := fmt.Fprintln(out, "No connected OpenCode integrations.")
+			return err
+		}
+		return writeOpenCodeAccounts(out, rows)
+	})
 }
 
 func transferOpenCode(cmd *cobra.Command, integration, name string) error {
