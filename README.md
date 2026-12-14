@@ -2115,7 +2115,13 @@ caam opencode switch openai <credential-id> --profile work
 caam opencode activate openai work
 ```
 
-You can also sign in directly inside an isolated profile. Use
+To sign in to a new isolated profile from scratch, run
+`caam add opencode work --integration openai --no-activate`. This leaves
+the host database unopened. Omit `--no-activate` to also select the login
+on the host. CAAM saves the isolated profile first, so you can still use it
+if the host account changes during login and activation stops.
+
+You can also sign in directly inside an existing isolated profile. Use
 `caam login opencode work --integration openai` or omit `--integration` to
 use the native picker. CAAM checks for a new or reconnected stored account
 and reports when the previous selection remains active. If the public

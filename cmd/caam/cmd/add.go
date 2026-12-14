@@ -20,6 +20,7 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
 	codexprovider "github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/codex"
 	cursorprovider "github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/cursor"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/opencode"
 )
 
 // execCommand allows mocking exec.CommandContext in tests
@@ -30,7 +31,11 @@ var addCmd = &cobra.Command{
 	Short: "Add a new account with one command",
 	Long: `Add a new account by automating the login flow.
 
-This command streamlines adding a new account:
+OpenCode V2 signs in to a new isolated profile first. Use --no-activate to
+leave the host database unopened. Otherwise CAAM copies the verified login
+to the host after saving the profile. Both copies share one grant.
+
+For file-backed accounts:
   1. Backs up current auth (if exists) to a timestamped backup
   2. Clears the prior login while preserving Claude workflow settings
   3. Launches the tool's login flow
@@ -58,6 +63,7 @@ Examples:
   caam add codex --device-code # Device code flow (headless)
   caam add codex --no-activate # Don't activate after adding
   caam add agy work           # Interactive Antigravity Google login
+  caam add opencode work --integration openai --no-activate
   caam add gemini --timeout 5m # Custom timeout for login flow`,
 	Args: cobra.RangeArgs(1, 2),
 	RunE: runAdd,
@@ -69,6 +75,7 @@ func init() {
 	addCmd.Flags().Duration("timeout", 5*time.Minute, "timeout for login flow completion")
 	addCmd.Flags().Bool("force", false, "skip confirmation prompts")
 	addCmd.Flags().Bool("device-code", false, "use device code flow for codex (headless)")
+	addCmd.Flags().String("integration", "", "Select an OpenCode V2 integration for isolated enrollment")
 	addCmd.Flags().StringP("description", "d", "", "description shown in 'caam ls' (e.g. \"Client X work\")")
 	addCmd.Flags().StringSlice("tag", nil, "tags for the new profile (repeatable or comma-separated)")
 }
@@ -88,6 +95,11 @@ func runAdd(cmd *cobra.Command, args []string) (resultErr error) {
 	}
 	if timeout <= 0 {
 		return fmt.Errorf("--timeout must be greater than zero")
+	}
+	openCodeV2 := tool == "opencode" && os.Getenv("CAAM_OPENCODE_LEGACY") != "1"
+	integration, _ := cmd.Flags().GetString("integration")
+	if cmd.Flags().Changed("integration") && (!openCodeV2 || integration == "") {
+		return fmt.Errorf("--integration requires an OpenCode V2 integration ID")
 	}
 	getFileSet, ok := tools[tool]
 	if !ok {
@@ -141,6 +153,16 @@ func runAdd(cmd *cobra.Command, args []string) (resultErr error) {
 		return err
 	}
 
+	if openCodeV2 {
+		return addOpenCode(ctx, cmd, reader, profileName, integration, noActivate, force, timeout)
+	}
+	if tool == "codex" {
+		// Check that a reversible store setup is possible before capturing
+		// credentials or writing a recovery profile. Apply only after backup.
+		if _, err := codexprovider.ConfigureNativeStore(codexprovider.ResolveHome(), false, ""); err != nil {
+			return fmt.Errorf("configure codex credential store: %w", err)
+		}
+	}
 	before, err := authfile.CaptureLiveAuth(fileSet)
 	if err != nil {
 		return fmt.Errorf("capture current %s authentication: %w", tool, err)
@@ -358,6 +380,65 @@ func runAdd(cmd *cobra.Command, args []string) (resultErr error) {
 		fmt.Fprintf(out, "Activated %s/%s\n", tool, profileName)
 	}
 	fmt.Fprintf(out, "\nAccount added. Switch to it with: caam activate %s %s\n", tool, profileName)
+	return nil
+}
+
+func addOpenCode(ctx context.Context, cmd *cobra.Command, reader *bufio.Reader, name, integration string, noActivate, force bool, timeout time.Duration) error {
+	if profileStore == nil {
+		return errors.New("profile store unavailable")
+	}
+	if profileStore.Exists("opencode", name) {
+		return fmt.Errorf("profile opencode/%s already exists, choose a new profile name", name)
+	}
+	loginCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	signalCtx, stop := signal.NotifyContext(loginCtx, syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	out := cmd.OutOrStdout()
+	enrollment := opencode.Enrollment{Name: name, Integration: integration}
+	enrollment.Description, _ = cmd.Flags().GetString("description")
+	enrollment.Tags, _ = cmd.Flags().GetStringSlice("tag")
+	if !noActivate {
+		native, err := opencode.NativeAccounts()
+		if err != nil {
+			return err
+		}
+		before, err := native.List(signalCtx)
+		if err != nil {
+			return err
+		}
+		enrollment.Native, enrollment.Before = native, before
+		fmt.Fprintln(out, "After enrollment CAAM will also select this login on the host. Both copies will share a grant.")
+		for _, row := range before {
+			if force || !row.Active || integration != "" && integration != row.Integration {
+				continue
+			}
+			proceed, err := confirmProceed(reader, out)
+			if err != nil {
+				return err
+			}
+			if !proceed {
+				fmt.Fprintln(out, "Cancelled.")
+				return nil
+			}
+			break
+		}
+	}
+	added, err := enrollment.Enroll(signalCtx, profileStore, vault, cmd.InOrStdin(), out, cmd.ErrOrStderr())
+	if added.ID != "" {
+		fmt.Fprintf(out, "Saved %s account %s in isolated profile opencode/%s.\n", added.Integration, added.ID, name)
+	}
+	if err != nil {
+		if added.ID != "" {
+			return fmt.Errorf("profile saved but host activation was not confirmed, inspect both account lists before retrying: %w", err)
+		}
+		return err
+	}
+	if noActivate {
+		fmt.Fprintf(out, "Host unchanged. To activate, run caam opencode activate %s %s\n", added.Integration, name)
+	} else {
+		fmt.Fprintf(out, "Verified %s on the host for %s.\n", added.ID, added.Integration)
+	}
 	return nil
 }
 

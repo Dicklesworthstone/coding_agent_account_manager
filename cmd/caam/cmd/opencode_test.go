@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
@@ -15,6 +16,101 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/opencode"
 	"github.com/spf13/cobra"
 )
+
+func TestOpenCodeAddIsolatedFirst(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX executable fixture")
+	}
+	const script = `#!/bin/sh
+set -eu
+test "$1" = --standalone && test "$2" = auth || exit 1
+shift 2
+if test "$HOME" = "$ORIGIN"; then
+    echo "$*" >> "$ORIGIN/native-calls"
+    test "$MODE" != private
+    db="$ORIGIN/host"
+else
+    test -z "${OPENCODE_DB+set}"
+    db="$XDG_DATA_HOME/opencode/opencode.db"
+fi
+case "$*" in
+'list --format json')
+    if test -s "$db"; then
+        echo '[{"id":"ai","connections":[{"type":"credential","id":"new","method":"key"}]}]'
+    elif test "$HOME" = "$ORIGIN" && test -e "$ORIGIN/changed"; then
+        echo '[{"id":"ai","connections":[{"type":"credential","id":"other","method":"key"}]}]'
+    else
+        echo '[]'
+    fi;;
+'login ai')
+    test "$HOME" != "$ORIGIN"
+    mkdir -p "$XDG_DATA_HOME/opencode"
+    echo '[{"integrationID":"ai","id":"new","active":true,"label":"PRIVATE","value":{"type":"key","key":"PRIVATE-KEY"}}]' > "$db"
+    if test "$MODE" = changed; then : > "$ORIGIN/changed"; fi
+    if test "$MODE" = cancelled; then exit 2; fi;;
+'export ai')
+    if test -s "$db"; then cat "$db"
+    elif test -e "$ORIGIN/changed"; then
+        echo '[{"integrationID":"ai","id":"other","active":true,"label":"other","value":{"type":"key","key":"OTHER"}}]'
+    else echo '[]'; fi;;
+import)
+    test "$HOME" = "$ORIGIN"
+    cat > "$db";;
+*) exit 1;;
+esac`
+	for _, mode := range []string{"private", "activate", "cancelled", "changed"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			prevStore, prevVault := profileStore, vault
+			t.Cleanup(func() { profileStore, vault = prevStore, prevVault })
+			profileStore = profile.NewStore(filepath.Join(root, "profiles"))
+			vault = authfile.NewVault(filepath.Join(root, "vault"))
+			t.Setenv("CAAM_OPENCODE_LEGACY", "")
+			t.Setenv("MODE", mode)
+			t.Setenv("HOME", root)
+			t.Setenv("ORIGIN", root)
+			t.Setenv("OPENCODE_DB", filepath.Join(root, "host"))
+			t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
+			if err := os.WriteFile(filepath.Join(root, "opencode"), []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			cmd, out := addEnrollmentCommand(t, t.Context(), mode == "private" || mode == "cancelled", time.Minute)
+			cmd.Flags().String("integration", "", "")
+			for key, value := range map[string]string{"integration": "ai", "description": "new account", "tag": "work"} {
+				if err := cmd.Flags().Set(key, value); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err := runAdd(cmd, []string{"opencode", "new"})
+			if (err != nil) != (mode == "cancelled" || mode == "changed") || strings.Contains(out.String(), "PRIVATE") {
+				t.Fatalf("unexpected enrollment result: %q %v", out, err)
+			}
+			if mode == "changed" && !strings.Contains(err.Error(), "profile saved") {
+				t.Fatalf("lost partial result: %v", err)
+			}
+			calls, _ := os.ReadFile(filepath.Join(root, "native-calls"))
+			if (mode == "private" || mode == "cancelled") && len(calls) != 0 {
+				t.Fatalf("opened the host during private enrollment: %s", calls)
+			}
+			if bytes.Contains(calls, []byte("import")) != (mode == "activate") {
+				t.Fatalf("unexpected host mutation: %s", calls)
+			}
+			if mode == "cancelled" {
+				if profileStore.Exists("opencode", "new") {
+					t.Fatal("published a cancelled sign-in")
+				}
+				return
+			}
+			p, err := profileStore.Load("opencode", "new")
+			if err != nil || p.AuthMode != "api-key" || p.Description != "new account" || !p.HasTag("work") || p.IsLocked() {
+				t.Fatalf("new isolated account unavailable: %v", err)
+			}
+			if err := runAdd(cmd, []string{"opencode", "new"}); err == nil || strings.Contains(err.Error(), "--force") {
+				t.Fatal("force was offered for an existing profile")
+			}
+		})
+	}
+}
 
 func TestOpenCodeProfileLoginAndStatus(t *testing.T) {
 	if runtime.GOOS == "windows" {
