@@ -123,6 +123,19 @@ func NewThrottled(next Notifier, interval time.Duration) *Throttled {
 func (t *Throttled) Name() string    { return t.next.Name() }
 func (t *Throttled) Available() bool { return t.next.Available() }
 
+// ResetProfile ends the quiet period for a recovered or replaced credential.
+// An alert about its next failure must not be hidden by the previous login's
+// notification. This does not send a notification or change other profiles.
+func (t *Throttled) ResetProfile(profile string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for key := range t.last {
+		if strings.HasSuffix(key, "\x00"+profile) {
+			delete(t.last, key)
+		}
+	}
+}
+
 // Notify delivers the alert unless an identical one went out within the
 // interval. A failed delivery does not start the quiet period.
 func (t *Throttled) Notify(alert *Alert) error {

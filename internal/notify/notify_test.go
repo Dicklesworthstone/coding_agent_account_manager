@@ -145,6 +145,29 @@ func TestThrottledRetriesAfterFailedDelivery(t *testing.T) {
 	}
 }
 
+func TestThrottledProfileRecoveryRearmsOnlyThatProfile(t *testing.T) {
+	rec := &recordingNotifier{}
+	th := NewThrottled(rec, time.Hour)
+	work := &Alert{Level: Critical, Title: "Login required", Profile: "codex/work"}
+	home := &Alert{Level: Critical, Title: "Login required", Profile: "codex/home"}
+	if err := th.Notify(work); err != nil {
+		t.Fatal(err)
+	}
+	if err := th.Notify(home); err != nil {
+		t.Fatal(err)
+	}
+	th.ResetProfile(work.Profile)
+	if err := th.Notify(work); err != nil {
+		t.Fatal(err)
+	}
+	if err := th.Notify(home); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.alerts) != 3 || rec.alerts[2].Profile != work.Profile {
+		t.Fatalf("recovery did not re-arm only the affected profile: %+v", rec.alerts)
+	}
+}
+
 func TestNewSelectsChannels(t *testing.T) {
 	multi := New(Options{Terminal: true, TerminalWriter: &bytes.Buffer{}, Desktop: true, Webhook: " https://hooks.example/x "}).(*MultiNotifier)
 	var names []string

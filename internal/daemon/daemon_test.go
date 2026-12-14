@@ -2583,6 +2583,273 @@ func (r *recordingAlerts) snapshot() []*notify.Alert {
 	return append([]*notify.Alert(nil), r.alerts...)
 }
 
+func writeDaemonSession(t *testing.T, vault *authfile.Vault, provider, profile, grant string, expiry time.Time, renewable bool) string {
+	t.Helper()
+	filename := "auth.json"
+	credential := map[string]any{"access_token": "synthetic-" + grant, "expires_at": expiry.Unix()}
+	if renewable {
+		credential["refresh_token"] = "synthetic-refresh-" + grant
+	}
+	switch provider {
+	case "claude":
+		filename = ".credentials.json"
+		oauth := map[string]any{"accessToken": "synthetic-" + grant, "expiresAt": expiry.UnixMilli()}
+		if renewable {
+			oauth["refreshToken"] = "synthetic-refresh-" + grant
+		}
+		credential = map[string]any{"claudeAiOauth": oauth}
+	case "codex":
+		claims, err := json.Marshal(map[string]any{"sub": grant, "exp": expiry.Unix()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tokens := map[string]any{"access_token": "e30." + base64.RawURLEncoding.EncodeToString(claims) + ".synthetic"}
+		if renewable {
+			tokens["refresh_token"] = "synthetic-refresh-" + grant
+		}
+		credential = map[string]any{"tokens": tokens, "last_refresh": time.Now().Format(time.RFC3339Nano)}
+	case "gemini":
+		filename = "oauth_creds.json"
+	}
+	path := vault.BackupPath(provider, profile, filename)
+	writeDaemonAuthJSON(t, path, credential)
+	return path
+}
+
+func TestDaemonWarnsForNonrenewableSavedSessions(t *testing.T) {
+	for _, pooled := range []bool{false, true} {
+		for _, provider := range []string{"claude", "codex", "gemini", "grok"} {
+			for _, expired := range []bool{false, true} {
+				t.Run(fmt.Sprintf("pool=%t/%s/expired=%t", pooled, provider, expired), func(t *testing.T) {
+					t.Setenv("CAAM_HOME", t.TempDir())
+					t.Setenv("CODEX_HOME", t.TempDir())
+					vault := authfile.NewVault(t.TempDir())
+					store := health.NewStorage(filepath.Join(t.TempDir(), "health.json"))
+					alerts := &recordingAlerts{}
+					d := New(vault, store, &Config{UseAuthPool: pooled, Notifier: alerts})
+					d.ctx = context.Background()
+					d.logger = log.New(io.Discard, "", 0)
+					if pooled {
+						defer d.poolMonitor.Stop()
+					}
+					ttl := 5 * time.Minute
+					if expired {
+						ttl = -time.Minute
+					}
+					path := writeDaemonSession(t, vault, provider, "work", "session", time.Now().Add(ttl), false)
+					before, err := os.ReadFile(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					check := d.checkAndRefresh
+					if pooled {
+						check = d.checkLoginWarnings
+						if err := d.authPool.LoadFromVault(context.Background()); err != nil {
+							t.Fatal(err)
+						}
+						if len(d.authPool.GetProfilesNeedingRefresh(provider)) != 0 {
+							t.Fatal("session unexpectedly has a refresh candidate")
+						}
+					}
+					check()
+					check()
+					got := alerts.snapshot()
+					if len(got) != 1 {
+						t.Fatalf("passive session notices=%d, want one throttled alert", len(got))
+					}
+					wantLevel, wantTitle := notify.Warning, "Session expiring"
+					if expired {
+						wantLevel, wantTitle = notify.Critical, "Login required"
+					}
+					if got[0].Level != wantLevel || got[0].Title != wantTitle || got[0].Profile != provider+"/work" || !strings.Contains(got[0].Action, "caam backup "+provider+" work") {
+						t.Fatalf("wrong passive recovery guidance: %+v", got[0])
+					}
+					if stats := d.GetStats(); stats.RefreshCount != 0 || stats.RefreshErrors != 0 {
+						t.Fatalf("login notice was counted as a refresh attempt: %+v", stats)
+					}
+					if after, err := os.ReadFile(path); err != nil || !bytes.Equal(before, after) {
+						t.Fatalf("passive warning changed saved credentials: %v", err)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestDaemonPassiveLoginWarningsRearmAfterReplacementAndRecovery(t *testing.T) {
+	t.Setenv("CAAM_HOME", t.TempDir())
+	vault := authfile.NewVault(t.TempDir())
+	store := health.NewStorage(filepath.Join(t.TempDir(), "health.json"))
+	alerts := &recordingAlerts{}
+	d := New(vault, store, &Config{Notifier: alerts})
+	d.logger = log.New(io.Discard, "", 0)
+	check := func(want int) {
+		t.Helper()
+		d.checkLoginWarnings()
+		d.checkLoginWarnings()
+		if got := len(alerts.snapshot()); got != want {
+			t.Fatalf("delivered %d alerts, want %d", got, want)
+		}
+	}
+	expiry := time.Now().Add(-time.Minute)
+	writeDaemonSession(t, vault, "codex", "work", "first-login", expiry, false)
+	check(1)
+	// Same profile and expiry, different captured grant: the old alert's
+	// quiet period cannot hide this independently unusable replacement.
+	writeDaemonSession(t, vault, "codex", "work", "second-login", expiry, false)
+	check(2)
+	writeDaemonSession(t, vault, "codex", "work", "renewable-login", expiry, true)
+	check(2)
+	current := d.getProfileHealth("codex", "work")
+	if current == nil || !current.CredentialRenewable() {
+		t.Fatal("renewable replacement fixture is invalid")
+	}
+	record := func(accepted bool) {
+		t.Helper()
+		if err := store.RecordProviderVerification("codex", "work", health.ProviderVerification{
+			Accepted: accepted, Fingerprint: current.CredentialFingerprint, Reason: "refresh_token_invalidated",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	record(false)
+	check(3)
+	record(true)
+	check(3)
+	// A later rejection of the same recovered grant is a new failure.
+	record(false)
+	check(4)
+	// Replacing a rejected login with a valid one must immediately remove
+	// the old credential-bound rejection without a provider round trip.
+	writeDaemonSession(t, vault, "codex", "work", "recovered-login", time.Now().Add(time.Hour), false)
+	check(4)
+	if current := d.getProfileHealth("codex", "work"); current == nil || current.ProviderRejected() {
+		t.Fatal("old rejection followed the replacement credential")
+	}
+}
+
+func TestDaemonPassiveWarningsRespectCurrentEvidence(t *testing.T) {
+	t.Setenv("CAAM_HOME", t.TempDir())
+	vault := authfile.NewVault(t.TempDir())
+	store := health.NewStorage(filepath.Join(t.TempDir(), "health.json"))
+	alerts := &recordingAlerts{}
+	d := New(vault, store, &Config{Notifier: alerts})
+	d.logger = log.New(io.Discard, "", 0)
+	expired := time.Now().Add(-time.Hour)
+	for _, provider := range []string{"claude", "codex", "gemini", "grok"} {
+		writeDaemonSession(t, vault, provider, "renewable", "native", expired, true)
+		writeDaemonSession(t, vault, provider, "fresh", "session", time.Now().Add(time.Hour), false)
+		writeDaemonSession(t, vault, provider, "_original", "recovery", expired, false)
+		if err := store.UpdateProfile(provider, "missing", &health.ProfileHealth{
+			TokenExpiresAt: expired, ProviderRejectedAt: time.Now(), RejectedFingerprint: "stale",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeDaemonAuthJSON(t, vault.BackupPath("codex", "unknown", "auth.json"), map[string]any{"tokens": map[string]any{"access_token": "synthetic-opaque"}})
+	writeDaemonAuthJSON(t, vault.BackupPath("codex", "malformed", "auth.json"), map[string]any{
+		"tokens": map[string]any{"access_token": "e30.eyJleHAiOjF9.synthetic", "refresh_token": ""},
+	})
+	d.checkLoginWarnings()
+	if got := alerts.snapshot(); len(got) != 0 {
+		t.Fatalf("unknown, renewable, fresh, or recovery credentials triggered alerts: %+v", got)
+	}
+	writeDaemonSession(t, vault, "codex", "expired", "session", expired, false)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	d.ctx = ctx
+	d.checkLoginWarnings()
+	if len(alerts.snapshot()) != 0 {
+		t.Fatal("canceled daemon emitted a passive login alert")
+	}
+}
+
+func TestDaemonWarnsAboutPreviouslyRejectedLoginAfterRestart(t *testing.T) {
+	for _, pooled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pool=%t", pooled), func(t *testing.T) {
+			t.Setenv("CAAM_HOME", t.TempDir())
+			vault := authfile.NewVault(t.TempDir())
+			healthPath := filepath.Join(t.TempDir(), "health.json")
+			store := health.NewStorage(healthPath)
+			store.SetVaultPath(vault.BasePath())
+			writeDaemonSession(t, vault, "codex", "work", "rejected", time.Now().Add(time.Hour), true)
+			current, err := store.GetProfile("codex", "work")
+			if err != nil || current == nil || current.CredentialFingerprint == "" {
+				t.Fatalf("missing current credential evidence: %v", err)
+			}
+			if err := store.RecordProviderVerification("codex", "work", health.ProviderVerification{
+				Reason: "refresh_token_invalidated", Fingerprint: current.CredentialFingerprint,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			alerts := &recordingAlerts{}
+			d := New(vault, health.NewStorage(healthPath), &Config{UseAuthPool: pooled, Notifier: alerts})
+			d.ctx = context.Background()
+			d.logger = log.New(io.Discard, "", 0)
+			if pooled {
+				defer d.poolMonitor.Stop()
+				d.checkLoginWarnings()
+			} else {
+				d.checkAndRefresh()
+			}
+			got := alerts.snapshot()
+			if len(got) != 1 || got[0].Title != "Login required" || got[0].Level != notify.Critical {
+				t.Fatalf("restarted daemon lost known provider rejection: %+v", got)
+			}
+			if stats := d.GetStats(); stats.RefreshCount != 0 || stats.RefreshErrors != 0 {
+				t.Fatalf("known rejection triggered another refresh: %+v", stats)
+			}
+		})
+	}
+}
+
+func TestDaemonOpaqueRejectedLoginUsesCapturedGrant(t *testing.T) {
+	for _, pooled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pool=%t", pooled), func(t *testing.T) {
+			t.Setenv("CAAM_HOME", t.TempDir())
+			vault := authfile.NewVault(t.TempDir())
+			store := health.NewStorage(filepath.Join(t.TempDir(), "health.json"))
+			path := vault.BackupPath("codex", "work", "auth.json")
+			writeDaemonAuthJSON(t, path, map[string]any{"tokens": map[string]any{"access_token": "synthetic-opaque-rejected"}})
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fingerprint := health.CodexCredentialFingerprint(data)
+			if fingerprint == "" {
+				t.Fatal("opaque fixture has no credential fingerprint")
+			}
+			if err := store.RecordProviderVerification("codex", "work", health.ProviderVerification{
+				Reason: "access_token_rejected", Fingerprint: fingerprint,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			alerts := &recordingAlerts{}
+			d := New(vault, store, &Config{UseAuthPool: pooled, Notifier: alerts})
+			d.ctx = context.Background()
+			d.logger = log.New(io.Discard, "", 0)
+			check := d.checkAndRefresh
+			if pooled {
+				defer d.poolMonitor.Stop()
+				check = d.checkLoginWarnings
+			}
+			check()
+			check()
+			if got := alerts.snapshot(); len(got) != 1 || got[0].Title != "Login required" {
+				t.Fatalf("unknown expiry hid a known rejection: %+v", got)
+			}
+			// Unknown expiry alone cannot require login, and this newly captured
+			// opaque grant must not inherit its predecessor's rejection.
+			writeDaemonAuthJSON(t, path, map[string]any{"tokens": map[string]any{"access_token": "synthetic-opaque-replacement"}})
+			check()
+			check()
+			if len(alerts.snapshot()) != 1 {
+				t.Fatal("replacement opaque credential inherited a stale rejection")
+			}
+		})
+	}
+}
+
 func TestPoolRefreshFailureAlerts(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

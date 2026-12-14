@@ -108,14 +108,35 @@ func ParseLiveExpiry(fileSet authfile.AuthFileSet) (*ExpiryInfo, error) {
 		}
 		return nil, err
 	}
-	if fileSet.Tool == "claude" || fileSet.Tool == "codex" || fileSet.Tool == "cursor" || fileSet.Tool == "grok" || (fileSet.Tool == "gemini" && name != ".env") {
+	info, err := ParseCredentialExpiry(fileSet.Tool, name, data)
+	if err != nil {
+		return nil, err
+	}
+	for _, spec := range fileSet.Files {
+		if filepath.Base(spec.Path) == name {
+			info.Source = spec.Path
+			break
+		}
+	}
+	return info, nil
+}
+
+// ParseCredentialExpiry derives expiry, renewal policy and a fingerprint from
+// one captured selected credential. Callers resolve and validate native or
+// saved authentication selection before supplying these bytes. No files,
+// keychain items, ambient credentials or sibling grants are consulted here.
+// A readable opaque token retains its fingerprint even with unknown expiry,
+// so a provider verdict can still be bound to that exact credential.
+func ParseCredentialExpiry(provider, name string, data []byte) (*ExpiryInfo, error) {
+	if provider == "claude" || provider == "codex" || provider == "cursor" || provider == "grok" || (provider == "gemini" && name != ".env") {
 		var object map[string]json.RawMessage
 		if err := json.Unmarshal(data, &object); err != nil || object == nil {
-			return nil, fmt.Errorf("%w: live %s credential must be a JSON object", authfile.ErrInvalidCredentials, fileSet.Tool)
+			return nil, fmt.Errorf("%w: %s credential must be a JSON object", authfile.ErrInvalidCredentials, provider)
 		}
 	}
 	var info *ExpiryInfo
-	switch fileSet.Tool {
+	var err error
+	switch provider {
 	case "claude":
 		info, err = ParseClaudeCredentialExpiry(name, data)
 	case "codex":
@@ -167,17 +188,11 @@ func ParseLiveExpiry(fileSet authfile.AuthFileSet) (*ExpiryInfo, error) {
 	if info == nil {
 		return nil, ErrNoExpiry
 	}
-	if fileSet.Tool != "cursor" {
+	if provider != "cursor" {
 		info.Renewable = info.Renewable || info.HasRefreshToken
-		info.SelfRefreshing = info.SelfRefreshing || (fileSet.Tool == "claude" && info.HasRefreshToken)
+		info.SelfRefreshing = info.SelfRefreshing || (provider == "claude" && info.HasRefreshToken)
 	}
 	info.Source = name
-	for _, spec := range fileSet.Files {
-		if filepath.Base(spec.Path) == name {
-			info.Source = spec.Path
-			break
-		}
-	}
 	return info, nil
 }
 

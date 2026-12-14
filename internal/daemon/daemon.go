@@ -143,6 +143,10 @@ type Daemon struct {
 	// live aliases. It is protected by mu; replacement logins have new fingerprints.
 	reloginWarnings map[string]string
 
+	// credentialNotices tracks passive recovery conditions for the current
+	// saved grant. A replacement or recovery re-arms notification throttling.
+	credentialNotices map[string]credentialNotice
+
 	// refreshSkips suppresses repeated notices, never refresh eligibility checks.
 	// It is protected by mu; a changed reason is reported on the next check.
 	refreshSkips map[string]string
@@ -696,7 +700,7 @@ func (d *Daemon) runLoop() {
 	if !shouldUsePoolRefresh() {
 		d.checkAndRefresh()
 	} else {
-		d.checkCursorSessions()
+		d.checkLoginWarnings()
 	}
 	d.checkAndBackup()
 	d.checkForUpdate()
@@ -728,7 +732,7 @@ func (d *Daemon) runLoop() {
 			if !shouldUsePoolRefresh() {
 				d.checkAndRefresh()
 			} else {
-				d.checkCursorSessions()
+				d.checkLoginWarnings()
 			}
 			d.checkAndBackup()
 			d.checkForUpdate()
@@ -883,6 +887,9 @@ func (d *Daemon) checkAndRefresh() {
 
 // checkProfile checks a single profile and refreshes if needed.
 func (d *Daemon) checkProfile(provider, profile string) {
+	if provider != "cursor" && d.warnSavedLogin(provider, profile, d.savedLoginHealth(provider, profile), time.Now()) {
+		return // This grant needs a human, not another refresh attempt.
+	}
 	// Get health data for this profile
 	ph := d.getProfileHealth(provider, profile)
 	if ph == nil {
@@ -895,7 +902,6 @@ func (d *Daemon) checkProfile(provider, profile string) {
 		d.warnCursorSession(profile, ph, time.Now())
 		return
 	}
-
 	// Decide from the current credential before announcing any attempt. Repeat
 	// this on every check so a backup can make a previously stale token usable.
 	if err := refresh.Preflight(provider, profile, d.vault); err != nil {
@@ -1039,6 +1045,122 @@ func (d *Daemon) alertRefreshFailure(provider, profile string, err error) {
 	}
 	d.alert(notify.Warning, "Token refresh failed", provider, profile, err.Error(),
 		"caam retries on the next check; run 'caam refresh "+provider+" "+profile+"' to retry now")
+}
+
+type credentialNotice struct {
+	fingerprint string
+	condition   string
+}
+
+// savedLoginHealth binds passive recovery advice to one bounded, validated
+// selection snapshot. Persisted health supplies provider verdicts only; its
+// cached expiry cannot resurrect absent auth or misidentify a replacement.
+func (d *Daemon) savedLoginHealth(provider, profile string) *health.ProfileHealth {
+	fileSet, supported := authfile.GetAuthFileSet(provider)
+	if !supported || d.vault == nil || !authfile.IsAutoSelectableProfile(profile) {
+		return nil
+	}
+	name, _, data, err := d.vault.ReadProfileCredential(fileSet, profile)
+	if err != nil {
+		return nil
+	}
+	info, err := health.ParseCredentialExpiry(provider, name, data)
+	if err != nil || info == nil || info.Fingerprint == "" {
+		return nil
+	}
+	var ph *health.ProfileHealth
+	if d.healthStore != nil {
+		ph, _ = d.healthStore.GetProfile(provider, profile)
+	}
+	if ph == nil {
+		ph = &health.ProfileHealth{}
+	}
+	ph.TokenExpiresAt = info.ExpiresAt
+	ph.TokenRenewable = info.Renewable
+	ph.SelfRefreshing = info.SelfRefreshing
+	ph.ReloginWarningLead = info.ReloginWarningLead
+	ph.CredentialFingerprint = info.Fingerprint
+	return ph
+}
+
+// warnSavedLogin handles credentials that never reach a refresh attempt:
+// expired sessions with no renewal material and previously rejected grants.
+// Only health derived from the current saved credential may reach this method.
+// Native-renewable credentials are not login deadlines, even after expiry.
+// The return value reports whether this credential requires a human login.
+func (d *Daemon) warnSavedLogin(provider, profile string, ph *health.ProfileHealth, now time.Time) bool {
+	if ph == nil || !authfile.IsAutoSelectableProfile(profile) || (d.ctx != nil && d.ctx.Err() != nil) {
+		return false
+	}
+	var condition, title, message string
+	level := notify.Warning
+	required := ph.ProviderRejected()
+	if required {
+		condition, title = "rejected", "Login required"
+		level = notify.Critical
+		message = fmt.Sprintf("the %s provider rejected this login", provider)
+	} else if !ph.CredentialRenewable() && !ph.TokenExpiresAt.IsZero() {
+		ttl := ph.TokenExpiresAt.Sub(now)
+		lead := max(d.getRefreshThreshold(), ph.ReloginWarningLead)
+		if ttl <= 0 {
+			condition, title = "expired", "Login required"
+			level, required = notify.Critical, true
+			message = "the saved session has expired and cannot renew without a new login"
+		} else if ttl <= lead {
+			condition, title = "expiring", "Session expiring"
+			message = fmt.Sprintf("the saved session expires in %v and cannot renew without a new login", ttl.Round(time.Minute))
+		}
+	}
+
+	label := provider + "/" + profile
+	fingerprint := ph.CredentialFingerprint
+	if fingerprint == "" {
+		fingerprint = ph.TokenExpiresAt.UTC().Format(time.RFC3339Nano)
+	}
+	current := credentialNotice{fingerprint: fingerprint, condition: condition}
+	d.mu.Lock()
+	if d.credentialNotices == nil {
+		d.credentialNotices = make(map[string]credentialNotice)
+	}
+	previous, observed := d.credentialNotices[label]
+	d.credentialNotices[label] = current
+	d.mu.Unlock()
+	changed := !observed || previous != current
+	if observed && changed && (previous.fingerprint != fingerprint || condition == "") {
+		if throttled, ok := d.notifier.(*notify.Throttled); ok {
+			throttled.ResetProfile(label)
+		}
+	}
+	if condition == "" {
+		return false
+	}
+	action := fmt.Sprintf("log in to %s again, then run 'caam backup %s %s'", provider, provider, profile)
+	if changed {
+		d.logger.Printf("%s: %s; %s", label, message, action)
+	}
+	// Re-check delivery on later ticks: the notifier suppresses successful
+	// repeats, while failed delivery remains retryable.
+	d.alert(level, title, provider, profile, message, action)
+	return required
+}
+
+// checkLoginWarnings complements pool renewal. Nonrenewable and already
+// rejected credentials are deliberately absent from its refresh candidates,
+// but still need actionable recovery notices at startup and on later checks.
+func (d *Daemon) checkLoginWarnings() {
+	for _, provider := range []string{"claude", "codex", "gemini", "grok"} {
+		profiles, err := d.vault.ListCandidates(provider)
+		if err != nil {
+			continue
+		}
+		for _, profile := range profiles {
+			if d.ctx != nil && d.ctx.Err() != nil {
+				return
+			}
+			d.warnSavedLogin(provider, profile, d.savedLoginHealth(provider, profile), time.Now())
+		}
+	}
+	d.checkCursorSessions()
 }
 
 // logRefreshSkip reports a reason once per profile without suppressing future

@@ -3286,8 +3286,18 @@ configuration keys, API, and troubleshooting:
 
 caam alerts you when `caam run` switches accounts after a rate limit, and when
 the daemon cannot refresh a credential, a provider rejects a login (re-login
-required), or a Cursor session is about to expire. Repeats of the same daemon
-alert are suppressed for an hour. Channels live in `~/.caam/config.yaml`:
+required), or a saved session without renewal credentials is about to expire.
+The daemon also reports already-expired sessions and previously rejected
+logins at startup, including in credential-pool mode. Claude, Codex, Gemini,
+and Grok sessions use the configured refresh threshold for advance notice;
+Cursor retains its seven-day warning. Native-renewable access tokens and API
+keys do not produce expiry-based login warnings. Known provider rejections
+remain actionable even when an opaque token has no readable expiry.
+
+Repeats of the same daemon alert are suppressed for an hour. For the passive
+Claude, Codex, Gemini, and Grok checks, replacing or recovering a login re-arms
+its alerts, and a failed notification is retried on the next check. Channels
+live in `~/.caam/config.yaml`:
 
 ```yaml
 alerts:
