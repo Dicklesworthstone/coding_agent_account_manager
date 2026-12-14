@@ -11,19 +11,22 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite"
+	"modernc.org/sqlite/vfs"
 )
 
 type DB struct {
 	path string
 	conn *sql.DB
+	view *readOnlyView
 }
 
 func Open() (*DB, error) {
 	return OpenAt(DefaultPath())
 }
 
-// OpenReadOnlyAt opens an existing database for inspection. It never creates a
-// database, runs migrations, changes journal mode, or repairs a corrupt store.
+// OpenReadOnlyAt opens a short-lived inspection view without creating files,
+// updating SQLite's shared read marks, migrating or repairing the database.
+// Call CheckReadOnlyView before using results to detect concurrent writes.
 func OpenReadOnlyAt(path string) (*DB, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, fmt.Errorf("path is required")
@@ -32,24 +35,94 @@ func OpenReadOnlyAt(path string) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	info, err := os.Stat(clean)
+	view, err := captureReadOnlyView(clean)
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("database must be a regular file")
+	// mode=ro alone creates WAL sidecars even on a closed WAL-mode database.
+	// Use immutable only when no journal can contain more recent transactions.
+	dsn := readOnlyDSN(clean) + "&immutable=1"
+	if view.wal != nil {
+		// SQLite's read-only Go VFS uses a private in-memory WAL index under
+		// exclusive locking. It reads committed WAL frames without mapping
+		// the actual -shm or copying the user's database into a temporary file.
+		name, fs, err := vfs.New(os.DirFS(filepath.Dir(clean)))
+		if err != nil {
+			return nil, fmt.Errorf("register read-only sqlite view: %w", err)
+		}
+		view.fs = fs
+		dsn = "file:" + url.PathEscape(filepath.Base(clean)) + "?mode=ro&vfs=" + name + "&_pragma=locking_mode(EXCLUSIVE)"
 	}
-	conn, err := sql.Open("sqlite", readOnlyDSN(clean))
+	conn, err := sql.Open("sqlite", dsn)
 	if err != nil {
+		_ = view.close()
 		return nil, fmt.Errorf("open read-only sqlite: %w", err)
 	}
 	conn.SetMaxOpenConns(1)
 	conn.SetMaxIdleConns(1)
 	if err := conn.Ping(); err != nil {
 		_ = conn.Close()
+		_ = view.close()
 		return nil, fmt.Errorf("open read-only sqlite: %w", err)
 	}
-	return &DB{path: clean, conn: conn}, nil
+	return &DB{path: clean, conn: conn, view: view}, nil
+}
+
+type readOnlyView struct {
+	main, wal os.FileInfo
+	fs        *vfs.FS
+}
+
+func (v *readOnlyView) close() error {
+	if v == nil || v.fs == nil {
+		return nil
+	}
+	return v.fs.Close()
+}
+
+func captureReadOnlyView(path string) (*readOnlyView, error) {
+	main, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !main.Mode().IsRegular() {
+		return nil, fmt.Errorf("database must be a regular file")
+	}
+	if journal, err := os.Lstat(path + "-journal"); err != nil && !os.IsNotExist(err) {
+		return nil, err
+	} else if journal != nil && (!journal.Mode().IsRegular() || journal.Size() != 0) {
+		return nil, fmt.Errorf("database has a rollback journal, retry inspection when idle")
+	}
+	wal, err := os.Lstat(path + "-wal")
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	if wal != nil && !wal.Mode().IsRegular() {
+		return nil, fmt.Errorf("database WAL must be a regular file")
+	}
+	return &readOnlyView{main: main, wal: wal}, nil
+}
+
+// CheckReadOnlyView rejects a result if a writer appended, replaced or
+// checkpointed data while the lock-free inspection was in progress.
+func (d *DB) CheckReadOnlyView() error {
+	if d == nil || d.view == nil {
+		return fmt.Errorf("database is not a read-only inspection")
+	}
+	now, err := captureReadOnlyView(d.path)
+	if err != nil {
+		return fmt.Errorf("recheck database: %w", err)
+	}
+	same := func(a, b os.FileInfo) bool {
+		if a == nil || b == nil {
+			return a == b
+		}
+		return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
+	}
+	if !same(d.view.main, now.main) || !same(d.view.wal, now.wal) {
+		return fmt.Errorf("database changed during inspection, retry")
+	}
+	return nil
 }
 
 func readOnlyDSN(path string) string {
@@ -106,7 +179,11 @@ func (d *DB) Close() error {
 	if d == nil || d.conn == nil {
 		return nil
 	}
-	return d.conn.Close()
+	err := d.conn.Close()
+	if d.view != nil {
+		return errors.Join(err, d.view.close())
+	}
+	return err
 }
 
 // Checkpoint performs a best-effort WAL checkpoint to flush data to the main DB file.

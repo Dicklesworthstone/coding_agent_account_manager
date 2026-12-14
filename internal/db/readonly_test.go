@@ -91,3 +91,68 @@ func TestOpenReadOnlyAtDSNPreservesDriveAndEscapesFilename(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenReadOnlyAtRejectsConcurrentCooldownWrites(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.db")
+	writer, err := OpenAt(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	now := time.Now().UTC().Truncate(time.Second)
+	if _, err := writer.SetCooldown("agy", "work", now, time.Hour, "first"); err != nil {
+		t.Fatal(err)
+	}
+	view, err := OpenReadOnlyAt(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer view.Close()
+	row, err := view.ActiveCooldown("agy", "work", now)
+	if err != nil || row == nil || !row.CooldownUntil.Equal(now.Add(time.Hour)) {
+		t.Fatalf("WAL cooldown failed: %+v, %v", row, err)
+	}
+	if err := view.CheckReadOnlyView(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := view.SetCooldown("agy", "work", now, time.Hour, "must not write"); err == nil {
+		t.Fatal("WAL inspection accepted a write")
+	}
+	if _, err := writer.SetCooldown("agy", "work", now, 2*time.Hour, "second"); err != nil {
+		t.Fatal(err)
+	}
+	if err := view.CheckReadOnlyView(); err == nil {
+		t.Fatal("a concurrent WAL commit did not invalidate the old cooldown")
+	}
+}
+
+func TestOpenReadOnlyAtRejectsNewWALAndUnsafeJournals(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.db")
+	seed, err := OpenAt(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	view, err := OpenReadOnlyAt(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer view.Close()
+	if err := view.CheckReadOnlyView(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+"-wal", []byte("new WAL"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := view.CheckReadOnlyView(); err == nil {
+		t.Fatal("inspection ignored a newly created WAL")
+	}
+	if err := os.WriteFile(path+"-journal", []byte("pending rollback"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if database, err := OpenReadOnlyAt(path); err == nil || database != nil {
+		t.Fatal("inspection bypassed a possible pending rollback")
+	}
+}

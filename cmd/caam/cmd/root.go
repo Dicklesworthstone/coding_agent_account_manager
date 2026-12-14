@@ -1323,7 +1323,11 @@ func observeAgyStatus(fileSet authfile.AuthFileSet) (statusTool, []string, []str
 		database, err := caamdb.OpenReadOnlyAt(caamdb.DefaultPath())
 		if err == nil {
 			defer database.Close()
-			if cooldown, err := rotation.ActiveProfileCooldown(database, vault, "agy", st.ActiveProfile, time.Now()); err != nil {
+			cooldown, err := rotation.ActiveProfileCooldown(database, vault, "agy", st.ActiveProfile, time.Now())
+			if err == nil {
+				err = database.CheckReadOnlyView()
+			}
+			if err != nil {
 				warnings = append(warnings, "agy: cannot read account cooldown: "+err.Error())
 			} else if cooldown != nil {
 				ph.RateLimitedUntil = cooldown.CooldownUntil

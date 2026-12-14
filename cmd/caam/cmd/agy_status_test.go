@@ -105,13 +105,28 @@ func TestAgyStatusDoesNotInitializeDatabaseAndReadsExistingCooldown(t *testing.T
 	if _, err := database.SetCooldown("agy", "work", time.Now(), 104*time.Hour, "synthetic quota hit"); err != nil {
 		t.Fatal(err)
 	}
+	// A separate writer can still hold the most recent committed cooldown in
+	// its WAL. Inspection must see it without changing even SQLite read marks.
+	wal, err := os.Stat(caamdb.DefaultPath() + "-wal")
+	if err != nil || wal.Size() == 0 {
+		t.Fatal("fixture did not retain pending WAL frames")
+	}
+	before = snapshotRobotQuotaFiles(t, home)
+	result := runAgyStatusJSON(t)
+	row = result.Tools[0]
+	if row.Error != "" || row.Health == nil || row.Health.CooldownRemaining == "" {
+		t.Fatalf("status lost uncheckpointed cooldown: %+v, warnings=%v", row, result.Warnings)
+	}
+	requireRobotQuotaFilesUnchanged(t, before, home)
 	if err := database.Close(); err != nil {
 		t.Fatal(err)
 	}
+	before = snapshotRobotQuotaFiles(t, home)
 	row = runAgyStatusJSON(t).Tools[0]
 	if row.Error != "" || row.Health == nil || row.Health.CooldownRemaining == "" {
 		t.Fatalf("status did not report the persisted account cooldown: %+v", row)
 	}
+	requireRobotQuotaFilesUnchanged(t, before, home)
 }
 
 func TestStatusSkipsWritableStartupMigration(t *testing.T) {
