@@ -1455,6 +1455,30 @@ object retains provider details and errors. Consumers should check field
 presence instead of interpreting a missing field as zero. Credit balances
 remain separate metadata and do not establish a quota percentage.
 
+Monitoring uses saved vault credentials by default. Select one account with
+`--profile`, or explicitly follow a matching current native login for Claude or
+Codex after its owning CLI renews access:
+
+```bash
+caam monitor --provider codex --profile work --source live --once --format json
+caam monitor --provider claude --profile work --source live --format brief
+caam monitor --provider codex --profile work --source saved --once
+```
+
+`--source live` requires exactly one explicit provider and saved profile. It
+verifies that the native login belongs to that account, never falls back to the
+saved token, and does not activate, renew, copy, or write credentials. A rotated
+Codex renewal token requires a fresh explicit backup. Unsupported providers,
+unproven ownership, expired access, and changed credentials show unavailable
+quota. Native mode also avoids opening the optional activity database.
+
+Every output format identifies `saved` or `live`; JSON includes
+`credential_source` for each profile and omits native account/workspace IDs.
+Identity checks, provider requests, and
+queue waits share a 30-second refresh deadline with at most four probes running.
+Cancellation or a changed source discards numeric quota from the affected
+refresh, so an interrupted read cannot become a healthy-account recommendation.
+
 #### Claude quota credentials
 
 Live quota reads for saved vault profiles use `.credentials.json` first, then

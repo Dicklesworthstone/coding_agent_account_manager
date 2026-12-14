@@ -55,15 +55,23 @@ func newAlertRenderer(threshold float64) *AlertRenderer {
 }
 
 type jsonProfile struct {
-	Provider      string      `json:"provider"`
-	ProfileName   string      `json:"profile_name"`
-	UsagePercent  *float64    `json:"usage_percent,omitempty"`
-	Usage         interface{} `json:"usage,omitempty"`
-	Health        string      `json:"health"`
-	PoolStatus    string      `json:"pool_status"`
-	InCooldown    bool        `json:"in_cooldown"`
-	CooldownUntil *time.Time  `json:"cooldown_until,omitempty"`
-	Alert         *Alert      `json:"alert,omitempty"`
+	Provider         string      `json:"provider"`
+	ProfileName      string      `json:"profile_name"`
+	CredentialSource string      `json:"credential_source"`
+	UsagePercent     *float64    `json:"usage_percent,omitempty"`
+	Usage            interface{} `json:"usage,omitempty"`
+	Health           string      `json:"health"`
+	PoolStatus       string      `json:"pool_status"`
+	InCooldown       bool        `json:"in_cooldown"`
+	CooldownUntil    *time.Time  `json:"cooldown_until,omitempty"`
+	Alert            *Alert      `json:"alert,omitempty"`
+}
+
+func profileCredentialSource(p *ProfileState) string {
+	if p.CredentialSource == "" {
+		return CredentialSourceSaved
+	}
+	return p.CredentialSource
 }
 
 type jsonState struct {
@@ -132,16 +140,26 @@ func encodeJSONState(state *MonitorState, pretty bool) string {
 		if measured := usagePercent(p.Usage); measured >= 0 {
 			percent = &measured
 		}
+		publicUsage := p.Usage
+		if publicUsage != nil {
+			// The selected profile already identifies the account in monitor
+			// output. Keep native account/workspace IDs out of exported logs,
+			// without changing the identity bound to the in-memory observation.
+			copy := *publicUsage
+			copy.AccountID = ""
+			publicUsage = &copy
+		}
 		js.Profiles = append(js.Profiles, jsonProfile{
-			Provider:      p.Provider,
-			ProfileName:   p.ProfileName,
-			UsagePercent:  percent,
-			Usage:         p.Usage,
-			Health:        p.Health.String(),
-			PoolStatus:    p.PoolStatus.String(),
-			InCooldown:    p.InCooldown,
-			CooldownUntil: p.CooldownUntil,
-			Alert:         p.Alert,
+			Provider:         p.Provider,
+			ProfileName:      p.ProfileName,
+			CredentialSource: profileCredentialSource(p),
+			UsagePercent:     percent,
+			Usage:            publicUsage,
+			Health:           p.Health.String(),
+			PoolStatus:       p.PoolStatus.String(),
+			InCooldown:       p.InCooldown,
+			CooldownUntil:    p.CooldownUntil,
+			Alert:            p.Alert,
 		})
 	}
 

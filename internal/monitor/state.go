@@ -17,14 +17,15 @@ type MonitorState struct {
 
 // ProfileState represents monitoring data for a single profile.
 type ProfileState struct {
-	Provider      string
-	ProfileName   string
-	Usage         *usage.UsageInfo
-	Health        health.HealthStatus
-	PoolStatus    authpool.PoolStatus
-	InCooldown    bool
-	CooldownUntil *time.Time
-	Alert         *Alert
+	Provider         string
+	ProfileName      string
+	CredentialSource string
+	Usage            *usage.UsageInfo
+	Health           health.HealthStatus
+	PoolStatus       authpool.PoolStatus
+	InCooldown       bool
+	CooldownUntil    *time.Time
+	Alert            *Alert
 }
 
 // Clone returns a shallow copy of the state and profile map for safe reads.

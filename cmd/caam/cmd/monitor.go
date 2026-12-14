@@ -20,10 +20,13 @@ import (
 	"golang.org/x/term"
 )
 
-var monitorCmd = &cobra.Command{
-	Use:   "monitor",
-	Short: "Live usage monitoring across profiles",
-	Long: `Monitor profile usage in real-time with multiple output formats.
+var monitorCmd = newMonitorCommand()
+
+func newMonitorCommand() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "monitor",
+		Short: "Live usage monitoring across profiles",
+		Long: `Monitor profile usage in real-time with multiple output formats.
 
 Output formats:
   table  - Rich ASCII table for interactive terminal use (default)
@@ -38,35 +41,50 @@ Examples:
   caam monitor --format json --once | jq .  # JSON output for scripting
   caam monitor --provider claude            # Monitor specific provider
   caam monitor --provider agy --once        # Measure saved Antigravity accounts
+  caam monitor --provider codex --profile work --source live --once
   caam monitor --interval 10s               # Faster refresh rate
 
-Measurements use the selected saved vault credential. A login changed during
+Measurements use saved vault credentials by default. --profile selects one
+exact saved account. --source live requires one explicit Claude or Codex
+provider and profile, and reads the proven matching native login in memory.
+It never renews credentials, copies them to the vault, or falls back to saved
+access. Each output identifies the credential source. A login changed during
 the request is reported as unavailable. Up to four accounts are queried at a
-time; provider requests and queue waits share a 30-second deadline.
+time; identity reads, provider requests and queue waits share a 30-second deadline.
 Unavailable quota is never shown as 0%.
-Antigravity quota requires a supported native agy CLI on Linux.
+Antigravity quota requires a supported native agy CLI on Linux or macOS.
 
 Keyboard shortcuts (table mode):
   r - Refresh immediately
   q - Quit`,
-	RunE: runMonitor,
+		RunE: runMonitor,
+		// Monitoring owns its dependencies and validates its selection before
+		// reading them. Parent startup migrates credentials and inspects
+		// unrelated accounts, which must not run for an observational request.
+		PersistentPreRunE: func(*cobra.Command, []string) error { return nil },
+	}
+
+	cmd.Flags().DurationP("interval", "i", 30*time.Second, "refresh interval")
+	cmd.Flags().StringSliceP("provider", "p", nil, "providers to monitor (default: all)")
+	cmd.Flags().String("source", monitor.CredentialSourceSaved, "credential source: saved or live (Claude/Codex only)")
+	cmd.Flags().String("profile", "", "exact saved profile name (required with --source live)")
+	cmd.Flags().StringP("format", "f", "table", "output format: table, brief, json, alerts")
+	cmd.Flags().Float64P("threshold", "t", 80.0, "alert threshold percentage")
+	cmd.Flags().BoolP("once", "1", false, "fetch once and exit")
+	cmd.Flags().Bool("no-emoji", false, "disable emoji in table output")
+	cmd.Flags().IntP("width", "w", 75, "table width")
+	return cmd
 }
 
 func init() {
 	rootCmd.AddCommand(monitorCmd)
-
-	monitorCmd.Flags().DurationP("interval", "i", 30*time.Second, "refresh interval")
-	monitorCmd.Flags().StringSliceP("provider", "p", nil, "providers to monitor (default: all)")
-	monitorCmd.Flags().StringP("format", "f", "table", "output format: table, brief, json, alerts")
-	monitorCmd.Flags().Float64P("threshold", "t", 80.0, "alert threshold percentage")
-	monitorCmd.Flags().BoolP("once", "1", false, "fetch once and exit")
-	monitorCmd.Flags().Bool("no-emoji", false, "disable emoji in table output")
-	monitorCmd.Flags().IntP("width", "w", 75, "table width")
 }
 
 func runMonitor(cmd *cobra.Command, args []string) error {
 	interval, _ := cmd.Flags().GetDuration("interval")
 	providers, _ := cmd.Flags().GetStringSlice("provider")
+	source, _ := cmd.Flags().GetString("source")
+	profileName, _ := cmd.Flags().GetString("profile")
 	format, _ := cmd.Flags().GetString("format")
 	threshold, _ := cmd.Flags().GetFloat64("threshold")
 	once, _ := cmd.Flags().GetBool("once")
@@ -94,7 +112,12 @@ func runMonitor(cmd *cobra.Command, args []string) error {
 		if providers[i] == "antigravity" {
 			providers[i] = "agy"
 		}
-		if _, ok := authfile.GetAuthFileSet(providers[i]); !ok {
+	}
+	if err := monitor.ValidateSelection(source, providers, profileName); err != nil {
+		return err
+	}
+	for _, name := range providers {
+		if _, ok := authfile.GetAuthFileSet(name); !ok {
 			return fmt.Errorf("unknown provider %q", name)
 		}
 	}
@@ -127,12 +150,15 @@ func runMonitor(cmd *cobra.Command, args []string) error {
 	var pool *authpool.AuthPool
 	var healthStore *health.Storage
 
-	db, err := caamdb.Open()
-	if err != nil {
-		// Continue without DB - just log warning
-		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: could not open database: %v\n", err)
-	} else {
-		defer db.Close()
+	if source == monitor.CredentialSourceSaved {
+		var err error
+		db, err = caamdb.Open()
+		if err != nil {
+			// Continue without DB - just log warning
+			fmt.Fprintf(cmd.ErrOrStderr(), "Warning: could not open database: %v\n", err)
+		} else {
+			defer db.Close()
+		}
 	}
 
 	healthStore = health.NewStorage("")
@@ -140,6 +166,8 @@ func runMonitor(cmd *cobra.Command, args []string) error {
 	mon := monitor.NewMonitor(
 		monitor.WithInterval(interval),
 		monitor.WithProviders(providers),
+		monitor.WithCredentialSource(source),
+		monitor.WithProfile(profileName),
 		monitor.WithVault(vault),
 		monitor.WithDB(db),
 		monitor.WithHealthStore(healthStore),

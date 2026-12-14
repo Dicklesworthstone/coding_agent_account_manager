@@ -14,9 +14,15 @@ func (r *BriefRenderer) Render(state *MonitorState) string {
 	}
 
 	byProvider := make(map[string]*ProfileState)
+	source := ""
 	for _, p := range state.Profiles {
 		if p == nil {
 			continue
+		}
+		if source == "" {
+			source = profileCredentialSource(p)
+		} else if source != profileCredentialSource(p) {
+			source = "mixed"
 		}
 		existing := byProvider[p.Provider]
 		if existing == nil || usagePercent(p.Usage) > usagePercent(existing.Usage) {
@@ -26,6 +32,7 @@ func (r *BriefRenderer) Render(state *MonitorState) string {
 
 	providers := []string{"claude", "codex", "gemini", "grok", "opencode", "cursor", "agy"}
 	parts := make([]string, 0, len(providers))
+	compactParts := make([]string, 0, len(providers))
 	for _, prov := range providers {
 		p := byProvider[prov]
 		if p == nil {
@@ -34,6 +41,7 @@ func (r *BriefRenderer) Render(state *MonitorState) string {
 		percent := usagePercent(p.Usage)
 		if percent < 0 {
 			parts = append(parts, prov+":?")
+			compactParts = append(compactParts, prov+":?")
 			continue
 		}
 		trend := "-"
@@ -44,14 +52,23 @@ func (r *BriefRenderer) Render(state *MonitorState) string {
 			trend = "v"
 		}
 		parts = append(parts, fmt.Sprintf("%s:%.0f%%%s", prov, percent, trend))
+		compactParts = append(compactParts, fmt.Sprintf("%s:%.0f%%", prov, percent))
 	}
 
-	out := joinWithSeparator(parts, sep)
+	if len(parts) == 0 {
+		return ""
+	}
+	out := source + " " + joinWithSeparator(parts, sep)
 	if len(out) <= 80 {
 		return out
 	}
 
-	out = joinWithSeparator(parts, "")
+	out = source + " " + joinWithSeparator(parts, "")
+	if len(out) > 80 {
+		// Keep every provider and measurement when three-digit percentages
+		// leave no room for their redundant threshold indicators.
+		out = source + " " + joinWithSeparator(compactParts, "")
+	}
 	if len(out) > 80 {
 		out = out[:80]
 	}

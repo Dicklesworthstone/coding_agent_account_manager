@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,8 +18,248 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	caamdb "github.com/Dicklesworthstone/coding_agent_account_manager/internal/db"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/usage"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/vaulttransfer"
 )
+
+func monitorLiveFixture(t *testing.T, provider string) (*authfile.Vault, authfile.AuthFileSet, string) {
+	t.Helper()
+	root := t.TempDir()
+	native := filepath.Join(root, "native")
+	t.Setenv("HOME", native)
+	t.Setenv("USERPROFILE", native)
+	t.Setenv("CODEX_HOME", filepath.Join(native, "codex"))
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(native, "claude"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(native, "config"))
+	vault := authfile.NewVault(filepath.Join(root, "vault"))
+	files, ok := authfile.GetAuthFileSet(provider)
+	if !ok {
+		t.Fatal("unsupported fixture provider")
+	}
+	saved := `{"tokens":{"access_token":"synthetic-saved","refresh_token":"synthetic-renewal","account_id":"workspace","expires_at":"2000-01-01T00:00:00Z"}}`
+	live := `{"tokens":{"access_token":"synthetic-native","refresh_token":"synthetic-renewal","account_id":"workspace","expires_at":"2099-01-01T00:00:00Z"}}`
+	if provider == "claude" {
+		saved = `{"claudeAiOauth":{"accessToken":"synthetic-saved","refreshToken":"synthetic-old-renewal","expiresAt":946684800000}}`
+		live = `{"claudeAiOauth":{"accessToken":"synthetic-native","refreshToken":"synthetic-new-renewal","expiresAt":4070908800000}}`
+		fingerprint, err := identity.ClaudeCredentialFingerprint([]byte(saved))
+		if err != nil {
+			t.Fatal(err)
+		}
+		proof := identity.ClaudeIdentityBinding{
+			Identity:              identity.Identity{Provider: "claude", AccountID: "account", OrganizationID: "organization", Verified: true},
+			CredentialFingerprint: fingerprint, VerifiedAt: time.Now().UTC(),
+		}
+		data, err := json.Marshal(map[string]any{"claude_identity": proof})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeProfileFile(t, vault, provider, "work", "meta.json", string(data))
+	}
+	writeProfileFile(t, vault, provider, "work", filepath.Base(files.Files[0].Path), saved)
+	if err := os.MkdirAll(filepath.Dir(files.Files[0].Path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(files.Files[0].Path, []byte(live), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return vault, files, root
+}
+
+func TestMonitorLiveMeasuresRenewedGrantWithoutWriting(t *testing.T) {
+	for _, provider := range []string{"claude", "codex"} {
+		t.Run(provider, func(t *testing.T) {
+			vault, _, root := monitorLiveFixture(t, provider)
+			before, err := vaulttransfer.Capture(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			oldTransport := http.DefaultTransport
+			t.Cleanup(func() { http.DefaultTransport = oldTransport })
+			requests := 0
+			http.DefaultTransport = monitorQuotaTransport(func(req *http.Request) (*http.Response, error) {
+				requests++
+				if req.Method != http.MethodGet || req.URL.Scheme != "https" || req.Header.Get("Authorization") != "Bearer synthetic-native" {
+					t.Error("live monitor did not use captured native access in a read-only request")
+				}
+				if deadline, ok := req.Context().Deadline(); !ok || time.Until(deadline) > quotaRefreshTimeout {
+					t.Error("identity or quota request escaped the refresh deadline")
+				}
+				body := `{"five_hour":{"utilization":25,"resets_at":"2099-01-01T00:00:00Z"}}`
+				if provider == "codex" {
+					if req.URL.Host != "chatgpt.com" || req.URL.Path != "/backend-api/wham/usage" || req.Header.Get("ChatGPT-Account-Id") != "workspace" {
+						t.Error("Codex quota lost its selected workspace or fixed endpoint")
+					}
+					body = `{"rate_limit":{"primary_window":{"used_percent":25,"reset_at":4070908800,"limit_window_seconds":18000}}}`
+				} else if req.URL.Host != "api.anthropic.com" {
+					t.Error("Claude quota used an unexpected host")
+				} else if req.URL.Path == "/api/oauth/profile" {
+					body = `{"account":{"uuid":"account"},"organization":{"uuid":"organization"}}`
+				} else if req.URL.Path != "/api/oauth/usage" {
+					t.Error("live monitor attempted an unexpected Claude endpoint")
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+			})
+			mon := NewMonitor(WithVault(vault), WithProviders([]string{provider}), WithProfile("work"), WithCredentialSource(CredentialSourceLive),
+				WithHealthStore(health.NewStorage(filepath.Join(root, "health.json"))), WithFetcher(monitorFetchFunc(func(context.Context, string, string, *usage.SavedQuotaCredential) (*usage.UsageInfo, error) {
+					t.Error("live monitoring fell back to the saved fetcher")
+					return nil, errors.New("unexpected saved fetch")
+				})))
+			if err := mon.Refresh(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			row := mon.GetProfile(provider, "work")
+			if row == nil || row.CredentialSource != CredentialSourceLive || row.Usage == nil || !row.Usage.NumericQuotaKnown() || row.Usage.PrimaryWindow.UsedPercent != 25 {
+				t.Fatalf("renewed native quota was lost: %+v", row)
+			}
+			wantCalls := 1
+			if provider == "claude" {
+				wantCalls = 2
+			}
+			if requests != wantCalls || before.Check() != nil {
+				t.Fatal("monitor made extra requests or changed native, vault, or health state")
+			}
+			encoded := NewJSONRenderer(false).Render(mon.GetState())
+			if !strings.Contains(encoded, `"credential_source":"live"`) || strings.Contains(encoded, "synthetic-") || strings.Contains(encoded, root) || strings.Contains(encoded, "workspace") {
+				t.Fatal("live JSON lost provenance or exposed private credential details")
+			}
+			if provider == "codex" && row.Usage.AccountID != "workspace" {
+				t.Fatal("rendering changed the workspace bound to the live measurement")
+			}
+		})
+	}
+}
+
+func TestMonitorLiveRejectsUnprovenOrUnsupportedNativeGrant(t *testing.T) {
+	for _, change := range []string{"refresh token", "workspace", "keyring", "custom backend", "expired", "missing Claude proof"} {
+		t.Run(change, func(t *testing.T) {
+			provider := "codex"
+			if change == "missing Claude proof" {
+				provider = "claude"
+			}
+			vault, files, root := monitorLiveFixture(t, provider)
+			livePath := files.Files[0].Path
+			data, err := os.ReadFile(livePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch change {
+			case "refresh token":
+				data = []byte(strings.ReplaceAll(string(data), "synthetic-renewal", "synthetic-unrelated"))
+			case "workspace":
+				data = []byte(strings.ReplaceAll(string(data), "workspace", "different-workspace"))
+			case "expired":
+				data = []byte(strings.ReplaceAll(string(data), "2099-01-01", "2000-01-01"))
+			case "keyring", "custom backend":
+				config := `cli_auth_credentials_store = "keyring"`
+				if change == "custom backend" {
+					config = `chatgpt_base_url = "https://unexpected.example.test"`
+				}
+				if err := os.WriteFile(filepath.Join(filepath.Dir(livePath), "config.toml"), []byte(config), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "missing Claude proof":
+				writeProfileFile(t, vault, provider, "work", "meta.json", `{}`)
+			}
+			if err := os.WriteFile(livePath, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			before, err := vaulttransfer.Capture(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			oldTransport := http.DefaultTransport
+			t.Cleanup(func() { http.DefaultTransport = oldTransport })
+			http.DefaultTransport = monitorQuotaTransport(func(*http.Request) (*http.Response, error) {
+				t.Error("an unproven or unsupported grant reached the network")
+				return nil, errors.New("unexpected request")
+			})
+			mon := NewMonitor(WithVault(vault), WithProviders([]string{provider}), WithProfile("work"), WithCredentialSource(CredentialSourceLive), WithHealthStore(nil))
+			if err := mon.Refresh(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			row := mon.GetProfile(provider, "work")
+			if row == nil || row.CredentialSource != CredentialSourceLive || row.Usage == nil || row.Usage.NumericQuotaKnown() || row.Usage.Error == "" || row.Alert != nil || before.Check() != nil {
+				t.Fatalf("unusable native account produced a measurement or mutation: %+v", row)
+			}
+		})
+	}
+}
+
+func TestMonitorLiveDiscardsChangedOrCanceledMeasurement(t *testing.T) {
+	for _, change := range []string{"native credential", "native policy", "saved credential", "cancel"} {
+		t.Run(change, func(t *testing.T) {
+			vault, files, _ := monitorLiveFixture(t, "codex")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			oldTransport := http.DefaultTransport
+			t.Cleanup(func() { http.DefaultTransport = oldTransport })
+			http.DefaultTransport = monitorQuotaTransport(func(req *http.Request) (*http.Response, error) {
+				path, body := files.Files[0].Path, `{"tokens":{"access_token":"synthetic-replacement"}}`
+				switch change {
+				case "native policy":
+					path, body = filepath.Join(filepath.Dir(path), "config.toml"), `cli_auth_credentials_store = "keyring"`
+				case "saved credential":
+					path = vault.BackupPath("codex", "work", "auth.json")
+				case "cancel":
+					cancel()
+				}
+				if change != "cancel" {
+					if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+						t.Error(err)
+					}
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"rate_limit":{"primary_window":{"used_percent":100}}}`)), Request: req}, nil
+			})
+			mon := NewMonitor(WithVault(vault), WithProviders([]string{"codex"}), WithProfile("work"), WithCredentialSource(CredentialSourceLive), WithHealthStore(nil))
+			if err := mon.Refresh(ctx); err != nil {
+				t.Fatal(err)
+			}
+			row := mon.GetProfile("codex", "work")
+			if row == nil || row.Usage == nil || row.Usage.NumericQuotaKnown() || row.Usage.PrimaryWindow != nil || row.Alert != nil || row.Usage.Error == "" {
+				t.Fatalf("invalidated native quota survived publication: %+v", row)
+			}
+		})
+	}
+}
+
+func TestMonitorSelectionValidationAndSavedFilter(t *testing.T) {
+	for _, tc := range []struct {
+		source, name string
+		providers    []string
+	}{
+		{source: "unknown", providers: []string{"codex"}, name: "work"},
+		{source: CredentialSourceLive, providers: []string{"codex"}},
+		{source: CredentialSourceLive, providers: []string{"claude", "codex"}, name: "work"},
+		{source: CredentialSourceLive, providers: []string{"codex", "codex"}, name: "work"},
+		{source: CredentialSourceLive, providers: []string{"gemini"}, name: "work"},
+		{source: CredentialSourceLive, name: "work"},
+		{source: CredentialSourceSaved, name: ".hidden"},
+		{source: CredentialSourceSaved, name: "_caam-vault-backup~private"},
+		{source: CredentialSourceSaved, name: "../other"},
+	} {
+		mon := NewMonitor(WithVault(nil), WithCredentialSource(tc.source), WithProviders(tc.providers), WithProfile(tc.name), WithHealthStore(nil))
+		if err := mon.Refresh(t.Context()); err == nil || strings.Contains(err.Error(), "vault is nil") {
+			t.Fatalf("invalid selection reached vault access: %+v, %v", tc, err)
+		}
+	}
+	vault := authfile.NewVault(t.TempDir())
+	for _, name := range []string{"work", "other"} {
+		writeProfileFile(t, vault, "codex", name, "auth.json", `{"tokens":{"access_token":"synthetic-saved"}}`)
+	}
+	var names []string
+	mon := NewMonitor(WithVault(vault), WithProviders([]string{"codex"}), WithProfile("work"), WithHealthStore(nil), WithFetcher(monitorFetchFunc(func(_ context.Context, provider, name string, _ *usage.SavedQuotaCredential) (*usage.UsageInfo, error) {
+		names = append(names, name)
+		return &usage.UsageInfo{Provider: provider, PrimaryWindow: &usage.UsageWindow{UsedPercent: 25}}, nil
+	})))
+	if err := mon.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	row := mon.GetProfile("codex", "work")
+	if len(names) != 1 || names[0] != "work" || len(mon.GetState().Profiles) != 1 || row == nil || row.CredentialSource != CredentialSourceSaved {
+		t.Fatal("saved selection queried an unselected profile or lost default provenance")
+	}
+}
 
 func TestMonitorCursorHealthTracksCredentialReplacement(t *testing.T) {
 	root := t.TempDir()
@@ -360,10 +601,10 @@ func TestMonitorRefreshQuotaMeasurements(t *testing.T) {
 			brief := NewBriefRenderer().Render(state)
 			table := NewTableRenderer().Render(state)
 			if tc.known {
-				if !strings.HasPrefix(brief, fmt.Sprintf("%s:%.0f%%", tc.provider, tc.percent)) || !strings.Contains(table, fmt.Sprintf("%3.0f%%", tc.percent)) {
+				if !strings.HasPrefix(brief, fmt.Sprintf("saved %s:%.0f%%", tc.provider, tc.percent)) || !strings.Contains(table, fmt.Sprintf("%3.0f%%", tc.percent)) {
 					t.Errorf("measured percent=%v missing from brief=%q or table:\n%s", tc.percent, brief, table)
 				}
-			} else if brief != tc.provider+":?" || !strings.Contains(table, "no usage:") || strings.Contains(table, "  0%") {
+			} else if brief != "saved "+tc.provider+":?" || !strings.Contains(table, "no usage:") || strings.Contains(table, "  0%") {
 				t.Errorf("unknown quota misrepresented: brief=%q table:\n%s", brief, table)
 			}
 
@@ -514,7 +755,7 @@ func TestMonitorDiscardsQuotaWhenSavedAccountChanges(t *testing.T) {
 				t.Fatalf("changed account retained quota: requests=%d row=%+v", requests, row)
 			}
 			state := mon.GetState()
-			if NewBriefRenderer().Render(state) != "codex:?" || NewAlertRenderer(80).Render(state) != "" || strings.Contains(NewJSONRenderer(false).Render(state), "usage_percent") {
+			if NewBriefRenderer().Render(state) != "saved codex:?" || NewAlertRenderer(80).Render(state) != "" || strings.Contains(NewJSONRenderer(false).Render(state), "usage_percent") {
 				t.Fatal("changed account produced numeric headroom or a switch alert")
 			}
 		})
@@ -610,61 +851,141 @@ func TestMonitorBoundsAllProviderRequestsAndCancelsQueuedProfiles(t *testing.T) 
 }
 
 func TestMonitorRechecksFinishedAccountsBeforePublishingBatch(t *testing.T) {
-	vault := authfile.NewVault(t.TempDir())
-	for _, name := range []string{"fast", "slow"} {
-		writeProfileFile(t, vault, "codex", name, "auth.json", `{"tokens":{"access_token":"synthetic-original"}}`)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	started := make(chan string, 2)
-	release := make(chan struct{})
-	fetcher := monitorFetchFunc(func(ctx context.Context, provider, name string, _ *usage.SavedQuotaCredential) (*usage.UsageInfo, error) {
-		started <- name
-		if name == "slow" {
-			select {
-			case <-release:
-			case <-ctx.Done():
-				return nil, ctx.Err()
+	for _, cancelBatch := range []bool{false, true} {
+		t.Run(fmt.Sprintf("canceled=%t", cancelBatch), func(t *testing.T) {
+			vault := authfile.NewVault(t.TempDir())
+			for _, name := range []string{"fast", "slow"} {
+				writeProfileFile(t, vault, "codex", name, "auth.json", `{"tokens":{"access_token":"synthetic-original"}}`)
 			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			started := make(chan string, 2)
+			release := make(chan struct{})
+			fetcher := monitorFetchFunc(func(ctx context.Context, provider, name string, _ *usage.SavedQuotaCredential) (*usage.UsageInfo, error) {
+				started <- name
+				if name == "slow" {
+					select {
+					case <-release:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				return &usage.UsageInfo{Provider: provider, PrimaryWindow: &usage.UsageWindow{UsedPercent: 100}}, nil
+			})
+			mon := NewMonitor(WithVault(vault), WithProviders([]string{"codex"}), WithHealthStore(nil), WithFetcher(fetcher))
+			done := make(chan error, 1)
+			go func() { done <- mon.Refresh(ctx) }()
+			for i := 0; i < 2; i++ {
+				select {
+				case <-started:
+				case <-time.After(5 * time.Second):
+					t.Fatal("quota requests did not start")
+				}
+			}
+			// fetchProfile returns its concurrency slot only after its final source
+			// check. The slow request owns the sole remaining slot at this boundary.
+			deadline := time.Now().Add(5 * time.Second)
+			for len(mon.slots) != 1 {
+				if time.Now().After(deadline) {
+					t.Fatal("fast quota request did not complete")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			if cancelBatch {
+				cancel()
+			} else {
+				writeProfileFile(t, vault, "codex", "fast", "auth.json", `{"tokens":{"access_token":"synthetic-replacement"}}`)
+			}
+			close(release)
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("quota batch did not complete")
+			}
+			fast := mon.GetProfile("codex", "fast")
+			slow := mon.GetProfile("codex", "slow")
+			wantError := usage.ErrSavedQuotaChanged.Error()
+			if cancelBatch {
+				wantError = context.Canceled.Error()
+			}
+			if fast == nil || fast.Usage.NumericQuotaKnown() || fast.Usage.PrimaryWindow != nil || fast.Alert != nil || fast.Usage.Error != wantError {
+				t.Fatal("a completed measurement survived a changed login or canceled batch")
+			}
+			if cancelBatch {
+				if slow == nil || slow.Usage.NumericQuotaKnown() || slow.Alert != nil {
+					t.Fatal("canceled slow request retained numeric quota")
+				}
+			} else if slow == nil || !slow.Usage.NumericQuotaKnown() || slow.Alert == nil {
+				t.Fatal("unchanged account lost its measured quota")
+			}
+		})
+	}
+}
+
+func TestMonitorLiveIdentitySharesSlotsAndQueuedCancellation(t *testing.T) {
+	vault, _, _ := monitorLiveFixture(t, "claude")
+	mon := NewMonitor(WithVault(vault), WithProviders([]string{"claude"}), WithProfile("work"), WithCredentialSource(CredentialSourceLive), WithHealthStore(nil))
+	oldTransport := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = oldTransport })
+	started := make(chan struct{}, 5)
+	var requests atomic.Int32
+	http.DefaultTransport = monitorQuotaTransport(func(req *http.Request) (*http.Response, error) {
+		requests.Add(1)
+		if req.URL.Host != "api.anthropic.com" || req.URL.Path != "/api/oauth/profile" {
+			t.Error("canceled identity request advanced to quota")
 		}
-		return &usage.UsageInfo{Provider: provider, PrimaryWindow: &usage.UsageWindow{UsedPercent: 100}}, nil
+		started <- struct{}{}
+		<-req.Context().Done()
+		return nil, req.Context().Err()
 	})
-	mon := NewMonitor(WithVault(vault), WithProviders([]string{"codex"}), WithHealthStore(nil), WithFetcher(fetcher))
-	done := make(chan error, 1)
-	go func() { done <- mon.Refresh(ctx) }()
-	for i := 0; i < 2; i++ {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 4)
+	for i := 0; i < 4; i++ {
+		go func() { done <- mon.Refresh(ctx) }()
+	}
+	for i := 0; i < 4; i++ {
 		select {
 		case <-started:
 		case <-time.After(5 * time.Second):
-			t.Fatal("quota requests did not start")
+			t.Fatal("identity reads did not fill the shared slots")
 		}
 	}
-	// fetchProfile returns its concurrency slot only after its final source
-	// check. The slow request owns the sole remaining slot at this boundary.
-	deadline := time.Now().Add(5 * time.Second)
-	for len(mon.slots) != 1 {
-		if time.Now().After(deadline) {
-			t.Fatal("fast quota request did not complete")
-		}
-		time.Sleep(time.Millisecond)
-	}
-	writeProfileFile(t, vault, "codex", "fast", "auth.json", `{"tokens":{"access_token":"synthetic-replacement"}}`)
-	close(release)
+	queued, cancelQueued := context.WithCancel(t.Context())
+	defer cancelQueued()
+	queuedDone := make(chan error, 1)
+	go func() { queuedDone <- mon.Refresh(queued) }()
 	select {
-	case err := <-done:
+	case <-started:
+		t.Fatal("live identity read escaped the four-request bound")
+	case <-time.After(30 * time.Millisecond):
+	}
+	cancelQueued()
+	select {
+	case err := <-queuedDone:
 		if err != nil {
 			t.Fatal(err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("quota batch did not complete")
+		t.Fatal("queued live read did not cancel")
 	}
-	fast := mon.GetProfile("codex", "fast")
-	slow := mon.GetProfile("codex", "slow")
-	if fast == nil || fast.Usage.NumericQuotaKnown() || fast.Alert != nil || fast.Usage.Error != usage.ErrSavedQuotaChanged.Error() {
-		t.Fatal("a completed measurement was published under a replacement login")
+	cancel()
+	for i := 0; i < 4; i++ {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("canceled identity read did not finish")
+		}
 	}
-	if slow == nil || !slow.Usage.NumericQuotaKnown() || slow.Alert == nil {
-		t.Fatal("unchanged account lost its measured quota")
+	row := mon.GetProfile("claude", "work")
+	if requests.Load() != 4 || row == nil || row.Usage.NumericQuotaKnown() || row.Alert != nil || row.CredentialSource != CredentialSourceLive {
+		t.Fatal("canceled native work produced extra requests or lost provenance")
 	}
 }
 

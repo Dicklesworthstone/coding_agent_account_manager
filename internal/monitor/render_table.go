@@ -41,6 +41,7 @@ func (r *TableRenderer) Render(state *MonitorState) string {
 	} else {
 		keys := sortProfileKeys(state)
 		currentProvider := ""
+		currentSource := ""
 		now := time.Now()
 
 		for _, key := range keys {
@@ -49,9 +50,10 @@ func (r *TableRenderer) Render(state *MonitorState) string {
 				continue
 			}
 
-			if p.Provider != currentProvider {
+			if p.Provider != currentProvider || profileCredentialSource(p) != currentSource {
 				currentProvider = p.Provider
-				provHeader := fmt.Sprintf("  %s", strings.ToUpper(p.Provider))
+				currentSource = profileCredentialSource(p)
+				provHeader := fmt.Sprintf("  %s (%s credentials)", strings.ToUpper(p.Provider), currentSource)
 				writeLine(&b, innerWidth, provHeader)
 			}
 

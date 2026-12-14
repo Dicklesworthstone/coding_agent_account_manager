@@ -3,6 +3,8 @@ package cmd
 import (
 	"bytes"
 	"encoding/json"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +12,8 @@ import (
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/testutil"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/vaulttransfer"
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -93,6 +97,106 @@ func executePrecheckCommand(args ...string) (string, error) {
 // =============================================================================
 // Monitor Command E2E Tests
 // =============================================================================
+
+type monitorCommandTransport func(*http.Request) (*http.Response, error)
+
+func (f monitorCommandTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestMonitorLiveSelectionRejectsBeforeStorage(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("CAAM_HOME", filepath.Join(root, "caam"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "data"))
+	t.Setenv("HOME", filepath.Join(root, "native"))
+	t.Setenv("CODEX_HOME", filepath.Join(root, "native", "codex"))
+	before, err := vaulttransfer.Capture(root)
+	require.NoError(t, err)
+	for _, args := range [][]string{
+		{"--source", "unknown"},
+		{"--source", "live", "--provider", "codex"},
+		{"--source", "live", "--profile", "work"},
+		{"--source", "live", "--provider", "claude,codex", "--profile", "work"},
+		{"--source", "live", "--provider", "gemini", "--profile", "work"},
+		{"--source", "saved", "--profile", "../outside"},
+		{"--source", "saved", "--profile", "_caam-vault-backup~private"},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			cmd := &cobra.Command{Use: "caam", PersistentPreRunE: func(*cobra.Command, []string) error {
+				t.Error("invalid monitor selection ran parent startup")
+				return nil
+			}}
+			cmd.AddCommand(newMonitorCommand())
+			cmd.SetContext(t.Context())
+			var output bytes.Buffer
+			cmd.SetOut(&output)
+			cmd.SetErr(&output)
+			cmd.SetArgs(append(append([]string{"monitor"}, args...), "--once", "--format", "json"))
+			require.Error(t, cmd.Execute())
+			require.NoError(t, before.Check(), "invalid selection initialized credential or database storage")
+			assert.NotContains(t, output.String(), "Warning: could not open database")
+		})
+	}
+}
+
+func TestMonitorLiveCommandMeasuresOnlySelectedNativeGrant(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("CAAM_HOME", filepath.Join(root, "caam"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "data"))
+	t.Setenv("HOME", filepath.Join(root, "native"))
+	t.Setenv("CODEX_HOME", filepath.Join(root, "native", "codex"))
+	v := authfile.NewVault(authfile.DefaultVaultPath())
+	files := authfile.CodexAuthFiles()
+	savedPath := v.BackupPath("codex", "work", "auth.json")
+	nativePath := files.Files[0].Path
+	for path, body := range map[string]string{
+		savedPath:  `{"tokens":{"access_token":"synthetic-old","refresh_token":"synthetic-renewal","account_id":"workspace","expires_at":"2000-01-01T00:00:00Z"}}`,
+		nativePath: `{"tokens":{"access_token":"synthetic-native","refresh_token":"synthetic-renewal","account_id":"workspace","expires_at":"2099-01-01T00:00:00Z"}}`,
+		v.BackupPath("codex", "other", "auth.json"): `{"tokens":{"access_token":"synthetic-unselected"}}`,
+	} {
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0700))
+		require.NoError(t, os.WriteFile(path, []byte(body), 0600))
+	}
+	before, err := vaulttransfer.Capture(root)
+	require.NoError(t, err)
+	previous := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	requests := 0
+	http.DefaultTransport = monitorCommandTransport(func(req *http.Request) (*http.Response, error) {
+		requests++
+		assert.Equal(t, http.MethodGet, req.Method)
+		assert.Equal(t, "https://chatgpt.com/backend-api/wham/usage", req.URL.String())
+		assert.Equal(t, "Bearer synthetic-native", req.Header.Get("Authorization"))
+		assert.Equal(t, "workspace", req.Header.Get("ChatGPT-Account-Id"))
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"rate_limit":{"primary_window":{"used_percent":25}}}`)), Request: req}, nil
+	})
+	cmd := &cobra.Command{Use: "caam", PersistentPreRunE: func(*cobra.Command, []string) error {
+		t.Error("live monitoring ran parent credential migration or warnings")
+		return nil
+	}}
+	cmd.AddCommand(newMonitorCommand())
+	cmd.SetContext(t.Context())
+	var output bytes.Buffer
+	cmd.SetOut(&output)
+	cmd.SetErr(&output)
+	cmd.SetArgs([]string{"monitor", "--source", "live", "--provider", "codex", "--profile", "work", "--format", "json", "--once"})
+	require.NoError(t, cmd.Execute())
+	var response struct {
+		Profiles []struct {
+			Name   string  `json:"profile_name"`
+			Source string  `json:"credential_source"`
+			Used   float64 `json:"usage_percent"`
+		} `json:"profiles"`
+	}
+	require.NoError(t, json.Unmarshal(output.Bytes(), &response))
+	require.Len(t, response.Profiles, 1)
+	assert.Equal(t, "work", response.Profiles[0].Name)
+	assert.Equal(t, "live", response.Profiles[0].Source)
+	assert.Equal(t, 25.0, response.Profiles[0].Used)
+	assert.Equal(t, 1, requests)
+	assert.NotContains(t, output.String(), "synthetic-")
+	require.NoError(t, before.Check(), "live monitor wrote credentials, health metadata, or a usage database")
+}
 
 func TestE2E_MonitorTableFormat(t *testing.T) {
 	h := testutil.NewHarness(t)

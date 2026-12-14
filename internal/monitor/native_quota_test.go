@@ -104,7 +104,7 @@ printf '%s\n' '{"status":"SUCCESS","num_turns":0,"usage":{"total_tokens":0},"com
 		t.Fatalf("Antigravity scoped quota was omitted or misreported: %+v", row)
 	}
 	state := mon.GetState()
-	if NewBriefRenderer().Render(state) != "agy:90%^" || !strings.Contains(NewTableRenderer().Render(state), "90%") || !strings.Contains(NewJSONRenderer(false).Render(state), `"usage_percent":90`) {
+	if NewBriefRenderer().Render(state) != "saved agy:90%^" || !strings.Contains(NewTableRenderer().Render(state), "90%") || !strings.Contains(NewJSONRenderer(false).Render(state), `"usage_percent":90`) {
 		t.Fatal("Antigravity quota did not reach every monitor output")
 	}
 	captured, err := os.ReadFile(os.Getenv("CAAM_MONITOR_CAPTURE"))

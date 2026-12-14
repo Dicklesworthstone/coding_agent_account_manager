@@ -30,6 +30,7 @@ func (r *AlertRenderer) Render(state *MonitorState) string {
 		if p == nil {
 			continue
 		}
+		key = profileCredentialSource(p) + "/" + key
 
 		percent := usagePercent(p.Usage)
 		if percent < threshold {
@@ -53,6 +54,7 @@ func (r *AlertRenderer) Render(state *MonitorState) string {
 			tag := alertEmoji(alertLevel)
 			timeStr := now.Format("2006-01-02 15:04:05")
 			msg := fmt.Sprintf("[%s] %s %s/%s at %.0f%%", timeStr, tag, p.Provider, p.ProfileName, percent)
+			msg += " (" + profileCredentialSource(p) + " credentials)"
 			msg = strings.TrimSpace(msg)
 			if alertLevel == AlertExhausted {
 				msg += " - SWITCH RECOMMENDED"

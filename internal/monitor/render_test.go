@@ -50,6 +50,25 @@ func TestBriefRendererLength(t *testing.T) {
 	}
 }
 
+func TestBriefRendererPreservesEveryProviderWithSource(t *testing.T) {
+	state := &MonitorState{Profiles: make(map[string]*ProfileState)}
+	providers := []string{"claude", "codex", "gemini", "grok", "opencode", "cursor", "agy"}
+	for _, provider := range providers {
+		row := buildProfile(provider, "work", 100)
+		row.Usage.QuotaStatus = usage.QuotaOK
+		state.Profiles[provider+"/work"] = row
+	}
+	output := NewBriefRenderer().Render(state)
+	if len(output) > 80 || !strings.HasPrefix(output, "saved ") {
+		t.Fatalf("brief output lost its compact source annotation: %q", output)
+	}
+	for _, provider := range providers {
+		if !strings.Contains(output, provider+":100%") {
+			t.Fatalf("brief output dropped %s: %q", provider, output)
+		}
+	}
+}
+
 func TestJSONRendererValid(t *testing.T) {
 	state := buildTestState(55)
 	renderer := NewJSONRenderer(false)
@@ -67,6 +86,64 @@ func TestJSONRendererValid(t *testing.T) {
 	}
 	if len(payload.Profiles) != 1 {
 		t.Fatalf("profiles length = %d, want 1", len(payload.Profiles))
+	}
+	if payload.Profiles[0]["credential_source"] != CredentialSourceSaved {
+		t.Fatal("default JSON omitted saved credential provenance")
+	}
+}
+
+func TestMonitorRenderShowsCredentialSource(t *testing.T) {
+	state := buildTestState(95)
+	alerts := NewAlertRenderer(80)
+	for _, source := range []string{CredentialSourceSaved, CredentialSourceLive} {
+		state.Profiles["claude/alice"].CredentialSource = source
+		if output := NewTableRenderer().Render(state); !strings.Contains(output, "CLAUDE ("+source+" credentials)") {
+			t.Fatalf("table hid the credential source: %q", output)
+		}
+		if output := NewBriefRenderer().Render(state); !strings.HasPrefix(output, source+" ") {
+			t.Fatalf("brief output hid the credential source: %q", output)
+		}
+		if output := alerts.Render(state); !strings.Contains(output, "("+source+" credentials)") {
+			t.Fatalf("alert hid or deduplicated a different credential source: %q", output)
+		}
+		if output := NewJSONRenderer(false).Render(state); !strings.Contains(output, `"credential_source":"`+source+`"`) {
+			t.Fatalf("JSON hid the credential source: %q", output)
+		}
+	}
+}
+
+func TestMonitorJSONOmitsAccountIdentityWithoutMutatingState(t *testing.T) {
+	for _, source := range []string{CredentialSourceSaved, CredentialSourceLive} {
+		t.Run(source, func(t *testing.T) {
+			state := buildTestState(25)
+			row := state.Profiles["claude/alice"]
+			row.CredentialSource = source
+			row.Usage.AccountID = "private-provider-account"
+			original := row.Usage
+			for _, pretty := range []bool{false, true} {
+				output := NewJSONRenderer(pretty).Render(state)
+				var payload struct {
+					Profiles []struct {
+						ProfileName      string          `json:"profile_name"`
+						CredentialSource string          `json:"credential_source"`
+						UsagePercent     float64         `json:"usage_percent"`
+						Usage            usage.UsageInfo `json:"usage"`
+					} `json:"profiles"`
+				}
+				if err := json.Unmarshal([]byte(output), &payload); err != nil {
+					t.Fatal(err)
+				}
+				if len(payload.Profiles) != 1 || payload.Profiles[0].ProfileName != "alice" || payload.Profiles[0].CredentialSource != source || payload.Profiles[0].UsagePercent != 25 || !payload.Profiles[0].Usage.NumericQuotaKnown() {
+					t.Fatalf("JSON lost the measured account or source: %s", output)
+				}
+				if strings.Contains(output, "account_id") || strings.Contains(output, "private-provider-account") {
+					t.Fatal("monitor JSON exposed the provider account identity")
+				}
+				if row.Usage != original || row.Usage.AccountID != "private-provider-account" {
+					t.Fatal("JSON rendering changed the bound in-memory observation")
+				}
+			}
+		})
 	}
 }
 
@@ -168,7 +245,7 @@ func TestMonitorRenderRejectsPartialAndProjectedMeasurements(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			state := buildTestState(0)
 			state.Profiles["claude/alice"].Usage = tc.info
-			if got := NewBriefRenderer().Render(state); got != "claude:?" {
+			if got := NewBriefRenderer().Render(state); got != "saved claude:?" {
 				t.Errorf("unknown measurement brief=%q", got)
 			}
 			if got := NewTableRenderer().Render(state); !strings.Contains(got, "no usage") || strings.Contains(got, "  0%") {
@@ -190,7 +267,7 @@ func TestMonitorRenderPreservesStricterMeasurement(t *testing.T) {
 	state.Profiles["claude/unknown"] = &ProfileState{
 		Provider: "claude", ProfileName: "unknown", Usage: &usage.UsageInfo{Provider: "claude", Error: "request failed"},
 	}
-	if got := NewBriefRenderer().Render(state); got != "claude:100%^" {
+	if got := NewBriefRenderer().Render(state); got != "saved claude:100%^" {
 		t.Errorf("brief understated measured restriction: %q", got)
 	}
 	if got := NewTableRenderer().Render(state); !strings.Contains(got, "100%") || !strings.Contains(got, "no usage: request failed") {
