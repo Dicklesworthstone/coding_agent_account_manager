@@ -52,7 +52,7 @@ func TestRunOpenCodeV2RootStartupLeavesUnrelatedStoresUntouched(t *testing.T) {
 				t.Fatal("native run modified the legacy store")
 			}
 			t.Setenv("CAAM_OPENCODE_LEGACY", "1")
-			if isOpenCodeDatabaseRun(cmd, cmd.Flags().Args()) {
+			if isOpenCodeDatabaseCommand(cmd, cmd.Flags().Args()) {
 				t.Fatal("explicit legacy mode lost its vault startup path")
 			}
 		})

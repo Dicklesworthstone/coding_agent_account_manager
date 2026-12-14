@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -57,6 +58,15 @@ func (e EnvironmentChanges) CheckUnchanged(ctx context.Context) error {
 // environment. Callers retain the check through command construction.
 type ProfileEnvironmentCapturer interface {
 	CaptureEnvironment(context.Context, *profile.Profile) (map[string]string, func() error, error)
+}
+
+// RunCommandPreparer applies a provider's managed-session policy after the
+// caller has selected the environment and directory, but before process start.
+// Implementations may prepare arguments, cancellation and cleanup deadlines.
+// They must not start a process, modify credentials, or replace the captured
+// environment. Shell/environment exports deliberately do not use this hook.
+type RunCommandPreparer interface {
+	PrepareRunCommand(context.Context, *exec.Cmd) error
 }
 
 // NativeLaunchPlan binds a managed native launch to its captured credential

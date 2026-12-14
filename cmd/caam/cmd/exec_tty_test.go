@@ -1,12 +1,74 @@
 package cmd
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/exec"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/opencode"
+	"github.com/spf13/cobra"
 )
+
+func TestExecOpenCodeUsesManagedSessionAndCallerContext(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX native executable fixture")
+	}
+	for _, canceled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("canceled=%v", canceled), func(t *testing.T) {
+			previousStore, previousRegistry, previousRunner := profileStore, registry, runner
+			t.Cleanup(func() { profileStore, registry, runner = previousStore, previousRegistry, previousRunner })
+			profileStore = profile.NewStore(t.TempDir())
+			registry = provider.NewRegistry()
+			registry.Register(opencode.New())
+			runner = exec.NewRunner(registry)
+			prof, err := profileStore.Create("opencode", "work", "api-key")
+			if err != nil {
+				t.Fatal(err)
+			}
+			bin, marker := t.TempDir(), filepath.Join(t.TempDir(), "native-args")
+			script := `#!/bin/sh
+set -eu
+test -f "$HOME/../.lock"
+printf '%s\n' "$@" > "$CAAM_TEST_EXEC_ARGS"
+`
+			if err := os.WriteFile(filepath.Join(bin, "opencode"), []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("CAAM_OPENCODE_LEGACY", "")
+			t.Setenv("CAAM_TEST_EXEC_ARGS", marker)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if canceled {
+				cancel()
+			}
+			command := &cobra.Command{}
+			command.Flags().Bool("no-lock", false, "")
+			command.SetContext(ctx)
+			err = execCmd.RunE(command, []string{"opencode", prof.Name, "run", "literal prompt", ""})
+			if canceled {
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("exec ignored caller cancellation: %v", err)
+				}
+				if _, err := os.Stat(marker); !os.IsNotExist(err) {
+					t.Fatal("canceled exec launched the native child")
+				}
+			} else if data, readErr := os.ReadFile(marker); err != nil || readErr != nil || string(data) != "--standalone\nrun\nliteral prompt\n\n" {
+				t.Fatalf("native session arguments changed: %q, run=%v read=%v", data, err, readErr)
+			}
+			if _, err := os.Stat(prof.LockPath()); !os.IsNotExist(err) {
+				t.Fatal("exec left its profile session reserved")
+			}
+		})
+	}
+}
 
 // TestExitCode verifies issue #36: a wrapped tool's real exit code is propagated
 // to the process exit code, instead of being flattened to 1.

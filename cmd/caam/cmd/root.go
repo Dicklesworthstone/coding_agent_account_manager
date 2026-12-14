@@ -171,7 +171,7 @@ Run 'caam' without arguments to launch the interactive TUI.`,
 		}
 		// The first-run wizard migrates only after validating the requested
 		// profile, providers and configuration. Inspection never migrates.
-		if !isFirstRunWizard(cmd) && !isEnvironmentExport(cmd) && !isReadOnlyDiscovery(cmd) && !isOpenCodeDatabaseRun(cmd, args) {
+		if !isFirstRunWizard(cmd) && !isEnvironmentExport(cmd) && !isReadOnlyDiscovery(cmd) && !isOpenCodeDatabaseCommand(cmd, args) {
 			migrateLegacyData(cmd)
 		}
 
@@ -231,10 +231,10 @@ func isFirstRunWizard(cmd *cobra.Command) bool {
 	return cmd.Parent() == cmd.Root() && (cmd.Name() == "init" || cmd.Name() == "setup")
 }
 
-// Database-backed OpenCode runs select their native or isolated store directly.
-// Starting one must not migrate unrelated vault logins or inspect their tokens.
-func isOpenCodeDatabaseRun(cmd *cobra.Command, args []string) bool {
-	return cmd.Name() == "run" && cmd.Parent() == cmd.Root() && len(args) > 0 &&
+// Database-backed OpenCode commands select their native or isolated store
+// directly. They must not migrate unrelated vault logins or inspect their tokens.
+func isOpenCodeDatabaseCommand(cmd *cobra.Command, args []string) bool {
+	return (cmd.Name() == "run" || cmd.Name() == "next") && cmd.Parent() == cmd.Root() && len(args) > 0 &&
 		strings.EqualFold(args[0], "opencode") && os.Getenv("CAAM_OPENCODE_LEGACY") != "1"
 }
 
@@ -270,7 +270,7 @@ func ExitCode(err error) int {
 // - Already doing validation (validate, doctor)
 // - JSON output mode (warnings would corrupt output)
 func shouldShowWarnings(cmd *cobra.Command) bool {
-	if isEnvironmentExport(cmd) || isReadOnlyDiscovery(cmd) || isOpenCodeDatabaseRun(cmd, cmd.Flags().Args()) {
+	if isEnvironmentExport(cmd) || isReadOnlyDiscovery(cmd) || isOpenCodeDatabaseCommand(cmd, cmd.Flags().Args()) {
 		return false
 	}
 	// Skip for commands that don't benefit from warnings
@@ -309,6 +309,12 @@ func shouldShowWarnings(cmd *cobra.Command) bool {
 func isReadOnlyDiscovery(cmd *cobra.Command) bool {
 	if cmd.Name() == "status" && cmd.Parent() == cmd.Root() {
 		return true // Inspecting native authentication must not migrate stores.
+	}
+	if cmd.Name() == "limits" && cmd.Parent() == cmd.Root() {
+		source, _ := cmd.Flags().GetString("source")
+		if strings.EqualFold(strings.TrimSpace(source), "live") {
+			return true // Explicit native quota reads never publish or refresh logins.
+		}
 	}
 	// Profile shells consume the same read-only environment as `caam env`.
 	// Starting one must not migrate the store or refresh unrelated logins.
@@ -2776,7 +2782,10 @@ Examples:
 			return isolatedProfileLoadError(tool, name, err)
 		}
 
-		ctx := context.Background()
+		ctx := cmd.Context()
+		if ctx == nil {
+			ctx = context.Background()
+		}
 		noLock, _ := cmd.Flags().GetBool("no-lock")
 
 		runErr := runner.Run(ctx, exec.RunOptions{

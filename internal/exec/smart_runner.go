@@ -153,6 +153,9 @@ func NewSmartRunner(runner *Runner, opts SmartRunnerOptions) *SmartRunner {
 
 // Run executes the command with smart handoff capabilities.
 func (r *SmartRunner) Run(ctx context.Context, opts RunOptions) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if opts.Vault == nil {
 		opts.Vault = r.vault
 	}
@@ -346,6 +349,11 @@ func (r *SmartRunner) Run(ctx context.Context, opts RunOptions) (err error) {
 	cmd.Env = childEnv
 	if opts.WorkDir != "" {
 		cmd.Dir = opts.WorkDir
+	}
+	if preparer, ok := opts.Provider.(provider.RunCommandPreparer); ok {
+		if err := preparer.PrepareRunCommand(ctx, cmd); err != nil {
+			return fmt.Errorf("prepare %s command: %w", opts.Provider.ID(), err)
+		}
 	}
 
 	// Terminal proxying (issue #74): when stdin is a real terminal, the child's

@@ -28,10 +28,16 @@ Uses the configured rotation algorithm to select the next profile:
   round_robin - Sequential rotation through profiles
   random      - Random selection
 
+OpenCode V2 rotates stored accounts within one explicit --integration, in native
+account order. Use --profile to rotate a stopped isolated database. Its local
+account eligibility and cooldown checks do not use the vault algorithms.
+
 Examples:
   caam next claude      # Switch to next healthy Claude profile
   caam next codex       # Switch to next healthy Codex profile
   caam next gemini      # Switch to next healthy Gemini profile
+  caam next opencode --integration openai
+  caam next opencode --integration openai --profile work --dry-run
   caam next claude --dry-run   # Show what would be selected
   caam next claude -q   # Quiet mode, minimal output`,
 	Args: cobra.ExactArgs(1),
@@ -39,18 +45,33 @@ Examples:
 }
 
 func init() {
-	nextCmd.Flags().BoolP("dry-run", "n", false, "show next profile without switching")
-	nextCmd.Flags().BoolP("quiet", "q", false, "minimal output")
-	nextCmd.Flags().Bool("force", false, "activate even if profile is in cooldown")
-	nextCmd.Flags().String("algorithm", "", "override rotation algorithm (smart, round_robin, random)")
-	nextCmd.Flags().String("policy", "", "override rotation policy: availability (default), drain (prefer soonest-resetting usable quota; pair with --usage-aware)")
-	nextCmd.Flags().Bool("usage-aware", false, "fetch real-time rate limits to inform selection")
-	nextCmd.Flags().Bool("reload-daemon", false, "for codex: send SIGTERM to daemons serving the switched Codex home (they respawn on next use)")
+	addNextFlags(nextCmd)
 	rootCmd.AddCommand(nextCmd)
+}
+
+func addNextFlags(cmd *cobra.Command) {
+	cmd.Flags().BoolP("dry-run", "n", false, "show next profile without switching")
+	cmd.Flags().BoolP("quiet", "q", false, "minimal output; OpenCode prints the selected credential ID")
+	cmd.Flags().Bool("force", false, "activate even if profile is in cooldown")
+	cmd.Flags().String("algorithm", "", "override rotation algorithm (smart, round_robin, random)")
+	cmd.Flags().String("policy", "", "override rotation policy: availability (default), drain (prefer soonest-resetting usable quota; pair with --usage-aware)")
+	cmd.Flags().Bool("usage-aware", false, "fetch real-time rate limits to inform selection")
+	cmd.Flags().Bool("reload-daemon", false, "for codex: send SIGTERM to daemons serving the switched Codex home (they respawn on next use)")
+	cmd.Flags().String("integration", "", "for OpenCode V2: exact integration whose stored account should change")
+	cmd.Flags().String("profile", "", "for OpenCode V2: stopped isolated profile instead of the native database")
+	cmd.Flags().Bool("json", false, "for OpenCode V2: print the public selection as JSON")
 }
 
 func runNext(cmd *cobra.Command, args []string) error {
 	tool := strings.ToLower(args[0])
+	if tool == "opencode" && os.Getenv("CAAM_OPENCODE_LEGACY") != "1" {
+		return runNextOpenCode(cmd)
+	}
+	for _, name := range []string{"integration", "profile", "json"} {
+		if cmd.Flags().Changed(name) {
+			return fmt.Errorf("--%s requires OpenCode V2 rotation", name)
+		}
+	}
 	dryRun, _ := cmd.Flags().GetBool("dry-run")
 	quiet, _ := cmd.Flags().GetBool("quiet")
 	force, _ := cmd.Flags().GetBool("force")

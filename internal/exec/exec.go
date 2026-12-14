@@ -326,6 +326,9 @@ func (d *ttyErrorDetector) tripped() bool {
 
 // Run executes the AI CLI tool with profile isolation.
 func (r *Runner) Run(ctx context.Context, opts RunOptions) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := checkNativeSelection(opts); err != nil {
 		return err
 	}
@@ -416,6 +419,11 @@ func (r *Runner) Run(ctx context.Context, opts RunOptions) error {
 	// Set working directory
 	if opts.WorkDir != "" {
 		cmd.Dir = opts.WorkDir
+	}
+	if preparer, ok := opts.Provider.(provider.RunCommandPreparer); ok {
+		if err := preparer.PrepareRunCommand(ctx, cmd); err != nil {
+			return fmt.Errorf("prepare %s command: %w", opts.Provider.ID(), err)
+		}
 	}
 
 	var capture *codexSessionCapture
@@ -560,6 +568,9 @@ func (r *Runner) Run(ctx context.Context, opts RunOptions) error {
 	}
 	if stderrObserver != nil {
 		stderrObserver.Flush()
+	}
+	if err := ctx.Err(); err != nil {
+		runErr = err
 	}
 
 	if !opts.UseGlobalEnv {

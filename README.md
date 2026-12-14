@@ -2132,6 +2132,23 @@ caam opencode switch openai <credential-id> --profile work
 caam opencode activate openai work
 ```
 
+Rotate one integration to its next usable stored account:
+
+```bash
+caam next opencode --integration openai
+caam next opencode --integration openai --profile work --dry-run --json
+```
+
+V2 rotation uses native account order and the same database-specific cooldowns
+as managed retries. The integration ID is required; `--profile` selects a stopped
+isolated profile. The outgoing account may need login, so this also provides a
+manual recovery path. Backups must be usable local key or OAuth accounts; shared,
+external and login-required identities remain excluded. `--dry-run` reports the
+choice without switching, `--force` bypasses only cooldowns, and `--quiet` prints
+the selected credential ID. Explicit vault algorithm, policy, usage-aware and
+daemon-reload flags are rejected. CAAM rechecks the current selection and backup
+before switching, and verifies that other integrations retained their accounts.
+
 To sign in to a new isolated profile from scratch, run
 `caam add opencode work --integration openai --no-activate`. This leaves
 the host database unopened. Omit `--no-activate` to also select the login
@@ -2159,6 +2176,13 @@ Managed V2 runs start a private server with the chosen database and keep an
 isolated profile locked until the native child exits. They do not activate a
 legacy vault snapshot or migrate unrelated CAAM accounts at startup. Server
 attachment and persistent-service commands belong in the native OpenCode CLI.
+
+`caam exec opencode work -- run "Explain this repository"` and generated
+profile-bound shell wrappers use the same private-server session policy.
+Cancellation lets the native client join its server before CAAM releases the
+profile lock. An explicit `CAAM_OPENCODE_LEGACY=1` retains legacy client behavior.
+Profile shells and environment exports retain their existing environment-only
+contract.
 
 Without `--integration`, the command runs once and preserves all native account
 selections. To enable bounded headless retries, pass the exact integration ID

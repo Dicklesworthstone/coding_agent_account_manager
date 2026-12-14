@@ -9,9 +9,12 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
 )
 
 // RunOptions starts a private native server in the caller's project. The
@@ -29,6 +32,33 @@ type RunResult struct {
 	Started  bool
 	ExitCode int
 }
+
+// PrepareRunCommand gives ordinary isolated execution (including profile-bound
+// shell wrappers) the same private-server lifetime as caam run. Checking the
+// prepared child environment preserves an explicit legacy-client override.
+func (p *Provider) PrepareRunCommand(ctx context.Context, cmd *exec.Cmd) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if cmd == nil || len(cmd.Args) == 0 {
+		return errors.New("missing OpenCode command")
+	}
+	for _, entry := range cmd.Environ() {
+		key, value, _ := strings.Cut(entry, "=")
+		if (key == "CAAM_OPENCODE_LEGACY" || runtime.GOOS == "windows" && strings.EqualFold(key, "CAAM_OPENCODE_LEGACY")) && value == "1" {
+			return nil
+		}
+	}
+	args, err := RunArgs(cmd.Args[1:])
+	if err != nil {
+		return err
+	}
+	cmd.Args = append([]string{cmd.Args[0]}, args...)
+	configureRunCancellation(cmd)
+	return nil
+}
+
+var _ provider.RunCommandPreparer = (*Provider)(nil)
 
 // RunArgs ensures a managed launch cannot attach to a service with a different
 // database or cached login. Tokens following -- are literal native input.
@@ -124,7 +154,7 @@ func RunCommand(args []string) (command string, index int, err error) {
 			}
 			return arg, i, nil
 		case "attach", "serve", "service", "acp", "auth", "login", "logout", "session", "models", "mcp", "plugin", "stats", "pair", "reload", "machine", "api", "debug", "upgrade", "update", "uninstall":
-			return "", -1, errors.New("caam run manages OpenCode interactive or headless sessions; use OpenCode directly for management and persistent servers")
+			return "", -1, errors.New("CAAM manages OpenCode interactive or headless sessions; use its account commands or OpenCode directly for management and persistent servers")
 		default:
 			// Keep bare relative project directories usable, while continuing
 			// to reject a management subcommand later in the argument list.
@@ -167,18 +197,7 @@ func (a *Accounts) Run(ctx context.Context, opts RunOptions) (RunResult, error) 
 	cmd := exec.CommandContext(ctx, a.binary, args...)
 	cmd.Dir, cmd.Env = opts.WorkDir, a.env
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = opts.Stdin, opts.Stdout, opts.Stderr
-	// The standalone server owns a stdin lease held by its native client.
-	// SIGTERM lets OpenCode cancel work and await its private server's exit
-	// (including its three-second forced cleanup). SIGKILL skips that join,
-	// and a process-group kill misses the Rust server's detached session.
-	cmd.Cancel = func() error {
-		err := cmd.Process.Signal(syscall.SIGTERM)
-		if err == nil || errors.Is(err, os.ErrProcessDone) {
-			return err
-		}
-		return cmd.Process.Kill() // Platforms without process signal support.
-	}
-	cmd.WaitDelay = 8 * time.Second
+	configureRunCancellation(cmd)
 	if err := cmd.Start(); err != nil {
 		return result, fmt.Errorf("start OpenCode: %w", err)
 	}
@@ -206,6 +225,21 @@ func (a *Accounts) Run(ctx context.Context, opts RunOptions) (RunResult, error) 
 		result.ExitCode = 1
 	}
 	return result, nil
+}
+
+func configureRunCancellation(cmd *exec.Cmd) {
+	// The standalone server owns a stdin lease held by its native client.
+	// SIGTERM lets OpenCode cancel work and await its private server's exit
+	// (including its three-second forced cleanup). SIGKILL skips that join,
+	// and a process-group kill misses the Rust server's detached session.
+	cmd.Cancel = func() error {
+		err := cmd.Process.Signal(syscall.SIGTERM)
+		if err == nil || errors.Is(err, os.ErrProcessDone) {
+			return err
+		}
+		return cmd.Process.Kill() // Platforms without process signal support.
+	}
+	cmd.WaitDelay = 8 * time.Second
 }
 
 // CooldownScope keeps V2 account IDs separate from legacy vault names and
