@@ -549,9 +549,6 @@ func captureIsolatedClaude(profileRoot string) (*isolatedBackupSource, error) {
 		state.files[name] = file.data
 	}
 	if mode == "api-key" {
-		if _, present := state.files[claudeCredentialsFile]; present {
-			return nil, fmt.Errorf("%w: isolated Claude API-key profile selects an OAuth credential store; re-import the selected login", ErrInvalidCredentials)
-		}
 		key, helper, err := ClaudeStoredAPIKey(state.files)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrInvalidCredentials, err)

@@ -225,7 +225,7 @@ type isolatedClaudeLayout struct {
 	guards    []*isolatedSourceFile
 }
 
-func readIsolatedClaudeLayout(root string, legacy bool, credentialLimit, settingsLimit int64) (*isolatedClaudeLayout, error) {
+func readIsolatedClaudeLayout(root string, legacy bool, credentialLimit, settingsLimit int64, keyOnly bool) (*isolatedClaudeLayout, error) {
 	parent := filepath.Join(root, "xdg_config")
 	dir := filepath.Join(parent, "claude-code")
 	if legacy {
@@ -241,6 +241,19 @@ func readIsolatedClaudeLayout(root string, legacy bool, credentialLimit, setting
 		layout.dirs = append(layout.dirs, captured)
 	}
 	for _, name := range []string{".credentials.json", ".claude.json", "auth.json", "settings.json"} {
+		if keyOnly && name == claudeCredentialsFile {
+			// The presence of an OAuth cache in the selected layout is
+			// already a mode conflict. A zero read limit guards absence even
+			// at publication, without opening a different account's token.
+			path := filepath.Join(dir, name)
+			if _, err := os.Lstat(path); err == nil {
+				return nil, errors.New("isolated Claude source must select OAuth to back up an OAuth credential store; re-import the selected API key separately")
+			} else if !os.IsNotExist(err) {
+				return nil, fmt.Errorf("inspect Claude OAuth cache: %w", err)
+			}
+			layout.files = append(layout.files, &isolatedSourceFile{path: path})
+			continue
+		}
 		limit := credentialLimit
 		if name == ".claude.json" || name == "settings.json" {
 			limit = settingsLimit
@@ -366,14 +379,16 @@ func selectIsolatedClaudeLayout(root string, credentialLimit, settingsLimit int6
 	if mode == "api-key" {
 		validate = ValidateClaudeAPIKeySelection
 	}
-	xdg, err := readIsolatedClaudeLayout(root, false, credentialLimit, settingsLimit)
+	xdg, err := readIsolatedClaudeLayout(root, false, credentialLimit, settingsLimit, mode == "api-key")
 	if err != nil {
 		return nil, nil, err
 	}
 	if err := validate(xdg.data()); err != nil {
 		return nil, nil, err
 	}
-	legacy, err := readIsolatedClaudeLayout(root, true, credentialLimit, settingsLimit)
+	// An unselected legacy store can still supply evidence of an account
+	// conflict. Only apply the mode check to the effective layout.
+	legacy, err := readIsolatedClaudeLayout(root, true, credentialLimit, settingsLimit, mode == "api-key" && !xdg.hasAuth())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -432,7 +447,7 @@ func validateIsolatedClaudeMetadata(data []byte, root string) error {
 		return err
 	}
 	if mode != "oauth" && mode != "api-key" {
-		return fmt.Errorf("isolated source must explicitly select OAuth or a stored API key; cached files in other profile modes cannot be imported")
+		return fmt.Errorf("isolated source must select OAuth or a stored API key explicitly; cached files in other profile modes cannot be imported")
 	}
 	return nil
 }

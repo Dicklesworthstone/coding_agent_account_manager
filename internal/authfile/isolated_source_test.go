@@ -133,6 +133,30 @@ func TestIsolatedSourceDirectoryIdentity(t *testing.T) {
 	}
 }
 
+func TestIsolatedClaudeAPIKeyRejectsOAuthBeforeOpeningCache(t *testing.T) {
+	for _, path := range []string{"xdg_config/claude-code", "home/.claude"} {
+		t.Run(path, func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, path)
+			putIsolatedTestFile(t, filepath.Join(dir, "settings.json"), `{"env":{"ANTHROPIC_API_KEY":"SYNTHETIC"}}`)
+			_, guards, err := selectIsolatedClaudeLayout(root, 8, 4096, "api-key")
+			if err != nil {
+				t.Fatal(err)
+			}
+			putIsolatedTestFile(t, filepath.Join(dir, ".credentials.json"), strings.Repeat("PRIVATE", 20))
+			for _, layout := range guards {
+				if layout.configDir == dir && layout.unchanged() == nil {
+					t.Fatal("a late OAuth cache bypassed the publication guard")
+				}
+			}
+			_, _, err = selectIsolatedClaudeLayout(root, 8, 4096, "api-key")
+			if err == nil || !strings.Contains(err.Error(), "must select OAuth") {
+				t.Fatalf("expected mode conflict before cache size or JSON validation, got %v", err)
+			}
+		})
+	}
+}
+
 func TestIsolatedClaudeSelectsLegacyWithoutMixingNamespaces(t *testing.T) {
 	for _, nested := range []bool{false, true} {
 		name := "home-state"
