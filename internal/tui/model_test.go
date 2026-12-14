@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/bundle"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/config"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	claudeidentity "github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
@@ -1378,6 +1379,522 @@ func TestValidateAndPreviewImport(t *testing.T) {
 	updated = result.(Model)
 	if !strings.Contains(updated.statusMsg, "not found") {
 		t.Errorf("expected 'not found' in status, got %q", updated.statusMsg)
+	}
+}
+
+func tuiBundleFixture(t *testing.T, name, password string) string {
+	t.Helper()
+	root := t.TempDir()
+	vault := filepath.Join(root, "vault")
+	account := filepath.Join(vault, "codex", name)
+	if err := os.MkdirAll(account, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(account, "auth.json"), []byte(`{"auth_mode":"apikey","OPENAI_API_KEY":"synthetic-bundle-key"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	exporter := &bundle.VaultExporter{VaultPath: vault, DataPath: root}
+	result, err := exporter.Export(&bundle.ExportOptions{
+		OutputDir: t.TempDir(), Encrypt: password != "", Password: password,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return result.OutputPath
+}
+
+// Execute a bundle action without scheduling subsequent spinner ticks or
+// unrelated profile health work.
+func tuiBundleCommand(t *testing.T, cmd tea.Cmd) tea.Msg {
+	t.Helper()
+	if cmd == nil {
+		t.Fatal("bundle action did not issue a command")
+	}
+	var run func(tea.Cmd) tea.Msg
+	run = func(command tea.Cmd) tea.Msg {
+		if command == nil {
+			return nil
+		}
+		switch msg := command().(type) {
+		case tea.BatchMsg:
+			for _, child := range msg {
+				if result := run(child); result != nil {
+					return result
+				}
+			}
+		case importPreviewMsg, importErrorMsg, importCompleteMsg, exportCompleteMsg, exportErrorMsg:
+			return msg
+		}
+		return nil
+	}
+	result := run(cmd)
+	if result == nil {
+		t.Fatal("bundle action returned no result")
+	}
+	return result
+}
+
+func TestTUIEncryptedBundleImportUsesConfirmedArchive(t *testing.T) {
+	password := "  " + strings.Repeat("long-passphrase-", 25) + " λ  "
+	path := tuiBundleFixture(t, "work", password)
+	m := NewWithProviders([]string{"codex"})
+	m.vaultPath = filepath.Join(t.TempDir(), "vault")
+	m.width, m.height = 120, 35
+	model, cmd := m.validateAndPreviewImport(path)
+	m = model.(Model)
+	if cmd != nil || m.state != stateImportPassword || m.backupDialog == nil {
+		t.Fatal("encrypted import did not ask for a passphrase before preview")
+	}
+	m.backupDialog.SetValue(password)
+	if m.backupDialog.Value() != password || strings.Contains(m.View(), "long-passphrase") {
+		t.Fatal("passphrase was truncated or rendered in plaintext")
+	}
+	session := m.bundleImport
+	model, cmd = m.handleKeyPress(tea.KeyMsg{Type: tea.KeyEnter})
+	m = model.(Model)
+	if m.state != stateBundleBusy || m.backupDialog != nil || m.bundleImport != nil {
+		t.Fatal("preview did not take ownership of the bundle operation")
+	}
+	busy, extra := m.handleKeyPress(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'I'}})
+	if extra != nil || busy.(Model).state != stateBundleBusy {
+		t.Fatal("another bundle operation started while preview was running")
+	}
+	preview, ok := tuiBundleCommand(t, cmd).(importPreviewMsg)
+	if !ok || preview.result.NewProfiles != 1 || !preview.result.Encrypted {
+		t.Fatal("encrypted preview failed")
+	}
+	if _, err := os.Stat(m.vaultPath); !os.IsNotExist(err) {
+		t.Fatal("preview wrote the destination vault")
+	}
+	for _, captured := range []string{session.snapshot, session.snapshot + ".meta"} {
+		info, err := os.Stat(captured)
+		if err != nil || info.Mode().Perm()&0077 != 0 {
+			t.Fatalf("captured bundle is not private: %v", err)
+		}
+	}
+	model, _ = m.Update(preview)
+	m = model.(Model)
+	if m.state != stateImportConfirm || strings.Contains(fmt.Sprintf("%+v %#v", session, session), "long-passphrase") {
+		t.Fatal("preview lost confirmation or disclosed its passphrase")
+	}
+	// Replace both originals with another valid archive. Confirmation must
+	// restore only the private copy used for the displayed preview.
+	replacement := tuiBundleFixture(t, "other-account", password)
+	for _, suffix := range []string{"", ".meta"} {
+		data, err := os.ReadFile(replacement + suffix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path+suffix, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapshotDir := filepath.Dir(session.snapshot)
+	secret := session.password
+	m.confirmDialog.selected = 1
+	model, cmd = m.handleKeyPress(tea.KeyMsg{Type: tea.KeyEnter})
+	m = model.(Model)
+	complete, ok := tuiBundleCommand(t, cmd).(importCompleteMsg)
+	if !ok || complete.result.NewProfiles != 1 {
+		t.Fatal("encrypted import did not complete")
+	}
+	if _, err := os.Stat(filepath.Join(m.vaultPath, "codex", "work", "auth.json")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(m.vaultPath, "codex", "other-account")); !os.IsNotExist(err) {
+		t.Fatal("confirmation imported the replaced input instead of the preview")
+	}
+	if _, err := os.Stat(snapshotDir); !os.IsNotExist(err) || session.password != nil || session.snapshot != "" {
+		t.Fatal("completed import retained its temporary archive or secret")
+	}
+	if !bytes.Equal(secret, make([]byte, len(secret))) {
+		t.Fatal("completed import retained its passphrase bytes")
+	}
+	model, _ = m.Update(complete)
+	if model.(Model).state != stateList {
+		t.Fatal("completed import did not return to the account list")
+	}
+}
+
+func TestTUIBundleImportCancelAndFailures(t *testing.T) {
+	for _, scenario := range []string{"password-cancel", "preview-cancel", "wrong-password", "missing-sidecar"} {
+		t.Run(scenario, func(t *testing.T) {
+			path := tuiBundleFixture(t, "work", "secret passphrase")
+			m := NewWithProviders([]string{"codex"})
+			m.vaultPath = filepath.Join(t.TempDir(), "vault")
+			model, _ := m.validateAndPreviewImport(path)
+			m = model.(Model)
+			session := m.bundleImport
+			model, emptyCmd := m.handleKeyPress(tea.KeyMsg{Type: tea.KeyEnter})
+			m = model.(Model)
+			if emptyCmd != nil || m.state != stateImportPassword {
+				t.Fatal("empty passphrase left the input dialog")
+			}
+			password := "secret passphrase"
+			if scenario == "wrong-password" {
+				password = "incorrect secret"
+			}
+			m.backupDialog.SetValue(password)
+			if scenario == "password-cancel" {
+				dialog := m.backupDialog
+				model, _ = m.handleKeyPress(tea.KeyMsg{Type: tea.KeyEscape})
+				m = model.(Model)
+				if dialog.Value() != "" {
+					t.Fatal("cancelled input retained the password")
+				}
+			} else {
+				if scenario == "missing-sidecar" {
+					if err := os.Rename(path+".meta", path+".retained-meta"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				model, cmd := m.handleKeyPress(tea.KeyMsg{Type: tea.KeyEnter})
+				m = model.(Model)
+				msg := tuiBundleCommand(t, cmd)
+				model, _ = m.Update(msg)
+				m = model.(Model)
+				if scenario == "preview-cancel" {
+					if _, ok := msg.(importPreviewMsg); !ok {
+						t.Fatalf("preview failed: %v", msg)
+					}
+					dir := filepath.Dir(session.snapshot)
+					model, _ = m.handleKeyPress(tea.KeyMsg{Type: tea.KeyEscape})
+					m = model.(Model)
+					if _, err := os.Stat(dir); !os.IsNotExist(err) {
+						t.Fatal("cancelled preview retained its private archive")
+					}
+				} else if _, ok := msg.(importErrorMsg); !ok {
+					t.Fatalf("invalid encrypted bundle did not fail: %T", msg)
+				}
+			}
+			if m.state != stateList || m.bundleImport != nil || m.backupDialog != nil || session.password != nil || session.snapshot != "" {
+				t.Fatal("cancelled or failed import retained operation state")
+			}
+			if strings.Contains(m.statusMsg, password) {
+				t.Fatal("failure status disclosed the passphrase")
+			}
+			if _, err := os.Stat(m.vaultPath); !os.IsNotExist(err) {
+				t.Fatal("failed or cancelled import changed the vault")
+			}
+		})
+	}
+}
+
+func TestTUIBundleImportPreservesPassphraseKeysFromUsageView(t *testing.T) {
+	password := " user1234 q "
+	path := tuiBundleFixture(t, "work", password)
+	m := NewWithProviders([]string{"codex"})
+	m.vaultPath = filepath.Join(t.TempDir(), "vault")
+	m.usagePanel.Toggle()
+	model, _ := m.handleImportBundle()
+	m = model.(Model)
+	m.backupDialog.SetValue(path)
+	model, _ = m.handleKeyPress(tea.KeyMsg{Type: tea.KeyEnter})
+	m = model.(Model)
+	for _, r := range password {
+		model, _ = m.handleKeyPress(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+		m = model.(Model)
+	}
+	if m.state != stateImportPassword || m.backupDialog.Value() != password {
+		t.Fatal("usage or list shortcuts consumed passphrase characters")
+	}
+	model, cmd := m.handleKeyPress(tea.KeyMsg{Type: tea.KeyEnter})
+	m = model.(Model)
+	result := tuiBundleCommand(t, cmd)
+	preview, ok := result.(importPreviewMsg)
+	if !ok {
+		t.Fatalf("typed passphrase did not unlock the archive: %T", result)
+	}
+	defer preview.session.close()
+	model, _ = m.Update(preview)
+	m = model.(Model)
+	model, _ = m.handleKeyPress(tea.KeyMsg{Type: tea.KeyEsc})
+	m = model.(Model)
+	if m.state != stateList || m.bundleImport != nil || preview.session.snapshot != "" {
+		t.Fatal("escape did not cancel the preview and clean up its session")
+	}
+}
+
+func TestTUIPlainBundleImportStillWorks(t *testing.T) {
+	path := tuiBundleFixture(t, "plain", "")
+	m := NewWithProviders([]string{"codex"})
+	m.vaultPath = filepath.Join(t.TempDir(), "vault")
+	model, cmd := m.validateAndPreviewImport(path)
+	m = model.(Model)
+	preview, ok := tuiBundleCommand(t, cmd).(importPreviewMsg)
+	if !ok || preview.result.Encrypted {
+		t.Fatal("plain bundle incorrectly required a passphrase")
+	}
+	model, _ = m.Update(preview)
+	m = model.(Model)
+	m.confirmDialog.selected = 1
+	model, cmd = m.handleKeyPress(tea.KeyMsg{Type: tea.KeyEnter})
+	m = model.(Model)
+	if _, ok := tuiBundleCommand(t, cmd).(importCompleteMsg); !ok {
+		t.Fatal("plain bundle failed to import")
+	}
+	if _, err := os.Stat(filepath.Join(m.vaultPath, "codex", "plain", "auth.json")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTUIBundleImportDefersShutdownUntilCleanup(t *testing.T) {
+	for _, stage := range []string{"preview", "preview-error", "restore"} {
+		t.Run(stage, func(t *testing.T) {
+			path := tuiBundleFixture(t, "work", "private password")
+			m := NewWithProviders([]string{"codex"})
+			m.vaultPath = filepath.Join(t.TempDir(), "vault")
+			model, _ := m.validateAndPreviewImport(path)
+			m = model.(Model)
+			session := m.bundleImport
+			password := "private password"
+			if stage == "preview-error" {
+				password = "incorrect password"
+			}
+			m.backupDialog.SetValue(password)
+			model, pending := m.handleKeyPress(tea.KeyMsg{Type: tea.KeyEnter})
+			m = model.(Model)
+			if stage == "restore" {
+				preview := tuiBundleCommand(t, pending)
+				model, _ = m.Update(preview)
+				m = model.(Model)
+				if m.confirmDialog == nil {
+					t.Fatalf("preview failed: %v", preview)
+				}
+				m.confirmDialog.selected = 1
+				model, pending = m.handleKeyPress(tea.KeyMsg{Type: tea.KeyEnter})
+				m = model.(Model)
+			}
+			if m.state != stateBundleBusy {
+				t.Fatal("bundle operation was not pending")
+			}
+			model, quit := m.Update(shutdownRequestedMsg{sig: os.Interrupt})
+			m = model.(Model)
+			if quit != nil || !m.bundleQuit {
+				t.Fatal("shutdown exited before joining the pending operation")
+			}
+			result := tuiBundleCommand(t, pending)
+			dir := ""
+			if session.snapshot != "" {
+				dir = filepath.Dir(session.snapshot)
+			}
+			model, quit = m.Update(result)
+			m = model.(Model)
+			if quit == nil {
+				t.Fatal("finished operation did not honor pending shutdown")
+			}
+			if _, ok := quit().(tea.QuitMsg); !ok {
+				t.Fatal("shutdown scheduled more work instead of quitting")
+			}
+			if session.password != nil || session.snapshot != "" || m.bundleImport != nil {
+				t.Fatal("shutdown retained the import session")
+			}
+			if dir != "" {
+				if _, err := os.Stat(dir); !os.IsNotExist(err) {
+					t.Fatal("shutdown left the private preview archive behind")
+				}
+			}
+			_, err := os.Stat(filepath.Join(m.vaultPath, "codex", "work", "auth.json"))
+			if stage == "restore" && err != nil || stage != "restore" && !os.IsNotExist(err) {
+				t.Fatal("shutdown lost completed work or imported an unconfirmed preview")
+			}
+		})
+	}
+}
+
+func tuiBundleExportModel(t *testing.T) Model {
+	t.Helper()
+	t.Chdir(t.TempDir())
+	m := NewWithProviders([]string{"codex"})
+	m.vaultPath = filepath.Join(t.TempDir(), "vault")
+	m.profiles = map[string][]Profile{"codex": {{Name: "work", Provider: "codex"}}}
+	authPath := filepath.Join(m.vaultPath, "codex", "work", "auth.json")
+	if err := os.MkdirAll(filepath.Dir(authPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(authPath, []byte(`{"auth_mode":"apikey","OPENAI_API_KEY":"synthetic-export-key"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m.usagePanel.Toggle()
+	model, _ := m.handleExportVault()
+	m = model.(Model)
+	m.confirmDialog.selected = 1
+	model, _ = m.handleKeyPress(tea.KeyMsg{Type: tea.KeyEnter})
+	m = model.(Model)
+	if m.state != stateExportPassword || m.backupDialog == nil {
+		t.Fatal("export did not offer encryption")
+	}
+	return m
+}
+
+func TestTUIEncryptedBundleExportRoundTrip(t *testing.T) {
+	m := tuiBundleExportModel(t)
+	password := " user1234 " + strings.Repeat("export-passphrase-", 20) + " λ "
+	for _, r := range password {
+		model, _ := m.handleKeyPress(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+		m = model.(Model)
+	}
+	if strings.Contains(m.backupDialog.View(), "export-passphrase") || m.backupDialog.Value() != password {
+		t.Fatal("export passphrase was visible or truncated")
+	}
+	model, cmd := m.handleKeyPress(tea.KeyMsg{Type: tea.KeyEnter})
+	m = model.(Model)
+	if cmd != nil || m.state != stateExportPasswordConfirm {
+		t.Fatal("encrypted export did not require a matching confirmation")
+	}
+	session := m.bundleExport
+	secret := session.password
+	m.backupDialog.SetValue("different password")
+	model, cmd = m.handleKeyPress(tea.KeyMsg{Type: tea.KeyEnter})
+	m = model.(Model)
+	if cmd != nil || m.state != stateExportPasswordConfirm || m.backupDialog.GetError() == "" {
+		t.Fatal("mismatched passphrases started an export")
+	}
+	m.backupDialog.SetValue("")
+	for _, r := range password {
+		model, _ := m.handleKeyPress(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+		m = model.(Model)
+	}
+	model, cmd = m.handleKeyPress(tea.KeyMsg{Type: tea.KeyEnter})
+	m = model.(Model)
+	if m.state != stateBundleBusy || m.bundleExport != nil || m.backupDialog != nil {
+		t.Fatal("export did not own and clear the input state")
+	}
+	result, ok := tuiBundleCommand(t, cmd).(exportCompleteMsg)
+	if !ok || !result.encrypted || session.password != nil || !bytes.Equal(secret, make([]byte, len(secret))) {
+		t.Fatal("encrypted export failed or retained its passphrase")
+	}
+	for _, path := range []string{result.path, result.path + ".meta"} {
+		info, err := os.Stat(path)
+		if err != nil || info.Mode().Perm()&0077 != 0 {
+			t.Fatalf("export artifact is not private: %v", err)
+		}
+	}
+	data, err := os.ReadFile(result.path)
+	if err != nil || bytes.Contains(data, []byte("synthetic-export-key")) || bytes.Contains(data, []byte(password)) {
+		t.Fatal("encrypted output disclosed source credentials or the passphrase")
+	}
+	importer := &bundle.VaultImporter{BundlePath: result.path}
+	preview, err := importer.Import(&bundle.ImportOptions{Password: password, DryRun: true, Mode: bundle.ImportModeSmart, VaultPath: filepath.Join(t.TempDir(), "restored")})
+	if err != nil || preview.NewProfiles != 1 {
+		t.Fatalf("export could not be recovered with the entered passphrase: %v", err)
+	}
+	model, _ = m.Update(result)
+	m = model.(Model)
+	if m.state != stateList || !strings.Contains(m.statusMsg, ".meta") || strings.Contains(m.statusMsg, "export-passphrase") {
+		t.Fatal("export completion lost recovery guidance or disclosed a passphrase")
+	}
+}
+
+func TestTUIBundleExportRequiresExplicitPlaintextChoice(t *testing.T) {
+	for _, confirm := range []bool{false, true} {
+		t.Run(fmt.Sprintf("confirm=%t", confirm), func(t *testing.T) {
+			m := tuiBundleExportModel(t)
+			model, cmd := m.handleKeyPress(tea.KeyMsg{Type: tea.KeyEnter})
+			m = model.(Model)
+			if cmd != nil || m.state != stateExportPlainConfirm || m.confirmDialog == nil || m.confirmDialog.Confirmed() {
+				t.Fatal("empty passphrase did not require an explicit plaintext choice")
+			}
+			if confirm {
+				m.confirmDialog.selected = 1
+			}
+			model, cmd = m.handleKeyPress(tea.KeyMsg{Type: tea.KeyEnter})
+			m = model.(Model)
+			if !confirm {
+				if cmd != nil || m.state != stateList || m.bundleExport != nil {
+					t.Fatal("default plaintext confirmation did not cancel")
+				}
+				return
+			}
+			result, ok := tuiBundleCommand(t, cmd).(exportCompleteMsg)
+			if !ok || result.encrypted {
+				t.Fatal("explicit plaintext export failed")
+			}
+			if _, err := os.Stat(result.path + ".meta"); !os.IsNotExist(err) {
+				t.Fatal("plaintext export unexpectedly produced encryption metadata")
+			}
+			importer := &bundle.VaultImporter{BundlePath: result.path}
+			preview, err := importer.Import(&bundle.ImportOptions{DryRun: true, Mode: bundle.ImportModeSmart, VaultPath: filepath.Join(t.TempDir(), "restored")})
+			if err != nil || preview.NewProfiles != 1 {
+				t.Fatalf("plaintext export could not be recovered: %v", err)
+			}
+		})
+	}
+}
+
+func TestTUIBundleExportCancellationClearsPassphrase(t *testing.T) {
+	for _, stage := range []string{"entry", "repeat", "shutdown"} {
+		t.Run(stage, func(t *testing.T) {
+			m := tuiBundleExportModel(t)
+			m.backupDialog.SetValue("private export password")
+			if stage != "entry" {
+				model, _ := m.handleKeyPress(tea.KeyMsg{Type: tea.KeyEnter})
+				m = model.(Model)
+				m.backupDialog.SetValue("private export password")
+			}
+			session := m.bundleExport
+			secret := session.password
+			var model tea.Model
+			var cmd tea.Cmd
+			if stage == "shutdown" {
+				model, cmd = m.Update(shutdownRequestedMsg{sig: os.Interrupt})
+			} else {
+				model, cmd = m.handleKeyPress(tea.KeyMsg{Type: tea.KeyEsc})
+			}
+			m = model.(Model)
+			if m.bundleExport != nil || m.backupDialog != nil || session.password != nil || !bytes.Equal(secret, make([]byte, len(secret))) {
+				t.Fatal("cancelled export retained passphrase state")
+			}
+			if stage == "shutdown" {
+				if cmd == nil {
+					t.Fatal("idle export dialog did not permit shutdown")
+				}
+				if _, ok := cmd().(tea.QuitMsg); !ok {
+					t.Fatal("idle export shutdown did not quit")
+				}
+			} else if cmd != nil || m.state != stateList {
+				t.Fatal("cancelled export scheduled work")
+			}
+		})
+	}
+}
+
+func TestTUIBundleExportJoinsShutdownAndClearsFailures(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fail=%t", fail), func(t *testing.T) {
+			m := tuiBundleExportModel(t)
+			if fail {
+				m.vaultPath = filepath.Join(t.TempDir(), "not-a-directory")
+				if err := os.WriteFile(m.vaultPath, []byte("invalid vault"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			m.backupDialog.SetValue("private export password")
+			model, _ := m.handleKeyPress(tea.KeyMsg{Type: tea.KeyEnter})
+			m = model.(Model)
+			session := m.bundleExport
+			secret := session.password
+			m.backupDialog.SetValue("private export password")
+			model, pending := m.handleKeyPress(tea.KeyMsg{Type: tea.KeyEnter})
+			m = model.(Model)
+			model, quit := m.Update(shutdownRequestedMsg{sig: os.Interrupt})
+			m = model.(Model)
+			if quit != nil || !m.bundleQuit {
+				t.Fatal("shutdown did not wait for export cleanup")
+			}
+			result := tuiBundleCommand(t, pending)
+			if _, failed := result.(exportErrorMsg); failed != fail {
+				t.Fatalf("unexpected export result: %T", result)
+			}
+			model, quit = m.Update(result)
+			m = model.(Model)
+			if session.password != nil || !bytes.Equal(secret, make([]byte, len(secret))) || m.bundleExport != nil || quit == nil {
+				t.Fatal("finished export retained passphrase state or lost shutdown")
+			}
+			if _, ok := quit().(tea.QuitMsg); !ok {
+				t.Fatal("finished export did not honor pending shutdown")
+			}
+		})
 	}
 }
 

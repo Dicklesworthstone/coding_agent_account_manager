@@ -50,8 +50,13 @@ const (
 	stateBackupDialog
 	stateConfirmOverwrite
 	stateExportConfirm
+	stateExportPassword
+	stateExportPasswordConfirm
+	stateExportPlainConfirm
 	stateImportPath
+	stateImportPassword
 	stateImportConfirm
+	stateBundleBusy
 	stateEditProfile
 	stateSyncAdd
 	stateSyncEdit
@@ -179,6 +184,9 @@ type Model struct {
 	confirmDialog  *ConfirmDialog
 	pendingProfile string // Profile name pending overwrite confirmation
 	editDialog     *MultiFieldDialog
+	bundleImport   *bundleImportSession
+	bundleExport   *bundleExportSession
+	bundleQuit     bool // Join the current bundle command before shutdown.
 
 	// Sync panel dialogs
 	syncAddDialog       *MultiFieldDialog
@@ -588,6 +596,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.watchSignals()
 
 	case shutdownRequestedMsg:
+		if m.state == stateBundleBusy {
+			m.bundleQuit = true
+			m.statusMsg = "Finishing bundle operation before shutdown..."
+			return m, nil
+		}
+		m.bundleImport.close()
+		m.bundleImport = nil
+		m.bundleExport.close()
+		m.bundleExport = nil
+		if m.backupDialog != nil {
+			m.backupDialog.SetValue("")
+			m.backupDialog = nil
+		}
 		m.statusMsg = fmt.Sprintf("Shutdown requested (%v)", msg.sig)
 		return m, tea.Quit
 
@@ -955,10 +976,24 @@ func (m Model) handleKeyPress(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.handleConfirmOverwriteKeys(msg)
 	case stateExportConfirm:
 		return m.handleExportConfirmKeys(msg)
+	case stateExportPassword, stateExportPasswordConfirm:
+		return m.handleExportPasswordKeys(msg)
+	case stateExportPlainConfirm:
+		return m.handleExportPlainConfirmKeys(msg)
 	case stateImportPath:
 		return m.handleImportPathKeys(msg)
+	case stateImportPassword:
+		return m.handleImportPasswordKeys(msg)
 	case stateImportConfirm:
 		return m.handleImportConfirmKeys(msg)
+	case stateBundleBusy:
+		// Wait for bundle preparation or publication before accepting another
+		// operation. An import may already have restored some profiles.
+		if key.Matches(msg, m.keys.Quit) {
+			m.bundleQuit = true
+			m.statusMsg = "Finishing bundle operation before shutdown..."
+		}
+		return m, nil
 	case stateEditProfile:
 		return m.handleEditProfileKeys(msg)
 	case stateSyncAdd:
@@ -2382,12 +2417,12 @@ func (m Model) View() string {
 		return m.dialogOverlayView(m.backupDialog.View())
 	case stateConfirmOverwrite:
 		return m.dialogOverlayView(m.confirmDialog.View())
-	case stateExportConfirm:
+	case stateExportConfirm, stateExportPlainConfirm:
 		if m.confirmDialog != nil {
 			return m.dialogOverlayView(m.confirmDialog.View())
 		}
 		return m.mainView()
-	case stateImportPath:
+	case stateImportPath, stateImportPassword, stateExportPassword, stateExportPasswordConfirm:
 		if m.backupDialog != nil {
 			return m.dialogOverlayView(m.backupDialog.View())
 		}
@@ -3354,7 +3389,9 @@ func Run() error {
 		pidWritten = true
 	}
 
-	p := tea.NewProgram(m, tea.WithAltScreen())
+	// CAAM owns OS signals so pending bundle operations can finish cleanup
+	// before shutdown. Bubble Tea's default handler would bypass Update.
+	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithoutSignalHandler())
 	finalModel, err := p.Run()
 
 	if fm, ok := finalModel.(Model); ok {

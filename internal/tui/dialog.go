@@ -100,6 +100,13 @@ func (d *TextInputDialog) SetValue(value string) {
 	d.input.SetValue(value)
 }
 
+// SetSecret masks credential input without truncating an existing passphrase.
+func (d *TextInputDialog) SetSecret() {
+	d.input.EchoMode = textinput.EchoPassword
+	d.input.EchoCharacter = '•'
+	d.input.CharLimit = 0
+}
+
 // SetWidth sets the width of the input field.
 func (d *TextInputDialog) SetWidth(width int) {
 	d.width = width

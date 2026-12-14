@@ -1988,6 +1988,23 @@ filename casing, and credential, settings and proof limits are checked before
 decoding the selected files. When settings select a helper, API key or environment
 credential, an ignored legacy OAuth file cannot establish that login's ownership.
 
+#### Back up and recover from the TUI
+
+Press `E` to export the vault. After confirming the export, enter a passphrase
+and repeat it to create an encrypted bundle. Input is masked, and spaces and
+Unicode characters are preserved. Leaving the passphrase empty opens a separate
+confirmation for an unencrypted ZIP; Cancel is selected by default.
+
+Press `I` to import a bundle. Encrypted archives prompt for their passphrase
+before showing the add/update/skip preview. Keep the `.enc.zip.meta` file beside
+the `.enc.zip` archive: both are required for recovery. Confirmation restores
+the private copy that was previewed, even if the original archive is replaced
+while the dialog is open. Escape cancels the dialog and clears its session.
+
+During export, preview preparation, or restoration, shutdown waits for the
+operation to finish and clean up. A shutdown requested during preview does not
+approve the import. Restoration uses the same smart-mode checks described above.
+
 #### Scheduled vault backups
 
 The daemon can create periodic recovery archives:
