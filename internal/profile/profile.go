@@ -1270,6 +1270,10 @@ type CloneOptions struct {
 	Force bool
 }
 
+// ErrOpenCodeNativeClone requires the caller to transfer V2 accounts through
+// OpenCode's native API rather than copying its database or service state.
+var ErrOpenCodeNativeClone = errors.New("OpenCode database credentials require native account cloning")
+
 // Clone creates a new profile by cloning an existing one.
 // By default, copies configuration but not auth files.
 func (s *Store) Clone(provider, sourceName, targetName string, opts CloneOptions) (*Profile, error) {
@@ -1329,6 +1333,11 @@ func (s *Store) Clone(provider, sourceName, targetName string, opts CloneOptions
 			return nil, fmt.Errorf("inspect source profile lock: %w", err)
 		}
 		defer unlockImportedProfile(source, owned)
+		if provider == "opencode" {
+			if err := authfile.CheckOpenCodeLegacyStore(filepath.Join(source.HomePath(), ".local", "share", "opencode"), false); err != nil {
+				return nil, fmt.Errorf("%w; use 'caam profile clone opencode %s %s --with-auth': %v", ErrOpenCodeNativeClone, sourceName, targetName, err)
+			}
+		}
 	}
 
 	result, err := s.Import(context.Background(), provider, targetName, source.AuthMode, opts.Force, func(target *Profile) error {
@@ -1541,6 +1550,38 @@ func cloneClaudeHelpers(source, target *Profile, destination string) error {
 
 // copyAuthFiles copies auth files from source to target profile.
 func copyAuthFiles(source, target *Profile) error {
+	if source.Provider == "opencode" {
+		// A legacy credential clone must not inherit a background server
+		// endpoint, password, database override, or SQLite/WAL files. Modern
+		// databases use the native account transfer instead of this path.
+		sourceDir := filepath.Join(source.HomePath(), ".local", "share", "opencode")
+		path := filepath.Join(sourceDir, "auth.json")
+		data, check, err := authfile.CaptureIsolatedFile(path, authfile.MaxDiscoveryFileBytes)
+		if err != nil {
+			return err
+		}
+		target.GuardImportSource(func() error {
+			if err := check(); err != nil {
+				return err
+			}
+			return authfile.CheckOpenCodeLegacyStore(sourceDir, false)
+		})
+		if data == nil {
+			return nil
+		}
+		validated, err := authfile.ReadAuthJSON("opencode", path)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(data, validated) {
+			return fmt.Errorf("OpenCode source authentication changed during clone")
+		}
+		destination := filepath.Join(target.HomePath(), ".local", "share", "opencode")
+		if err := os.MkdirAll(destination, 0700); err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(destination, "auth.json"), data, 0600)
+	}
 	// Copy home directory contents
 	if err := copyDir(source.HomePath(), target.HomePath(), "home"); err != nil {
 		return fmt.Errorf("copy home: %w", err)

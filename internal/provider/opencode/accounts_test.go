@@ -4,9 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
+	"sort"
 	"strings"
 	"testing"
 
@@ -346,5 +350,283 @@ fi
 	}
 	if id, err := TransferIfCurrent(t.Context(), source, target, "ai", AccountSelection{SourceID: "key1"}); err != nil || id != "key1" {
 		t.Fatalf("could not seed the first stored account: %s %v", id, err)
+	}
+}
+
+// This real child process implements only the native account API. Its fixture
+// database is JSON, so copying source files rather than using import is caught
+// by the required invocation trace and absence of the source's runtime files.
+func TestOpenCodeCloneFixture(t *testing.T) {
+	if os.Getenv("CAAM_TEST_OPENCODE_CLONE") != "1" {
+		return
+	}
+	if err := runOpenCodeCloneFixture(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	os.Exit(0)
+}
+
+func runOpenCodeCloneFixture() error {
+	args := os.Args
+	for len(args) > 0 && args[0] != "--" {
+		args = args[1:]
+	}
+	if len(args) < 4 || args[1] != "--standalone" || args[2] != "auth" {
+		return errors.New("expected standalone native authentication")
+	}
+	args = args[3:]
+	home := os.Getenv("HOME")
+	origin := os.Getenv("CAAM_TEST_CLONE_SOURCE")
+	if os.Getenv("XDG_STATE_HOME") != filepath.Join(home, ".local", "state") || os.Getenv("OPENCODE_DB") != "" {
+		return errors.New("native clone escaped isolated environment")
+	}
+	trace := os.Getenv("CAAM_TEST_CLONE_TRACE")
+	log, err := os.OpenFile(filepath.Join(trace, "calls"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	_, writeErr := fmt.Fprintln(log, strings.Join(args, " "))
+	if err := errors.Join(writeErr, log.Close()); err != nil {
+		return err
+	}
+	mode := os.Getenv("CAAM_TEST_CLONE_MODE")
+	db := filepath.Join(home, ".local", "share", "opencode", "opencode.db")
+	var entries []credential
+	if data, err := os.ReadFile(db); err == nil {
+		if err := json.Unmarshal(data, &entries); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if home != origin {
+		if _, err := os.Stat(filepath.Join(home, ".local", "state", "opencode", "service.json")); !errors.Is(err, os.ErrNotExist) {
+			return errors.New("copied a source service registration")
+		}
+		if _, err := os.Stat(filepath.Join(home, ".config", "opencode", "service.json")); !errors.Is(err, os.ErrNotExist) {
+			return errors.New("copied a source service environment")
+		}
+	}
+	save := func() error {
+		if err := os.MkdirAll(filepath.Dir(db), 0700); err != nil {
+			return err
+		}
+		data, err := json.Marshal(entries)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(db, data, 0600)
+	}
+	switch args[0] {
+	case "list":
+		groups := make(map[string][]credential)
+		for _, entry := range entries {
+			groups[entry.Integration] = append(groups[entry.Integration], entry)
+		}
+		ids := make([]string, 0, len(groups))
+		for id := range groups {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		rows := make([]map[string]any, 0, len(groups))
+		for _, id := range ids {
+			group := groups[id]
+			sort.SliceStable(group, func(i, j int) bool { return *group[i].Active && !*group[j].Active })
+			connections := make([]map[string]any, 0, len(group))
+			for _, entry := range group {
+				connection := map[string]any{"type": "credential", "id": entry.ID, "method": entry.Value["type"]}
+				if mode == "shared" && home == origin {
+					connection["experimental"] = map[string]string{"identity": "shared"}
+				}
+				connections = append(connections, connection)
+			}
+			rows = append(rows, map[string]any{"id": id, "connections": connections})
+		}
+		return json.NewEncoder(os.Stdout).Encode(rows)
+	case "export":
+		selected := make([]credential, 0)
+		for _, entry := range entries {
+			if entry.Integration == args[1] {
+				selected = append(selected, entry)
+			}
+		}
+		if mode == "changed-source" && home != origin {
+			if _, err := os.Stat(filepath.Join(home, "..", "profile.json")); err == nil {
+				path := filepath.Join(origin, ".local", "share", "opencode", "opencode.db")
+				data, err := os.ReadFile(path)
+				if err != nil {
+					return err
+				}
+				if err := os.WriteFile(path, []byte(strings.ReplaceAll(string(data), "SYNTHETIC-KEY", "REPLACED-KEY")), 0600); err != nil {
+					return err
+				}
+			}
+		}
+		return json.NewEncoder(os.Stdout).Encode(selected)
+	case "import":
+		if home == origin || len(entries) != 0 {
+			return errors.New("import overwrote an occupied source or destination")
+		}
+		data, err := io.ReadAll(os.Stdin)
+		if err != nil || json.Unmarshal(data, &entries) != nil {
+			return errors.New("invalid native import payload")
+		}
+		// Native import may select the first account. The caller must restore
+		// the original selection instead of assuming import preserved it.
+		seen := make(map[string]bool)
+		for i := range entries {
+			active := !seen[entries[i].Integration]
+			seen[entries[i].Integration] = true
+			entries[i].Active = &active
+		}
+		if mode == "altered-account" {
+			entries[0].Value["key"] = "SUBSTITUTED-KEY"
+		}
+		if err := save(); err != nil {
+			return err
+		}
+		if mode == "interrupted" {
+			return errors.New("synthetic interrupted import")
+		}
+		return nil
+	case "switch":
+		if home == origin {
+			return errors.New("clone switched the source account")
+		}
+		if mode == "wrong-selection" {
+			return nil
+		}
+		for i := range entries {
+			if entries[i].Integration == args[1] {
+				active := entries[i].ID == args[2]
+				entries[i].Active = &active
+			}
+		}
+		return save()
+	default:
+		return errors.New("unexpected native mutation during clone")
+	}
+}
+
+func TestCloneProfileUsesNativeAccounts(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX helper executable")
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const inventory = `[{"id":"a_key","integrationID":"ai","label":"PRIVATE-A","active":false,"value":{"type":"key","key":"SYNTHETIC-KEY"}},{"id":"z_oauth","integrationID":"ai","label":"PRIVATE-B","active":true,"value":{"type":"oauth","methodID":"browser","access":"SYNTHETIC-ACCESS","refresh":"SYNTHETIC-REFRESH","expires":0}},{"id":"other","integrationID":"other","label":"PRIVATE-C","active":true,"value":{"type":"key","key":"SYNTHETIC-OTHER"}}]`
+	for _, scenario := range []string{"success", "forced", "interrupted", "altered-account", "wrong-selection", "changed-source", "shared", "locked-source", "locked-target"} {
+		t.Run(scenario, func(t *testing.T) {
+			store := profile.NewStore(t.TempDir())
+			source, err := store.Create("opencode", "source", "oauth")
+			if err != nil {
+				t.Fatal(err)
+			}
+			source.Tags = []string{"work"}
+			source.BrowserCommand = "synthetic-browser"
+			source.Metadata["purpose"] = "cloning"
+			if err := source.Save(); err != nil {
+				t.Fatal(err)
+			}
+			write := func(path, content string) {
+				t.Helper()
+				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			sourceDB := filepath.Join(source.HomePath(), ".local", "share", "opencode", "opencode.db")
+			write(sourceDB, inventory)
+			for _, path := range []string{".local/state/opencode/service.json", ".config/opencode/service.json", ".local/share/opencode/opencode.db-wal", ".cache/opencode/private-cache"} {
+				write(filepath.Join(source.HomePath(), filepath.FromSlash(path)), "SOURCE-RUNTIME-ONLY")
+			}
+			trace := t.TempDir()
+			bin := t.TempDir()
+			body := "#!/bin/sh\nexec '" + strings.ReplaceAll(executable, "'", "'\\''") + "' -test.run=^TestOpenCodeCloneFixture$ -- \"$@\"\n"
+			if err := os.WriteFile(filepath.Join(bin, "opencode"), []byte(body), 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("CAAM_TEST_OPENCODE_CLONE", "1")
+			t.Setenv("CAAM_TEST_CLONE_SOURCE", source.HomePath())
+			t.Setenv("CAAM_TEST_CLONE_TRACE", trace)
+			t.Setenv("CAAM_TEST_CLONE_MODE", scenario)
+			t.Setenv("OPENCODE_DB", "HOST-DATABASE")
+			var previous *profile.Profile
+			force := scenario != "success" && scenario != "locked-source"
+			if force {
+				previous, err = store.Create("opencode", "target", "api-key")
+				if err != nil {
+					t.Fatal(err)
+				}
+				write(filepath.Join(previous.HomePath(), "sentinel"), "PREVIOUS-PROFILE")
+			}
+			if scenario == "locked-source" {
+				if err := source.Lock(); err != nil {
+					t.Fatal(err)
+				}
+				defer source.Unlock()
+			}
+			if scenario == "locked-target" {
+				if err := previous.Lock(); err != nil {
+					t.Fatal(err)
+				}
+				defer previous.Unlock()
+			}
+			result, err := CloneProfile(t.Context(), store, "source", "target", profile.CloneOptions{WithAuth: true, Force: force, Description: "Independent database"})
+			if err != nil && strings.Contains(err.Error(), "PRIVATE") {
+				t.Fatal("exposed account label")
+			}
+			if scenario != "changed-source" {
+				if data, readErr := os.ReadFile(sourceDB); readErr != nil || string(data) != inventory {
+					t.Fatal("clone changed the source database")
+				}
+			}
+			if scenario != "success" && scenario != "forced" {
+				if err == nil || result != nil {
+					t.Fatal("published incomplete or unsafe cloned accounts")
+				}
+				if previous != nil {
+					if data, readErr := os.ReadFile(filepath.Join(previous.HomePath(), "sentinel")); readErr != nil || string(data) != "PREVIOUS-PROFILE" {
+						t.Fatal("failed clone replaced the previous profile")
+					}
+				} else if store.Exists("opencode", "target") {
+					t.Fatal("failed clone registered a destination")
+				}
+				return
+			}
+			if err != nil || result.Accounts != 3 || result.Profile.IsLocked() {
+				t.Fatalf("native account clone failed: %+v, %v", result, err)
+			}
+			p, err := store.Load("opencode", "target")
+			if err != nil || p.Description != "Independent database" || p.BrowserCommand != source.BrowserCommand || !reflect.DeepEqual(p.Tags, source.Tags) || !reflect.DeepEqual(p.Metadata, source.Metadata) {
+				t.Fatal("clone lost profile configuration")
+			}
+			for _, path := range []string{".local/state/opencode/service.json", ".config/opencode/service.json", ".local/share/opencode/opencode.db-wal", ".cache/opencode/private-cache"} {
+				if _, err := os.Stat(filepath.Join(p.HomePath(), filepath.FromSlash(path))); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("clone copied source runtime state")
+				}
+			}
+			var want, got []credential
+			data, err := os.ReadFile(filepath.Join(p.HomePath(), ".local", "share", "opencode", "opencode.db"))
+			if err != nil || json.Unmarshal([]byte(inventory), &want) != nil || json.Unmarshal(data, &got) != nil || !reflect.DeepEqual(want, got) {
+				t.Fatal("published account values or selections differ from the source")
+			}
+			calls, err := os.ReadFile(filepath.Join(trace, "calls"))
+			if err != nil || strings.Count(string(calls), "import\n") != 1 || !strings.Contains(string(calls), "switch ai z_oauth\n") || strings.Contains(string(calls), "logout") {
+				t.Fatal("clone did not use import and verified native selection")
+			}
+			if force {
+				data, err := os.ReadFile(filepath.Join(result.BackupPath, "home", "sentinel"))
+				if err != nil || string(data) != "PREVIOUS-PROFILE" {
+					t.Fatal("forced clone did not retain the prior profile")
+				}
+			}
+		})
 	}
 }

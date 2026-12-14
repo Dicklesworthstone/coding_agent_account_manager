@@ -2,11 +2,14 @@ package opencode
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"strings"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
@@ -185,9 +188,187 @@ func (e Enrollment) Enroll(ctx context.Context, store *profile.Store, vault *aut
 	return added, err
 }
 
+// CloneResult describes the accounts published in a new, independent database.
+// BackupPath retains a complete previous profile when --force was requested.
+type CloneResult struct {
+	Profile    *profile.Profile
+	BackupPath string
+	Accounts   int
+}
+
+// CloneProfile copies stored V2 accounts through the native API. Copying the
+// profile's SQLite files or service registration can produce a torn database
+// or reconnect the clone to the source's still-running background service.
+// The new database contains only verified credentials and their selections;
+// process state, sessions and service configuration stay with the source.
+func CloneProfile(ctx context.Context, store *profile.Store, sourceName, targetName string, opts profile.CloneOptions) (*CloneResult, error) {
+	if !opts.WithAuth {
+		return nil, errors.New("native OpenCode cloning requires --with-auth")
+	}
+	if strings.TrimSpace(sourceName) == strings.TrimSpace(targetName) {
+		return nil, errors.New("source and target profile names cannot be the same")
+	}
+	var result *CloneResult
+	err := store.WithStoppedProfile(ctx, "opencode", sourceName, func(source *profile.Profile, checkSource func() error) error {
+		if err := checkPersistentDatabase(source.HomePath(), true); err != nil {
+			return fmt.Errorf("OpenCode native cloning requires an existing private database: %w", err)
+		}
+		from, err := ProfileAccounts(ctx, source, checkSource)
+		if err != nil {
+			return err
+		}
+		captured, err := from.cloneInventory(ctx)
+		if err != nil {
+			return fmt.Errorf("inspect OpenCode clone source: %w", err)
+		}
+		if len(captured) == 0 {
+			return errors.New("OpenCode source has no stored accounts to clone")
+		}
+		integrations := make([]string, 0, len(captured))
+		for integration := range captured {
+			integrations = append(integrations, integration)
+		}
+		sort.Strings(integrations)
+		var credentials []credential
+		for _, integration := range integrations {
+			ids := make([]string, 0, len(captured[integration].byID))
+			for id := range captured[integration].byID {
+				ids = append(ids, id)
+			}
+			sort.Strings(ids)
+			for _, id := range ids {
+				credentials = append(credentials, captured[integration].byID[id])
+			}
+		}
+		payload, err := json.Marshal(credentials)
+		if err != nil || len(payload) > 2<<20 {
+			return errors.New("OpenCode clone account inventory is too large or invalid")
+		}
+		unchangedSource := func() error {
+			current, err := from.cloneInventory(ctx)
+			if err != nil {
+				return err
+			}
+			if !reflect.DeepEqual(current, captured) {
+				return ErrSelectionChanged
+			}
+			return checkSource()
+		}
+		published, err := store.Import(ctx, "opencode", targetName, source.AuthMode, opts.Force, func(target *profile.Profile) error {
+			target.BrowserCommand = source.BrowserCommand
+			target.BrowserProfileDir = source.BrowserProfileDir
+			target.BrowserProfileName = source.BrowserProfileName
+			target.Tags = append([]string(nil), source.Tags...)
+			target.Description = opts.Description
+			if target.Description == "" {
+				target.Description = fmt.Sprintf("Cloned from %s", source.Name)
+			}
+			for key, value := range source.Metadata {
+				target.Metadata[key] = value
+			}
+
+			to, _, err := stagingAccounts(ctx, target)
+			if err != nil {
+				return err
+			}
+			existing, err := to.List(ctx)
+			if err != nil {
+				return err
+			}
+			for _, account := range existing {
+				if account.ID != "" {
+					return errors.New("OpenCode clone destination already contains accounts")
+				}
+			}
+			if err := unchangedSource(); err != nil {
+				return err
+			}
+			if _, err := to.run(ctx, payload, "import"); err != nil {
+				return err
+			}
+			for _, integration := range integrations {
+				current, err := to.inspect(ctx, integration)
+				if err != nil {
+					return err
+				}
+				if current.active != captured[integration].active {
+					if err := to.SwitchIfCurrent(ctx, integration, captured[integration].active, current.active); err != nil {
+						return err
+					}
+				}
+			}
+			verify := func() error {
+				current, err := to.cloneInventory(ctx)
+				if err != nil {
+					return err
+				}
+				if !reflect.DeepEqual(current, captured) {
+					return errors.New("OpenCode did not clone the exact stored accounts and selections")
+				}
+				if err := unchangedSource(); err != nil {
+					return err
+				}
+				return checkEnrollmentDatabase(to.home)
+			}
+			target.GuardImportSource(verify)
+			return verify()
+		})
+		if err != nil {
+			return err
+		}
+		result = &CloneResult{Profile: published.Profile, BackupPath: published.BackupPath, Accounts: len(credentials)}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// cloneInventory includes every stored account, including inactive accounts.
+// Environment-only integrations are not saved credentials. Shared identities
+// and external commands cannot be cloned independently and fail before import.
+func (a *Accounts) cloneInventory(ctx context.Context) (map[string]selection, error) {
+	rows, err := a.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	integrations := make(map[string]bool)
+	for _, row := range rows {
+		if row.ID != "" {
+			integrations[row.Integration] = true
+		}
+	}
+	result := make(map[string]selection, len(integrations))
+	for integration := range integrations {
+		selected, err := a.inspect(ctx, integration)
+		if err != nil {
+			return nil, err
+		}
+		for _, account := range selected.byID {
+			if !account.portable() {
+				return nil, errors.New("OpenCode clone requires stored API keys or OAuth logins; external accounts cannot be copied")
+			}
+		}
+		result[integration] = selected
+	}
+	current, err := a.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !reflect.DeepEqual(rows, current) {
+		return nil, ErrSelectionChanged
+	}
+	return result, nil
+}
+
 // A successful export alone cannot prove that the selection will move with
 // the profile. Require a persistent channel database inside the verified home.
 func checkEnrollmentDatabase(home string) error {
+	return checkPersistentDatabase(home, false)
+}
+
+func checkPersistentDatabase(home string, allowLegacy bool) error {
 	files, err := os.ReadDir(filepath.Join(home, ".local", "share", "opencode"))
 	if err != nil {
 		return errors.New("missing isolated OpenCode data directory")
@@ -195,7 +376,7 @@ func checkEnrollmentDatabase(home string) error {
 	found := false
 	for _, file := range files {
 		name := file.Name()
-		if name == "auth.json" {
+		if name == "auth.json" && !allowLegacy {
 			return errors.New("unexpected legacy OpenCode login in new profile")
 		}
 		if name == "opencode.db" || strings.HasPrefix(name, "opencode-") && strings.HasSuffix(name, ".db") {

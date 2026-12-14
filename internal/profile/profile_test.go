@@ -1366,6 +1366,71 @@ func TestStoreCloneWithoutAuth(t *testing.T) {
 	}
 }
 
+func TestStoreCloneOpenCodeNeverCopiesRuntimeState(t *testing.T) {
+	for _, scenario := range []string{"legacy", "database", "explicit-legacy"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Setenv("CAAM_OPENCODE_LEGACY", "")
+			if scenario == "explicit-legacy" {
+				t.Setenv("CAAM_OPENCODE_LEGACY", "1")
+			}
+			store := NewStore(t.TempDir())
+			source, err := store.Create("opencode", "source", "api-key")
+			if err != nil {
+				t.Fatal(err)
+			}
+			const login = `{"ai":{"type":"api","key":"synthetic-key"}}`
+			files := map[string]string{
+				".local/share/opencode/auth.json":    login,
+				".local/state/opencode/service.json": `{"url":"http://source.invalid","password":"SOURCE-ONLY"}`,
+				".config/opencode/service.json":      `{"env":{"OPENCODE_DB":"/source/database"}}`,
+				".cache/opencode/private-cache":      "SOURCE-CACHE",
+			}
+			if scenario != "legacy" {
+				files[".local/share/opencode/opencode.db"] = "SOURCE-DATABASE"
+				files[".local/share/opencode/opencode.db-wal"] = "SOURCE-WAL"
+			}
+			for name, content := range files {
+				path := filepath.Join(source.HomePath(), filepath.FromSlash(name))
+				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cloned, err := store.Clone("opencode", "source", "target", CloneOptions{WithAuth: true})
+			if scenario == "database" {
+				if !errors.Is(err, ErrOpenCodeNativeClone) || store.Exists("opencode", "target") {
+					t.Fatalf("raw database clone was not refused before publication: %v", err)
+				}
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				for name := range files {
+					data, err := os.ReadFile(filepath.Join(cloned.HomePath(), filepath.FromSlash(name)))
+					if strings.HasSuffix(name, "/auth.json") {
+						if err != nil || string(data) != login {
+							t.Fatal("legacy clone lost selected credentials")
+						}
+					} else if !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("legacy clone inherited runtime state: %s", name)
+					}
+				}
+			}
+			for name, content := range files {
+				data, err := os.ReadFile(filepath.Join(source.HomePath(), filepath.FromSlash(name)))
+				if err != nil || string(data) != content {
+					t.Fatalf("source changed during clone: %s", name)
+				}
+			}
+			if source.IsLocked() {
+				t.Fatal("clone leaked the source reservation")
+			}
+		})
+	}
+}
+
 func TestStoreCloneClaudePolicyWithoutAuthentication(t *testing.T) {
 	for _, mode := range []string{"shared", "per-profile"} {
 		for _, layout := range []string{"legacy", "xdg"} {

@@ -2,15 +2,104 @@
 package cmd
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/codex"
+	"github.com/spf13/cobra"
 )
+
+func TestProfileCloneOpenCodeUsesNativeAccounts(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX native account fixture")
+	}
+	for _, canceled := range []bool{false, true} {
+		name := "success"
+		if canceled {
+			name = "canceled"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("HOME", root)
+			t.Setenv("CAAM_OPENCODE_LEGACY", "")
+			priorStore := profileStore
+			profileStore = profile.NewStore(filepath.Join(root, "profiles"))
+			t.Cleanup(func() { profileStore = priorStore })
+			source, err := profileStore.Create("opencode", "source", "api-key")
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := filepath.Join(source.HomePath(), ".local", "share", "opencode")
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "opencode.db"), []byte("SOURCE-DATABASE"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("SOURCE_HOME", source.HomePath())
+			t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
+			const script = `#!/bin/sh
+set -eu
+test "$1" = --standalone && test "$2" = auth
+shift 2
+db="$HOME/.local/share/opencode/opencode.db"
+if test "$HOME" = "$SOURCE_HOME" || test -f "$db"; then
+  case "$*" in
+    'list --format json') echo '[{"id":"ai","connections":[{"type":"credential","id":"key1","method":"key"}]}]';;
+    'export ai') echo '[{"id":"key1","integrationID":"ai","label":"PRIVATE-LABEL","active":true,"value":{"type":"key","key":"PRIVATE-KEY"}}]';;
+    *) exit 2;;
+  esac
+else
+  case "$*" in
+    'list --format json') echo '[]';;
+    import) mkdir -p "${db%/*}"; cat > "$db";;
+    *) exit 2;;
+  esac
+fi
+`
+			if err := os.WriteFile(filepath.Join(root, "opencode"), []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			command := &cobra.Command{}
+			command.Flags().Bool("with-auth", true, "")
+			command.Flags().Bool("force", false, "")
+			command.Flags().String("description", "", "")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			command.SetContext(ctx)
+			if canceled {
+				cancel()
+			}
+			output, err := captureStdout(t, func() error {
+				return profileCloneCmd.RunE(command, []string{"opencode", "source", "target"})
+			})
+			if canceled {
+				if !errors.Is(err, context.Canceled) || profileStore.Exists("opencode", "target") {
+					t.Fatalf("canceled clone published a profile: %v", err)
+				}
+				return
+			}
+			if err != nil || !strings.Contains(output, "selections verified (1 account(s))") || strings.Contains(output, "none found") || strings.Contains(output, "caam login") || strings.Contains(output, "PRIVATE") {
+				t.Fatalf("native clone report is inaccurate: %s, %v", output, err)
+			}
+			cloned, err := profileStore.Load("opencode", "target")
+			if err != nil || cloned.CountAuthFiles() != 0 {
+				t.Fatal("V2 clone was incorrectly represented as legacy credential files")
+			}
+			data, err := os.ReadFile(filepath.Join(cloned.HomePath(), ".local", "share", "opencode", "opencode.db"))
+			if err != nil || string(data) == "SOURCE-DATABASE" {
+				t.Fatal("clone copied the raw source database")
+			}
+		})
+	}
+}
 
 // TestProfileCommandStructure tests the profile parent command.
 func TestProfileCommandStructure(t *testing.T) {

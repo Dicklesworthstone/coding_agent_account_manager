@@ -2511,6 +2511,9 @@ var profileCloneCmd = &cobra.Command{
 
 By default, copies settings (browser config, auth mode, metadata) but NOT auth files.
 Use --with-auth to also copy authentication credentials.
+OpenCode V2 accounts are transferred through its native interface into a fresh
+database. Sessions, caches and background service state are not copied. The
+accounts share their grants; renewing one OAuth copy may invalidate the other.
 
 Examples:
   caam profile clone claude work new-client              # Clone settings only
@@ -2534,6 +2537,13 @@ Examples:
 		}
 
 		cloned, err := profileStore.Clone(tool, sourceName, targetName, opts)
+		var nativeClone *opencodeprovider.CloneResult
+		if errors.Is(err, profile.ErrOpenCodeNativeClone) {
+			nativeClone, err = opencodeprovider.CloneProfile(cmd.Context(), profileStore, sourceName, targetName, opts)
+			if err == nil {
+				cloned = nativeClone.Profile
+			}
+		}
 		if err != nil {
 			return err
 		}
@@ -2560,6 +2570,12 @@ Examples:
 			authCopied = cloned.CountAuthFiles()
 		}
 		switch {
+		case nativeClone != nil:
+			fmt.Printf("  OpenCode accounts: copied and selections verified (%d account(s))\n", nativeClone.Accounts)
+			fmt.Println("  OAuth copies share their grants; renewal may invalidate the other copy.")
+			if nativeClone.BackupPath != "" {
+				fmt.Printf("  Previous profile retained at: %s\n", nativeClone.BackupPath)
+			}
 		case withAuth && authCopied > 0:
 			fmt.Printf("  Auth files: copied (%d file(s))\n", authCopied)
 		case withAuth && authCopied == 0:
@@ -2573,7 +2589,7 @@ Examples:
 		}
 
 		fmt.Printf("\nNext steps:\n")
-		if !withAuth || authCopied == 0 {
+		if !withAuth || authCopied == 0 && nativeClone == nil {
 			fmt.Printf("  caam login %s %s    # Authenticate\n", tool, targetName)
 		}
 		fmt.Printf("  caam exec %s %s      # Run with this profile\n", tool, targetName)
