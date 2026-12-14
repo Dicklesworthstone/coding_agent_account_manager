@@ -260,6 +260,7 @@ func (h *Handlers) QueryQuota(ctx context.Context, req QuotaRequest) (*QuotaResp
 	defer cancel()
 	h.quotaOnce.Do(func() { h.quotaSlots = make(chan struct{}, quotaConcurrency) })
 	response := &QuotaResponse{Source: "vault", Tool: req.Tool, CheckedAt: time.Now().UTC().Format(time.RFC3339Nano), Results: make([]QuotaResult, len(req.Profiles))}
+	sources := make([]*usage.SavedQuotaCredential, len(req.Profiles))
 	var pending sync.WaitGroup
 	for index, name := range req.Profiles {
 		pending.Add(1)
@@ -283,6 +284,7 @@ func (h *Handlers) QueryQuota(ctx context.Context, req QuotaRequest) (*QuotaResp
 				quotaFailure(&row, err)
 				return
 			}
+			sources[index] = source
 			if err := source.Check(); err != nil {
 				quotaFailure(&row, err)
 				return
@@ -321,10 +323,38 @@ func (h *Handlers) QueryQuota(ctx context.Context, req QuotaRequest) (*QuotaResp
 		}(index, name)
 	}
 	pending.Wait()
+	// A fast account may have finished while another request was still
+	// waiting on its provider. Its saved name can now refer to a new login.
+	// Recheck every measured source at the batch publication boundary, just
+	// as the monitor does, and discard all numeric evidence after cancellation.
+	for index, source := range sources {
+		row := &response.Results[index]
+		if source == nil || row.Status != "ok" && row.Status != "degraded" {
+			continue
+		}
+		if err := source.Check(); err != nil {
+			quotaFailure(row, err)
+		} else if err := ctx.Err(); err != nil {
+			quotaFailure(row, err)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		// Cancellation may arrive while the remaining sources are checked.
+		// Earlier rows in that pass must lose their numeric evidence too.
+		for index := range response.Results {
+			row := &response.Results[index]
+			if row.Status == "ok" || row.Status == "degraded" {
+				quotaFailure(row, err)
+			}
+		}
+	}
 	return response, nil
 }
 
 func quotaFailure(row *QuotaResult, err error) {
+	row.Status, row.Code, row.Message = "unavailable", "quota_unavailable", "Provider quota could not be measured."
+	row.HeadroomPercent = nil
+	row.Windows = []QuotaWindow{}
 	switch {
 	case errors.Is(err, usage.ErrSavedQuotaUnsupported):
 		row.Status, row.Code, row.Message = "unsupported", "authentication_unsupported", "This saved login does not select a supported subscription session with the standard provider endpoint."

@@ -209,6 +209,85 @@ func TestQuotaRefusesChangedSourcesAndSameNamedDecoys(t *testing.T) {
 	}
 }
 
+func TestQuotaRechecksCompletedRowsBeforePublishingBatch(t *testing.T) {
+	for _, change := range []string{"credential", "storage policy", "cancellation"} {
+		t.Run(change, func(t *testing.T) {
+			names := []string{"first", "second"}
+			h := apiQuotaFixture(t, "codex", names...)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			entered := make(chan struct{}, 2)
+			release := make(chan struct{})
+			var released sync.Once
+			unblock := func() { released.Do(func() { close(release) }) }
+			defer unblock()
+			var calls atomic.Int32
+			h.quotaFetch = func(ctx context.Context, _ *usage.SavedQuotaCredential) (*usage.UsageInfo, error) {
+				slow := calls.Add(1) == 2
+				entered <- struct{}{}
+				if slow {
+					select {
+					case <-release:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				return &usage.UsageInfo{Provider: "codex", PrimaryWindow: &usage.UsageWindow{UsedPercent: 10, Utilization: .1}}, nil
+			}
+			done := make(chan *QuotaResponse, 1)
+			go func() {
+				result, _ := h.QueryQuota(ctx, QuotaRequest{Source: "vault", Tool: "codex", Profiles: names})
+				done <- result
+			}()
+			for range 2 {
+				select {
+				case <-entered:
+				case <-time.After(5 * time.Second):
+					t.Fatal("quota fetches did not start")
+				}
+			}
+			// Both fetches entered. Only the slow one can still own a slot
+			// once the fast row has passed its individual source recheck.
+			deadline := time.Now().Add(5 * time.Second)
+			for len(h.quotaSlots) != 1 {
+				if time.Now().After(deadline) {
+					t.Fatal("fast quota row did not finish")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			wantStatus, wantCode := "changed", "credential_changed"
+			if change == "cancellation" {
+				cancel()
+				wantStatus, wantCode = "unavailable", "quota_canceled"
+			} else {
+				for _, name := range names {
+					path := h.vault.BackupPath("codex", name, "auth.json")
+					body := []byte(`{"OPENAI_API_KEY":"synthetic-new-account"}`)
+					if change == "storage policy" {
+						path = filepath.Join(filepath.Dir(path), "config.toml")
+						body = []byte("cli_auth_credentials_store = \"keyring\"\n")
+					}
+					writeAPIActivationFile(t, path, body)
+				}
+			}
+			unblock()
+			select {
+			case result := <-done:
+				if result == nil || len(result.Results) != len(names) {
+					t.Fatalf("incomplete batch: %+v", result)
+				}
+				for _, row := range result.Results {
+					if row.Status != wantStatus || row.Code != wantCode || row.HeadroomPercent != nil || len(row.Windows) != 0 {
+						t.Fatalf("completed row retained stale capacity: %+v", row)
+					}
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("quota batch did not finish")
+			}
+		})
+	}
+}
+
 func TestQuotaConcurrencyAndCancellationAcrossRequests(t *testing.T) {
 	names := []string{"one", "two", "three", "four", "five", "six"}
 	h := apiQuotaFixture(t, "codex", names...)
