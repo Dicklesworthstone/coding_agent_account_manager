@@ -2132,6 +2132,17 @@ profile. This explicit check starts OpenCode in standalone mode.
 On the dashboard, open **Profiles → OpenCode V2 accounts** to compare
 native and isolated selections. Load the accounts again after each change.
 
+In the terminal UI, press **O** (capital O) or choose **OpenCode Accounts**
+from the command palette. **Tab** cycles through isolated profiles; the native
+accounts remain visible alongside the chosen profile. Use the arrow keys to
+choose an account, then **Enter** to switch its integration, **c** to capture an
+active native login into the chosen profile, or **a** to activate an isolated
+login on the host. Each change requires confirmation and checks that the
+displayed accounts and profile registration are still current. The list reloads
+after a verified change; **r** reloads it after an external change or failure.
+Use `caam opencode capture <integration> <name> --create` to enroll a profile
+before choosing it in the terminal UI.
+
 Use the exact integration and credential IDs from the list. Stop the sessions
 before transferring a login. Capture with `--create` verifies a new private
 database before publishing the profile and refuses to overwrite a name.

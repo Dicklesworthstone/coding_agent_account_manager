@@ -12,19 +12,20 @@ type keyMap struct {
 	Tab   key.Binding
 
 	// Actions
-	Enter   key.Binding
-	Backup  key.Binding
-	Delete  key.Binding
-	Edit    key.Binding
-	Login   key.Binding
-	Open    key.Binding
-	Search  key.Binding
-	Project key.Binding
-	Usage   key.Binding
-	Sync    key.Binding
-	Export  key.Binding
-	Import  key.Binding
-	Palette key.Binding
+	Enter    key.Binding
+	Backup   key.Binding
+	Delete   key.Binding
+	Edit     key.Binding
+	Login    key.Binding
+	Open     key.Binding
+	Accounts key.Binding
+	Search   key.Binding
+	Project  key.Binding
+	Usage    key.Binding
+	Sync     key.Binding
+	Export   key.Binding
+	Import   key.Binding
+	Palette  key.Binding
 
 	// Confirmation
 	Confirm key.Binding
@@ -81,6 +82,10 @@ func defaultKeyMap() keyMap {
 		Open: key.NewBinding(
 			key.WithKeys("o"),
 			key.WithHelp("o", "open in browser"),
+		),
+		Accounts: key.NewBinding(
+			key.WithKeys("O"),
+			key.WithHelp("O", "OpenCode accounts"),
 		),
 		Search: key.NewBinding(
 			key.WithKeys("/"),
@@ -140,7 +145,7 @@ func (k keyMap) FullHelp() [][]key.Binding {
 		{k.Up, k.Down, k.Left, k.Right},
 		{k.Enter, k.Backup, k.Delete, k.Edit},
 		{k.Login, k.Open, k.Search, k.Project, k.Usage},
-		{k.Sync, k.Export, k.Import},
+		{k.Sync, k.Export, k.Import, k.Accounts},
 		{k.Help, k.Quit},
 	}
 }

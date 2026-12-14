@@ -56,6 +56,7 @@ const (
 	stateSyncAdd
 	stateSyncEdit
 	stateCommandPalette
+	stateOpenCode
 )
 
 type layoutMode int
@@ -199,6 +200,11 @@ type Model struct {
 	// Activity spinner for background operations (export/import)
 	activitySpinner *Spinner
 	activityMessage string // message to show with spinner
+
+	// OpenCode V2 uses its native account database, independently of vault files.
+	openCode      openCodePanel
+	openCodeStore *profile.Store
+	openCodeGate  *openCodeOperationGate
 }
 
 // DefaultProviders returns the default list of provider names.
@@ -547,6 +553,9 @@ func (m *Model) expireToasts() bool {
 // Update implements tea.Model.
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case openCodeResultMsg:
+		return m.handleOpenCodeResult(msg)
+
 	case signalsReadyMsg:
 		if msg.err != nil {
 			// Not fatal: leave the TUI usable even if signals are unavailable.
@@ -930,6 +939,8 @@ func (m Model) handleKeyPress(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	// Handle state-specific key handling
 	switch m.state {
+	case stateOpenCode:
+		return m.handleOpenCodeKeys(msg)
 	case stateConfirm:
 		return m.handleConfirmKeys(msg)
 	case stateSearch:
@@ -1044,6 +1055,9 @@ func (m Model) handleKeyPress(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case key.Matches(msg, m.keys.Open):
 		return m.handleOpenInBrowser()
+
+	case key.Matches(msg, m.keys.Accounts):
+		return m.openOpenCodeAccounts()
 
 	case key.Matches(msg, m.keys.Edit):
 		return m.handleEditProfile()
@@ -1842,6 +1856,8 @@ func (m Model) handleCommandPaletteAction(action string) (tea.Model, tea.Cmd) {
 		return m.handleLoginProfile()
 	case "open":
 		return m.handleOpenInBrowser()
+	case "opencode":
+		return m.openOpenCodeAccounts()
 	case "project":
 		return m.handleSetProjectAssociation()
 	case "usage":
@@ -2358,6 +2374,8 @@ func (m Model) View() string {
 	}
 
 	switch m.state {
+	case stateOpenCode:
+		return m.openCodeView()
 	case stateHelp:
 		return m.helpView()
 	case stateBackupDialog:
@@ -3113,6 +3131,9 @@ func (m Model) statusKeyHints(layout layoutSpec) string {
 	}
 
 	var hints string
+	if m.currentProvider() == "opencode" {
+		return hint("O", "native accounts") + " " + hint("tab", "provider")
+	}
 	switch {
 	case m.width < 70:
 		hints = hint("tab", "provider")

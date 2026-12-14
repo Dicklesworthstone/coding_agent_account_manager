@@ -864,6 +864,7 @@ func DefaultCommands() []CommandAction {
 		{Name: "Edit Profile", Description: "Edit profile details", Shortcut: "e", Action: "edit"},
 		{Name: "Login/Refresh", Description: "Refresh authentication", Shortcut: "l", Action: "login"},
 		{Name: "Open in Browser", Description: "Open provider in browser", Shortcut: "o", Action: "open"},
+		{Name: "OpenCode Accounts", Description: "Inspect, switch and transfer native OpenCode accounts", Shortcut: "O", Action: "opencode"},
 		{Name: "Set Project Association", Description: "Link profile to current project", Shortcut: "p", Action: "project"},
 		{Name: "Usage Statistics", Description: "View usage stats", Shortcut: "u", Action: "usage"},
 		{Name: "Sync Pool", Description: "Manage sync pool", Shortcut: "S", Action: "sync"},

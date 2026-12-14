@@ -373,9 +373,9 @@ func TestKeyMapFullHelp(t *testing.T) {
 		t.Errorf("Secondary actions group should have 5 bindings, got %d", len(fullHelp[2]))
 	}
 
-	// Group 4: Advanced (Sync, Export, Import)
-	if len(fullHelp[3]) != 3 {
-		t.Errorf("Advanced group should have 3 bindings, got %d", len(fullHelp[3]))
+	// Group 4: Advanced (Sync, Export, Import, OpenCode Accounts)
+	if len(fullHelp[3]) != 4 {
+		t.Errorf("Advanced group should have 4 bindings, got %d", len(fullHelp[3]))
 	}
 
 	// Group 5: General (Help, Quit)
