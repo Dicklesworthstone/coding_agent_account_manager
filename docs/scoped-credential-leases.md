@@ -158,6 +158,7 @@ The built-in vault source emits a small access-only JSON document through
 | Saved authority | Method | Private payload |
 | --- | --- | --- |
 | Claude modern `.credentials.json` OAuth | `oauth` | `access_token` |
+| Claude unambiguous directly stored API key | `api-key` | `api_key` |
 | Codex file-backed OAuth | `oauth` | `access_token`, optional `account_id` |
 | Codex selected API key | `api-key` | `api_key` |
 | Gemini saved personal OAuth | `oauth` | `access_token` |
@@ -171,8 +172,18 @@ saved-credential selection, captured file/directory checks, Claude ownership
 proof validation, consumed-renewal receipts, and known access expiry. It never
 consults native keychains or inherited credential variables.
 
+Claude settings are part of authentication selection even when a modern OAuth
+file exists. Helper commands, stored-key overrides, alternate cloud modes,
+custom endpoints, and conflicting declarations cannot borrow that OAuth grant.
+Direct keys in `auth.json`, `settings.json` (including `env.ANTHROPIC_API_KEY`),
+or `.claude.json` are supported only when the captured documents select one
+consistent key and the supported direct-key route. A primary OAuth file beside
+a selected key is ambiguous and is refused. Key leases use the same persisted
+verification fingerprint as CAAM's active Claude verifier: changing unrelated
+settings cannot clear a rejection, while replacing the key starts a new grant.
+
 Unsupported selections fail closed. This initial adapter does not serve
-legacy Claude keys/helpers, external Vertex ADC, native keychain-only accounts,
+legacy Claude OAuth sources or helpers, external Vertex ADC, native keychain-only accounts,
 Grok, Antigravity, or OpenCode's database. Those providers' existing CLI
 features remain available through their established routes.
 

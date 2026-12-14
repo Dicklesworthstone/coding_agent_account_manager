@@ -3,6 +3,7 @@ package credentiallease
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -507,7 +508,7 @@ func TestVaultSourceRefusesUnsupportedSourcesAndPrivateErrors(t *testing.T) {
 		files      map[string][]byte
 	}{
 		{"claude-helper", "claude", map[string][]byte{"settings.json": leaseVaultJSON(t, map[string]any{"apiKeyHelper": "synthetic-private-helper"})}},
-		{"claude-legacy-key", "claude", map[string][]byte{"auth.json": leaseVaultJSON(t, map[string]any{"apiKey": "synthetic-private-key"})}},
+		{"claude-legacy-oauth", "claude", map[string][]byte{"auth.json": leaseVaultJSON(t, map[string]any{"access_token": "synthetic-private-access", "refresh_token": "synthetic-private-renewal"})}},
 		{"gemini-refresh-only", "gemini", map[string][]byte{"oauth_creds.json": leaseVaultJSON(t, map[string]any{
 			"client_id": "synthetic-client", "client_secret": "synthetic-private-client-secret", "refresh_token": "synthetic-private-renewal", "type": "authorized_user",
 		})}},
@@ -735,5 +736,200 @@ func TestVaultSourceRejectsCredentialCaseShadowsAndDuplicateGrants(t *testing.T)
 				t.Fatalf("ambiguous expiry or rejection identity admitted: %v", err)
 			}
 		})
+	}
+}
+
+func TestVaultClaudeOAuthCannotBorrowIgnoredPrimary(t *testing.T) {
+	for _, tt := range []struct {
+		name, file, data string
+	}{
+		{"settings-helper", "settings.json", `{"apiKeyHelper":"synthetic-private-helper"}`},
+		{"auth-helper", "auth.json", `{"apiKeyHelper":"synthetic-private-helper"}`},
+		{"state-helper", ".claude.json", `{"apiKeyHelper":"synthetic-private-helper"}`},
+		{"settings-key", "settings.json", `{"env":{"ANTHROPIC_API_KEY":"synthetic-other-key"}}`},
+		{"auth-key", "auth.json", `{"apiKey":"synthetic-other-key"}`},
+		{"state-key", ".claude.json", `{"primaryApiKey":"synthetic-other-key"}`},
+		{"endpoint-override", "settings.json", `{"env":{"ANTHROPIC_BASE_URL":"https://private.example.test"}}`},
+		{"state-endpoint-override", ".claude.json", `{"env":{"ANTHROPIC_BASE_URL":"https://private.example.test"}}`},
+		{"auth-endpoint-override", "auth.json", `{"access_token":"legacy-ignored-access","env":{"ANTHROPIC_BASE_URL":"https://private.example.test"}}`},
+		{"cloud-override", "settings.json", `{"env":{"CLAUDE_CODE_USE_BEDROCK":"1"}}`},
+		{"state-cloud-override", ".claude.json", `{"env":{"CLAUDE_CODE_USE_VERTEX":"true"}}`},
+		{"secure-storage-override", "settings.json", `{"env":{"CLAUDE_SECURESTORAGE_CONFIG_DIR":""}}`},
+		{"session-override", ".claude.json", `{"sessionKey":"synthetic-other-session"}`},
+		{"forced-login-override", "settings.json", `{"forceLoginMethod":"console"}`},
+		{"helper-case-shadow", "settings.json", `{"apiKeyHelper":"","APIKEYHELPER":"synthetic-private-helper"}`},
+		{"duplicate-env-selector", "settings.json", `{"env":{"ANTHROPIC_API_KEY":"synthetic-other-key"},"env":{}}`},
+		{"duplicate-cloud-selector", "settings.json", `{"env":{"CLAUDE_CODE_USE_VERTEX":"1","CLAUDE_CODE_USE_VERTEX":"0"}}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, "claude", "saved")
+			primary := leaseVaultJSON(t, map[string]any{"claudeAiOauth": map[string]any{
+				"accessToken": "synthetic-private-ignored-access", "refreshToken": "synthetic-private-ignored-renewal", "expiresAt": time.Now().Add(time.Hour).UnixMilli(),
+			}})
+			writeLeaseVaultFile(t, filepath.Join(dir, ".credentials.json"), primary)
+			writeLeaseVaultFile(t, filepath.Join(dir, tt.file), []byte(tt.data))
+			source := leaseVaultSource(t, root, "claude", "saved", "")
+			if snapshot, err := source.Capture(context.Background(), "primary"); !errors.Is(err, ErrUnavailable) || snapshot != nil {
+				t.Fatalf("ignored OAuth source was admitted: %v", err)
+			}
+			after, err := os.ReadFile(filepath.Join(dir, ".credentials.json"))
+			if err != nil || !bytes.Equal(primary, after) {
+				t.Fatal("failed selection rewrote the saved OAuth grant")
+			}
+		})
+	}
+}
+
+func TestVaultClaudeDirectKeysDeliverOnlySelectedKey(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "synthetic-ambient-key")
+	for _, tt := range []struct {
+		name  string
+		files map[string]string
+	}{
+		{"auth-key", map[string]string{"auth.json": `{"apiKey":"synthetic-selected-key","privateMetadata":"synthetic-ignored-secret","expiresAt":1}`}},
+		{"auth-key-alias", map[string]string{"auth.json": `{"api_key":"synthetic-selected-key"}`}},
+		{"settings-key", map[string]string{"settings.json": `{"apiKey":"synthetic-selected-key","permissions":{"allow":[]}}`}},
+		{"settings-env-key", map[string]string{"settings.json": `{"env":{"ANTHROPIC_API_KEY":"synthetic-selected-key","UNRELATED_SECRET":"synthetic-ignored-secret"}}`}},
+		{"legacy-state-key", map[string]string{".claude.json": `{"primaryApiKey":"synthetic-selected-key","email":"private@example.test"}`}},
+		{"consistent-key-sources", map[string]string{
+			"auth.json":     `{"apiKey":"synthetic-selected-key"}`,
+			"settings.json": `{"env":{"ANTHROPIC_API_KEY":"synthetic-selected-key"},"forceLoginMethod":"console"}`,
+			".claude.json":  `{"primaryApiKey":"synthetic-selected-key"}`,
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, "claude", "saved")
+			for name, data := range tt.files {
+				writeLeaseVaultFile(t, filepath.Join(dir, name), []byte(data))
+			}
+			source := leaseVaultSource(t, root, "claude", "saved", "")
+			pool := newLeaseTestPool(t, leaseTestConfig("tenant", "primary"), source)
+			lease := acquireLease(t, pool, leaseTestRequest("key-use", "primary"))
+			if err := pool.Use(context.Background(), lease, func(_ context.Context, credential Credential) error {
+				if credential.Provider() != "claude" || credential.Method() != "api-key" {
+					t.Fatal("stored key did not select Claude API-key mode")
+				}
+				var material map[string]string
+				if json.Unmarshal(credential.Bytes(), &material) != nil || !reflect.DeepEqual(material, map[string]string{"api_key": "synthetic-selected-key"}) {
+					t.Fatal("delivered key included another secret or ignored metadata")
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			snapshot, err := source.Capture(context.Background(), "primary")
+			if err != nil || !snapshot.ExpiresAt().IsZero() {
+				t.Fatalf("direct key inherited an unrelated expiry: %v", err)
+			}
+			for name, before := range tt.files {
+				after, err := os.ReadFile(filepath.Join(dir, name))
+				if err != nil || string(after) != before {
+					t.Fatal("key delivery changed saved authentication")
+				}
+			}
+		})
+	}
+}
+
+func TestVaultClaudeDirectKeysRefuseAmbiguousSelection(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		files map[string]string
+	}{
+		{"key-helper", map[string]string{"settings.json": `{"apiKey":"synthetic-key","apiKeyHelper":"synthetic-private-command"}`}},
+		{"conflicting-keys", map[string]string{"auth.json": `{"apiKey":"synthetic-key"}`, ".claude.json": `{"primaryApiKey":"synthetic-other-key"}`}},
+		{"oauth-sibling", map[string]string{"auth.json": `{"apiKey":"synthetic-key","access_token":"synthetic-other-access"}`}},
+		{"session-sibling", map[string]string{".claude.json": `{"primaryApiKey":"synthetic-key","sessionKey":"synthetic-other-session"}`}},
+		{"alternate-endpoint", map[string]string{"settings.json": `{"env":{"ANTHROPIC_API_KEY":"synthetic-key","ANTHROPIC_BASE_URL":"https://private.example.test"}}`}},
+		{"alternate-workspace", map[string]string{"settings.json": `{"env":{"ANTHROPIC_API_KEY":"synthetic-key","ANTHROPIC_WORKSPACE_ID":"private-workspace"}}`}},
+		{"key-case-shadow", map[string]string{"auth.json": `{"apiKey":"synthetic-key","APIKEY":"synthetic-other-key"}`}},
+		{"key-duplicate", map[string]string{"auth.json": `{"apiKey":"synthetic-other-key","apiKey":"synthetic-key"}`}},
+		{"env-key-duplicate", map[string]string{"settings.json": `{"env":{"ANTHROPIC_API_KEY":"synthetic-other-key","ANTHROPIC_API_KEY":"synthetic-key"}}`}},
+		{"env-key-case-shadow", map[string]string{"settings.json": `{"env":{"ANTHROPIC_API_KEY":"synthetic-key","anthropic_api_key":"synthetic-other-key"}}`}},
+		{"malformed-primary", map[string]string{".credentials.json": `{}`, "auth.json": `{"apiKey":"synthetic-key"}`}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			for name, data := range tt.files {
+				writeLeaseVaultFile(t, filepath.Join(root, "claude", "saved", name), []byte(data))
+			}
+			source := leaseVaultSource(t, root, "claude", "saved", "")
+			if _, err := source.Capture(context.Background(), "primary"); !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("ambiguous key source was admitted: %v", err)
+			}
+		})
+	}
+}
+
+func TestVaultClaudeAPIKeyRejectionFollowsExistingVerificationIdentity(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "claude", "saved", "auth.json")
+	writeLeaseVaultFile(t, path, []byte(`{"apiKey":"synthetic-rejected-key"}`))
+	healthPath := filepath.Join(t.TempDir(), "health.json")
+	source := leaseVaultSource(t, root, "claude", "saved", healthPath)
+	snapshot, err := source.Capture(context.Background(), "primary")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pin the existing active verifier's persisted fingerprint protocol. A
+	// refactor must not turn an already recorded rejection into a healthy key.
+	digest := sha256.Sum256([]byte("caam:claude-api-key:v1:synthetic-rejected-key"))
+	priorFingerprint := fmt.Sprintf("%x", digest)
+	if health.ClaudeAPIKeyFingerprint("synthetic-rejected-key") != priorFingerprint {
+		t.Fatal("stored-key verification fingerprint changed")
+	}
+	store := health.NewStorage(healthPath)
+	if err := store.RecordProviderVerification("claude", "saved", health.ProviderVerification{
+		Fingerprint: priorFingerprint, Reason: "api_key_rejected", At: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := snapshot.Check(context.Background()); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("provider rejection did not invalidate an outstanding key lease: %v", err)
+	}
+	// Metadata edits cannot recover a rejected key.
+	writeLeaseVaultFile(t, path, []byte(`{"apiKey":"synthetic-rejected-key","description":"updated"}`))
+	if _, err := source.Capture(context.Background(), "primary"); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("metadata change cleared a rejected key: %v", err)
+	}
+	writeLeaseVaultFile(t, path, []byte(`{"apiKey":"synthetic-replacement-key"}`))
+	replacement, err := source.Capture(context.Background(), "primary")
+	if err != nil {
+		t.Fatalf("old rejection poisoned a replacement key: %v", err)
+	}
+	var material map[string]string
+	if json.Unmarshal(replacement.Credential().Bytes(), &material) != nil || material["api_key"] != "synthetic-replacement-key" {
+		t.Fatal("replacement lease retained the rejected key")
+	}
+	if err := snapshot.Check(context.Background()); !errors.Is(err, ErrStale) {
+		t.Fatalf("old key lease survived source replacement: %v", err)
+	}
+}
+
+func TestVaultClaudeOAuthAllowsUnrelatedPolicyAndDisabledCloudModes(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "synthetic-ambient-key")
+	root := t.TempDir()
+	dir := filepath.Join(root, "claude", "saved")
+	writeLeaseVaultFile(t, filepath.Join(dir, ".credentials.json"), leaseVaultJSON(t, map[string]any{"claudeAiOauth": map[string]any{
+		"accessToken": "synthetic-selected-access", "refreshToken": "synthetic-private-renewal", "expiresAt": time.Now().Add(time.Hour).UnixMilli(),
+	}}))
+	writeLeaseVaultFile(t, filepath.Join(dir, "settings.json"), []byte(`{"permissions":{"allow":[]},"env":{"CLAUDE_CODE_USE_BEDROCK":"0","CLAUDE_CODE_USE_VERTEX":"false","UNRELATED_SECRET":"synthetic-private-policy"}}`))
+	writeLeaseVaultFile(t, filepath.Join(dir, ".claude.json"), []byte(`{"forceLoginMethod":"claudeai","email":"private@example.test"}`))
+	source := leaseVaultSource(t, root, "claude", "saved", "")
+	snapshot, err := source.Capture(context.Background(), "primary")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.Credential().Method() != "oauth" || string(snapshot.Credential().Bytes()) != `{"access_token":"synthetic-selected-access"}` {
+		t.Fatal("unrelated policy or ambient credentials changed the selected grant")
+	}
+	writeLeaseVaultFile(t, filepath.Join(dir, "settings.json"), []byte(`{"apiKeyHelper":"synthetic-new-helper"}`))
+	if err := snapshot.Check(context.Background()); !errors.Is(err, ErrStale) {
+		t.Fatalf("changing the selected auth mode retained the captured generation: %v", err)
+	}
+	if _, err := source.Capture(context.Background(), "primary"); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("new helper selection borrowed the old OAuth grant: %v", err)
 	}
 }

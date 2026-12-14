@@ -2,6 +2,8 @@
 // embedded hosts. It does not activate accounts or mutate native login state.
 // The host authorizes a pool before construction and keeps credential handling
 // inside trusted code; a lease is not authorization to contact arbitrary URLs.
+// NewVaultSource connects an explicit set of saved CAAM accounts to a pool
+// without requiring the embedding host to import CAAM's internal packages.
 package credentiallease
 
 import (

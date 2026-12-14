@@ -292,6 +292,18 @@ func credentialFingerprint(secrets ...string) string {
 	return ""
 }
 
+// ClaudeAPIKeyFingerprint identifies a directly selected stored Claude key.
+// Keep the existing active-verification encoding: a rejected key must remain
+// rejected across readers, while replacing it must not inherit that verdict.
+// Callers establish the selected auth mode before using this fingerprint.
+func ClaudeAPIKeyFingerprint(key string) string {
+	if strings.TrimSpace(key) == "" {
+		return ""
+	}
+	digest := sha256.Sum256([]byte("caam:claude-api-key:v1:" + key))
+	return hex.EncodeToString(digest[:])
+}
+
 // VerificationInfo is the provider-verification block of `ls --json` and
 // `status --json` rows (issue #108).
 type VerificationInfo struct {

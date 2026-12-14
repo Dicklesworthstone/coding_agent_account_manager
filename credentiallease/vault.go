@@ -38,10 +38,11 @@ type vaultSource struct {
 // rejection checks rather than reading the invoking user's health store.
 // The account map is copied and never expanded by directory discovery.
 //
-// Supported sources are Claude's canonical .credentials.json OAuth grant,
+// Supported sources are Claude's canonical .credentials.json OAuth grant and
+// unambiguous directly stored API keys,
 // Codex OAuth and API keys, Gemini saved OAuth and API keys, and Cursor's
 // auth.json sessions and API keys. Helpers, external ADC, native keychains,
-// legacy Claude sources, Grok, Antigravity and OpenCode are unsupported.
+// legacy Claude OAuth sources, Grok, Antigravity and OpenCode are unsupported.
 //
 // Credential.Bytes contains normalized JSON with api_key, or access_token
 // and an optional account_id for Codex workspace routing. It never contains
@@ -125,7 +126,7 @@ func (s *vaultSource) Capture(ctx context.Context, accountID string) (Snapshot, 
 	if err != nil {
 		return nil, ErrUnavailable
 	}
-	credential, expiry, err := selectedVaultCredential(account.Provider, name, method, data, tree)
+	credential, expiry, fingerprint, err := selectedVaultCredential(account.Provider, name, method, data, files, tree)
 	if err != nil {
 		return nil, ErrUnavailable
 	}
@@ -139,6 +140,9 @@ func (s *vaultSource) Capture(ctx context.Context, accountID string) (Snapshot, 
 	}
 	if info != nil {
 		result.fingerprint = info.Fingerprint
+	}
+	if fingerprint != "" {
+		result.fingerprint = fingerprint
 	}
 	if err := result.Check(ctx); err != nil {
 		return nil, err
@@ -380,26 +384,36 @@ func vaultJSONObject(data []byte) (map[string]json.RawMessage, error) {
 	return fields, nil
 }
 
-func selectedVaultCredential(tool, name, method string, data []byte, tree *vaulttransfer.Snapshot) (Credential, time.Time, error) {
+func selectedVaultCredential(tool, name, method string, data []byte, files map[string][]byte, tree *vaulttransfer.Snapshot) (Credential, time.Time, string, error) {
 	var expiry time.Time
-	var key, access, accountID string
+	var key, access, accountID, fingerprint string
 	switch tool {
 	case "claude":
-		if name != ".credentials.json" {
-			return Credential{}, expiry, ErrUnavailable
+		var err error
+		key, err = selectedVaultClaudeKey(files)
+		if err != nil {
+			return Credential{}, expiry, "", ErrUnavailable
 		}
 		if _, err := vaulttransfer.InspectClaude(tree); err != nil {
-			return Credential{}, expiry, ErrUnavailable
+			return Credential{}, expiry, "", ErrUnavailable
+		}
+		if key != "" {
+			method = "api-key"
+			fingerprint = health.ClaudeAPIKeyFingerprint(key)
+			break
+		}
+		if name != ".credentials.json" {
+			return Credential{}, expiry, "", ErrUnavailable
 		}
 		var fields map[string]json.RawMessage
 		var grant map[string]json.RawMessage
 		if json.Unmarshal(data, &fields) != nil || json.Unmarshal(fields["claudeAiOauth"], &grant) != nil ||
 			json.Unmarshal(grant["accessToken"], &access) != nil {
-			return Credential{}, expiry, ErrUnavailable
+			return Credential{}, expiry, "", ErrUnavailable
 		}
 		info, err := health.ParseClaudeCredentialExpiry(name, data)
 		if err != nil && !errors.Is(err, health.ErrNoExpiry) {
-			return Credential{}, expiry, ErrUnavailable
+			return Credential{}, expiry, "", ErrUnavailable
 		}
 		if info != nil {
 			expiry = info.ExpiresAt
@@ -407,73 +421,73 @@ func selectedVaultCredential(tool, name, method string, data []byte, tree *vault
 		method = "oauth"
 	case "codex":
 		if name != "auth.json" {
-			return Credential{}, expiry, ErrUnavailable
+			return Credential{}, expiry, "", ErrUnavailable
 		}
 		if _, err := vaulttransfer.InspectCodex(tree); err != nil {
-			return Credential{}, expiry, ErrUnavailable
+			return Credential{}, expiry, "", ErrUnavailable
 		}
 		selected, err := authfile.ParseCodexCredential(data)
 		if err != nil || method != selected.Mode {
-			return Credential{}, expiry, ErrUnavailable
+			return Credential{}, expiry, "", ErrUnavailable
 		}
 		key, access, accountID = selected.APIKey, selected.AccessToken, selected.AccountID
 		expiry = selected.AccessExpiresAt
 	case "gemini":
 		selected, err := vaulttransfer.InspectGemini(tree)
 		if err != nil || selected.Method != method {
-			return Credential{}, expiry, ErrUnavailable
+			return Credential{}, expiry, "", ErrUnavailable
 		}
 		if method == "api-key" {
 			key, err = authfile.GeminiSelectedAPIKey(data)
 		} else {
 			var fields map[string]json.RawMessage
 			if json.Unmarshal(data, &fields) != nil {
-				return Credential{}, expiry, ErrUnavailable
+				return Credential{}, expiry, "", ErrUnavailable
 			}
 			access, err = authfile.GeminiCredentialString(fields, "access_token", "accessToken")
 		}
 		if err != nil {
-			return Credential{}, expiry, ErrUnavailable
+			return Credential{}, expiry, "", ErrUnavailable
 		}
 		expiry = selected.ExpiresAt
 	case "cursor":
 		if name != "auth.json" {
-			return Credential{}, expiry, ErrUnavailable
+			return Credential{}, expiry, "", ErrUnavailable
 		}
 		selected, err := vaulttransfer.InspectCursor(tree)
 		if err != nil {
-			return Credential{}, expiry, ErrUnavailable
+			return Credential{}, expiry, "", ErrUnavailable
 		}
 		var fields map[string]json.RawMessage
 		if json.Unmarshal(data, &fields) != nil {
-			return Credential{}, expiry, ErrUnavailable
+			return Credential{}, expiry, "", ErrUnavailable
 		}
 		if selected.Method == "api-key" {
 			method = "api-key"
 			if json.Unmarshal(fields["apiKey"], &key) != nil {
-				return Credential{}, expiry, ErrUnavailable
+				return Credential{}, expiry, "", ErrUnavailable
 			}
 		} else {
 			method = "session"
 			if json.Unmarshal(fields["accessToken"], &access) != nil {
-				return Credential{}, expiry, ErrUnavailable
+				return Credential{}, expiry, "", ErrUnavailable
 			}
 			if claims, err := identity.ExtractFromJWT(access); err == nil {
 				expiry = claims.ExpiresAt
 			}
 		}
 	default:
-		return Credential{}, expiry, ErrUnavailable
+		return Credential{}, expiry, "", ErrUnavailable
 	}
 	values := make(map[string]string)
 	if method == "api-key" {
 		if strings.TrimSpace(key) == "" {
-			return Credential{}, expiry, ErrUnavailable
+			return Credential{}, expiry, "", ErrUnavailable
 		}
 		values["api_key"] = key
 	} else {
 		if strings.TrimSpace(access) == "" {
-			return Credential{}, expiry, ErrUnavailable
+			return Credential{}, expiry, "", ErrUnavailable
 		}
 		values["access_token"] = access
 		if accountID != "" {
@@ -482,7 +496,57 @@ func selectedVaultCredential(tool, name, method string, data []byte, tree *vault
 	}
 	normalized, err := json.Marshal(values)
 	if err != nil {
-		return Credential{}, expiry, ErrUnavailable
+		return Credential{}, expiry, "", ErrUnavailable
 	}
-	return NewCredential(tool, method, normalized), expiry, nil
+	return NewCredential(tool, method, normalized), expiry, fingerprint, nil
+}
+
+// A primary OAuth file does not override Claude's preserved settings. Share the
+// saved-key and route validators used by active verification and isolated
+// execution, while checking only the immutable captured documents. No helper,
+// ambient key, alternate endpoint, or conflicting key can lend an ignored OAuth
+// grant to the authorized account.
+func selectedVaultClaudeKey(files map[string][]byte) (string, error) {
+	for _, name := range []string{"settings.json", "auth.json", ".claude.json"} {
+		data, present := files[name]
+		if !present {
+			continue
+		}
+		fields, err := vaultJSONObject(data)
+		if err != nil || vaultShadowedFields(fields,
+			"apiKeyHelper", "apiKey", "api_key", "primaryApiKey", "oauthToken", "sessionKey",
+			"forceLoginGatewayUrl", "forceLoginMethod", "env", "access_token", "accessToken",
+			"refresh_token", "refreshToken", "claudeAiOauth") {
+			return "", ErrUnavailable
+		}
+		if env, present := fields["env"]; present {
+			if _, err := vaultJSONObject(env); err != nil {
+				return "", ErrUnavailable
+			}
+		}
+	}
+	key, helper, err := authfile.ClaudeStoredAPIKey(files)
+	if err != nil || helper {
+		return "", ErrUnavailable
+	}
+	if key != "" {
+		if _, hasOAuth := files[".credentials.json"]; hasOAuth || authfile.ValidateClaudeAPIKeySelection(files) != nil {
+			return "", ErrUnavailable
+		}
+		return key, nil
+	}
+	for _, name := range []string{"settings.json", "auth.json", ".claude.json"} {
+		data, present := files[name]
+		if !present {
+			continue
+		}
+		validate := authfile.ValidateClaudeOAuthSettings
+		if name == ".claude.json" {
+			validate = authfile.ValidateClaudeOAuthState
+		}
+		if validate(data) != nil {
+			return "", ErrUnavailable
+		}
+	}
+	return "", nil
 }

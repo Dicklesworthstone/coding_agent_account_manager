@@ -33,7 +33,6 @@ package claude
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1863,8 +1862,7 @@ func selectClaudeVerificationCredential(files map[string][]byte, mode provider.A
 			failClaudeVerification(result, provider.VerificationUnsupported, "unsupported_auth_selection", err.Error())
 			return nil
 		}
-		digest := sha256.Sum256([]byte("caam:claude-api-key:v1:" + key))
-		result.Fingerprint = fmt.Sprintf("%x", digest)
+		result.Fingerprint = health.ClaudeAPIKeyFingerprint(key)
 		return &claudeVerificationCredential{apiKey: key}
 	}
 	result.AuthMode, result.AccessTokenOnly = provider.AuthModeOAuth, true
