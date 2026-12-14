@@ -90,8 +90,14 @@ fi
 				t.Fatalf("native clone report is inaccurate: %s, %v", output, err)
 			}
 			cloned, err := profileStore.Load("opencode", "target")
-			if err != nil || cloned.CountAuthFiles() != 0 {
-				t.Fatal("V2 clone was incorrectly represented as legacy credential files")
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The native database is itself a regular file and therefore belongs
+			// in CountAuthFiles. Verify the actual legacy artifact stays absent.
+			legacy := filepath.Join(cloned.HomePath(), ".local", "share", "opencode", "auth.json")
+			if _, err := os.Lstat(legacy); !os.IsNotExist(err) {
+				t.Fatal("V2 clone created legacy credential files")
 			}
 			data, err := os.ReadFile(filepath.Join(cloned.HomePath(), ".local", "share", "opencode", "opencode.db"))
 			if err != nil || string(data) == "SOURCE-DATABASE" {

@@ -2129,6 +2129,38 @@ account list is unchanged, CAAM cannot confirm a fresh login. Use
 `caam profile status opencode work` to inspect each integration in a stopped
 profile. This explicit check starts OpenCode in standalone mode.
 
+Run the native database or a named isolated profile in the current project:
+
+```bash
+caam run opencode
+caam run opencode --profile work -- run "Explain this repository"
+caam run opencode --profile work --integration openai -- \
+  run --model openai/gpt-5 "Write tests for the parser"
+```
+
+Managed V2 runs start a private server with the chosen database and keep an
+isolated profile locked until the native child exits. They do not activate a
+legacy vault snapshot or migrate unrelated CAAM accounts at startup. Server
+attachment and persistent-service commands belong in the native OpenCode CLI.
+
+Without `--integration`, the command runs once and preserves all native account
+selections. To enable bounded headless retries, pass the exact integration ID
+and a matching explicit native `--model integration/model`. CAAM considers only
+that integration's existing local key or OAuth accounts, in native inventory
+order. Accounts needing login, shared identities, external credentials, accounts
+already tried, and accounts in cooldown are excluded. It rechecks selection and
+eligibility after backoff, preserves other integrations, and stops if another
+login becomes active. These retries never export or import credentials.
+
+The usual wrap retry settings and `--max-retries`, `--cooldown`, and `--quiet`
+apply. Cooldowns persist separately for each database and integration, and an
+observed `Retry-After` can extend both cooldown and backoff. Finite redirected
+stdin is replayed exactly (up to 16 MiB); consumed streaming input cannot be
+retried. Successful commands and unrelated failures are not replayed, and
+interactive sessions never replay automatically. OpenCode V2 does not have a
+quota precheck or the vault's smart/drain rotation policies. Use an isolated
+profile for independent concurrent work.
+
 On the dashboard, open **Profiles → OpenCode V2 accounts** to compare
 native and isolated selections. Load the accounts again after each change.
 

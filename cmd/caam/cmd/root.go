@@ -171,7 +171,7 @@ Run 'caam' without arguments to launch the interactive TUI.`,
 		}
 		// The first-run wizard migrates only after validating the requested
 		// profile, providers and configuration. Inspection never migrates.
-		if !isFirstRunWizard(cmd) && !isEnvironmentExport(cmd) && !isReadOnlyDiscovery(cmd) {
+		if !isFirstRunWizard(cmd) && !isEnvironmentExport(cmd) && !isReadOnlyDiscovery(cmd) && !isOpenCodeDatabaseRun(cmd, args) {
 			migrateLegacyData(cmd)
 		}
 
@@ -231,6 +231,13 @@ func isFirstRunWizard(cmd *cobra.Command) bool {
 	return cmd.Parent() == cmd.Root() && (cmd.Name() == "init" || cmd.Name() == "setup")
 }
 
+// Database-backed OpenCode runs select their native or isolated store directly.
+// Starting one must not migrate unrelated vault logins or inspect their tokens.
+func isOpenCodeDatabaseRun(cmd *cobra.Command, args []string) bool {
+	return cmd.Name() == "run" && cmd.Parent() == cmd.Root() && len(args) > 0 &&
+		strings.EqualFold(args[0], "opencode") && os.Getenv("CAAM_OPENCODE_LEGACY") != "1"
+}
+
 func migrateLegacyData(cmd *cobra.Command) {
 	if _, err := config.MigrateDataToCAAMHome(); err != nil {
 		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: data migration skipped: %v\n", err)
@@ -263,7 +270,7 @@ func ExitCode(err error) int {
 // - Already doing validation (validate, doctor)
 // - JSON output mode (warnings would corrupt output)
 func shouldShowWarnings(cmd *cobra.Command) bool {
-	if isEnvironmentExport(cmd) || isReadOnlyDiscovery(cmd) {
+	if isEnvironmentExport(cmd) || isReadOnlyDiscovery(cmd) || isOpenCodeDatabaseRun(cmd, cmd.Flags().Args()) {
 		return false
 	}
 	// Skip for commands that don't benefit from warnings

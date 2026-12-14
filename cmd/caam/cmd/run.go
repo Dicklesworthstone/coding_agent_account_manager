@@ -55,6 +55,13 @@ cooldown, including multi-day resets. Exit agy, use 'caam next agy --dry-run' an
 'agy -p' runs can retry on a different account after the configured backoff;
 an account's quota reset does not delay trying a different account.
 
+OpenCode V2 uses its native database and a private server. Use --profile to
+run an isolated OpenCode account. Headless account retries require
+--integration plus an explicit matching native --model integration/model.
+Only existing local accounts for that integration are considered. Without
+--integration, OpenCode runs once with its current selections. Interactive
+OpenCode sessions are never automatically replayed.
+
 Use --precheck for proactive switching and quota-aware recovery:
   When enabled, caam checks real-time usage levels BEFORE running and
   automatically switches to a healthier profile if current usage is near
@@ -72,6 +79,8 @@ Examples:
   caam run claude -- -p "explain this code"
   caam run codex -- exec "write tests"
   caam run gemini -- -p "summarize this file"
+  caam run opencode --profile work -- run "explain this code"
+  caam run opencode --integration openai -- run --model openai/gpt-5 "write tests"
 
   # Proactive switching (checks usage before running)
   caam run claude --precheck -- -p "explain this code"
@@ -102,6 +111,8 @@ func addRunFlags(cmd *cobra.Command) {
 	cmd.Flags().String("policy", "", "rotation policy: availability (default), drain (prefer soonest-resetting usable quota)")
 	cmd.Flags().Bool("precheck", false, "check usage before running and enforce quota during automatic recovery")
 	cmd.Flags().Float64("precheck-threshold", 0.8, "usage threshold for the initial proactive switch (0-1)")
+	cmd.Flags().String("profile", "", "run an isolated OpenCode V2 profile")
+	cmd.Flags().String("integration", "", "enable OpenCode V2 headless retries for this exact integration (requires a matching native --model)")
 }
 
 func runWrap(cmd *cobra.Command, args []string) error {
@@ -137,6 +148,12 @@ func runWrap(cmd *cobra.Command, args []string) error {
 	retryConfig, err := loadRunRetryConfig(cmd, tool)
 	if err != nil {
 		return err
+	}
+	if tool == "opencode" && os.Getenv("CAAM_OPENCODE_LEGACY") != "1" {
+		return runOpenCode(ctx, cmd, cliArgs, retryConfig, quiet)
+	}
+	if cmd.Flags().Changed("profile") || cmd.Flags().Changed("integration") {
+		return fmt.Errorf("--profile and --integration are supported for OpenCode V2 runs only")
 	}
 	cooldownDur := retryConfig.CooldownDuration.Duration()
 
