@@ -71,7 +71,6 @@ func TestRunSkipsRequiredProfilePreflightForGlobalEnv(t *testing.T) {
 
 var _ provider.ProfileRunPreparer = (*preflightProvider)(nil)
 
-
 type capturedGeminiProvider struct {
 	*gemini.Provider
 	beforeCommand func()
@@ -89,7 +88,7 @@ func TestRunnersUseCapturedGeminiAPIKey(t *testing.T) {
 		t.Skip("native child fixture uses a POSIX shell")
 	}
 	for _, smart := range []bool{false, true} {
-		for _, scenario := range []string{"saved key", "explicit override", "source replacement"} {
+		for _, scenario := range []string{"saved key", "explicit override", "source replacement", "workspace conflict", "workspace change"} {
 			t.Run(fmt.Sprintf("smart=%v/%s", smart, scenario), func(t *testing.T) {
 				prof := &profile.Profile{Name: "selected", Provider: "gemini", AuthMode: "api-key",
 					BasePath: filepath.Join(t.TempDir(), "gemini", "selected")}
@@ -105,12 +104,31 @@ func TestRunnersUseCapturedGeminiAPIKey(t *testing.T) {
 					t.Fatal(err)
 				}
 				marker := filepath.Join(t.TempDir(), "child-environment")
+				workDir := t.TempDir()
+				workspace := filepath.Join(workDir, ".gemini", "settings.json")
+				writeWorkspace := func(settings string) {
+					if err := os.MkdirAll(filepath.Dir(workspace), 0700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(workspace, []byte(settings), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				t.Setenv("GEMINI_CLI_SYSTEM_SETTINGS_PATH", filepath.Join("policy", "settings.json"))
+				t.Setenv("GEMINI_CLI_SYSTEM_DEFAULTS_PATH", "")
 				t.Setenv("GEMINI_API_KEY", "SYNTHETIC-AMBIENT")
 				t.Setenv("GOOGLE_GEMINI_BASE_URL", "https://ambient.invalid")
 				t.Setenv("GOOGLE_CLOUD_ACCESS_TOKEN", "SYNTHETIC-EXTERNAL")
 				t.Setenv("OPENAI_API_KEY", "unrelated")
 				prov := &capturedGeminiProvider{Provider: gemini.New()}
-				if scenario == "source replacement" {
+				switch scenario {
+				case "workspace conflict":
+					writeWorkspace(`{"security":{"auth":{"selectedType":"oauth-personal"}}}`)
+				case "workspace change":
+					prov.beforeCommand = func() {
+						writeWorkspace(`{"security":{"auth":{"useExternal":true}}}`)
+					}
+				case "source replacement":
 					prov.beforeCommand = func() {
 						if err := os.WriteFile(path, []byte("GEMINI_API_KEY=SYNTHETIC-REPLACEMENT\n"), 0600); err != nil {
 							t.Fatal(err)
@@ -130,18 +148,24 @@ func TestRunnersUseCapturedGeminiAPIKey(t *testing.T) {
 				}
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
-				err := run(ctx, RunOptions{Profile: prof, Provider: prov, Env: explicit,
+				err := run(ctx, RunOptions{Profile: prof, Provider: prov, Env: explicit, WorkDir: workDir,
 					Args: []string{"-c", "printf '%s\\n' \"$GEMINI_API_KEY\" \"$GOOGLE_GEMINI_BASE_URL\" \"$GOOGLE_CLOUD_ACCESS_TOKEN\" \"$OPENAI_API_KEY\" > \"$CAAM_TEST_GEMINI_CAPTURE\""}})
-				if scenario == "source replacement" {
-					if err == nil || !strings.Contains(err.Error(), "profile environment changed before launch") {
-						t.Fatalf("source replacement did not refuse process startup: %v", err)
+				if scenario == "source replacement" || scenario == "workspace conflict" || scenario == "workspace change" {
+					want := "profile environment changed before launch"
+					if scenario == "workspace conflict" {
+						want = "gemini project or system authentication selection conflicts"
+					}
+					if err == nil || !strings.Contains(err.Error(), want) {
+						t.Fatalf("%s did not refuse process startup: %v", scenario, err)
 					}
 					if _, err := os.Stat(marker); !os.IsNotExist(err) {
 						t.Fatal("child started with a superseded account")
 					}
-					data, err := os.ReadFile(path)
-					if err != nil || string(data) != "GEMINI_API_KEY=SYNTHETIC-REPLACEMENT\n" {
-						t.Fatal("startup refusal overwrote the independent login")
+					if scenario == "source replacement" {
+						data, err := os.ReadFile(path)
+						if err != nil || string(data) != "GEMINI_API_KEY=SYNTHETIC-REPLACEMENT\n" {
+							t.Fatal("startup refusal overwrote the independent login")
+						}
 					}
 					return
 				}

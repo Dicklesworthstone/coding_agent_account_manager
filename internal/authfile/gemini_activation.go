@@ -67,7 +67,7 @@ func CaptureGeminiLaunchPlan(fileSet AuthFileSet, workDir string, expected *Acco
 		source: source, identity: observed, authType: mode,
 		credentialEnv: env, environment: maps.Clone(env),
 	}
-	if err := plan.capturePolicies(workDir); err != nil {
+	if err := plan.capturePolicies(workDir, source.state.files["settings.json"]); err != nil {
 		return nil, err
 	}
 	if err := plan.CheckUnchanged(fileSet); err != nil {
@@ -302,7 +302,23 @@ func geminiSettingsWithoutComments(data []byte) ([]byte, error) {
 	return cleaned, nil
 }
 
-func (p *GeminiLaunchPlan) capturePolicies(workDir string) error {
+// CaptureGeminiAPIKeyPolicy checks the same settings layers as native launch
+// for an isolated, already selected API key. Reuse the captured user settings
+// without opening the live account or an unused OAuth cache. The caller owns
+// the user-file guard and must retain the returned policy guard until startup.
+func CaptureGeminiAPIKeyPolicy(workDir, geminiHome string, settings []byte) (map[string]string, func() error, error) {
+	plan := &GeminiLaunchPlan{
+		authType:      "gemini-api-key",
+		credentialEnv: map[string]string{"GEMINI_HOME": geminiHome},
+		environment:   make(map[string]string),
+	}
+	if err := plan.capturePolicies(workDir, settings); err != nil {
+		return nil, nil, err
+	}
+	return plan.Environment(), plan.checkPolicies, nil
+}
+
+func (p *GeminiLaunchPlan) capturePolicies(workDir string, userSettings []byte) error {
 	if workDir == "" {
 		var err error
 		workDir, err = os.Getwd()
@@ -353,7 +369,7 @@ func (p *GeminiLaunchPlan) capturePolicies(workDir string) error {
 		data []byte
 	}{
 		{path: defaultsPath},
-		{data: p.source.state.files["settings.json"]},
+		{data: userSettings},
 		{path: projectPath},
 		{path: systemPath},
 	} {
@@ -372,7 +388,7 @@ func (p *GeminiLaunchPlan) capturePolicies(workDir string) error {
 		}
 		p.policyLayers = append(p.policyLayers, policy)
 	}
-	return p.checkPolicySelection(p.source.state.files["settings.json"], p.authType)
+	return p.checkPolicySelection(userSettings, p.authType)
 }
 
 func (p *GeminiLaunchPlan) checkPolicySelection(userSettings []byte, mode string) error {

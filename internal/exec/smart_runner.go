@@ -313,7 +313,7 @@ func (r *SmartRunner) Run(ctx context.Context, opts RunOptions) (err error) {
 				return fmt.Errorf("prepare %s launch: %w", opts.Provider.ID(), err)
 			}
 		}
-		environment, err = provider.ProfileEnvironment(ctx, opts.Provider, opts.Profile)
+		environment, err = provider.ProfileEnvironmentInDir(ctx, opts.Provider, opts.Profile, opts.WorkDir)
 		if err != nil {
 			return fmt.Errorf("get provider env: %w", err)
 		}

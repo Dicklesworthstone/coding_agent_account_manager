@@ -2382,7 +2382,6 @@ func writeJSON(t *testing.T, path string, data interface{}) {
 	}
 }
 
-
 func geminiKeyEnvironmentProfile(t *testing.T, enrolled bool) (*profile.Profile, string) {
 	t.Helper()
 	prof := &profile.Profile{Name: "selected", Provider: "gemini", AuthMode: "api-key",
@@ -2514,7 +2513,7 @@ func TestGeminiSavedKeyEnvironmentRejectsAmbiguousSources(t *testing.T) {
 }
 
 func TestGeminiSavedKeyVerificationMatchesLaunchSelection(t *testing.T) {
-	for _, scenario := range []string{"conflicting route", "external policy", "missing registration", "redirected home", "ignored OAuth", "new OAuth", "replaced key"} {
+	for _, scenario := range []string{"conflicting route", "external policy", "missing registration", "redirected home", "redirected registration parent", "ignored OAuth", "new OAuth", "replaced key"} {
 		t.Run(scenario, func(t *testing.T) {
 			prof, dir := geminiKeyEnvironmentProfile(t, true)
 			t.Setenv("GEMINI_API_KEY", "SYNTHETIC-UNRELATED")
@@ -2532,11 +2531,15 @@ func TestGeminiSavedKeyVerificationMatchesLaunchSelection(t *testing.T) {
 					t.Fatal(err)
 				}
 				want = provider.VerificationChanged
-			case "redirected home":
-				if err := os.Rename(prof.HomePath(), prof.HomePath()+".retained"); err != nil {
+			case "redirected home", "redirected registration parent":
+				path := prof.HomePath()
+				if scenario == "redirected registration parent" {
+					path = filepath.Dir(prof.BasePath)
+				}
+				if err := os.Rename(path, path+".retained"); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.Symlink(prof.HomePath()+".retained", prof.HomePath()); err != nil {
+				if err := os.Symlink(path+".retained", path); err != nil {
 					t.Skipf("symlinks unavailable: %v", err)
 				}
 			case "ignored OAuth":
@@ -2565,6 +2568,10 @@ func TestGeminiSavedKeyVerificationMatchesLaunchSelection(t *testing.T) {
 			passive, err := New().ValidateToken(context.Background(), prof, true)
 			if err != nil || passive.Valid != shouldProbe || calls != 0 {
 				t.Fatalf("passive verification selected the wrong source: %+v, %v", passive, err)
+			}
+			status, err := New().Status(context.Background(), prof)
+			if err != nil || status.LoggedIn != passive.Valid || status.Error != passive.Error || calls != 0 {
+				t.Fatal("Gemini status disagreed with passive authentication checks")
 			}
 			result, err := New().VerifyCredential(context.Background(), prof)
 			if err != nil || result.Outcome != want || (calls == 1) != shouldProbe || calls > 1 || strings.Contains(result.Error, "SYNTHETIC") {
@@ -2642,6 +2649,60 @@ func TestGeminiSavedKeyEnvironmentGuardsCapturedGeneration(t *testing.T) {
 	}
 }
 
+func TestGeminiSavedKeyBindsLaunchPolicy(t *testing.T) {
+	for _, scenario := range []string{"system enforcement", "masked defaults", "system wins", "workspace changed", "system changed", "defaults changed"} {
+		t.Run(scenario, func(t *testing.T) {
+			prof, _ := geminiKeyEnvironmentProfile(t, true)
+			workDir := t.TempDir()
+			workspace := filepath.Join(workDir, ".gemini", "settings.json")
+			system := filepath.Join(workDir, "policy", "settings.json")
+			defaults := filepath.Join(workDir, "shared", "defaults.json")
+			t.Setenv("GEMINI_CLI_SYSTEM_SETTINGS_PATH", filepath.Join("policy", "settings.json"))
+			t.Setenv("GEMINI_CLI_SYSTEM_DEFAULTS_PATH", filepath.Join("shared", "defaults.json"))
+			switch scenario {
+			case "system enforcement":
+				writeGeminiFixture(t, system, `{"security":{"auth":{"enforcedType":"vertex-ai"}}}`)
+			case "masked defaults", "system wins":
+				writeGeminiFixture(t, defaults, `{"security":{"auth":{"useExternal":true}}}`)
+				writeGeminiFixture(t, workspace, `{"security":{"auth":{"useExternal":false}}}`)
+				if scenario == "system wins" {
+					writeGeminiFixture(t, system, `{"security":{"auth":{"useExternal":false}}}`)
+				}
+			default:
+				writeGeminiFixture(t, system, `{"security":{"auth":{"enforcedType":"gemini-api-key"}}}`)
+			}
+			ctx := context.Background()
+			changes, err := provider.ProfileEnvironmentInDir(ctx, New(), prof, workDir)
+			if scenario == "system enforcement" || scenario == "masked defaults" {
+				if err == nil || len(changes.Set) != 0 || strings.Contains(err.Error(), "SYNTHETIC") {
+					t.Fatal("conflicting policy did not stop selection safely")
+				}
+				return
+			}
+			if err != nil || changes.Set["GEMINI_CLI_SYSTEM_SETTINGS_PATH"] != system ||
+				changes.Set["GEMINI_CLI_SYSTEM_DEFAULTS_PATH"] != defaults || changes.Set["GEMINI_API_KEY"] != "SYNTHETIC-SAVED-KEY" {
+				t.Fatalf("launch did not pin the child's effective settings and saved key: %v", err)
+			}
+			if err := changes.CheckUnchanged(ctx); err != nil {
+				t.Fatal(err)
+			}
+			switch scenario {
+			case "workspace changed":
+				writeGeminiFixture(t, workspace, `{"security":{"auth":{"useExternal":true}}}`)
+			case "system changed":
+				writeGeminiFixture(t, system, `{"security":{"auth":{"enforcedType":"oauth-personal"}}}`)
+			case "defaults changed":
+				writeGeminiFixture(t, defaults, `{"security":{"auth":{"useExternal":true}}}`)
+			default:
+				return
+			}
+			if err := changes.CheckUnchanged(ctx); err == nil {
+				t.Fatal("policy change left a stale environment eligible for launch")
+			}
+		})
+	}
+}
+
 func TestGeminiAPIKeyEnvironmentPreservesEnrollmentAndCleanup(t *testing.T) {
 	prof, dir := geminiKeyEnvironmentProfile(t, false)
 	// The explicit registration can select API-key mode before native settings
@@ -2672,7 +2733,8 @@ func TestGeminiAPIKeyEnvironmentPreservesEnrollmentAndCleanup(t *testing.T) {
 	}
 	cleanup, err := provider.UnsetProfileEnvironment(context.Background(), New(), prof)
 	if err != nil || len(cleanup.Set) != 0 || !slices.Contains(cleanup.Unset, "GEMINI_API_KEY") ||
-		!slices.Contains(cleanup.Unset, "GOOGLE_GEMINI_BASE_URL") {
+		!slices.Contains(cleanup.Unset, "GOOGLE_GEMINI_BASE_URL") || !slices.Contains(cleanup.Unset, "GEMINI_CLI_SYSTEM_SETTINGS_PATH") ||
+		!slices.Contains(cleanup.Unset, "GEMINI_CLI_SYSTEM_DEFAULTS_PATH") {
 		t.Fatal("damaged credentials prevented environment cleanup")
 	}
 }

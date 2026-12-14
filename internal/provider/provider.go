@@ -213,12 +213,18 @@ func AgyExplicitAuthOverride(explicit map[string]string) bool {
 // ProfileEnvironment resolves the selected profile's paths and credential
 // policy. Like Provider.Env, this is read-only; launch preparation is separate.
 func ProfileEnvironment(ctx context.Context, prov Provider, prof *profile.Profile) (EnvironmentChanges, error) {
+	return ProfileEnvironmentInDir(ctx, prov, prof, "")
+}
+
+// ProfileEnvironmentInDir resolves launch policy from the child's working
+// directory. An empty workDir inherits the current directory, like exec.Cmd.
+func ProfileEnvironmentInDir(ctx context.Context, prov Provider, prof *profile.Profile, workDir string) (EnvironmentChanges, error) {
 	if checker, ok := prov.(interface{ CheckProfileCredentialStore(*profile.Profile) error }); ok {
 		if err := checker.CheckProfileCredentialStore(prof); err != nil {
 			return EnvironmentChanges{}, err
 		}
 	}
-	return profileEnvironmentChanges(ctx, prov, prof)
+	return profileEnvironmentChanges(ctx, prov, prof, workDir)
 }
 
 // UnsetProfileEnvironment clears exported assignments even when a later
@@ -229,7 +235,7 @@ func UnsetProfileEnvironment(ctx context.Context, prov Provider, prof *profile.P
 	}); ok {
 		return cleaner.UnsetEnvironment(ctx, prof)
 	}
-	changes, err := profileEnvironmentChanges(ctx, prov, prof)
+	changes, err := profileEnvironmentChanges(ctx, prov, prof, "")
 	if err != nil {
 		return EnvironmentChanges{}, err
 	}
@@ -241,11 +247,17 @@ func UnsetProfileEnvironment(ctx context.Context, prov Provider, prof *profile.P
 	return reset, nil
 }
 
-func profileEnvironmentChanges(ctx context.Context, prov Provider, prof *profile.Profile) (EnvironmentChanges, error) {
+func profileEnvironmentChanges(ctx context.Context, prov Provider, prof *profile.Profile, workDir string) (EnvironmentChanges, error) {
 	var env map[string]string
 	var check func() error
 	var err error
-	if captured, ok := prov.(ProfileEnvironmentCapturer); ok {
+	// With no child-specific directory, keep the normal capture dispatch.
+	// A provider wrapper may add checks around CaptureEnvironment.
+	if scoped, ok := prov.(interface {
+		CaptureEnvironmentInDir(context.Context, *profile.Profile, string) (map[string]string, func() error, error)
+	}); ok && workDir != "" {
+		env, check, err = scoped.CaptureEnvironmentInDir(ctx, prof, workDir)
+	} else if captured, ok := prov.(ProfileEnvironmentCapturer); ok {
 		env, check, err = captured.CaptureEnvironment(ctx, prof)
 	} else {
 		env, err = prov.Env(ctx, prof)

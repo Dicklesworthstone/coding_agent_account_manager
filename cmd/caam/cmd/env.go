@@ -157,20 +157,21 @@ Use --export-prefix to change the export syntax (default: "export").`,
 }
 
 const environmentContextKey = "CAAM_ENV_CONTEXT"
-const environmentContextVersion = 3
+const environmentContextVersion = 4
 const maxEnvironmentContextBytes = 32 << 10
 
 var openCodePathKeys = []string{"OPENCODE_DB", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_TEST_HOME"}
+var geminiPolicyPathKeys = []string{"GEMINI_CLI_SYSTEM_SETTINGS_PATH", "GEMINI_CLI_SYSTEM_DEFAULTS_PATH"}
 
 // This allowlist contains paths, never API keys, tokens, headers, or arbitrary
 // inherited variables. Presence is separate from value so empty stays empty.
-var environmentPathKeys = append([]string{
+var environmentPathKeys = slices.Concat([]string{
 	"HOME", "USERPROFILE", "CAAM_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
 	"XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "APPDATA", "LOCALAPPDATA",
 	"HOMEDRIVE", "HOMEPATH", "CODEX_HOME", "CODEX_SQLITE_HOME", "CLAUDE_CONFIG_DIR",
 	"CLAUDE_SECURESTORAGE_CONFIG_DIR", "GEMINI_HOME", "GEMINI_CLI_HOME",
 	"CURSOR_CONFIG_DIR", "GROK_HOME", "CLOUDSDK_CONFIG", "GOOGLE_APPLICATION_CREDENTIALS",
-}, openCodePathKeys...)
+}, openCodePathKeys, geminiPolicyPathKeys)
 
 type environmentPathValue struct {
 	Present bool   `json:"present"`
@@ -267,8 +268,11 @@ func readEnvironmentContext() (*environmentContext, error) {
 	}
 	// Older selections never touched these paths. Capture their live values
 	// before a new selection can clear them in an already active shell.
-	if scope.Version == 1 || scope.Version == 2 {
-		missing := openCodePathKeys
+	if scope.Version >= 1 && scope.Version < environmentContextVersion {
+		missing := geminiPolicyPathKeys
+		if scope.Version < 3 {
+			missing = slices.Concat(openCodePathKeys, missing)
+		}
 		if scope.Version == 1 {
 			missing = append([]string{"CODEX_SQLITE_HOME"}, missing...)
 		}

@@ -163,6 +163,12 @@ func (p *Provider) Env(ctx context.Context, prof *profile.Profile) (map[string]s
 // can still receive its key from the caller's environment; a present, invalid
 // saved source cannot silently fall back to that unrelated key.
 func (p *Provider) CaptureEnvironment(ctx context.Context, prof *profile.Profile) (map[string]string, func() error, error) {
+	return p.CaptureEnvironmentInDir(ctx, prof, "")
+}
+
+// CaptureEnvironmentInDir binds the saved account to the settings Gemini will
+// read in the child's working directory, which can differ from CAAM's own.
+func (p *Provider) CaptureEnvironmentInDir(ctx context.Context, prof *profile.Profile, workDir string) (map[string]string, func() error, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -173,13 +179,13 @@ func (p *Provider) CaptureEnvironment(ctx context.Context, prof *profile.Profile
 		env, err := geminiProfileEnvironment(prof)
 		return env, nil, err
 	}
-	return p.captureAPIKey(ctx, prof)
+	return p.captureAPIKey(ctx, prof, &workDir)
 }
 
-// captureAPIKey validates registration and the selected files without using
-// the caller's ambient credentials, workspace or network.
-func (p *Provider) captureAPIKey(ctx context.Context, prof *profile.Profile) (map[string]string, func() error, error) {
-	if prof.Provider != p.ID() {
+// captureAPIKey always validates registration and the selected files. A nil
+// workDir verifies the account independently of any launch workspace.
+func (p *Provider) captureAPIKey(ctx context.Context, prof *profile.Profile, workDir *string) (map[string]string, func() error, error) {
+	if strings.TrimSpace(prof.BasePath) == "" || prof.Provider != p.ID() {
 		return nil, nil, fmt.Errorf("selected profile is not a Gemini account")
 	}
 	root, err := filepath.Abs(prof.BasePath)
@@ -300,6 +306,14 @@ func (p *Provider) captureAPIKey(ctx context.Context, prof *profile.Profile) (ma
 		} {
 			env[name] = values[name]
 		}
+		if workDir != nil {
+			paths, guard, err := authfile.CaptureGeminiAPIKeyPolicy(*workDir, env["GEMINI_HOME"], settings)
+			if err != nil {
+				return nil, nil, err
+			}
+			maps.Copy(env, paths)
+			files = append(files, guard)
+		}
 	}
 	if err := check(); err != nil {
 		return nil, nil, err
@@ -343,6 +357,7 @@ func (p *Provider) UnsetEnvironment(ctx context.Context, prof *profile.Profile) 
 	switch provider.AuthMode(prof.AuthMode) {
 	case provider.AuthModeAPIKey:
 		keys = append(keys, "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA",
+			"GEMINI_CLI_SYSTEM_SETTINGS_PATH", "GEMINI_CLI_SYSTEM_DEFAULTS_PATH",
 			"GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CONFIG", "GOOGLE_CLOUD_ACCESS_TOKEN",
 			"GOOGLE_GEMINI_BASE_URL", "GOOGLE_VERTEX_BASE_URL", "CODE_ASSIST_ENDPOINT", "GEMINI_CLI_CUSTOM_HEADERS",
 			"GEMINI_API_KEY_AUTH_MECHANISM", "GEMINI_FORCE_ENCRYPTED_FILE_STORAGE", "CLOUD_SHELL", "GEMINI_CLI_USE_COMPUTE_ADC",
@@ -583,13 +598,11 @@ func (p *Provider) Status(ctx context.Context, prof *profile.Profile) (*provider
 
 	switch provider.AuthMode(prof.AuthMode) {
 	case provider.AuthModeAPIKey:
-		// Check for .env file with API key
-		envPath := filepath.Join(prof.HomePath(), ".gemini", ".env")
-		if _, err := os.Stat(envPath); err == nil {
-			status.LoggedIn = true
-		} else if os.Getenv("GEMINI_API_KEY") != "" {
-			status.LoggedIn = true
+		validation, err := p.ValidateToken(ctx, prof, true)
+		if err != nil {
+			return nil, err
 		}
+		status.LoggedIn, status.Error = validation.Valid, validation.Error
 	case provider.AuthModeVertexADC:
 		// Check for ADC credentials
 		adcPath := filepath.Join(prof.BasePath, "gcloud", "application_default_credentials.json")
@@ -1281,7 +1294,7 @@ func (p *Provider) validateTokenPassive(ctx context.Context, prof *profile.Profi
 	var source string
 	switch authMode {
 	case provider.AuthModeAPIKey:
-		env, _, err := p.captureAPIKey(ctx, prof)
+		env, _, err := p.captureAPIKey(ctx, prof, nil)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -1407,28 +1420,24 @@ type geminiVerificationCapture struct {
 func captureGeminiVerification(dir string, prof *profile.Profile) (*geminiVerificationCapture, error) {
 	source := &geminiVerificationCapture{dirs: map[string]os.FileInfo{}, files: map[string]geminiVerificationFile{}}
 	paths := []string{filepath.Join(dir, "settings.json"), filepath.Join(dir, ".env")}
+	dirs := []string{dir}
 	if prof != nil {
 		paths = append(paths, prof.MetaPath())
-		// A symlinked pseudo-home can redirect an otherwise regular
-		// credential directory to an independent account.
-		home, err := os.Lstat(prof.HomePath())
-		if err != nil && !os.IsNotExist(err) || home != nil && !home.IsDir() {
-			return nil, errors.New("invalid Gemini profile home")
+		// Check the registration parent and pseudo-home before opening any
+		// file. A symlink at either level can redirect the entire account.
+		dirs = []string{filepath.Dir(prof.BasePath), prof.BasePath, prof.HomePath(), dir}
+	}
+	for _, path := range dirs {
+		info, err := os.Lstat(path)
+		if err != nil && !os.IsNotExist(err) {
+			return nil, errors.New("cannot inspect Gemini credential directory")
 		}
-		source.dirs[prof.HomePath()] = home
+		if info != nil && !info.IsDir() {
+			return nil, errors.New("Gemini credential directory must not be a symlink")
+		}
+		source.dirs[path] = info
 	}
 	capture := func(path string) error {
-		parent := filepath.Dir(path)
-		if _, seen := source.dirs[parent]; !seen {
-			info, err := os.Lstat(parent)
-			if err != nil && !os.IsNotExist(err) {
-				return errors.New("cannot inspect Gemini credential directory")
-			}
-			if info != nil && (!info.IsDir() || info.Mode()&os.ModeSymlink != 0) {
-				return errors.New("Gemini credential directory must not be a symlink")
-			}
-			source.dirs[parent] = info
-		}
 		file, err := readGeminiVerificationFile(path)
 		if err != nil {
 			return err

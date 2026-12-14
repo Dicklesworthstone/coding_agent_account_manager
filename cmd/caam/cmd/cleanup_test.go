@@ -1066,7 +1066,7 @@ func TestEnvLegacyContextPreservesSQLiteHome(t *testing.T) {
 		Paths: observeEnvironmentPaths(), Keys: []string{"CODEX_HOME", "HOME"},
 	}
 	delete(scope.Paths, "CODEX_SQLITE_HOME")
-	for _, key := range openCodePathKeys {
+	for _, key := range slices.Concat(openCodePathKeys, geminiPolicyPathKeys) {
 		delete(scope.Paths, key)
 	}
 	raw, err := json.Marshal(scope)
@@ -1102,7 +1102,7 @@ func TestEnvV2ContextPreservesOpenCodeOverrides(t *testing.T) {
 		Version: 2, Tool: "codex", Profile: "work", Store: profile.DefaultStorePath(), Directory: fixture.Root,
 		Paths: observeEnvironmentPaths(), Keys: []string{"CODEX_HOME", "HOME", "CODEX_SQLITE_HOME"},
 	}
-	for _, key := range openCodePathKeys {
+	for _, key := range slices.Concat(openCodePathKeys, geminiPolicyPathKeys) {
 		delete(scope.Paths, key)
 	}
 	raw, err := json.Marshal(scope)
@@ -1134,6 +1134,52 @@ func TestEnvV2ContextPreservesOpenCodeOverrides(t *testing.T) {
 		if slices.Contains(env, key+"="+want.Value) != want.Present {
 			t.Fatalf("leaving the profile lost the original %s", key)
 		}
+	}
+}
+
+func TestEnvV3ContextRestoresGeminiPolicyPaths(t *testing.T) {
+	fixture := newEnvironmentRootFixture(t, "default")
+	prof, err := profile.NewStore(profile.DefaultStorePath()).Create("gemini", "saved", "api-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeNativeTestCredential(t, filepath.Join(prof.HomePath(), ".gemini", ".env"), "GEMINI_API_KEY=SYNTHETIC-GEMINI-KEY\n")
+	t.Setenv("GEMINI_CLI_SYSTEM_SETTINGS_PATH", "policy/settings.json")
+	t.Setenv("GEMINI_CLI_SYSTEM_DEFAULTS_PATH", "")
+	scope := environmentContext{
+		Version: 3, Tool: "codex", Profile: "work", Store: profile.DefaultStorePath(), Directory: fixture.Root,
+		Paths: observeEnvironmentPaths(), Keys: []string{"CODEX_HOME", "HOME", "CODEX_SQLITE_HOME"},
+	}
+	for _, key := range geminiPolicyPathKeys {
+		delete(scope.Paths, key)
+	}
+	raw, err := json.Marshal(scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(environmentContextKey, string(raw))
+	env := os.Environ()
+	for _, args := range [][]string{{"env", "gemini", "saved", "--json"}, {"env", "gemini", "saved", "--unset", "--json"}} {
+		out, diagnostics, err := runEnvironmentRoot(env, args...)
+		if err != nil || diagnostics != "" {
+			t.Fatalf("%v failed: %v, %s", args, err, diagnostics)
+		}
+		var changes provider.EnvironmentChanges
+		if err := json.Unmarshal([]byte(out), &changes); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(args, "--unset") {
+			if changes.Set["GEMINI_CLI_SYSTEM_SETTINGS_PATH"] != filepath.Join(fixture.Root, "policy", "settings.json") ||
+				changes.Set["GEMINI_CLI_SYSTEM_DEFAULTS_PATH"] != filepath.Join(fixture.Root, "policy", "system-defaults.json") ||
+				changes.Set["GEMINI_API_KEY"] != "SYNTHETIC-GEMINI-KEY" || strings.Contains(changes.Set[environmentContextKey], "SYNTHETIC") {
+				t.Fatal("Gemini export lost its policy paths or key, or exposed credentials in shell recovery")
+			}
+		}
+		env = provider.MergeEnvironment(env, changes, nil)
+	}
+	if !slices.Contains(env, "GEMINI_CLI_SYSTEM_SETTINGS_PATH=policy/settings.json") ||
+		!slices.Contains(env, "GEMINI_CLI_SYSTEM_DEFAULTS_PATH=") || slices.Contains(env, "GEMINI_API_KEY=SYNTHETIC-GEMINI-KEY") {
+		t.Fatal("leaving Gemini lost relative or empty policy overrides, or retained the selected key")
 	}
 }
 
