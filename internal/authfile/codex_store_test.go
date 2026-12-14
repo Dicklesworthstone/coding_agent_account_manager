@@ -13,7 +13,13 @@ import (
 func TestNativeCodexOperationsRequireSelectedFileStore(t *testing.T) {
 	const old = `{"auth_mode":"apikey","OPENAI_API_KEY":"synthetic-before"}`
 	const next = `{"auth_mode":"apikey","OPENAI_API_KEY":"synthetic-next"}`
-	v, set, live := discoveryFixture(t, "codex", map[string]string{"auth.json": old})
+	// Resolve the native store through its public environment override, with
+	// both the live credentials and saved accounts owned by this test.
+	live := t.TempDir()
+	t.Setenv("CODEX_HOME", live)
+	set := CodexAuthFiles()
+	v := NewVault(filepath.Join(t.TempDir(), "vault"))
+	writeFixtureFile(t, filepath.Join(live, "auth.json"), old)
 	if err := v.Backup(set, "before"); err != nil {
 		t.Fatal(err)
 	}

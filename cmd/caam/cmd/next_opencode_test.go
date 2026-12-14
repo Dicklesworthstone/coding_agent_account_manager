@@ -111,7 +111,11 @@ func TestNextOpenCodeNativeAndIsolatedRecovery(t *testing.T) {
 				} else {
 					profileStore = nil
 				}
-				legacy := filepath.Join(os.Getenv("XDG_DATA_HOME"), "opencode", "auth.json")
+				// Keep the residual legacy store independent of the native DB
+				// override, and visibly contained in this test's own directory.
+				legacyData := t.TempDir()
+				t.Setenv("XDG_DATA_HOME", legacyData)
+				legacy := filepath.Join(legacyData, "opencode", "auth.json")
 				if err := os.MkdirAll(filepath.Dir(legacy), 0700); err != nil {
 					t.Fatal(err)
 				}
