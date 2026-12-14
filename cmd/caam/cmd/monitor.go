@@ -37,7 +37,14 @@ Examples:
   caam monitor --format alerts --threshold 80  # Alert mode
   caam monitor --format json --once | jq .  # JSON output for scripting
   caam monitor --provider claude            # Monitor specific provider
+  caam monitor --provider agy --once        # Measure saved Antigravity accounts
   caam monitor --interval 10s               # Faster refresh rate
+
+Measurements use the selected saved vault credential. A login changed during
+the request is reported as unavailable. Up to four accounts are queried at a
+time; provider requests and queue waits share a 30-second deadline.
+Unavailable quota is never shown as 0%.
+Antigravity quota requires a supported native agy CLI on Linux.
 
 Keyboard shortcuts (table mode):
   r - Refresh immediately
@@ -65,6 +72,9 @@ func runMonitor(cmd *cobra.Command, args []string) error {
 	once, _ := cmd.Flags().GetBool("once")
 	noEmoji, _ := cmd.Flags().GetBool("no-emoji")
 	width, _ := cmd.Flags().GetInt("width")
+	if interval <= 0 {
+		return fmt.Errorf("--interval must be greater than zero")
+	}
 
 	// Validate format
 	format = strings.ToLower(format)
@@ -77,7 +87,16 @@ func runMonitor(cmd *cobra.Command, args []string) error {
 
 	// Default providers
 	if len(providers) == 0 {
-		providers = []string{"claude", "codex", "gemini", "grok", "opencode", "cursor"}
+		providers = []string{"claude", "codex", "gemini", "grok", "opencode", "cursor", "agy"}
+	}
+	for i, name := range providers {
+		providers[i] = strings.ToLower(strings.TrimSpace(name))
+		if providers[i] == "antigravity" {
+			providers[i] = "agy"
+		}
+		if _, ok := authfile.GetAuthFileSet(providers[i]); !ok {
+			return fmt.Errorf("unknown provider %q", name)
+		}
 	}
 
 	// Create renderer based on format
@@ -97,16 +116,8 @@ func runMonitor(cmd *cobra.Command, args []string) error {
 	}
 
 	// Set up context with cancellation
-	ctx, cancel := context.WithCancel(cmd.Context())
+	ctx, cancel := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
-
-	// Handle signals
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		<-sigCh
-		cancel()
-	}()
 
 	// Set up monitor dependencies
 	vaultPath := authfile.DefaultVaultPath()

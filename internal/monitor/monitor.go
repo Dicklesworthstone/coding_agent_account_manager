@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"sync"
 	"time"
 
@@ -16,10 +15,14 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/usage"
 )
 
-// ProfileFetcher fetches usage data for multiple profiles.
+// ProfileFetcher measures one captured saved account. It must honor ctx; the
+// monitor checks the captured source again before accepting the observation.
 type ProfileFetcher interface {
-	FetchAllProfiles(ctx context.Context, provider string, profiles map[string]usage.ProfileCredential) []usage.ProfileUsage
+	FetchProfile(ctx context.Context, provider, name string, source *usage.SavedQuotaCredential) (*usage.UsageInfo, error)
 }
+
+const quotaConcurrency = 4
+const quotaRefreshTimeout = 30 * time.Second
 
 // Monitor manages real-time usage monitoring across profiles.
 type Monitor struct {
@@ -30,6 +33,7 @@ type Monitor struct {
 	health    *health.Storage
 	db        *caamdb.DB
 	pool      *authpool.AuthPool
+	slots     chan struct{}
 
 	mu    sync.RWMutex
 	state *MonitorState
@@ -88,10 +92,10 @@ func WithAuthPool(pool *authpool.AuthPool) MonitorOption {
 func NewMonitor(opts ...MonitorOption) *Monitor {
 	m := &Monitor{
 		interval:  30 * time.Second,
-		providers: []string{"claude", "codex", "gemini", "grok", "opencode", "cursor"},
-		fetcher:   usage.NewMultiProfileFetcher(),
+		providers: []string{"claude", "codex", "gemini", "grok", "opencode", "cursor", "agy"},
 		vault:     authfile.NewVault(authfile.DefaultVaultPath()),
 		health:    health.NewStorage(""),
+		slots:     make(chan struct{}, quotaConcurrency),
 		state: &MonitorState{
 			Profiles: make(map[string]*ProfileState),
 		},
@@ -131,6 +135,8 @@ func (m *Monitor) Start(ctx context.Context) error {
 
 // Refresh performs a one-shot update of monitor state.
 func (m *Monitor) Refresh(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, quotaRefreshTimeout)
+	defer cancel()
 	state := &MonitorState{
 		Profiles:  make(map[string]*ProfileState),
 		UpdatedAt: time.Now(),
@@ -155,77 +161,52 @@ func (m *Monitor) Refresh(ctx context.Context) error {
 		errs = append(errs, cdErrs...)
 	}
 
-	type providerResult struct {
+	type profileResult struct {
 		provider string
-		results  []usage.ProfileUsage
+		name     string
+		info     *usage.UsageInfo
+		source   *usage.SavedQuotaCredential
 	}
 
 	var wg sync.WaitGroup
-	resultsCh := make(chan providerResult, len(m.providers))
+	resultsCh := make(chan profileResult)
+	seen := make(map[string]bool)
+	sources := make(map[string]*usage.SavedQuotaCredential)
 
 	for _, provider := range m.providers {
-		profiles := profilesByProvider[provider]
-		if len(profiles) == 0 {
-			continue
-		}
-
-		credentials := make(map[string]usage.ProfileCredential)
-		for _, name := range profiles {
-			if !authfile.IsAutoSelectableProfile(name) {
+		for _, name := range profilesByProvider[provider] {
+			key := profileKey(provider, name)
+			if !authfile.IsAutoSelectableProfile(name) || seen[key] {
 				continue
 			}
-			credential, err := m.readProfileCredential(provider, name)
-			if err != nil {
-				state.Profiles[profileKey(provider, name)] = m.buildProfileState(provider, name, &usage.UsageInfo{
-					Provider:    provider,
-					ProfileName: name,
-					Error:       err.Error(),
-					FetchedAt:   time.Now(),
-				}, cooldowns)
-				continue
-			}
-			if credential.AccessToken == "" {
-				state.Profiles[profileKey(provider, name)] = m.buildProfileState(provider, name, &usage.UsageInfo{
-					Provider:    provider,
-					ProfileName: name,
-					Error:       "missing access token",
-					FetchedAt:   time.Now(),
-				}, cooldowns)
-				continue
-			}
-			credentials[name] = credential
+			seen[key] = true
+			wg.Add(1)
+			go func(provider, name string) {
+				defer wg.Done()
+				info, source := m.fetchProfile(ctx, provider, name)
+				resultsCh <- profileResult{provider: provider, name: name, info: info, source: source}
+			}(provider, name)
 		}
-
-		if len(credentials) == 0 || m.fetcher == nil {
-			continue
-		}
-
-		wg.Add(1)
-		go func(provider string, credentials map[string]usage.ProfileCredential) {
-			defer wg.Done()
-			results := m.fetcher.FetchAllProfiles(ctx, provider, credentials)
-			resultsCh <- providerResult{provider: provider, results: results}
-		}(provider, credentials)
 	}
 
-	wg.Wait()
-	close(resultsCh)
+	go func() {
+		wg.Wait()
+		close(resultsCh)
+	}()
 
 	for res := range resultsCh {
-		for _, item := range res.results {
-			info := item.Usage
-			if info == nil {
-				info = &usage.UsageInfo{
-					Provider:    res.provider,
-					ProfileName: item.ProfileName,
-					Error:       "usage fetch returned nil",
-					FetchedAt:   time.Now(),
-				}
-			}
-			if info.ProfileName == "" {
-				info.ProfileName = item.ProfileName
-			}
-			state.Profiles[profileKey(res.provider, item.ProfileName)] = m.buildProfileState(res.provider, item.ProfileName, info, cooldowns)
+		key := profileKey(res.provider, res.name)
+		state.Profiles[key] = m.buildProfileState(res.provider, res.name, res.info, cooldowns)
+		if res.source != nil {
+			sources[key] = res.source
+		}
+	}
+	// A fast request may finish while a slower native probe is still running.
+	// Do not publish that earlier account's quota under a replacement login.
+	for key, source := range sources {
+		if err := source.Check(); err != nil {
+			row := state.Profiles[key]
+			state.Profiles[key] = m.buildProfileState(row.Provider, row.ProfileName, unavailableQuota(row.Provider, row.ProfileName, err), cooldowns)
 		}
 	}
 
@@ -298,28 +279,57 @@ func (m *Monitor) loadCooldowns(profiles map[string][]string) (map[string]time.T
 	return out, errs
 }
 
-func (m *Monitor) readProfileCredential(provider, name string) (usage.ProfileCredential, error) {
-	if m.vault == nil {
-		return usage.ProfileCredential{}, fmt.Errorf("vault is nil")
+func unavailableQuota(provider, name string, err error) *usage.UsageInfo {
+	return &usage.UsageInfo{
+		Provider: provider, ProfileName: name, FetchedAt: time.Now(),
+		QuotaStatus: usage.QuotaUnavailable, Error: err.Error(),
 	}
+}
 
-	switch provider {
-	case "claude":
-		selected, err := usage.ReadClaudeProfileCredentials(m.vault.ProfilePath(provider, name))
-		return usage.ProfileCredential{AccessToken: selected.AccessToken, AccountID: selected.AccountID}, err
-	case "codex":
-		authPath := filepath.Join(m.vault.ProfilePath(provider, name), "auth.json")
-		token, accountID, err := usage.ReadCodexCredentials(authPath)
-		return usage.ProfileCredential{AccessToken: token, AccountID: accountID}, err
-	case "grok", "cursor":
-		authPath := filepath.Join(m.vault.ProfilePath(provider, name), "auth.json")
-		locator, err := usage.NativeCredentialLocator(provider, authPath)
-		return usage.ProfileCredential{AccessToken: locator}, err
-	case "opencode":
-		return usage.ProfileCredential{}, fmt.Errorf("usage fetch not yet supported for provider %s", provider)
-	default:
-		return usage.ProfileCredential{}, fmt.Errorf("usage fetch unsupported for provider %s", provider)
+func (m *Monitor) fetchProfile(ctx context.Context, provider, name string) (*usage.UsageInfo, *usage.SavedQuotaCredential) {
+	failure := func(err error) (*usage.UsageInfo, *usage.SavedQuotaCredential) {
+		return unavailableQuota(provider, name, err), nil
 	}
+	// All providers share the same bound, including native quota subprocesses.
+	// Capture after admission so waiting accounts use their current generation.
+	select {
+	case m.slots <- struct{}{}:
+		defer func() { <-m.slots }()
+	case <-ctx.Done():
+		return failure(ctx.Err())
+	}
+	if err := ctx.Err(); err != nil {
+		return failure(err)
+	}
+	source, err := usage.CaptureSavedQuotaCredential(m.vault, provider, name)
+	if err != nil {
+		return failure(err)
+	}
+	var info *usage.UsageInfo
+	if m.fetcher != nil {
+		info, err = m.fetcher.FetchProfile(ctx, provider, name, source)
+	} else {
+		info, err = source.Fetch(ctx)
+	}
+	if checkErr := source.Check(); checkErr != nil {
+		return failure(checkErr)
+	}
+	if ctx.Err() != nil {
+		return failure(ctx.Err())
+	}
+	if info == nil || info.Provider != provider {
+		if err == nil {
+			err = fmt.Errorf("usage fetch returned no data for the selected provider")
+		}
+		return failure(err)
+	}
+	// Own the row metadata even when an injected fetcher reuses a response.
+	result := *info
+	result.ProfileName = name
+	if err != nil && result.Error == "" {
+		result.Error = err.Error()
+	}
+	return &result, source
 }
 
 func (m *Monitor) buildProfileState(provider, name string, info *usage.UsageInfo, cooldowns map[string]time.Time) *ProfileState {

@@ -100,8 +100,10 @@ func shortUsageError(err string) string {
 		strings.Contains(e, "no access token"):
 		return "not logged in"
 	case strings.Contains(e, "not yet supported"), strings.Contains(e, "unsupported"),
-		strings.Contains(e, "not supported"):
+		strings.Contains(e, "not supported"), strings.Contains(e, "does not support"):
 		return "usage not supported"
+	case strings.Contains(e, "saved quota credential changed"):
+		return "saved login changed (refresh)"
 	}
 	if len(err) > 40 {
 		return err[:37] + "..."

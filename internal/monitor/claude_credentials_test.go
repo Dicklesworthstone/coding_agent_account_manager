@@ -2,17 +2,20 @@ package monitor
 
 import (
 	"context"
+	"io"
+	"net/http"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/usage"
 )
 
-type claudeAuthorityFetchFunc func(context.Context, string, map[string]usage.ProfileCredential) []usage.ProfileUsage
+type monitorFetchFunc func(context.Context, string, string, *usage.SavedQuotaCredential) (*usage.UsageInfo, error)
 
-func (f claudeAuthorityFetchFunc) FetchAllProfiles(ctx context.Context, provider string, profiles map[string]usage.ProfileCredential) []usage.ProfileUsage {
-	return f(ctx, provider, profiles)
+func (f monitorFetchFunc) FetchProfile(ctx context.Context, provider, name string, source *usage.SavedQuotaCredential) (*usage.UsageInfo, error) {
+	return f(ctx, provider, name, source)
 }
 
 func TestClaudeMonitorRefreshUsesOnlySelectedCredentials(t *testing.T) {
@@ -26,26 +29,21 @@ func TestClaudeMonitorRefreshUsesOnlySelectedCredentials(t *testing.T) {
 			writeProfileFile(t, v, "claude", name, filename, body)
 		}
 	}
-	seen := make(map[string]string)
-	fetcher := claudeAuthorityFetchFunc(func(_ context.Context, provider string, profiles map[string]usage.ProfileCredential) []usage.ProfileUsage {
-		rows := make([]usage.ProfileUsage, 0, len(profiles))
-		for name, credential := range profiles {
-			seen[name] = credential.AccessToken
-			rows = append(rows, usage.ProfileUsage{
-				Provider: provider, ProfileName: name,
-				Usage: &usage.UsageInfo{
-					Provider: provider, ProfileName: name,
-					SecondaryWindow: &usage.UsageWindow{Utilization: 0.25, UsedPercent: 25},
-				},
-			})
-		}
-		return rows
+	seen := make(map[string]int)
+	var mu sync.Mutex
+	previous := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	http.DefaultTransport = monitorQuotaTransport(func(req *http.Request) (*http.Response, error) {
+		mu.Lock()
+		seen[req.Header.Get("Authorization")]++
+		mu.Unlock()
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"seven_day":{"utilization":25}}`)), Request: req}, nil
 	})
-	m := NewMonitor(WithVault(v), WithProviders([]string{"claude"}), WithHealthStore(nil), WithFetcher(fetcher))
+	m := NewMonitor(WithVault(v), WithProviders([]string{"claude"}), WithHealthStore(nil))
 	if err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(seen) != 2 || seen["selected"] != "synthetic-selected-A" || seen["legacy"] != "synthetic-legacy" {
+	if len(seen) != 2 || seen["Bearer synthetic-selected-A"] != 1 || seen["Bearer synthetic-legacy"] != 1 {
 		t.Fatal("monitor fetched an ignored credential or dropped a supported selected login")
 	}
 	broken := m.GetProfile("claude", "broken")

@@ -24,7 +24,7 @@ func (r *BriefRenderer) Render(state *MonitorState) string {
 		}
 	}
 
-	providers := []string{"claude", "codex", "gemini", "grok", "opencode", "cursor"}
+	providers := []string{"claude", "codex", "gemini", "grok", "opencode", "cursor", "agy"}
 	parts := make([]string, 0, len(providers))
 	for _, prov := range providers {
 		p := byProvider[prov]

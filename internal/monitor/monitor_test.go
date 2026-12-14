@@ -58,26 +58,17 @@ type fakeFetcher struct {
 	usages map[string]*usage.UsageInfo
 }
 
-func (f *fakeFetcher) FetchAllProfiles(ctx context.Context, provider string, profiles map[string]usage.ProfileCredential) []usage.ProfileUsage {
-	results := make([]usage.ProfileUsage, 0, len(profiles))
-	for name := range profiles {
-		key := provider + "/" + name
-		info := f.usages[key]
-		if info == nil {
-			info = &usage.UsageInfo{
-				Provider:    provider,
-				ProfileName: name,
-				Error:       "missing usage",
-				FetchedAt:   time.Now(),
-			}
-		}
-		results = append(results, usage.ProfileUsage{
+func (f *fakeFetcher) FetchProfile(ctx context.Context, provider, name string, source *usage.SavedQuotaCredential) (*usage.UsageInfo, error) {
+	info := f.usages[provider+"/"+name]
+	if info == nil {
+		info = &usage.UsageInfo{
 			Provider:    provider,
 			ProfileName: name,
-			Usage:       info,
-		})
+			Error:       "missing usage",
+			FetchedAt:   time.Now(),
+		}
 	}
-	return results
+	return info, nil
 }
 
 func TestMonitorRefreshBuildsState(t *testing.T) {
@@ -484,6 +475,196 @@ func TestMonitorRefreshClaudeFallbackAuth(t *testing.T) {
 	profile := state.Profiles["claude/legacy"]
 	if profile == nil || profile.Usage == nil || profile.Usage.Error != "" {
 		t.Fatalf("expected legacy claude profile usage, got %+v", profile)
+	}
+}
+
+func TestMonitorDiscardsQuotaWhenSavedAccountChanges(t *testing.T) {
+	for _, change := range []string{"credential", "storage policy", "parent directory"} {
+		t.Run(change, func(t *testing.T) {
+			vault := authfile.NewVault(t.TempDir())
+			writeProfileFile(t, vault, "codex", "work", "auth.json", `{"tokens":{"access_token":"synthetic-original"}}`)
+			previous := http.DefaultTransport
+			t.Cleanup(func() { http.DefaultTransport = previous })
+			requests := 0
+			http.DefaultTransport = monitorQuotaTransport(func(req *http.Request) (*http.Response, error) {
+				requests++
+				if req.Header.Get("Authorization") != "Bearer synthetic-original" {
+					t.Error("monitor did not measure the captured login")
+				}
+				switch change {
+				case "credential":
+					writeProfileFile(t, vault, "codex", "work", "auth.json", `{"tokens":{"access_token":"synthetic-replacement"}}`)
+				case "storage policy":
+					writeProfileFile(t, vault, "codex", "work", "config.toml", `cli_auth_credentials_store = "keyring"`)
+				case "parent directory":
+					dir := vault.ProfilePath("codex", "work")
+					if err := os.Rename(dir, dir+"-previous"); err != nil {
+						t.Error(err)
+					}
+					writeProfileFile(t, vault, "codex", "work", "auth.json", `{"tokens":{"access_token":"synthetic-original"}}`)
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"rate_limit":{"primary_window":{"used_percent":100}}}`)), Request: req}, nil
+			})
+			mon := NewMonitor(WithVault(vault), WithProviders([]string{"codex"}), WithHealthStore(nil))
+			if err := mon.Refresh(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			row := mon.GetProfile("codex", "work")
+			if requests != 1 || row == nil || row.Usage.NumericQuotaKnown() || row.Alert != nil || row.Usage.Error != usage.ErrSavedQuotaChanged.Error() {
+				t.Fatalf("changed account retained quota: requests=%d row=%+v", requests, row)
+			}
+			state := mon.GetState()
+			if NewBriefRenderer().Render(state) != "codex:?" || NewAlertRenderer(80).Render(state) != "" || strings.Contains(NewJSONRenderer(false).Render(state), "usage_percent") {
+				t.Fatal("changed account produced numeric headroom or a switch alert")
+			}
+		})
+	}
+}
+
+func TestMonitorRefusesUnselectedOrExternalCredentials(t *testing.T) {
+	for _, tc := range []struct {
+		name, provider, body, config string
+	}{
+		{"Codex keychain authority", "codex", `{"tokens":{"access_token":"synthetic-ignored"}}`, `cli_auth_credentials_store = "keyring"`},
+		{"Codex different endpoint", "codex", `{"tokens":{"access_token":"synthetic-ignored"}}`, `chatgpt_base_url = "https://other.example.test"`},
+		{"Codex selected API key", "codex", `{"auth_mode":"apikey","OPENAI_API_KEY":"synthetic-key","tokens":{"access_token":"synthetic-ignored"}}`, ""},
+		{"Cursor selected API key", "cursor", `{"apiKey":"synthetic-key","accessToken":"synthetic-ignored"}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vault := authfile.NewVault(t.TempDir())
+			writeProfileFile(t, vault, tc.provider, "work", "auth.json", tc.body)
+			if tc.config != "" {
+				writeProfileFile(t, vault, tc.provider, "work", "config.toml", tc.config)
+			}
+			var calls atomic.Int32
+			fetcher := monitorFetchFunc(func(context.Context, string, string, *usage.SavedQuotaCredential) (*usage.UsageInfo, error) {
+				calls.Add(1)
+				return &usage.UsageInfo{Provider: tc.provider, PrimaryWindow: &usage.UsageWindow{}}, nil
+			})
+			mon := NewMonitor(WithVault(vault), WithProviders([]string{tc.provider}), WithHealthStore(nil), WithFetcher(fetcher))
+			if err := mon.Refresh(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			row := mon.GetProfile(tc.provider, "work")
+			if calls.Load() != 0 || row == nil || row.Usage.NumericQuotaKnown() || row.Usage.Error == "" {
+				t.Fatal("ignored or externally selected credential was measured")
+			}
+			data, err := os.ReadFile(vault.BackupPath(tc.provider, "work", "auth.json"))
+			if err != nil || string(data) != tc.body {
+				t.Fatal("monitor changed the saved authentication")
+			}
+		})
+	}
+}
+
+func TestMonitorBoundsAllProviderRequestsAndCancelsQueuedProfiles(t *testing.T) {
+	vault := authfile.NewVault(t.TempDir())
+	for i := 0; i < 16; i++ {
+		writeProfileFile(t, vault, "codex", fmt.Sprintf("seat-%02d", i), "auth.json", `{"tokens":{"access_token":"synthetic-access"}}`)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	started := make(chan struct{}, 16)
+	var calls atomic.Int32
+	fetcher := monitorFetchFunc(func(ctx context.Context, provider, _ string, _ *usage.SavedQuotaCredential) (*usage.UsageInfo, error) {
+		calls.Add(1)
+		started <- struct{}{}
+		<-ctx.Done()
+		// Even an otherwise valid result arriving after cancellation cannot
+		// produce an alert or claim that the saved account has free capacity.
+		return &usage.UsageInfo{Provider: provider, PrimaryWindow: &usage.UsageWindow{UsedPercent: 100}}, nil
+	})
+	mon := NewMonitor(WithVault(vault), WithProviders([]string{"codex", "codex"}), WithHealthStore(nil), WithFetcher(fetcher))
+	done := make(chan error, 1)
+	go func() { done <- mon.Refresh(ctx) }()
+	for i := 0; i < 4; i++ {
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("monitor never filled its available provider slots")
+		}
+	}
+	select {
+	case <-started:
+		t.Fatal("monitor exceeded four simultaneous quota requests")
+	case <-time.After(30 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("canceling quota work did not release the refresh")
+	}
+	state := mon.GetState()
+	if calls.Load() != 4 || len(state.Profiles) != 16 {
+		t.Fatalf("queued accounts were lost or probed after cancellation: calls=%d profiles=%d", calls.Load(), len(state.Profiles))
+	}
+	for _, row := range state.Profiles {
+		if row.Usage == nil || row.Usage.NumericQuotaKnown() || row.Usage.Error == "" || row.Alert != nil {
+			t.Fatalf("canceled request retained a quota verdict: %+v", row)
+		}
+	}
+}
+
+func TestMonitorRechecksFinishedAccountsBeforePublishingBatch(t *testing.T) {
+	vault := authfile.NewVault(t.TempDir())
+	for _, name := range []string{"fast", "slow"} {
+		writeProfileFile(t, vault, "codex", name, "auth.json", `{"tokens":{"access_token":"synthetic-original"}}`)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	started := make(chan string, 2)
+	release := make(chan struct{})
+	fetcher := monitorFetchFunc(func(ctx context.Context, provider, name string, _ *usage.SavedQuotaCredential) (*usage.UsageInfo, error) {
+		started <- name
+		if name == "slow" {
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		return &usage.UsageInfo{Provider: provider, PrimaryWindow: &usage.UsageWindow{UsedPercent: 100}}, nil
+	})
+	mon := NewMonitor(WithVault(vault), WithProviders([]string{"codex"}), WithHealthStore(nil), WithFetcher(fetcher))
+	done := make(chan error, 1)
+	go func() { done <- mon.Refresh(ctx) }()
+	for i := 0; i < 2; i++ {
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("quota requests did not start")
+		}
+	}
+	// fetchProfile returns its concurrency slot only after its final source
+	// check. The slow request owns the sole remaining slot at this boundary.
+	deadline := time.Now().Add(5 * time.Second)
+	for len(mon.slots) != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("fast quota request did not complete")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	writeProfileFile(t, vault, "codex", "fast", "auth.json", `{"tokens":{"access_token":"synthetic-replacement"}}`)
+	close(release)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("quota batch did not complete")
+	}
+	fast := mon.GetProfile("codex", "fast")
+	slow := mon.GetProfile("codex", "slow")
+	if fast == nil || fast.Usage.NumericQuotaKnown() || fast.Alert != nil || fast.Usage.Error != usage.ErrSavedQuotaChanged.Error() {
+		t.Fatal("a completed measurement was published under a replacement login")
+	}
+	if slow == nil || !slow.Usage.NumericQuotaKnown() || slow.Alert == nil {
+		t.Fatal("unchanged account lost its measured quota")
 	}
 }
 
