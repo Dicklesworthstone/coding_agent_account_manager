@@ -172,6 +172,23 @@ This means:
 
 ---
 
+## Embedded Credential Leases
+
+Trusted Go hosts can import
+`github.com/Dicklesworthstone/coding_agent_account_manager/credentiallease`
+to use saved accounts through bounded, opaque leases. A provider fixes the
+authorized account pool and purposes before accepting requests; rotation,
+cooldowns, and availability remain inside that sharing scope. This route reads
+captured credentials without switching native authentication files or changing
+the process environment.
+
+The saved-source adapter supports Claude OAuth, Codex and Gemini OAuth/API keys,
+and Cursor sessions/API keys. It delivers only the selected access material,
+checks source generations before and after use, and supports replay protection,
+revocation, and cancellation-aware shutdown. See the
+[embedding guide](docs/scoped-credential-leases.md) for construction, supported
+formats, lifecycle rules, and the host's authorization responsibilities.
+
 ## Three Operating Modes
 
 ### 1. Vault Profiles (Simple Switching)

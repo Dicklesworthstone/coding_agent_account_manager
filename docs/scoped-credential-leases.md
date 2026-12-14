@@ -1,0 +1,222 @@
+# Scoped credential leases for embedded hosts
+
+The public Go package `github.com/Dicklesworthstone/coding_agent_account_manager/credentiallease`
+lets a trusted host use saved accounts without switching native login files.
+It implements the opt-in embedding route requested in [issue #149](https://github.com/Dicklesworthstone/coding_agent_account_manager/issues/149).
+The existing sequential and isolated CLI modes continue to use their existing paths.
+
+## Authorization boundary
+
+A host first authorizes a sharing scope, a pool, an explicit set of accounts,
+and allowed purposes. It constructs one `Provider` for that authorization and
+keeps construction, source mappings, and the credential callback inside its
+trusted code. Callers receive only the scoped interface. They cannot supply a
+new vault root, expand the account set, or change the pool through a lease
+request.
+
+Account IDs are opaque names chosen by the host. Email addresses, unsigned
+token claims, native active-profile labels, and profile names are not
+authorization evidence. A source mapping is a host assertion that the selected
+saved account belongs to the authorized sharing scope. A host must not assign
+one physical provider account to confidentiality scopes that require independent
+quotas or caches.
+
+This package provides scoped credential selection and lifecycle management.
+The embedding host remains responsible for authenticating callers, authorizing
+purposes, binding requests to approved upstream destinations, controlling
+response disclosure, and limiting its incoming requests. `Use` is a trusted
+credential-handler API, not an endpoint to expose to untrusted plugins.
+
+## Construct a scoped provider
+
+```go
+import (
+    "context"
+    "time"
+
+    "github.com/Dicklesworthstone/coding_agent_account_manager/credentiallease"
+)
+
+// vaultRoot is an explicit, absolute path authorized by the host.
+// Each public ID is mapped to one saved profile by trusted configuration.
+source, err := credentiallease.NewVaultSource(vaultRoot,
+    map[string]credentiallease.VaultAccount{
+        "account-a": {Provider: "codex", Profile: "tenant17-primary"},
+        "account-b": {Provider: "codex", Profile: "tenant17-backup"},
+    }, "")
+if err != nil {
+    return err
+}
+pool, err := credentiallease.New(credentiallease.Config{
+    Scope:    "tenant-17",
+    Pool:     "coding",
+    Accounts: []string{"account-a", "account-b"},
+    Purposes: []string{"code-generation"},
+    MaxTTL:   5 * time.Minute,
+}, source)
+if err != nil {
+    return err
+}
+
+grant, err := pool.Acquire(ctx, credentiallease.Request{
+    RequestID: "request-42",
+    AccountID: "account-a",
+    Purpose:   "code-generation",
+    Deadline:  time.Now().Add(time.Minute),
+})
+if err != nil {
+    return err
+}
+
+err = pool.Use(ctx, grant, func(callCtx context.Context, material credentiallease.Credential) error {
+    // Trusted host code validates Provider()/Method(), decodes Bytes(),
+    // and sends one request over its already authorized upstream channel.
+    // Do not return or log these bytes to the requesting caller.
+    return sendAuthorizedRequest(callCtx, material)
+})
+```
+
+The optional third argument of `NewVaultSource` is an explicit absolute CAAM
+health-file path. When supplied, current grant-bound provider rejections are
+checked again before and after use. An empty path disables that optional
+evidence source; it does not fall back to the user's global health store.
+
+A custom `Source` can implement another trusted storage backend. Its snapshots
+must capture one immutable credential generation, enforce their own access
+selection, provide the known access expiry, reject changed or unavailable
+sources in `Check`, and honor context cancellation. Sources and snapshot checks
+may be called concurrently.
+
+## Rotation and cooldowns
+
+`Cooldown(ctx, grant, resetAt)` records the account's rate limit inside this
+provider only. It extends an existing cooldown but cannot shorten it. It
+cancels pending operations using that scoped account. It does not update other
+pools, the CLI database, saved credentials, or native login state.
+
+Then request a replacement:
+
+```go
+if err := pool.Cooldown(ctx, grant, providerResetAt); err != nil {
+    return err
+}
+replacement, err := pool.Rotate(ctx, grant, credentiallease.RotationRequest{
+    RequestID: "request-42-failover-1",
+    // Omit AccountID to choose another available authorized account.
+})
+```
+
+Automatic rotation considers only this pool's allowlist, in sorted account-ID
+order, and excludes the current account. A requested replacement must be in the
+same allowlist. An explicit same-account rotation can capture a newer saved
+generation without changing the authorization. Exhaustion returns
+`ErrUnavailable`; it cannot borrow from another pool.
+
+Successful rotation preserves the reference and purpose, increments its
+generation, and never extends its expiry. It cancels operations using the old
+generation. Failed selection preserves the current lease and any recorded
+cooldown. The package does not retry an upstream operation; the host decides
+whether its particular operation is safe to retry.
+
+## Replay, deadlines, and revocation
+
+A request must have a nonempty ID and a future deadline no further away than
+`MaxTTL`. Access expiry can shorten the resulting lease. Known expired OAuth
+access is rejected even when a refresh token exists: this route never renews.
+
+An exact acquisition replay returns the same lifecycle, including its current
+generation after rotation. Changing the original account, purpose, or deadline
+under that request ID returns `ErrConflict`. A revoked or expired lifecycle
+cannot be revived by replay.
+
+A rotation retry must repeat its original handle, request ID, and replacement
+selection. It returns the same successor only while that generation remains
+current. It cannot undo a later rotation. Forged or outdated handle fields
+return `ErrStale`.
+
+Replay records and expired/revoked lifecycle tombstones remain until the
+original request deadline. This prevents a short-lived credential from being
+silently reacquired under its earlier successful request. The maps are bounded;
+capacity exhaustion fails explicitly rather than evicting live replay evidence.
+
+`Revoke` cancels operations for that lease. `Shutdown` closes admission,
+cancels all admitted operations, including queued source reads, and waits for
+source work and callbacks to return. Give shutdown its own bounded context.
+If trusted code ignores cancellation, shutdown reports its timeout; it does
+not claim that the work drained. Neither cancellation nor an error result can
+retract material already delivered or undo an upstream effect.
+
+State and cooldowns are in memory. Restarting creates a new provider and makes
+old references unknown. The host should keep a pool alive for its intended
+scope lifetime and preserve any durable rate-limit policy it needs.
+
+## Saved-source support
+
+The built-in vault source emits a small access-only JSON document through
+`Credential.Bytes()`:
+
+| Saved authority | Method | Private payload |
+| --- | --- | --- |
+| Claude modern `.credentials.json` OAuth | `oauth` | `access_token` |
+| Codex file-backed OAuth | `oauth` | `access_token`, optional `account_id` |
+| Codex selected API key | `api-key` | `api_key` |
+| Gemini saved personal OAuth | `oauth` | `access_token` |
+| Gemini selected saved API key | `api-key` | `api_key` |
+| Cursor saved session | `session` | `access_token` |
+| Cursor selected saved API key | `api-key` | `api_key` |
+
+Renewal tokens, ID tokens, cached credentials for an unselected method, settings,
+helper commands, and account labels are omitted. The source uses existing
+saved-credential selection, captured file/directory checks, Claude ownership
+proof validation, consumed-renewal receipts, and known access expiry. It never
+consults native keychains or inherited credential variables.
+
+Unsupported selections fail closed. This initial adapter does not serve
+legacy Claude keys/helpers, external Vertex ADC, native keychain-only accounts,
+Grok, Antigravity, or OpenCode's database. Those providers' existing CLI
+features remain available through their established routes.
+
+The source detects changes before delivery and after callback completion.
+Independent native processes do not share its read boundary, so this is not a
+filesystem transaction with an upstream request. A change after delivery can
+be reported as stale but cannot undo already sent work. Local snapshot reads
+use existing artifact bounds; synchronous filesystem I/O itself cannot promise
+a hard cancellation deadline.
+
+## Public status and diagnostics
+
+`Availability(ctx, purpose)` reads only the authorized account IDs and returns
+`ready`, `unavailable`, or `cooldown`. It is advisory; acquisition and use
+recheck eligibility. Unavailable results do not reveal whether a private source
+is missing, malformed, rejected, consumed, or outside the supported set.
+
+Credential formatting and JSON are redacted. Lease formatting and JSON omit
+the bearer reference; an authenticated host transport must encode
+`Lease.Reference` deliberately. Keep the reference private to its authorized
+caller. Pool/source errors are normalized, and callback failures return
+`ErrOperation` without propagating potentially secret-bearing error text.
+The trusted host can retain its own diagnostics within the appropriate scope.
+
+Default limits are 15 minutes, 128 lease lifecycles, 1,024 replay records, and
+64 concurrent callbacks/source reads. `MaxInFlight` limits active work, not the
+number of caller goroutines waiting for admission; the host controls its input
+queue. No diagnostics history or credential material is written by this package.
+
+## Verification
+
+The package regressions use synthetic credentials and isolated stores. They
+cover two-scope exhaustion and rotation, unchanged native files, selected-method
+delivery, source replacement, expiry, consumed tokens, provider rejection,
+replay conflicts, pending-operation cancellation, shutdown, bounded state, and
+secret-marker redaction. They do not contact a provider or claim live OAuth
+qualification.
+
+Run through the project's DSR check configuration:
+
+```text
+go test -count=1 -timeout 3m ./credentiallease
+go test -race -count=1 -timeout 3m ./credentiallease
+```
+
+These commands are suitable as DSR quality checks; GitHub Actions are not used.
+

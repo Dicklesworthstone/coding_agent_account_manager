@@ -1545,3 +1545,130 @@ func (e *ExpiryInfo) NeedsRefresh(threshold time.Duration) bool {
 	}
 	return time.Until(e.ExpiresAt) < threshold
 }
+
+// ParseCapturedExpiry validates one already selected credential document before
+// deriving health with ParseCredentialExpiry. This strict boundary prevents a
+// typed JSON decoder from attaching another grant's fingerprint or expiry to
+// access material selected by exact native field names. The caller owns source
+// selection, shape validation and generation checks.
+//
+// Expiry retains the health package's existing provider semantics. Callers
+// enforcing an access-token deadline must use their selected source's strict
+// access expiry where it differs from descriptive health metadata.
+func ParseCapturedExpiry(provider, name string, data []byte) (*ExpiryInfo, error) {
+	switch provider {
+	case "claude":
+		if name != ".credentials.json" {
+			return nil, ErrNoExpiry
+		}
+		root, err := capturedExpiryObject(data, "claudeAiOauth")
+		if err != nil {
+			return nil, err
+		}
+		if _, err := capturedExpiryObject(root["claudeAiOauth"],
+			"accessToken", "refreshToken", "expiresAt", "rateLimitTier", "subscriptionType", "scopes"); err != nil {
+			return nil, err
+		}
+	case "codex":
+		if name != "auth.json" {
+			return nil, ErrNoExpiry
+		}
+		if _, err := capturedExpiryObject(data, "auth_mode", "OPENAI_API_KEY", "api_key", "apiKey"); err != nil {
+			return nil, err
+		}
+		_, selectedKey, selectionErr := authfile.CodexSelectedAPIKey(data)
+		if selectionErr != nil {
+			return nil, fmt.Errorf("%w: invalid captured Codex authentication selection", authfile.ErrInvalidCredentials)
+		}
+		// A selected API key never inherits metadata from its unused OAuth
+		// cache. Only an OAuth selection needs to inspect that cache's shape.
+		if !selectedKey {
+			root, err := capturedExpiryObject(data, "tokens", "id_token", "idToken",
+				"access_token", "accessToken", "token", "refresh_token", "refreshToken",
+				"expires_at", "expiresAt", "expires", "expiry_date", "expiry", "expires_in",
+				"expiresIn", "issued_at", "issuedTime", "token_type", "key")
+			if err != nil {
+				return nil, err
+			}
+			if nested, present := root["tokens"]; present && !bytes.Equal(bytes.TrimSpace(nested), []byte("null")) {
+				if _, err := capturedExpiryObject(nested, "id_token", "idToken", "access_token",
+					"accessToken", "token", "refresh_token", "refreshToken", "expires_at", "expiresAt", "expires"); err != nil {
+					return nil, err
+				}
+			}
+		}
+	case "gemini":
+		switch name {
+		case ".env":
+			// The native dotenv format has its own strict selection parser.
+		case "oauth_creds.json", "oauth_credentials.json", "settings.json":
+			if _, err := capturedExpiryObject(data, "access_token", "accessToken", "refresh_token",
+				"refreshToken", "expires_at", "expiresAt", "expires_in", "expiresIn", "expiry_date",
+				"expiry", "key", "token_type", "issued_at", "issuedTime", "client_id", "client_secret"); err != nil {
+				return nil, err
+			}
+		default:
+			return nil, ErrNoExpiry
+		}
+	case "cursor":
+		if name != "auth.json" {
+			return nil, ErrNoExpiry
+		}
+		if _, err := capturedExpiryObject(data, "accessToken", "apiKey"); err != nil {
+			return nil, err
+		}
+	default:
+		return nil, ErrNoExpiry
+	}
+	return ParseCredentialExpiry(provider, name, data)
+}
+
+// Typed JSON decoders accept case variants and merge duplicate objects. Native
+// selection uses exact property names, so neither may supply another grant's
+// fingerprint or expiry. Unknown properties remain ignored, and every exact
+// supported alias is allowed even when another alias folds to the same name.
+func capturedExpiryObject(data []byte, canonical ...string) (map[string]json.RawMessage, error) {
+	invalid := fmt.Errorf("%w: ambiguous captured credential object", authfile.ErrInvalidCredentials)
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	token, err := decoder.Token()
+	if err != nil || token != json.Delim('{') {
+		return nil, invalid
+	}
+	fields := make(map[string]json.RawMessage)
+	for decoder.More() {
+		token, err := decoder.Token()
+		key, ok := token.(string)
+		if err != nil || !ok {
+			return nil, invalid
+		}
+		if _, duplicate := fields[key]; duplicate {
+			return nil, invalid
+		}
+		exact := false
+		for _, expected := range canonical {
+			if key == expected {
+				exact = true
+				break
+			}
+		}
+		if !exact {
+			for _, expected := range canonical {
+				if strings.EqualFold(key, expected) {
+					return nil, invalid
+				}
+			}
+		}
+		var value json.RawMessage
+		if decoder.Decode(&value) != nil {
+			return nil, invalid
+		}
+		fields[key] = value
+	}
+	if token, err := decoder.Token(); err != nil || token != json.Delim('}') {
+		return nil, invalid
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return nil, invalid
+	}
+	return fields, nil
+}

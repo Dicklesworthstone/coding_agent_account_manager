@@ -977,6 +977,33 @@ other machine state remain local and covered by source generation checks.
 Existing credentials must match byte-for-byte for a successful no-op.
 Different files, including independently renewed grants, remain conflicts.
 
+#### 5.12 Scoped credential leases for embedded hosts
+
+The public `credentiallease` package adds the opt-in embedding route requested
+in [issue #149](https://github.com/Dicklesworthstone/coding_agent_account_manager/issues/149).
+A trusted host constructs an immutable sharing scope, account allowlist, and
+purpose allowlist. Requests receive opaque, expiring references; acquisition
+and rotation replay are bound to the original request, and stale generations
+cannot restore an earlier account. Cooldown and automatic failover remain
+inside the authorized pool. Revocation, expiry, rotation and shutdown cancel
+pending uses, and shutdown joins admitted source work as well as callbacks.
+
+The read-only vault adapter captures Claude OAuth, Codex OAuth/API keys, Gemini
+saved OAuth/API keys, and Cursor sessions/API keys. It shares saved-auth
+selection, captured file generation checks, Claude ownership validation,
+consumed-renewal evidence, and credential expiry/fingerprints with the existing
+subsystems. Optional explicit health evidence rejects a grant already refused
+by its provider. Ambiguous credential and evidence fields fail closed.
+Only selected access material reaches trusted host callbacks; refresh tokens,
+ID tokens, settings, labels and default diagnostic rendering stay private.
+
+This route does not activate or renew accounts, read ambient credentials or
+keychains, or mutate shared native state. Existing CLI profile modes retain
+their established paths. Hosts remain responsible for authenticating callers,
+authorizing upstream destinations and limiting their own input queues. The
+[embedding guide](scoped-credential-leases.md) documents supported formats,
+bounded replay state, shutdown limits and synthetic regression coverage.
+
 ---
 
 ## Dependency Graph

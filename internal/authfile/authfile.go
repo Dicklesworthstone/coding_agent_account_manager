@@ -3407,3 +3407,55 @@ func (v *Vault) geminiProfileIdentity(profileDir string) string {
 
 	return ""
 }
+
+// ReadCapturedCredential selects authentication from caller-captured saved
+// files without reading paths, consulting native stores or changing the input.
+// It uses the same selector and shape checks as ReadProfileCredential for
+// Claude, Codex, Gemini and Cursor. The caller owns source-generation and
+// account-ownership checks; selection alone does not verify either one.
+//
+// Keys must be basenames. Gemini's older OAuth filename is normalized only
+// when its canonical cache is absent. The returned selected bytes are copied.
+// A selected Vertex method is reported without opening its external ADC.
+func ReadCapturedCredential(tool string, files map[string][]byte) (name, method string, data []byte, err error) {
+	switch tool {
+	case "claude", "codex", "gemini", "cursor":
+	default:
+		return "", "", nil, ErrInvalidCredentials
+	}
+	captured := make(map[string][]byte, len(files))
+	for name, data := range files {
+		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") ||
+			int64(len(data)) > CredentialFileSizeLimit(tool, name) {
+			return "", "", nil, ErrInvalidCredentials
+		}
+		captured[name] = data
+	}
+	if tool == "gemini" {
+		if _, present := captured["oauth_creds.json"]; !present {
+			if legacy, exists := captured["oauth_credentials.json"]; exists {
+				captured["oauth_creds.json"] = legacy
+			}
+		}
+	}
+	names := make([]string, 0, len(captured))
+	for name := range captured {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	fileSet := AuthFileSet{Tool: tool, AllowOptionalOnly: true}
+	for _, name := range names {
+		fileSet.Files = append(fileSet.Files, AuthFileSpec{Tool: tool, Path: name})
+	}
+	state := switchState{files: captured}
+	state.identify(fileSet)
+	if tool != "gemini" || state.authMethod != "vertex-ai" {
+		if err := validateSelectionState(fileSet, state); err != nil {
+			return "", "", nil, err
+		}
+		if state.credentialName == "" || len(state.credential) == 0 {
+			return "", "", nil, ErrNoCredentials
+		}
+	}
+	return state.credentialName, state.authMethod, append([]byte(nil), state.credential...), nil
+}
