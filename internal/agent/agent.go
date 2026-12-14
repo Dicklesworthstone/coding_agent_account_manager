@@ -539,6 +539,53 @@ func beginClaimedOAuth(ctx context.Context, slot *oauthSlot, client *http.Client
 	return flowCtx, cancel, claimID, nil
 }
 
+// watchAuthClaim stops browser work when its native challenge disappears or
+// changes, instead of occupying the shared browser until the original deadline.
+// Repeating the same claim only checks ownership: neither the coordinator nor
+// this context renews the attempt. Temporary transport failures remain eligible
+// for retry within that original deadline.
+//
+// The returned stop function must run after browser work and before delivering
+// its result. An accepted completion closes the claim, so continuing to watch it
+// during acknowledgement retries would incorrectly cancel successful delivery.
+func watchAuthClaim(ctx context.Context, client *http.Client, baseURL, token, requestID, authURL, claimID string, interval time.Duration, policy deliveryPolicy) (context.Context, func() error) {
+	if interval <= 0 {
+		interval = 2 * time.Second
+	}
+	browserCtx, cancelBrowser := context.WithCancelCause(ctx)
+	watchCtx, cancelWatch := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-watchCtx.Done():
+				return
+			case <-ticker.C:
+				_, err := claimAuthRequest(watchCtx, client, baseURL, token, requestID, authURL, claimID, policy)
+				if watchCtx.Err() != nil {
+					return
+				}
+				// A retry budget can expire during a network outage. It says
+				// nothing about the remote challenge, so keep the browser alive.
+				if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+					cancelBrowser(fmt.Errorf("browser auth claim is no longer valid: %w", err))
+					return
+				}
+			}
+		}
+	}()
+	return browserCtx, func() error {
+		cancelWatch()
+		<-done
+		err := context.Cause(browserCtx)
+		cancelBrowser(nil)
+		return err
+	}
+}
+
 // claimAuthRequest retries the same opaque claim ID after a lost response.
 // The coordinator never extends its deadline, and a competing agent cannot
 // acquire the same request. Durations avoid cross-machine wall-clock skew;
@@ -844,18 +891,23 @@ func (a *Agent) processAuthRequest(ctx context.Context, pending pendingRequest) 
 		return
 	}
 	defer cancel()
+	browserCtx, stopWatching := watchAuthClaim(flowCtx, a.client, a.config.CoordinatorURL, a.config.CoordinatorToken,
+		requestID, authURL, claimID, a.config.PollInterval, a.delivery)
 	var account, code, usedAccount string
 	err = organizationSelectionError(pending)
 	if err == nil {
 		a.noteLimit(pending)
-		account, code, usedAccount, err = a.completeOAuth(flowCtx, authURL, "", func(account string) {
+		account, code, usedAccount, err = a.completeOAuth(browserCtx, authURL, "", func(account string) {
 			if a.OnAuthStart != nil {
 				a.OnAuthStart(authURL, account)
 			}
 		})
 	}
+	claimErr := stopWatching()
 	a.oauthMu.release()
-	if flowCtx.Err() != nil {
+	if claimErr != nil {
+		err = claimErr
+	} else if flowCtx.Err() != nil {
 		err = flowCtx.Err()
 	}
 	if err != nil {
@@ -865,7 +917,7 @@ func (a *Agent) processAuthRequest(ctx context.Context, pending pendingRequest) 
 		a.recordUsage(account, "failed")
 
 		// Report the failure so the pane stops waiting for a code.
-		if flowCtx.Err() == nil {
+		if claimErr == nil && flowCtx.Err() == nil {
 			response := failureCompletion(requestID, err)
 			response.ClaimID = claimID
 			if derr := deliverCompletion(flowCtx, a.client, a.config.CoordinatorURL, a.config.CoordinatorToken,

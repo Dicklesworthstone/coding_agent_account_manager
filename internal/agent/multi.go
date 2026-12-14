@@ -703,18 +703,23 @@ func (a *MultiAgent) processAuthRequest(ctx context.Context, coord *CoordinatorE
 		return
 	}
 	defer cancel()
+	browserCtx, stopWatching := watchAuthClaim(flowCtx, coord.httpClient(), coord.URL, coord.Token,
+		requestID, authURL, claimID, a.config.PollInterval, a.delivery)
 	var account, code, usedAccount string
 	err = organizationSelectionError(pending)
 	if err == nil {
 		a.noteLimit(coord, pending)
-		account, code, usedAccount, err = a.completeOAuth(flowCtx, authURL, "", func(account string) {
+		account, code, usedAccount, err = a.completeOAuth(browserCtx, authURL, "", func(account string) {
 			if a.OnAuthStart != nil {
 				a.OnAuthStart(coord.Name, authURL, account)
 			}
 		})
 	}
+	claimErr := stopWatching()
 	a.oauthMu.release()
-	if flowCtx.Err() != nil {
+	if claimErr != nil {
+		err = claimErr
+	} else if flowCtx.Err() != nil {
 		err = flowCtx.Err()
 	}
 	if err != nil {
@@ -725,7 +730,7 @@ func (a *MultiAgent) processAuthRequest(ctx context.Context, coord *CoordinatorE
 		a.recordUsage(account, "failed")
 
 		// Report the failure so the pane stops waiting for a code.
-		if flowCtx.Err() == nil {
+		if claimErr == nil && flowCtx.Err() == nil {
 			response := failureCompletion(requestID, err)
 			response.ClaimID = claimID
 			if derr := deliverCompletion(flowCtx, coord.httpClient(), coord.URL, coord.Token,

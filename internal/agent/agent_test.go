@@ -39,6 +39,12 @@ func (f *fakeOAuth) CompleteOAuth(ctx context.Context, oauthURL string, accounts
 	return f.code, f.account, nil
 }
 
+type oauthFunc func(context.Context, string, []string) (string, string, error)
+
+func (f oauthFunc) CompleteOAuth(ctx context.Context, url string, accounts []string) (string, string, error) {
+	return f(ctx, url, accounts)
+}
+
 func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
@@ -271,15 +277,33 @@ func TestAgentReportsOAuthFailureToCoordinator(t *testing.T) {
 }
 
 type queuedPanes struct {
-	mu    sync.Mutex
-	codes map[int][]string
+	mu      sync.Mutex
+	codes   map[int][]string
+	texts   map[int]string
+	missing map[int]bool
 }
 
 func (p *queuedPanes) ListPanes(context.Context) ([]coordinator.Pane, error) {
-	return []coordinator.Pane{{PaneID: 1}, {PaneID: 2}}, nil
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var panes []coordinator.Pane
+	for _, id := range []int{1, 2} {
+		if !p.missing[id] {
+			panes = append(panes, coordinator.Pane{PaneID: id})
+		}
+	}
+	return panes, nil
 }
 
 func (p *queuedPanes) GetText(_ context.Context, id, _ int) (string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.missing[id] {
+		return "", errors.New("pane disappeared")
+	}
+	if text, ok := p.texts[id]; ok {
+		return text, nil
+	}
 	return "Browse to https://claude.ai/oauth/authorize?state=pane-" + strconv.Itoa(id) + "\nPaste code here if prompted >", nil
 }
 
@@ -549,6 +573,258 @@ func TestExpiredBrowserClaimDropsLateCodeAndReleasesSlot(t *testing.T) {
 					t.Fatal("fresh claim never injected")
 				case <-time.After(5 * time.Millisecond):
 				}
+			}
+		})
+	}
+}
+
+type revokedQueueOAuth struct {
+	started  chan struct{}
+	canceled chan struct{}
+	release  chan struct{}
+	calls    atomic.Int32
+}
+
+func (o *revokedQueueOAuth) CompleteOAuth(ctx context.Context, _ string, _ []string) (string, string, error) {
+	if o.calls.Add(1) == 1 {
+		close(o.started)
+		<-ctx.Done()
+		close(o.canceled)
+		// Browser teardown must finish before another flow takes its profile.
+		<-o.release
+		// Even a worker returning a late code after cancellation cannot deliver it.
+		return "CODE-OBSOLETE", "queue@example.test", nil
+	}
+	return "CODE-CURRENT", "queue@example.test", nil
+}
+
+func TestRetiredNativeChallengeCancelsBrowserAndUnblocksQueue(t *testing.T) {
+	for _, multi := range []bool{false, true} {
+		for _, disappeared := range []bool{false, true} {
+			t.Run(fmt.Sprintf("multi=%v/disappeared=%v", multi, disappeared), func(t *testing.T) {
+				coord, panes, baseURL := startQueuedCoordinator(t, time.Minute)
+				observer := &queueObserver{base: http.DefaultTransport, listed: make(chan struct{})}
+				client := &http.Client{Transport: observer, Timeout: time.Second}
+				oauth := &revokedQueueOAuth{started: make(chan struct{}), canceled: make(chan struct{}), release: make(chan struct{})}
+				var releaseOnce sync.Once
+				release := func() { releaseOnce.Do(func() { close(oauth.release) }) }
+				var process func(context.Context, pendingRequest)
+				var slot *oauthSlot
+				var failed atomic.Int32
+				if multi {
+					cfg := DefaultMultiConfig()
+					cfg.Logger, cfg.PollInterval = discardLogger(), 5*time.Millisecond
+					a := NewMulti(cfg)
+					a.oauth, a.delivery, a.usagePath = oauth, fastDelivery, filepath.Join(t.TempDir(), "usage.json")
+					a.OnAuthFailed = func(_, _ string, err error) {
+						var rejected *DeliveryRejectedError
+						if errors.As(err, &rejected) {
+							failed.Add(1)
+						}
+					}
+					endpoint := &CoordinatorEndpoint{Name: "queue", URL: baseURL, client: client}
+					process = func(ctx context.Context, p pendingRequest) { a.processAuthRequest(ctx, endpoint, p) }
+					slot = &a.oauthMu
+				} else {
+					cfg := DefaultConfig()
+					cfg.CoordinatorURL, cfg.Logger, cfg.PollInterval = baseURL, discardLogger(), 5*time.Millisecond
+					a := New(cfg)
+					a.client, a.oauth, a.delivery, a.usagePath = client, oauth, fastDelivery, filepath.Join(t.TempDir(), "usage.json")
+					a.OnAuthFailed = func(_ string, err error) {
+						var rejected *DeliveryRejectedError
+						if errors.As(err, &rejected) {
+							failed.Add(1)
+						}
+					}
+					process, slot = a.processAuthRequest, &a.oauthMu
+				}
+				pending := coord.GetQueuedRequests()
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				done := make(chan struct{})
+				t.Cleanup(func() {
+					cancel()
+					release()
+					select {
+					case <-done:
+					case <-time.After(time.Second):
+						t.Error("canceled browser did not finish")
+					}
+				})
+				go func() {
+					defer close(done)
+					process(ctx, pendingRequest{ID: pending[0].ID, URL: pending[0].URL})
+				}()
+				select {
+				case <-oauth.started:
+				case <-ctx.Done():
+					t.Fatal("browser never started")
+				}
+				panes.mu.Lock()
+				if disappeared {
+					panes.missing = map[int]bool{pending[0].PaneID: true}
+				} else {
+					panes.texts = map[int]string{pending[0].PaneID: "workstation $ "}
+				}
+				panes.mu.Unlock()
+				select {
+				case <-oauth.canceled:
+				case <-ctx.Done():
+					t.Fatal("retired challenge kept the browser running until its original minute-long deadline")
+				}
+				slotCtx, stopSlot := context.WithTimeout(ctx, 20*time.Millisecond)
+				err := slot.acquire(slotCtx)
+				stopSlot()
+				if err == nil {
+					slot.release()
+					t.Fatal("browser slot was released before the canceled worker finished")
+				}
+				release()
+				select {
+				case <-done:
+				case <-ctx.Done():
+					t.Fatal("retired browser did not release its slot")
+				}
+				if failed.Load() != 1 || observer.completed.Load() != 0 {
+					t.Fatalf("retired flow: failures=%d submissions=%d", failed.Load(), observer.completed.Load())
+				}
+				process(ctx, pendingRequest{ID: pending[1].ID, URL: pending[1].URL})
+				if oauth.calls.Load() != 2 || observer.completed.Load() != 1 {
+					t.Fatal("next queued challenge could not use the released browser")
+				}
+				for {
+					panes.mu.Lock()
+					obsolete, current := len(panes.codes[pending[0].PaneID]), len(panes.codes[pending[1].PaneID])
+					panes.mu.Unlock()
+					if obsolete != 0 {
+						t.Fatal("canceled browser code reached the retired pane")
+					}
+					if current == 1 {
+						break
+					}
+					select {
+					case <-ctx.Done():
+						t.Fatal("current browser code never reached its pane")
+					case <-time.After(5 * time.Millisecond):
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestClaimWatchSurvivesOutagesWithoutExtendingDeadline(t *testing.T) {
+	var calls atomic.Int32
+	checked := make(chan struct{})
+	var once sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			RequestID string `json:"request_id"`
+			URL       string `json:"url"`
+			ClaimID   string `json:"claim_id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.RequestID != "owned-request" || body.ClaimID != "same-owner" || body.URL != "https://claude.ai/oauth/authorize?state=original" {
+			t.Errorf("watch changed the original challenge or owner: %+v, error=%v", body, err)
+		}
+		if calls.Add(1) <= 6 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"request_id": body.RequestID, "claim_id": body.ClaimID, "valid_for_ms": 60000})
+		once.Do(func() { close(checked) })
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	policy := fastDelivery
+	policy.Timeout = 15 * time.Millisecond
+	browserCtx, stop := watchAuthClaim(ctx, srv.Client(), srv.URL, "", "owned-request", "https://claude.ai/oauth/authorize?state=original", "same-owner", 5*time.Millisecond, policy)
+	defer stop()
+	select {
+	case <-checked:
+	case <-browserCtx.Done():
+		t.Fatalf("transport retry exhaustion canceled a still-owned browser: %v", context.Cause(browserCtx))
+	}
+	if browserCtx.Err() != nil {
+		t.Fatalf("browser canceled after transport recovered: %v", context.Cause(browserCtx))
+	}
+	select {
+	case <-browserCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("repeated claims extended the original browser deadline")
+	}
+	if !errors.Is(stop(), context.DeadlineExceeded) {
+		t.Fatal("repeated claims extended the original browser deadline")
+	}
+}
+
+func TestClaimWatchStopsBeforeLostAcknowledgementIsRetried(t *testing.T) {
+	for _, multi := range []bool{false, true} {
+		t.Run(fmt.Sprintf("multi=%v", multi), func(t *testing.T) {
+			var claims, completions, lateClaims atomic.Int32
+			checked := make(chan struct{})
+			var once sync.Once
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/auth/claim" {
+					if completions.Load() != 0 {
+						lateClaims.Add(1)
+						w.WriteHeader(http.StatusGone)
+						return
+					}
+					acceptTestClaim(t, w, r)
+					if claims.Add(1) >= 2 {
+						once.Do(func() { close(checked) })
+					}
+					return
+				}
+				if r.URL.Path != "/auth/complete" {
+					t.Errorf("unexpected request %s", r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				if completions.Add(1) == 1 {
+					// The coordinator accepted the code and closed the claim,
+					// but the agent never received its acknowledgement.
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+				_, _ = io.WriteString(w, `{"status":"accepted"}`)
+			}))
+			defer srv.Close()
+			oauth := oauthFunc(func(ctx context.Context, _ string, _ []string) (string, string, error) {
+				select {
+				case <-checked:
+					return "CODE-CURRENT", "queue@example.test", nil
+				case <-ctx.Done():
+					return "", "", ctx.Err()
+				}
+			})
+			policy := fastDelivery
+			policy.InitialDelay, policy.MaxDelay = 25*time.Millisecond, 25*time.Millisecond
+			var completed, failed atomic.Int32
+			var process func(context.Context, pendingRequest)
+			if multi {
+				cfg := DefaultMultiConfig()
+				cfg.Logger, cfg.PollInterval = discardLogger(), 5*time.Millisecond
+				a := NewMulti(cfg)
+				a.oauth, a.delivery, a.usagePath = oauth, policy, filepath.Join(t.TempDir(), "usage.json")
+				a.OnAuthComplete = func(_, _, _ string) { completed.Add(1) }
+				a.OnAuthFailed = func(_, _ string, _ error) { failed.Add(1) }
+				endpoint := &CoordinatorEndpoint{Name: "queue", URL: srv.URL, client: srv.Client()}
+				process = func(ctx context.Context, p pendingRequest) { a.processAuthRequest(ctx, endpoint, p) }
+			} else {
+				cfg := DefaultConfig()
+				cfg.CoordinatorURL, cfg.Logger, cfg.PollInterval = srv.URL, discardLogger(), 5*time.Millisecond
+				a := New(cfg)
+				a.client, a.oauth, a.delivery, a.usagePath = srv.Client(), oauth, policy, filepath.Join(t.TempDir(), "usage.json")
+				a.OnAuthComplete = func(_, _ string) { completed.Add(1) }
+				a.OnAuthFailed = func(_ string, _ error) { failed.Add(1) }
+				process = a.processAuthRequest
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			process(ctx, pendingRequest{ID: "owned", URL: "https://claude.ai/oauth/authorize?state=original"})
+			if completions.Load() != 2 || completed.Load() != 1 || failed.Load() != 0 || lateClaims.Load() != 0 {
+				t.Fatalf("acknowledgement retry: submissions=%d successes=%d failures=%d late ownership checks=%d", completions.Load(), completed.Load(), failed.Load(), lateClaims.Load())
 			}
 		})
 	}
