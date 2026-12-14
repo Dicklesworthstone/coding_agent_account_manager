@@ -355,7 +355,7 @@ function requestCount(fetcher: ReturnType<typeof mockAPI>, path: string) {
 }
 
 function quotaFixture(status = "ok") {
-  return { source: "vault", tool: "claude", checked_at: now, results: [{ profile: "work", status,
+  return { source: "vault", credential_source: "saved", tool: "claude", checked_at: now, results: [{ profile: "work", status,
     code: status === "ok" ? "quota_measured" : "quota_unmeasured", message: "Fixture provider observation", checked_at: now,
     ...(status === "ok" ? { headroom_percent: 5 } : {}),
     windows: status === "ok" ? [{ label: "Primary window", used_percent: 25 }, { label: "Opus", used_percent: 95, resets_at: "2026-10-08T18:00:00Z" }]
@@ -364,6 +364,69 @@ function quotaFixture(status = "ok") {
 }
 
 describe("explicit subscription quota", () => {
+  it.each(["claude", "codex"])("requires an explicit saved account before reading the current %s login", async (tool) => {
+    const data = fixtures();
+    if (tool === "codex") data.profiles.profiles.push({ tool, name: "work", active: false, system: false });
+    const fetcher = mockAPI(data, (url) => url.pathname === "/api/v1/actions/quota"
+      ? json({ ...quotaFixture(), tool, credential_source: "live" }) : undefined);
+    connect(conn);
+    render(<UsagePage />);
+    await screen.findByRole("option", { name: "work" });
+    fireEvent.change(screen.getByLabelText("Quota provider"), { target: { value: tool } });
+    fireEvent.change(screen.getByLabelText("Credential source"), { target: { value: "live" } });
+    expect(screen.getByRole("button", { name: "Refresh quota" })).toBeDisabled();
+    expect(screen.getByRole("option", { name: "Choose one saved account" })).toBeInTheDocument();
+    expect(requestCount(fetcher, "/api/v1/actions/quota")).toBe(0);
+    fireEvent.change(screen.getByLabelText("Vault account"), { target: { value: "work" } });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh quota" }));
+    const table = await screen.findByRole("table", { name: "Measured vault subscription quota" });
+    expect(within(table).getByText(`${tool}/work`)).toBeInTheDocument();
+    expect(within(table).getByText("Matching current native login")).toBeInTheDocument();
+    expect(within(table).getByText("5% remaining")).toBeInTheDocument();
+    const call = fetcher.mock.calls.find(([url]) => String(url).endsWith("/actions/quota"));
+    expect(JSON.parse(String(call?.[1]?.body))).toEqual({ source: "vault", credential_source: "live", tool, profiles: ["work"] });
+    fireEvent.change(screen.getByLabelText("Credential source"), { target: { value: "saved" } });
+    expect(table).not.toBeInTheDocument();
+    expect(requestCount(fetcher, "/api/v1/actions/quota")).toBe(1);
+    expect(screen.getByLabelText("Vault account")).toHaveValue("work");
+  });
+
+  it.each(["source", "account"])("cancels a native request when its %s selection changes", async (selection) => {
+    const data = fixtures();
+    data.profiles.profiles.push({ tool: "claude", name: "personal", active: false, system: false });
+    const pending = pendingResponse();
+    const fetcher = mockAPI(data, (url) => url.pathname === "/api/v1/actions/quota" ? pending.promise : undefined);
+    connect(conn);
+    render(<UsagePage />);
+    await screen.findByRole("option", { name: "work" });
+    fireEvent.change(screen.getByLabelText("Credential source"), { target: { value: "live" } });
+    fireEvent.change(screen.getByLabelText("Vault account"), { target: { value: "work" } });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh quota" }));
+    await screen.findByRole("button", { name: "Cancel quota refresh" });
+    fireEvent.change(screen.getByLabelText(selection === "source" ? "Credential source" : "Vault account"), {
+      target: { value: selection === "source" ? "saved" : "personal" },
+    });
+    const signal = fetcher.mock.calls.find(([url]) => String(url).endsWith("/actions/quota"))?.[1]?.signal;
+    expect(signal?.aborted).toBe(true);
+    await act(async () => { pending.resolve(json({ ...quotaFixture(), credential_source: "live" })); });
+    expect(screen.queryByText("5% remaining")).not.toBeInTheDocument();
+    expect(screen.getByText(/Quota has not been measured/)).toBeInTheDocument();
+    expect(requestCount(fetcher, "/api/v1/actions/quota")).toBe(1);
+  });
+
+  it("returns to saved credentials when switching to a provider without native reads", async () => {
+    const fetcher = mockAPI();
+    connect(conn);
+    render(<UsagePage />);
+    await screen.findByRole("option", { name: "work" });
+    fireEvent.change(screen.getByLabelText("Credential source"), { target: { value: "live" } });
+    fireEvent.change(screen.getByLabelText("Quota provider"), { target: { value: "grok" } });
+    expect(screen.getByLabelText("Credential source")).toHaveValue("saved");
+    expect(screen.getByRole("option", { name: "Current native login (Claude / Codex)" })).toBeDisabled();
+    expect(screen.getByRole("option", { name: "All saved grok accounts" })).toBeInTheDocument();
+    expect(requestCount(fetcher, "/api/v1/actions/quota")).toBe(0);
+  });
+
   it.each(["grok", "cursor", "agy"])("selects and measures saved %s accounts on demand", async (tool) => {
     const data = fixtures();
     data.profiles.profiles.push({ tool, name: "work", active: false, system: false });
@@ -383,7 +446,7 @@ describe("explicit subscription quota", () => {
     expect(within(table).getByText(`${tool}/work`)).toBeInTheDocument();
     expect(within(table).getByText("5% remaining")).toBeInTheDocument();
     const call = fetcher.mock.calls.find(([url]) => String(url).endsWith("/actions/quota"));
-    expect(JSON.parse(String(call?.[1]?.body))).toEqual({ source: "vault", tool, profiles: ["work"] });
+    expect(JSON.parse(String(call?.[1]?.body))).toEqual({ source: "vault", credential_source: "saved", tool, profiles: ["work"] });
   });
 
   it("cancels a native quota probe when the selected provider changes", async () => {
@@ -425,7 +488,7 @@ describe("explicit subscription quota", () => {
     expect(within(table).getByText("Opus: 95% used")).toBeInTheDocument();
     expect(within(table).getByText(/Resets/)).toBeInTheDocument();
     const call = fetcher.mock.calls.find(([url]) => String(url).endsWith("/actions/quota"));
-    expect(JSON.parse(String(call?.[1]?.body))).toEqual({ source: "vault", tool: "claude", profiles: ["work"] });
+    expect(JSON.parse(String(call?.[1]?.body))).toEqual({ source: "vault", credential_source: "saved", tool: "claude", profiles: ["work"] });
     expect(screen.queryByRole("option", { name: ".hidden" })).not.toBeInTheDocument();
   });
 
@@ -471,6 +534,48 @@ describe("explicit subscription quota", () => {
     expect(screen.queryByText("5% remaining")).not.toBeInTheDocument();
     expect(screen.getByText(/Saved-account state changed/)).toBeInTheDocument();
     await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(requestCount(fetcher, "/api/v1/actions/quota")).toBe(1);
+  });
+
+  it.each(["saved", "live"])("cancels pending %s reads after source invalidation and refuses late measurements", async (credentialSource) => {
+    vi.useFakeTimers();
+    const feed = liveFeed();
+    const pending = pendingResponse();
+    const fetcher = mockAPI(undefined, (url) => url.pathname === "/api/v1/events" ? feed.response
+      : url.pathname === "/api/v1/actions/quota" ? pending.promise : undefined);
+    connect(conn);
+    render(<UsagePage />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    fireEvent.change(screen.getByLabelText("Credential source"), { target: { value: credentialSource } });
+    fireEvent.change(screen.getByLabelText("Vault account"), { target: { value: "work" } });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh quota" }));
+    await act(async () => { feed.send(resyncFrame("profiles")); await vi.advanceTimersByTimeAsync(100); });
+    const signal = fetcher.mock.calls.find(([url]) => String(url).endsWith("/actions/quota"))?.[1]?.signal;
+    expect(signal?.aborted).toBe(true);
+    await act(async () => { pending.resolve(json({ ...quotaFixture(), credential_source: credentialSource })); });
+    expect(screen.queryByText("5% remaining")).not.toBeInTheDocument();
+    expect(screen.getByText(/state changed after this request began/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Refresh quota" })).toBeEnabled();
+    expect(requestCount(fetcher, "/api/v1/actions/quota")).toBe(1);
+  });
+
+  it("rejects a native reply invalidated before the coalesced source update", async () => {
+    vi.useFakeTimers();
+    const feed = liveFeed();
+    const pending = pendingResponse();
+    const fetcher = mockAPI(undefined, (url) => url.pathname === "/api/v1/events" ? feed.response
+      : url.pathname === "/api/v1/actions/quota" ? pending.promise : undefined);
+    connect(conn);
+    render(<UsagePage />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    fireEvent.change(screen.getByLabelText("Credential source"), { target: { value: "live" } });
+    fireEvent.change(screen.getByLabelText("Vault account"), { target: { value: "work" } });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh quota" }));
+    await act(async () => { feed.send(resyncFrame("profiles")); });
+    await act(async () => { pending.resolve(json({ ...quotaFixture(), credential_source: "live" })); });
+    expect(screen.queryByText("5% remaining")).not.toBeInTheDocument();
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    expect(screen.getByText(/Saved or native account state changed/)).toBeInTheDocument();
     expect(requestCount(fetcher, "/api/v1/actions/quota")).toBe(1);
   });
 

@@ -3299,8 +3299,11 @@ snapshots can queue guarded credential replication under the default
 `replicate` policy. Peers preserve a different existing login as a conflict.
 
 The **Usage → Subscription quota** panel measures Claude, Codex, Grok, Cursor,
-and Antigravity quota from selected vault accounts. Choose a provider and
-account, then **Refresh quota**.
+and Antigravity quota from selected vault accounts. Choose a provider, credential
+source, and account, then **Refresh quota**. **Saved vault snapshot** is the
+default. **Current native login** supports one explicitly selected Claude or
+Codex account, including access renewed by its owning CLI since the snapshot
+was saved. The result labels which credential source supplied the measurement.
 The result includes the provider's general and model-specific windows, reset
 times, and the lowest remaining percentage across the reported limits. Each
 row shows when it was observed. Unsupported API-key or external-store logins,
@@ -3308,14 +3311,28 @@ unavailable providers, and incomplete measurements show unknown headroom.
 Valid windows from an incomplete response remain visible without implying
 that the account has usable capacity.
 
-Quota requests are explicit and can be canceled. They use the selected saved
-credentials and standard provider endpoints or private native quota probes,
-without switching accounts, renewing tokens, or changing credential health. A saved-account change
-invalidates the displayed result; live updates do not trigger provider probes.
-The request accepts up to 32 accounts, shares a four-probe concurrency limit
-across dashboard clients, and bounds provider work and queue waits to 15 seconds.
+Current native reads must prove that the selected saved account owns the native
+login. Claude uses verified account and organization evidence. Codex requires
+the same selected workspace and either the original token pair or the same
+renewal token; a rotated renewal token requires a fresh explicit backup. An
+expired native token, a different or unproven login, a selected API key, an
+external credential store, or a custom Codex backend produces no quota reading.
+
+Quota requests are explicit and can be canceled. They use standard provider
+endpoints or private native quota probes without switching accounts, renewing
+tokens, writing credentials, or changing credential health. Observed saved or
+native source changes cancel pending reads and invalidate displayed results;
+live updates do not trigger provider probes. Changing the provider, account,
+source, or connection also discards obsolete results.
+Saved-source requests accept up to 32 accounts. Both sources share a four-probe
+concurrency limit across dashboard clients and a 15-second deadline for provider
+work, identity checks, and queue waits.
 Integrations can use `POST /api/v1/actions/quota` with
-`{"source":"vault","tool":"codex","profiles":["work"]}`.
+`{"source":"vault","credential_source":"saved","tool":"codex","profiles":["work"]}`
+or `{"source":"vault","credential_source":"live","tool":"codex","profiles":["work"]}`.
+Omitting `credential_source` selects saved credentials. Every quota response
+explicitly includes its `credential_source`; `source:"vault"` identifies the
+saved account namespace in both modes.
 
 Grok requires its native CLI on the API host and one saved native OAuth grant
 with more than 15 minutes of remaining validity. Ambiguous grant collections

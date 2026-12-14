@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { DashboardLayout } from "@/components";
 import { EmptyState, ErrorBanner, Loading, PageHeader, Panel, RefreshButton, timeAgo } from "@/components/ui";
-import { api, ApiError, type Connection, type Period, type QuotaResponse, type QuotaTool } from "@/lib/api";
+import { api, ApiError, type Connection, type Period, type QuotaCredentialSource, type QuotaResponse, type QuotaTool } from "@/lib/api";
 import { isCurrentConnection, rejectConnection, resourceVersion, useApi, useConnection, useResourceVersion } from "@/lib/connection";
 
 function activeTime(seconds: number): string {
@@ -12,16 +12,22 @@ function activeTime(seconds: number): string {
   return minutes >= 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${minutes}m`;
 }
 
-function QuotaMeasurements({ tool, names, available }: { tool: QuotaTool; names: string[]; available: boolean }) {
+function QuotaMeasurements({ tool, names, credentialSource, available }: {
+  tool: QuotaTool; names: string[]; credentialSource: QuotaCredentialSource; available: boolean;
+}) {
   const { conn } = useConnection();
   const revision = useResourceVersion("profiles");
-  const [result, setResult] = useState<{ data: QuotaResponse; revision: number }>();
+  const [result, setResult] = useState<QuotaResponse>();
+  const [requestRevision, setRequestRevision] = useState<number>();
   const [error, setError] = useState<ApiError>();
   const [busy, setBusy] = useState(false);
   const [canceled, setCanceled] = useState(false);
   const controller = useRef<AbortController | null>(null);
   const generation = useRef(0);
   useEffect(() => () => { generation.current += 1; controller.current?.abort(); }, []);
+  useEffect(() => {
+    if (requestRevision !== undefined && requestRevision !== resourceVersion("profiles")) controller.current?.abort();
+  }, [requestRevision, revision]);
 
   async function refresh() {
     if (!conn || !available || busy || names.length === 0 || names.length > 32) return;
@@ -33,17 +39,22 @@ function QuotaMeasurements({ tool, names, available }: { tool: QuotaTool; names:
     setCanceled(false);
     setError(undefined);
     setResult(undefined);
+    setRequestRevision(requestedRevision);
     let timedOut = false;
     const timeout = setTimeout(() => { timedOut = true; request.abort(); }, 20_000);
     try {
-      const data = await api.quota(conn, tool, names, request.signal);
+      const data = await api.quota(conn, tool, names, credentialSource, request.signal);
       if (generation.current !== currentGeneration || !isCurrentConnection(conn)) return;
+      if (requestedRevision !== resourceVersion("profiles")) return;
       if (request.signal.aborted) throw new Error("Quota request ended before acknowledgement.");
-      setResult({ data, revision: requestedRevision });
+      setResult(data);
     } catch (cause) {
       if (generation.current !== currentGeneration || !isCurrentConnection(conn)) return;
       if (cause instanceof ApiError && cause.unauthorized) {
         rejectConnection(conn);
+      } else if (requestedRevision !== resourceVersion("profiles")) {
+        // A source event invalidates this read even before the coalesced UI update.
+        return;
       } else if (request.signal.aborted && !timedOut) {
         setCanceled(true);
       } else {
@@ -57,8 +68,8 @@ function QuotaMeasurements({ tool, names, available }: { tool: QuotaTool; names:
     }
   }
 
-  const stale = result && result.revision !== revision;
-  const rows = !stale ? result?.data.results : undefined;
+  const stale = requestRevision !== undefined && requestRevision !== revision;
+  const rows = !stale ? result?.results : undefined;
   return <div className="space-y-4 p-6">
     <div className="flex flex-wrap items-center gap-3">
       <button type="button" onClick={() => void refresh()} disabled={!available || busy || names.length === 0 || names.length > 32}
@@ -67,13 +78,15 @@ function QuotaMeasurements({ tool, names, available }: { tool: QuotaTool; names:
       </button>
       {busy && <button type="button" onClick={() => controller.current?.abort()}
         className="rounded-lg border border-border px-4 py-2 text-sm">Cancel quota refresh</button>}
-      <span className="text-xs text-muted">{names.length} vault account(s) selected · up to 32 per request</span>
+      <span className="text-xs text-muted">{names.length} vault account(s) selected · {credentialSource === "live" ? "one matching native login" : "up to 32 per request"}</span>
     </div>
     {names.length > 32 && <p role="status" className="text-sm text-muted">Choose one vault account to measure quota; this provider has more than 32 saved accounts.</p>}
-    {names.length === 0 && <p className="text-sm text-muted">No saved {tool} accounts are available. Save a vault snapshot from Profiles to measure its subscription quota.</p>}
+    {names.length === 0 && <p className="text-sm text-muted">{credentialSource === "live"
+      ? `Choose one saved ${tool} account to match against the current native login. Save a vault snapshot from Profiles if the account is missing.`
+      : `No saved ${tool} accounts are available. Save a vault snapshot from Profiles to measure its subscription quota.`}</p>}
     <ErrorBanner error={error} />
     {canceled && <p role="status" className="text-sm text-muted">Quota refresh canceled. Saved logins are unchanged.</p>}
-    {stale && <p role="status" className="rounded-lg bg-warning/10 px-4 py-3 text-sm">Saved-account state changed after this request began. Refresh quota to measure the current credentials.</p>}
+    {stale && <p role="status" className="rounded-lg bg-warning/10 px-4 py-3 text-sm">{credentialSource === "live" ? "Saved or native account state" : "Saved-account state"} changed after this request began. Refresh quota to measure the current credentials.</p>}
     {!rows && !busy && !stale && !error && names.length > 0 && !canceled && <p className="text-sm text-muted">Quota has not been measured. Refresh makes a read-only provider request for the selected vault accounts.</p>}
     {rows && <div className="overflow-x-auto"><table className="w-full text-left text-sm">
       <caption className="sr-only">Measured vault subscription quota</caption>
@@ -84,7 +97,7 @@ function QuotaMeasurements({ tool, names, available }: { tool: QuotaTool; names:
         <th scope="col" className="py-3 font-medium">Observation</th>
       </tr></thead>
       <tbody className="divide-y divide-border">{rows.map((row) => <tr key={`vault/${tool}/${row.profile}`}>
-        <th scope="row" className="py-4 pr-4 align-top font-medium">{tool}/{row.profile}<span className="block text-xs font-normal text-muted">Vault snapshot</span></th>
+        <th scope="row" className="py-4 pr-4 align-top font-medium">{tool}/{row.profile}<span className="block text-xs font-normal text-muted">{result?.credential_source === "live" ? "Matching current native login" : "Saved vault snapshot"}</span></th>
         <td className="py-4 pr-4 align-top tabular-nums">{row.headroom_percent === undefined ? "Unknown" : `${row.headroom_percent}% remaining`}</td>
         <td className="py-4 pr-4 align-top">{row.windows.length === 0 ? "No measured windows" : <ul className="space-y-2">{row.windows.map((window, index) => <li key={index}>
           <p>{window.label}{window.model && window.model !== window.label ? ` (${window.model})` : ""}: {window.used_percent === undefined ? "Utilization unmeasured" : `${window.used_percent}% used`}</p>
@@ -101,21 +114,33 @@ function SubscriptionQuota() {
   const profiles = useApi("profiles", api.profiles);
   const [tool, setTool] = useState<QuotaTool>("claude");
   const [profile, setProfile] = useState("");
+  const [credentialSource, setCredentialSource] = useState<QuotaCredentialSource>("saved");
   const names = (profiles.data?.profiles ?? []).filter((row) => row.tool === tool && !row.system && !row.name.startsWith("."))
     .map((row) => row.name).sort();
-  const selected = profile ? names.filter((name) => name === profile) : names;
+  const selected = profile ? names.filter((name) => name === profile) : credentialSource === "saved" ? names : [];
   return <Panel title="Subscription quota">
     <div className="space-y-4 px-6 pt-6">
-      <p className="text-sm text-muted">Measure Claude, Codex, Grok, Cursor, and Antigravity subscription limits from their saved vault credentials. Isolated accounts and the current native login are separate sources. API-key and external-store quota are unavailable here.</p>
+      <p className="text-sm text-muted">Measure Claude, Codex, Grok, Cursor, and Antigravity subscription limits from saved vault credentials. For Claude and Codex, you can also read a matching current native login after its owning CLI renews access. API-key and external-store quota are unavailable here.</p>
       <p className="text-xs text-muted">Headroom is the lowest remaining percentage across reported general and model limits. Results describe the observation time; quota can change as you work. Provider requests never activate or refresh a saved login.</p>
+      {credentialSource === "live" && <p className="text-xs text-muted">The current login on the API host must match the selected saved account. If ownership cannot be proven, quota stays unavailable. A rotated Codex renewal token requires a fresh vault snapshot. This read never copies native credentials into the vault.</p>}
       {tool === "grok" && <p className="text-xs text-muted">Grok must be installed on the API host. The snapshot must contain one native OAuth grant with more than 15 minutes of access-token validity. The quota probe cannot renew a login.</p>}
       {tool === "agy" && <p className="text-xs text-muted">Antigravity quota requires AGY 1.1.11 or newer on a Linux API host and a usable saved access token. Gemini and third-party model pools appear as separate windows.</p>}
       <div className="flex flex-wrap gap-4">
-        <label className="text-sm">Quota provider<select aria-label="Quota provider" value={tool} onChange={(event) => { setTool(event.target.value as QuotaTool); setProfile(""); }}
+        <label className="text-sm">Quota provider<select aria-label="Quota provider" value={tool} onChange={(event) => {
+          const nextTool = event.target.value as QuotaTool;
+          setTool(nextTool); setProfile("");
+          if (nextTool !== "claude" && nextTool !== "codex") setCredentialSource("saved");
+        }}
           className="mt-1 block h-10 rounded-lg border border-border bg-background px-3"><option value="claude">Claude</option><option value="codex">Codex</option>
           <option value="grok">Grok</option><option value="cursor">Cursor</option><option value="agy">Antigravity</option></select></label>
+        <label className="text-sm">Credential source<select aria-label="Credential source" value={credentialSource}
+          onChange={(event) => setCredentialSource(event.target.value as QuotaCredentialSource)}
+          className="mt-1 block h-10 rounded-lg border border-border bg-background px-3">
+          <option value="saved">Saved vault snapshot</option>
+          <option value="live" disabled={tool !== "claude" && tool !== "codex"}>Current native login (Claude / Codex)</option>
+        </select></label>
         <label className="text-sm">Vault account<select aria-label="Vault account" value={profile} onChange={(event) => setProfile(event.target.value)}
-          className="mt-1 block h-10 rounded-lg border border-border bg-background px-3"><option value="">All saved {tool} accounts</option>
+          className="mt-1 block h-10 rounded-lg border border-border bg-background px-3"><option value="">{credentialSource === "live" ? "Choose one saved account" : `All saved ${tool} accounts`}</option>
           {names.map((name) => <option key={name} value={name}>{name}</option>)}
           {profile && !names.includes(profile) && <option value={profile}>{profile} (unavailable)</option>}
         </select></label>
@@ -123,7 +148,8 @@ function SubscriptionQuota() {
       <ErrorBanner error={profiles.error} stale={!!profiles.data} />
       {!profiles.data && profiles.loading && <Loading />}
     </div>
-    <QuotaMeasurements key={JSON.stringify([tool, selected])} tool={tool} names={selected} available={!!profiles.data && !profiles.error} />
+    <QuotaMeasurements key={JSON.stringify([tool, credentialSource, selected])} tool={tool} names={selected}
+      credentialSource={credentialSource} available={!!profiles.data && !profiles.error} />
   </Panel>;
 }
 

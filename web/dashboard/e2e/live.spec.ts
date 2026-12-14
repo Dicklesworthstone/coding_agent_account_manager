@@ -333,14 +333,14 @@ test.describe("with a running caam serve", () => {
     const response = await responsePromise;
     expect(response.status()).toBe(200);
     const result = await response.json();
-    expect(result).toMatchObject({ source: "vault", tool: "codex", results: [{ profile: name, status: "unsupported", windows: [] }] });
+    expect(result).toMatchObject({ source: "vault", credential_source: "saved", tool: "codex", results: [{ profile: name, status: "unsupported", windows: [] }] });
     expect(result.results[0].headroom_percent).toBeUndefined();
     expect(JSON.stringify(result)).not.toContain("synthetic-");
     const table = page.getByRole("table", { name: "Measured vault subscription quota" });
     await expect(table).toContainText(`codex/${name}`);
     await expect(table).toContainText("Unknown");
     await expect(table).toContainText("Unsupported login");
-    expect(quotaRequests).toEqual([{ source: "vault", tool: "codex", profiles: [name] }]);
+    expect(quotaRequests).toEqual([{ source: "vault", credential_source: "saved", tool: "codex", profiles: [name] }]);
     expect(readFileSync(savedPath, "utf8")).toBe(saved);
     expect(readFileSync(isolatedPath, "utf8")).toBe(isolated);
     expect(readFileSync(nativePath, "utf8")).toBe(native);

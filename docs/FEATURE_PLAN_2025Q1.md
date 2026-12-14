@@ -851,7 +851,15 @@ Antigravity vault accounts through `POST /api/v1/actions/quota`. Each observatio
 is bound to the complete saved profile generation and its selected subscription
 credential, with fixed provider endpoints or private access-only native probes
 and unchanged-source checks before and after the request.
-Native and isolated same-named accounts cannot substitute for that source.
+Native and isolated same-named accounts cannot substitute for a saved-source
+request. The explicit `credential_source:"live"` mode supports one named Claude
+or Codex vault account, verifies its ownership of the native login, and reads
+the current access credential without renewing or copying it. This makes a
+native CLI's completed renewal usable without silently changing sources.
+Claude requires verified account and organization evidence; Codex requires the
+same selected workspace and original token pair or unchanged renewal token.
+Every response states `credential_source`, with omitted request mode defaulting
+to `saved`. Native policy and credential changes invalidate the capture.
 
 Grok and Antigravity readers receive immutable captured credential bytes,
 never a saved-name locator that can resolve to a replacement login. Grok requires
@@ -871,8 +879,10 @@ up to 32 explicit vault names, share four concurrent provider slots, and use a
 15-second deadline for queue waits and network work. Existing synchronous local
 snapshot inspection is bounded by artifact limits, not by that deadline.
 Source notifications invalidate displayed measurements without automatically
-contacting providers. Measurements do not activate or renew credentials, mutate
-health, or persist a quota cache.
+contacting providers. Changing source, provider, account, or connection cancels
+obsolete work; source invalidations also cancel pending reads and reject replies
+before the UI's coalesced update. Measurements do not activate or renew
+credentials, mutate health, or persist a quota cache.
 
 #### 5.6 Antigravity quota after native token renewal
 

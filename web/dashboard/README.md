@@ -138,7 +138,21 @@ automatic sync; a queue failure is reported separately and does not undo the
 snapshot. The dashboard refreshes the vault inventory after a reported
 publication and never retries an uncertain mutation automatically.
 
-Usage totals come from CAAM's recorded activity. A completed session is counted in
+The Usage page also offers explicit subscription measurements. Choose **Saved
+vault snapshot** for one or more Claude, Codex, Grok, Cursor, or Antigravity
+accounts, or **Current native login** for one explicitly selected Claude or Codex
+account. Current native reads verify ownership against that saved account and
+can use access renewed by the owning CLI. They never activate accounts, renew
+tokens, or copy native credentials into the vault. A rotated Codex renewal
+token requires a fresh explicit snapshot. Results identify their credential
+source; unsupported or unproven logins show unknown headroom.
+
+Quota reads happen only after **Refresh quota**. Selecting a different source or
+account cancels outstanding work, as do observed source changes. The client
+rejects responses for a different source or selection, including delayed replies
+after invalidation. Live notifications do not automatically query providers.
+
+Activity totals come from CAAM's recorded activity. A completed session is counted in
 full when its completion is recorded, so it may have begun before the selected
 interval. These are not provider API-call counts or quota percentages. Both Usage
 and Activity distinguish an unavailable database from an available but empty

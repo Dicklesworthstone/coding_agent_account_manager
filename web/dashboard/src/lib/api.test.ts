@@ -49,9 +49,9 @@ describe("OpenCode V2 selector contract", () => {
   });
 });
 
-describe("explicit saved quota contract", () => {
+describe("explicit quota credential sources", () => {
   const conn = { baseUrl: "http://127.0.0.1:7892", token: "quota-fixture-token" };
-  const result = { source: "vault", tool: "codex", checked_at: "2026-12-08T18:00:00Z", results: [
+  const result = { source: "vault", credential_source: "saved", tool: "codex", checked_at: "2026-12-08T18:00:00Z", results: [
     { profile: "work", status: "ok", code: "quota_measured", message: "Measured quota", checked_at: "2026-12-08T18:00:00Z", headroom_percent: 40,
       windows: [{ label: "Primary window", used_percent: 60 }] },
   ] };
@@ -62,7 +62,7 @@ describe("explicit saved quota contract", () => {
     expect((await api.quota(conn, "codex", ["work"])).results[0].headroom_percent).toBe(40);
     const [url, init] = fetcher.mock.calls[0] as unknown as [string, RequestInit];
     expect(url).toBe("http://127.0.0.1:7892/api/v1/actions/quota");
-    expect(JSON.parse(String(init.body))).toEqual({ source: "vault", tool: "codex", profiles: ["work"] });
+    expect(JSON.parse(String(init.body))).toEqual({ source: "vault", credential_source: "saved", tool: "codex", profiles: ["work"] });
     expect(init).toMatchObject({ method: "POST", cache: "no-store", redirect: "error" });
     expect(url).not.toContain(conn.token);
   });
@@ -72,8 +72,44 @@ describe("explicit saved quota contract", () => {
     vi.stubGlobal("fetch", fetcher);
     expect(await api.quota(conn, tool, ["work"])).toMatchObject({ source: "vault", tool, results: [{ profile: "work", headroom_percent: 40 }] });
     const [, init] = fetcher.mock.calls[0] as unknown as [string, RequestInit];
-    expect(JSON.parse(String(init.body))).toEqual({ source: "vault", tool, profiles: ["work"] });
+    expect(JSON.parse(String(init.body))).toEqual({ source: "vault", credential_source: "saved", tool, profiles: ["work"] });
     expect(init).toMatchObject({ method: "POST", cache: "no-store", redirect: "error" });
+  });
+
+  it.each(["claude", "codex"] as const)("binds current native %s credentials to one explicit saved account", async (tool) => {
+    const fetcher = vi.fn(async () => new Response(JSON.stringify({ ...result, tool, credential_source: "live" })));
+    vi.stubGlobal("fetch", fetcher);
+    const controller = new AbortController();
+    expect(await api.quota(conn, tool, ["work"], "live", controller.signal))
+      .toMatchObject({ source: "vault", credential_source: "live", tool, results: [{ profile: "work", headroom_percent: 40 }] });
+    const [, init] = fetcher.mock.calls[0] as unknown as [string, RequestInit];
+    expect(JSON.parse(String(init.body))).toEqual({ source: "vault", credential_source: "live", tool, profiles: ["work"] });
+    expect(init.signal).toBe(controller.signal);
+  });
+
+  it.each([
+    { tool: "grok", profiles: ["work"] }, { tool: "cursor", profiles: ["work"] }, { tool: "agy", profiles: ["work"] },
+    { tool: "claude", profiles: [] }, { tool: "codex", profiles: ["work", "personal"] },
+  ] as const)("refuses an unsupported native selection before making requests: %j", async ({ tool, profiles }) => {
+    const fetcher = vi.fn();
+    vi.stubGlobal("fetch", fetcher);
+    await expect(api.quota(conn, tool, [...profiles], "live")).rejects.toBeInstanceOf(ApiError);
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it.each(["saved", "live"] as const)("rejects a reply from a different credential source than %s", async (credentialSource) => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ ...result,
+      credential_source: credentialSource === "saved" ? "live" : "saved",
+    }))));
+    await expect(api.quota(conn, "codex", ["work"], credentialSource)).rejects.toThrow(/different credential source/);
+  });
+
+  it.each([
+    { credential_source: undefined }, { credential_source: "isolated" },
+    { credential_source: "live", tool: "grok" }, { credential_source: "live", results: [] },
+    { credential_source: "live", results: [result.results[0], { ...result.results[0], profile: "personal" }] },
+  ])("rejects missing or impossible source provenance %j", (change) => {
+    expect(() => parseQuota({ ...result, ...change })).toThrow(/invalid quota/);
   });
 
   it.each(["gemini", "opencode", "unknown"])("rejects quota for unsupported provider %s", (tool) => {
