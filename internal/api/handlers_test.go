@@ -482,6 +482,174 @@ func TestQuotaMeasuresSelectedVaultWithoutMutation(t *testing.T) {
 	}
 }
 
+func TestQuotaResetCreditsAreReadOnlyAndDoNotCreateHeadroom(t *testing.T) {
+	for _, source := range []string{"saved", "live"} {
+		t.Run(source, func(t *testing.T) {
+			h := apiQuotaFixture(t, "claude", "work")
+			wantToken := "saved-quota"
+			if source == "live" {
+				h, _ = apiLiveQuotaFixture(t, "claude")
+				wantToken = "synthetic-live-access"
+			}
+			before, err := vaulttransfer.Capture(filepath.Dir(h.vault.BasePath()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var calls int
+			setAPIQuotaTransport(t, func(req *http.Request) (*http.Response, error) {
+				calls++
+				if req.Method != http.MethodGet || req.URL.Scheme != "https" || req.URL.Host != "api.anthropic.com" || req.Header.Get("Authorization") != "Bearer "+wantToken {
+					t.Error("reset inventory escaped the selected read-only quota request")
+				}
+				if source == "live" && req.URL.Path == "/api/oauth/profile" {
+					return apiQuotaHTTPResponse(req, `{"account":{"uuid":"account-work"},"organization":{"uuid":"organization-work"}}`), nil
+				}
+				if req.URL.Path != "/api/oauth/usage" || req.URL.Query().Get("cedar_ember") != "1" {
+					t.Error("reset inventory attempted an unexpected endpoint")
+				}
+				return apiQuotaHTTPResponse(req, `{"five_hour":{"utilization":100},"seven_day":{"utilization":100},"cedar_ember":{
+					"eligible":true,"next_grant_id":"private-next-handle","event_props":{"secret":"private-event"},
+					"grants":[
+						{"id":"private-full-handle","label":"private-promotion","resets_left":2,"paused":false,"clears":["five_hour","seven_day"],"ends_at":"2099-01-01T00:00:00Z","usable_now":true,"gives_back_weekly":false},
+						{"id":"private-fable-handle","resets_left":1,"paused":false,"clears":["seven_day_overage_included"]},
+						{"id":"private-expired-handle","resets_left":20,"paused":false,"ends_at":"2020-01-01T00:00:00Z"}
+					]}}`), nil
+			})
+			result, err := h.QueryQuota(context.Background(), QuotaRequest{Source: "vault", CredentialSource: source, Tool: "claude", Profiles: []string{"work"}})
+			if err != nil || result == nil || len(result.Results) != 1 {
+				t.Fatalf("quota = %+v, %v", result, err)
+			}
+			row := result.Results[0]
+			credits := row.ResetCredits
+			if row.Status != "ok" || row.HeadroomPercent == nil || *row.HeadroomPercent != 0 || len(row.Windows) != 2 {
+				t.Fatalf("unused resets changed measured exhaustion: %+v", row)
+			}
+			if credits == nil || !credits.Eligible || credits.AvailableCount != 3 || len(credits.Grants) != 2 || len(credits.ByKind) != 2 || credits.ByKind["full"] != 2 || credits.ByKind["fable"] != 1 {
+				t.Fatalf("display-safe reset inventory missing: %+v", credits)
+			}
+			full, scoped := credits.Grants[0], credits.Grants[1]
+			if full.UsableNow == nil || !*full.UsableNow || full.GivesBackWeekly == nil || *full.GivesBackWeekly || full.EndsAt.Year() != 2099 || scoped.UsableNow != nil || scoped.GivesBackWeekly != nil || !scoped.EndsAt.IsZero() {
+				t.Fatalf("reset conditions or unknown bounds changed: %+v", credits.Grants)
+			}
+			encoded, err := json.Marshal(result)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, secret := range []string{"private-", "synthetic-", "saved-quota", "next_grant_id", "event_props", "cedar_ember", `"id"`, `"clears"`} {
+				if bytes.Contains(encoded, []byte(secret)) {
+					t.Errorf("quota response exposed non-display field %q", secret)
+				}
+			}
+			wantCalls := 1
+			if source == "live" {
+				wantCalls = 2
+			}
+			if calls != wantCalls || before.Check() != nil {
+				t.Fatalf("reset inventory contacted another endpoint or wrote local state: calls=%d", calls)
+			}
+		})
+	}
+}
+
+func TestQuotaResetCreditsBoundOptionalInventory(t *testing.T) {
+	valid := &usage.ResetCreditInfo{Eligible: true, Grants: []usage.ResetCreditGrant{{Kind: usage.ResetCreditFull, ResetsLeft: 2}}}
+	oversized := make([]usage.ResetCreditGrant, 129)
+	for i := range oversized {
+		oversized[i] = valid.Grants[0]
+	}
+	for _, tc := range []struct {
+		name, tool string
+		credits    *usage.ResetCreditInfo
+		present    bool
+		reason     string
+	}{
+		{name: "unknown", tool: "claude"},
+		{name: "known empty", tool: "claude", credits: &usage.ResetCreditInfo{Eligible: true, Grants: []usage.ResetCreditGrant{}}, present: true},
+		{name: "missing grants", tool: "claude", credits: &usage.ResetCreditInfo{Eligible: true}},
+		{name: "ineligible CLI version", tool: "claude", credits: &usage.ResetCreditInfo{IneligibleReason: "cli_version"}, present: true, reason: "cli_version"},
+		{name: "private upstream explanation", tool: "claude", credits: &usage.ResetCreditInfo{IneligibleReason: "private-diagnostic\n\x1b[2J"}, present: true, reason: "provider_ineligible"},
+		{name: "oversized", tool: "claude", credits: &usage.ResetCreditInfo{Eligible: true, Grants: oversized}},
+		{name: "unexpected kind", tool: "claude", credits: &usage.ResetCreditInfo{Eligible: true, Grants: []usage.ResetCreditGrant{{Kind: "private-kind", ResetsLeft: 2}}}},
+		{name: "invalid count", tool: "claude", credits: &usage.ResetCreditInfo{Eligible: true, Grants: []usage.ResetCreditGrant{{Kind: usage.ResetCreditFull, ResetsLeft: -1}}}},
+		{name: "invalid expiry", tool: "claude", credits: &usage.ResetCreditInfo{Eligible: true, Grants: []usage.ResetCreditGrant{{Kind: usage.ResetCreditFull, ResetsLeft: 1, EndsAt: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)}}}},
+		{name: "another provider", tool: "codex", credits: valid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := apiQuotaFixture(t, tc.tool, "work")
+			h.quotaFetch = func(context.Context, *usage.SavedQuotaCredential) (*usage.UsageInfo, error) {
+				return &usage.UsageInfo{Provider: tc.tool, PrimaryWindow: &usage.UsageWindow{UsedPercent: 70, Utilization: .7}, ResetCredits: tc.credits}, nil
+			}
+			response, err := h.QueryQuota(context.Background(), QuotaRequest{Source: "vault", Tool: tc.tool, Profiles: []string{"work"}})
+			if err != nil || response == nil || len(response.Results) != 1 {
+				t.Fatalf("quota = %+v, %v", response, err)
+			}
+			row := response.Results[0]
+			if row.Status != "ok" || row.HeadroomPercent == nil || *row.HeadroomPercent != 30 || (row.ResetCredits != nil) != tc.present {
+				t.Fatalf("optional reset data changed quota: %+v", row)
+			}
+			if credits := row.ResetCredits; credits != nil && (credits.IneligibleReason != tc.reason || credits.AvailableCount != 0 || len(credits.ByKind) != 0 || len(credits.Grants) != 0) {
+				t.Fatalf("empty/ineligible reset inventory was not preserved: %+v", credits)
+			}
+			encoded, err := json.Marshal(response)
+			if err != nil || bytes.Contains(encoded, []byte("private-")) {
+				t.Fatal("optional reset data disclosed upstream diagnostics or broke JSON")
+			}
+		})
+	}
+
+	h := apiQuotaFixture(t, "claude", "work")
+	available := true
+	valid.Grants[0].UsableNow = &available
+	valid.ByKind = map[string]int{"private-summary": 99}
+	valid.AvailableCount = 99
+	h.quotaFetch = func(context.Context, *usage.SavedQuotaCredential) (*usage.UsageInfo, error) {
+		return &usage.UsageInfo{Provider: "claude", QuotaStatus: usage.QuotaDegraded, ResetCredits: valid}, nil
+	}
+	response, err := h.QueryQuota(context.Background(), QuotaRequest{Source: "vault", Tool: "claude", Profiles: []string{"work"}})
+	if err != nil || response == nil || len(response.Results) != 1 {
+		t.Fatalf("quota = %+v, %v", response, err)
+	}
+	row := response.Results[0]
+	if row.Status != "degraded" || row.HeadroomPercent != nil || row.ResetCredits == nil || row.ResetCredits.AvailableCount != 2 || len(row.ResetCredits.ByKind) != 1 || row.ResetCredits.ByKind["full"] != 2 {
+		t.Fatalf("resets created unmeasured capacity or trusted unnormalized summaries: %+v", row)
+	}
+	available = false
+	valid.Grants[0].ResetsLeft = 9
+	if row.ResetCredits.Grants[0].ResetsLeft != 2 || !*row.ResetCredits.Grants[0].UsableNow {
+		t.Fatal("published reset inventory retained mutable provider data")
+	}
+}
+
+func TestQuotaResetCreditsDisappearAfterSourceChangeOrFailure(t *testing.T) {
+	for _, scenario := range []string{"credential", "canceled", "provider failure"} {
+		t.Run(scenario, func(t *testing.T) {
+			h := apiQuotaFixture(t, "claude", "work")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			h.quotaFetch = func(context.Context, *usage.SavedQuotaCredential) (*usage.UsageInfo, error) {
+				info := &usage.UsageInfo{Provider: "claude", PrimaryWindow: &usage.UsageWindow{}, ResetCredits: &usage.ResetCreditInfo{Eligible: true, Grants: []usage.ResetCreditGrant{{Kind: usage.ResetCreditFull, ResetsLeft: 1}}}}
+				switch scenario {
+				case "credential":
+					writeAPIActivationFile(t, h.vault.BackupPath("claude", "work", ".credentials.json"), apiActivationCredentials("independent-login", time.Now().Add(time.Hour).UnixMilli()))
+				case "canceled":
+					cancel()
+				case "provider failure":
+					return info, errors.New("private-failed-request")
+				}
+				return info, nil
+			}
+			response, err := h.QueryQuota(ctx, QuotaRequest{Source: "vault", Tool: "claude", Profiles: []string{"work"}})
+			if err != nil || response == nil || len(response.Results) != 1 {
+				t.Fatalf("quota = %+v, %v", response, err)
+			}
+			row := response.Results[0]
+			if row.Status == "ok" || row.Status == "degraded" || row.ResetCredits != nil || row.HeadroomPercent != nil || len(row.Windows) != 0 {
+				t.Fatalf("failed measurement retained reset inventory: %+v", row)
+			}
+		})
+	}
+}
+
 func TestQuotaNativeProvidersDiscardReplacedSources(t *testing.T) {
 	for _, tool := range []string{"grok", "cursor", "agy"} {
 		t.Run(tool, func(t *testing.T) {

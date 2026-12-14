@@ -3,13 +3,37 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { DashboardLayout } from "@/components";
 import { EmptyState, ErrorBanner, Loading, PageHeader, Panel, RefreshButton, timeAgo } from "@/components/ui";
-import { api, ApiError, type Connection, type Period, type QuotaCredentialSource, type QuotaResponse, type QuotaTool } from "@/lib/api";
+import { api, ApiError, type Connection, type Period, type QuotaCredentialSource, type QuotaResponse, type QuotaTool, type ResetCreditInfo, type ResetCreditKind } from "@/lib/api";
 import { isCurrentConnection, rejectConnection, resourceVersion, useApi, useConnection, useResourceVersion } from "@/lib/connection";
 
 function activeTime(seconds: number): string {
   if (seconds > 0 && seconds < 60) return "<1m";
   const minutes = Math.floor(seconds / 60);
   return minutes >= 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${minutes}m`;
+}
+
+const resetKindLabels: Record<ResetCreditKind, string> = { full: "Full", fable: "Fable", session: "Session", other: "Other" };
+
+function ResetCredits({ credits }: { credits?: ResetCreditInfo }) {
+  if (!credits) return <p className="text-xs text-muted">Reset inventory not reported.</p>;
+  if (!credits.eligible) return <div className="max-w-xs space-y-1 text-xs text-muted">
+    <p>Not eligible for banked resets.</p>
+    {credits.ineligible_reason === "cli_version" && <p>The provider requires a newer Claude Code version.</p>}
+  </div>;
+  if (credits.available_count === 0) return <p className="text-xs text-muted">No banked resets reported.</p>;
+  return <details className="max-w-xs text-xs">
+    <summary className="cursor-pointer font-medium">{credits.available_count} banked {credits.available_count === 1 ? "reset" : "resets"}</summary>
+    <p className="mt-1 text-muted">{(Object.keys(resetKindLabels) as ResetCreditKind[])
+      .filter((kind) => credits.by_kind[kind] !== undefined)
+      .map((kind) => `${credits.by_kind[kind]} ${resetKindLabels[kind]}`).join(" · ")}</p>
+    <ul className="mt-3 space-y-3">{credits.grants.map((grant, index) => <li key={index}>
+      <p>{grant.resets_left} {resetKindLabels[grant.kind]} {grant.resets_left === 1 ? "reset" : "resets"}</p>
+      <p className="text-muted">{grant.ends_at ? `Expires ${new Date(grant.ends_at).toLocaleString()}` : "No expiry reported"}</p>
+      <p className="text-muted">{grant.usable_now === true ? "Usable at observation time" : grant.usable_now === false ? "Not usable at observation time" : "Usability not reported"}</p>
+      {grant.gives_back_weekly !== undefined && <p className="text-muted">{grant.gives_back_weekly ? "Restores weekly allowance" : "Does not restore weekly allowance"}</p>}
+    </li>)}</ul>
+    <p className="mt-3 text-muted">Inventory only. CAAM does not redeem resets or add them to measured headroom.</p>
+  </details>;
 }
 
 function QuotaMeasurements({ tool, names, credentialSource, available }: {
@@ -94,6 +118,7 @@ function QuotaMeasurements({ tool, names, credentialSource, available }: {
         <th scope="col" className="py-3 pr-4 font-medium">Vault account</th>
         <th scope="col" className="py-3 pr-4 font-medium">Headroom</th>
         <th scope="col" className="py-3 pr-4 font-medium">Reported windows</th>
+        {tool === "claude" && <th scope="col" className="py-3 pr-4 font-medium">Banked resets</th>}
         <th scope="col" className="py-3 font-medium">Observation</th>
       </tr></thead>
       <tbody className="divide-y divide-border">{rows.map((row) => <tr key={`vault/${tool}/${row.profile}`}>
@@ -103,6 +128,7 @@ function QuotaMeasurements({ tool, names, credentialSource, available }: {
           <p>{window.label}{window.model && window.model !== window.label ? ` (${window.model})` : ""}: {window.used_percent === undefined ? "Utilization unmeasured" : `${window.used_percent}% used`}</p>
           {window.resets_at && <p className="text-xs text-muted">Resets {new Date(window.resets_at).toLocaleString()}</p>}
         </li>)}</ul>}</td>
+        {tool === "claude" && <td className="py-4 pr-4 align-top"><ResetCredits credits={row.reset_credits} /></td>}
         <td className="max-w-sm py-4 align-top"><p className="font-medium">{row.status === "ok" ? "Measured" : row.status === "degraded" ? "Incomplete measurement" : row.status === "changed" ? "Credential changed" : row.status === "unsupported" ? "Unsupported login" : "Unavailable"}</p>
           <p className="mt-1 text-xs text-muted">{row.message}</p><p className="mt-1 text-xs text-muted">Observed {new Date(row.checked_at).toLocaleString()}</p></td>
       </tr>)}</tbody>

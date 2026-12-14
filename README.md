@@ -3364,6 +3364,15 @@ unavailable providers, and incomplete measurements show unknown headroom.
 Valid windows from an incomplete response remain visible without implying
 that the account has usable capacity.
 
+Claude measurements also show **Banked reset credits** when the provider reports
+them: available counts by kind, expiry dates, current usability, and whether a
+grant restores weekly capacity. An empty inventory and an ineligible account
+have separate explanations; an unavailable inventory does not imply zero credits.
+The API returns only display-safe `reset_credits` fields. Redemption handles
+never reach the dashboard, and CAAM does not redeem resets or count them as
+remaining quota. Changed or canceled measurements discard this inventory with
+the rest of the result.
+
 Current native reads must prove that the selected saved account owns the native
 login. Claude uses verified account and organization evidence. Codex requires
 the same selected workspace and either the original token pair or the same

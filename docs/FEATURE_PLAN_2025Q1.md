@@ -884,6 +884,14 @@ obsolete work; source invalidations also cancel pending reads and reject replies
 before the UI's coalesced update. Measurements do not activate or renew
 credentials, mutate health, or persist a quota cache.
 
+Claude's normalized banked reset inventory also reaches the API and Usage page.
+Counts, grant kinds, expiration, optional usability and weekly-reset behavior
+are display-only, with bounded projection and strict client validation. Grant
+redemption handles and arbitrary provider metadata are excluded. Missing,
+empty and ineligible inventories remain distinguishable, and source changes or
+cancellation remove the inventory together with the quota measurement. Credits
+never change measured headroom, account selection or rotation eligibility.
+
 #### 5.6 Antigravity quota after native token renewal
 
 `limits agy --profile <saved-name> --source live` follows the Linux file-backed

@@ -492,6 +492,83 @@ describe("explicit subscription quota", () => {
     expect(screen.queryByRole("option", { name: ".hidden" })).not.toBeInTheDocument();
   });
 
+  it("shows banked reset kinds and expiry beside exhausted quota without offering redemption", async () => {
+    const quota = quotaFixture();
+    const expires = "2026-12-20T18:00:00Z";
+    const observed = { ...quota, results: [{ ...quota.results[0], headroom_percent: 0,
+      windows: [{ label: "Weekly window", used_percent: 100 }],
+      reset_credits: {
+        eligible: true, available_count: 4, by_kind: { full: 1, fable: 2, session: 1 },
+        grants: [
+          { kind: "full", resets_left: 1, ends_at: expires, usable_now: true, gives_back_weekly: true },
+          { kind: "fable", resets_left: 2, usable_now: false, gives_back_weekly: false },
+          { kind: "session", resets_left: 1 },
+        ],
+      },
+    }] };
+    const fetcher = mockAPI(undefined, (url) => url.pathname === "/api/v1/actions/quota" ? json(observed) : undefined);
+    connect(conn);
+    render(<UsagePage />);
+    await screen.findByRole("option", { name: "work" });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh quota" }));
+    const table = await screen.findByRole("table", { name: "Measured vault subscription quota" });
+    expect(within(table).getByText("0% remaining")).toBeInTheDocument();
+    expect(within(table).getByText("Weekly window: 100% used")).toBeInTheDocument();
+    fireEvent.click(within(table).getByText("4 banked resets"));
+    expect(within(table).getByText("1 Full · 2 Fable · 1 Session")).toBeInTheDocument();
+    expect(within(table).getByText(`Expires ${new Date(expires).toLocaleString()}`)).toBeInTheDocument();
+    expect(within(table).getByText("Usable at observation time")).toBeInTheDocument();
+    expect(within(table).getByText("Not usable at observation time")).toBeInTheDocument();
+    expect(within(table).getByText("Usability not reported")).toBeInTheDocument();
+    expect(within(table).getByText("Restores weekly allowance")).toBeInTheDocument();
+    expect(within(table).getByText("Does not restore weekly allowance")).toBeInTheDocument();
+    expect(within(table).getByText(/CAAM does not redeem resets/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /redeem|spend|use reset/i })).not.toBeInTheDocument();
+    expect(requestCount(fetcher, "/api/v1/actions/quota")).toBe(1);
+    expect(fetcher.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+  });
+
+  it.each([
+    { credits: undefined, message: "Reset inventory not reported." },
+    { credits: { eligible: true, available_count: 0, by_kind: {}, grants: [] }, message: "No banked resets reported." },
+    { credits: { eligible: false, ineligible_reason: "cli_version", available_count: 0, by_kind: {}, grants: [] }, message: "Not eligible for banked resets." },
+  ])("keeps reset inventory state explicit: $message", async ({ credits, message }) => {
+    const quota = quotaFixture();
+    mockAPI(undefined, (url) => url.pathname === "/api/v1/actions/quota"
+      ? json({ ...quota, results: [{ ...quota.results[0], reset_credits: credits }] }) : undefined);
+    connect(conn);
+    render(<UsagePage />);
+    await screen.findByRole("option", { name: "work" });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh quota" }));
+    const table = await screen.findByRole("table", { name: "Measured vault subscription quota" });
+    expect(within(table).getByText(message)).toBeInTheDocument();
+    expect(within(table).getByText("5% remaining")).toBeInTheDocument();
+    if (credits?.ineligible_reason === "cli_version") {
+      expect(within(table).getByText("The provider requires a newer Claude Code version.")).toBeInTheDocument();
+    }
+  });
+
+  it("invalidates reset inventory with its source without probing or redeeming it", async () => {
+    vi.useFakeTimers();
+    const feed = liveFeed();
+    const quota = quotaFixture("degraded");
+    const fetcher = mockAPI(undefined, (url) => url.pathname === "/api/v1/events" ? feed.response
+      : url.pathname === "/api/v1/actions/quota" ? json({ ...quota, results: [{ ...quota.results[0], reset_credits: {
+        eligible: true, available_count: 1, by_kind: { full: 1 }, grants: [{ kind: "full", resets_left: 1 }],
+      } }] }) : undefined);
+    connect(conn);
+    render(<UsagePage />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh quota" }));
+    await act(async () => {});
+    expect(screen.getByText("1 banked reset")).toBeInTheDocument();
+    expect(screen.queryByText(/% remaining/)).not.toBeInTheDocument();
+    await act(async () => { feed.send(resyncFrame("profiles")); await vi.advanceTimersByTimeAsync(100); });
+    expect(screen.queryByText("1 banked reset")).not.toBeInTheDocument();
+    expect(screen.getByText(/Saved-account state changed/)).toBeInTheDocument();
+    expect(requestCount(fetcher, "/api/v1/actions/quota")).toBe(1);
+  });
+
   it.each(["degraded", "unavailable", "unsupported", "changed"])("never treats %s quota as spare capacity", async (status) => {
     mockAPI(undefined, (url) => url.pathname === "/api/v1/actions/quota" ? json(quotaFixture(status)) : undefined);
     connect(conn);

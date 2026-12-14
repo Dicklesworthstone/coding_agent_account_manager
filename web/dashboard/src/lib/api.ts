@@ -159,6 +159,24 @@ export interface QuotaWindow {
   resets_at?: string;
 }
 
+export type ResetCreditKind = "full" | "fable" | "session" | "other";
+
+export interface ResetCreditGrant {
+  kind: ResetCreditKind;
+  resets_left: number;
+  ends_at?: string;
+  usable_now?: boolean;
+  gives_back_weekly?: boolean;
+}
+
+export interface ResetCreditInfo {
+  eligible: boolean;
+  ineligible_reason?: "cli_version" | "provider_ineligible";
+  available_count: number;
+  by_kind: Partial<Record<ResetCreditKind, number>>;
+  grants: ResetCreditGrant[];
+}
+
 export interface QuotaResult {
   profile: string;
   status: "ok" | "degraded" | "unavailable" | "unsupported" | "changed";
@@ -167,6 +185,7 @@ export interface QuotaResult {
   checked_at: string;
   headroom_percent?: number;
   windows: QuotaWindow[];
+  reset_credits?: ResetCreditInfo;
 }
 
 export type QuotaTool = "claude" | "codex" | "grok" | "cursor" | "agy";
@@ -599,6 +618,50 @@ export function parseCoordinators(value: unknown): CoordinatorsResponse {
   return value as unknown as CoordinatorsResponse;
 }
 
+// This optional inventory is informational. Keep ordinary quota measurements
+// when it is malformed, and copy only display fields into browser state: native
+// redemption handles, event properties and labels never belong in this view.
+function parseResetCredits(value: unknown): ResetCreditInfo | undefined {
+  const kinds: ResetCreditKind[] = ["full", "fable", "session", "other"];
+  const count = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+  const timestamp = (value: unknown): value is string => typeof value === "string" &&
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.test(value) && Number.isFinite(Date.parse(value));
+  if (!record(value) || typeof value.eligible !== "boolean" || !count(value.available_count) ||
+    !record(value.by_kind) || !Array.isArray(value.grants) || value.grants.length > 128 ||
+    (value.ineligible_reason !== undefined && value.ineligible_reason !== "cli_version" && value.ineligible_reason !== "provider_ineligible")) return;
+  if (value.eligible && value.ineligible_reason !== undefined) return;
+  const byKind: Partial<Record<ResetCreditKind, number>> = {};
+  for (const [kind, amount] of Object.entries(value.by_kind)) {
+    if (!kinds.includes(kind as ResetCreditKind) || !count(amount) || amount === 0) return;
+    byKind[kind as ResetCreditKind] = amount;
+  }
+  const grants: ResetCreditGrant[] = [];
+  const sums: Partial<Record<ResetCreditKind, number>> = {};
+  let total = 0;
+  for (const grant of value.grants) {
+    if (!record(grant) || !kinds.includes(grant.kind as ResetCreditKind) || !count(grant.resets_left) || grant.resets_left === 0 ||
+      (grant.ends_at !== undefined && !timestamp(grant.ends_at)) ||
+      (grant.usable_now !== undefined && typeof grant.usable_now !== "boolean") ||
+      (grant.gives_back_weekly !== undefined && typeof grant.gives_back_weekly !== "boolean")) return;
+    total += grant.resets_left;
+    if (!Number.isSafeInteger(total)) return;
+    const kind = grant.kind as ResetCreditKind;
+    sums[kind] = (sums[kind] ?? 0) + grant.resets_left;
+    grants.push({
+      kind, resets_left: grant.resets_left,
+      ...(grant.ends_at !== undefined ? { ends_at: grant.ends_at } : {}),
+      ...(grant.usable_now !== undefined ? { usable_now: grant.usable_now } : {}),
+      ...(grant.gives_back_weekly !== undefined ? { gives_back_weekly: grant.gives_back_weekly } : {}),
+    });
+  }
+  if (total !== value.available_count || kinds.some((kind) => sums[kind] !== byKind[kind]) ||
+    (!value.eligible && (total !== 0 || grants.length !== 0))) return;
+  return {
+    eligible: value.eligible, available_count: total, by_kind: byKind, grants,
+    ...(value.ineligible_reason !== undefined ? { ineligible_reason: value.ineligible_reason } : {}),
+  };
+}
+
 export function parseQuota(value: unknown): QuotaResponse {
   const percent = (value: unknown) => typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 100;
   const timestamp = (value: unknown) => typeof value === "string" && Number.isFinite(Date.parse(value));
@@ -615,7 +678,12 @@ export function parseQuota(value: unknown): QuotaResponse {
         (window.used_percent === undefined || percent(window.used_percent)) &&
         (window.resets_at === undefined || timestamp(window.resets_at))))) invalid("quota");
   if (value.credential_source === "live" && (!["claude", "codex"].includes(String(value.tool)) || value.results.length !== 1)) invalid("quota");
-  return value as unknown as QuotaResponse;
+  const result = value as unknown as QuotaResponse;
+  return { ...result, results: result.results.map((row) => ({
+    ...row,
+    reset_credits: result.tool === "claude" && (row.status === "ok" || row.status === "degraded")
+      ? parseResetCredits(row.reset_credits) : undefined,
+  })) };
 }
 
 export function parseAction(value: unknown): ActionResponse {

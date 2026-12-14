@@ -138,6 +138,79 @@ describe("explicit quota credential sources", () => {
     expect(parsed.results[0].headroom_percent).toBeUndefined();
     expect(parsed.results[0].windows.map((window) => window.used_percent)).toEqual([0, undefined]);
   });
+
+  const credits = {
+    eligible: true, available_count: 3, by_kind: { full: 1, fable: 2 },
+    grants: [
+      { kind: "full", resets_left: 1, ends_at: "2026-12-20T18:00:00Z", usable_now: true, gives_back_weekly: true },
+      { kind: "fable", resets_left: 2, usable_now: false, gives_back_weekly: false },
+    ],
+  };
+  const withCredits = (inventory: unknown) => ({ ...result, tool: "claude", results: [{ ...result.results[0], reset_credits: inventory }] });
+
+  it("projects only display-safe reset fields without changing quota headroom", () => {
+    const privateFields = { id: "private-redemption-marker", next_grant_id: "private-next-marker", event_props: { value: "private-event-marker" } };
+    const input = { ...credits, ...privateFields,
+      grants: credits.grants.map((grant) => ({ ...grant, ...privateFields, label: "private-label-marker" })),
+    };
+    const parsed = parseQuota(withCredits(input));
+    expect(parsed.results[0].reset_credits).toEqual(credits);
+    expect(parsed.results[0].headroom_percent).toBe(40);
+    expect(parsed.results[0].windows).toEqual(result.results[0].windows);
+    expect(JSON.stringify(parsed)).not.toContain("private-");
+    input.grants[0].resets_left = 9;
+    expect(parsed.results[0].reset_credits?.grants[0].resets_left).toBe(1);
+  });
+
+  it.each([
+    undefined, null, [], {},
+    { ...credits, eligible: "true" }, { ...credits, available_count: 4 }, { ...credits, available_count: -1 },
+    { ...credits, by_kind: { full: 3 } }, { ...credits, by_kind: { full: 1, fable: 2, unexpected: 0 } },
+    { ...credits, ineligible_reason: "private-provider-message" },
+    { ...credits, grants: [{ kind: "full", resets_left: 1, ends_at: "invalid" }] },
+    { ...credits, grants: [{ kind: "full", resets_left: 1, ends_at: "12" }] },
+    { ...credits, available_count: 1, by_kind: { full: 1 }, grants: [{ kind: "full", resets_left: 1, usable_now: "false" }] },
+    { ...credits, available_count: 1, by_kind: { full: 1 }, grants: [{ kind: "full", resets_left: 1, gives_back_weekly: null }] },
+    { ...credits, available_count: 1, by_kind: { full: 1 }, grants: [{ kind: "full", resets_left: 1.5 }] },
+    { ...credits, available_count: 1, by_kind: { full: 1 }, grants: [{ kind: "full", resets_left: 0 }] },
+    { ...credits, available_count: 1, by_kind: { full: 1 }, grants: [{ kind: "unknown", resets_left: 1 }] },
+    { ...credits, available_count: Number.MAX_SAFE_INTEGER + 1 },
+    { ...credits, available_count: Number.MAX_SAFE_INTEGER, by_kind: { full: Number.MAX_SAFE_INTEGER },
+      grants: [{ kind: "full", resets_left: Number.MAX_SAFE_INTEGER }, { kind: "full", resets_left: 1 }] },
+    { eligible: true, available_count: 129, by_kind: { full: 129 }, grants: Array.from({ length: 129 }, () => ({ kind: "full", resets_left: 1 })) },
+    { ...credits, eligible: false },
+  ])("discards malformed optional reset inventory while retaining measured quota %#", (inventory) => {
+    const parsed = parseQuota(withCredits(inventory));
+    expect(parsed.results[0].reset_credits).toBeUndefined();
+    expect(parsed.results[0].headroom_percent).toBe(40);
+    expect(parsed.results[0].windows).toEqual(result.results[0].windows);
+  });
+
+  it("distinguishes absent, empty, ineligible and unknown-usability reset inventory", () => {
+    expect(parseQuota(withCredits(undefined)).results[0].reset_credits).toBeUndefined();
+    const empty = { eligible: true, available_count: 0, by_kind: {}, grants: [] };
+    expect(parseQuota(withCredits(empty)).results[0].reset_credits).toEqual(empty);
+    const ineligible = { ...empty, eligible: false, ineligible_reason: "cli_version" };
+    expect(parseQuota(withCredits(ineligible)).results[0].reset_credits).toEqual(ineligible);
+    const unknown = { eligible: true, available_count: 1, by_kind: { session: 1 }, grants: [{ kind: "session", resets_left: 1 }] };
+    const parsed = parseQuota(withCredits(unknown));
+    expect(parsed.results[0].reset_credits).toEqual(unknown);
+    expect(parsed.results[0].reset_credits?.grants[0].usable_now).toBeUndefined();
+  });
+
+  it.each(["unavailable", "unsupported", "changed"])("drops reset inventory from a %s observation", (status) => {
+    const parsed = parseQuota({ ...result, tool: "claude", results: [{ ...result.results[0], status,
+      headroom_percent: undefined, windows: [], reset_credits: credits }] });
+    expect(parsed.results[0].reset_credits).toBeUndefined();
+  });
+
+  it("does not allow reset inventory to invent capacity or migrate to another provider", () => {
+    const body = withCredits(credits);
+    const degraded = parseQuota({ ...body, results: [{ ...body.results[0], status: "degraded", headroom_percent: undefined }] });
+    expect(degraded.results[0].reset_credits).toEqual(credits);
+    expect(degraded.results[0].headroom_percent).toBeUndefined();
+    expect(parseQuota({ ...body, tool: "codex" }).results[0].reset_credits).toBeUndefined();
+  });
 });
 
 describe("Claude account ownership", () => {

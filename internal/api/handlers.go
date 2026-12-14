@@ -227,13 +227,14 @@ type QuotaResponse struct {
 }
 
 type QuotaResult struct {
-	Profile         string        `json:"profile"`
-	Status          string        `json:"status"`
-	Code            string        `json:"code"`
-	Message         string        `json:"message"`
-	CheckedAt       string        `json:"checked_at"`
-	HeadroomPercent *int          `json:"headroom_percent,omitempty"`
-	Windows         []QuotaWindow `json:"windows"`
+	Profile         string                 `json:"profile"`
+	Status          string                 `json:"status"`
+	Code            string                 `json:"code"`
+	Message         string                 `json:"message"`
+	CheckedAt       string                 `json:"checked_at"`
+	HeadroomPercent *int                   `json:"headroom_percent,omitempty"`
+	Windows         []QuotaWindow          `json:"windows"`
+	ResetCredits    *usage.ResetCreditInfo `json:"reset_credits,omitempty"`
 }
 
 type QuotaWindow struct {
@@ -339,6 +340,7 @@ func (h *Handlers) QueryQuota(ctx context.Context, req QuotaRequest) (*QuotaResp
 				row.CheckedAt = info.FetchedAt.UTC().Format(time.RFC3339Nano)
 			}
 			row.Windows = quotaWindows(info)
+			row.ResetCredits = quotaResetCredits(info)
 			if info.NumericQuotaKnown() {
 				if binding := info.MostConstrainedWindow(); binding != nil {
 					remaining := 100 - binding.UsedPercent
@@ -382,6 +384,7 @@ func quotaFailure(row *QuotaResult, err error) {
 	row.Status, row.Code, row.Message = "unavailable", "quota_unavailable", "Provider quota could not be measured."
 	row.HeadroomPercent = nil
 	row.Windows = []QuotaWindow{}
+	row.ResetCredits = nil
 	switch {
 	case errors.Is(err, usage.ErrLiveQuotaUnsupported):
 		row.Status, row.Code, row.Message = "unsupported", "authentication_unsupported", "The current native login does not select a supported subscription session with the standard provider endpoint."
@@ -402,6 +405,65 @@ func quotaFailure(row *QuotaResult, err error) {
 	case errors.Is(err, context.Canceled):
 		row.Code, row.Message = "quota_canceled", "The quota request was canceled."
 	}
+}
+
+// quotaResetCredits projects only display-safe reset inventory. This is not
+// capacity: it never changes a quota status, headroom, or rotation eligibility.
+// The provider parser already removes redemption handles. Keep the API bounded
+// and copy its normalized fields so future provider metadata cannot escape.
+func quotaResetCredits(info *usage.UsageInfo) *usage.ResetCreditInfo {
+	if info.Provider != "claude" || info.ResetCredits == nil {
+		return nil
+	}
+	reported := info.ResetCredits
+	result := &usage.ResetCreditInfo{
+		Eligible: reported.Eligible,
+		ByKind:   make(map[string]int),
+		Grants:   make([]usage.ResetCreditGrant, 0),
+	}
+	if !reported.Eligible {
+		switch reported.IneligibleReason {
+		case "", "cli_version":
+			result.IneligibleReason = reported.IneligibleReason
+		default:
+			// An arbitrary upstream explanation can contain private data.
+			result.IneligibleReason = "provider_ineligible"
+		}
+		return result
+	}
+	if reported.Grants == nil || len(reported.Grants) > 128 {
+		return nil // Unknown/oversized inventory is not evidence of zero resets.
+	}
+	const maxCount = int(^uint(0) >> 1)
+	const maxJSONCount int64 = 1<<53 - 1
+	for _, grant := range reported.Grants {
+		switch grant.Kind {
+		case usage.ResetCreditFull, usage.ResetCreditFable, usage.ResetCreditSession, usage.ResetCreditOther:
+		default:
+			return nil
+		}
+		if grant.ResetsLeft <= 0 || grant.ResetsLeft > maxCount-result.AvailableCount ||
+			int64(grant.ResetsLeft) > maxJSONCount-int64(result.AvailableCount) {
+			return nil
+		}
+		endsAt := grant.EndsAt.UTC()
+		if !endsAt.IsZero() && (endsAt.Year() < 1 || endsAt.Year() > 9999) {
+			return nil
+		}
+		copy := usage.ResetCreditGrant{Kind: grant.Kind, ResetsLeft: grant.ResetsLeft, EndsAt: endsAt}
+		if grant.UsableNow != nil {
+			value := *grant.UsableNow
+			copy.UsableNow = &value
+		}
+		if grant.GivesBackWeekly != nil {
+			value := *grant.GivesBackWeekly
+			copy.GivesBackWeekly = &value
+		}
+		result.Grants = append(result.Grants, copy)
+		result.AvailableCount += grant.ResetsLeft
+		result.ByKind[grant.Kind] += grant.ResetsLeft
+	}
+	return result
 }
 
 func quotaWindows(info *usage.UsageInfo) []QuotaWindow {
