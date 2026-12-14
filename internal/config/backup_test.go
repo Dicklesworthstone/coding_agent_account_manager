@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 )
@@ -180,5 +181,58 @@ func TestBackupConfig_InConfig(t *testing.T) {
 	}
 	if decoded.Backup.GetKeepLast() != 10 {
 		t.Errorf("KeepLast = %v, want 10", decoded.Backup.GetKeepLast())
+	}
+}
+
+func TestBackupEncryptionConfigurationKeepsOnlyEnvironmentName(t *testing.T) {
+	const name = "CAAM_TEST_BACKUP_PASSWORD"
+	const secret = "synthetic-backup-passphrase-never-save"
+	t.Setenv(name, secret)
+	cfg := BackupConfig{Enabled: true, Encrypt: true, PasswordEnv: name}
+	if err := cfg.ValidateEncryption(); err != nil {
+		t.Fatal(err)
+	}
+	password, err := cfg.EncryptionPassword()
+	if err != nil || password != secret {
+		t.Fatalf("configured passphrase unavailable: %v", err)
+	}
+	encoded, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), secret) || !strings.Contains(string(encoded), name) {
+		t.Fatal("saved settings must contain only the environment variable name")
+	}
+	var restored BackupConfig
+	if err := json.Unmarshal(encoded, &restored); err != nil || !restored.Encrypt || restored.PasswordEnv != name {
+		t.Fatalf("encryption settings did not round-trip: %v", err)
+	}
+	t.Setenv(name, "changed-synthetic-passphrase")
+	password, err = restored.EncryptionPassword()
+	if err != nil || password != "changed-synthetic-passphrase" {
+		t.Fatalf("operation reused a previously resolved passphrase: %v", err)
+	}
+	t.Setenv(name, "")
+	if err := restored.ValidateEncryption(); err != nil {
+		t.Fatalf("configuration should be possible before service environment setup: %v", err)
+	}
+	if _, err := restored.EncryptionPassword(); err == nil {
+		t.Fatal("missing runtime passphrase accepted")
+	}
+}
+
+func TestBackupEncryptionRejectsInvalidConfiguration(t *testing.T) {
+	for _, name := range []string{"", "two words", "VALUE=secret", "$PASSWORD", "1PASSWORD", "PASSWORD\n"} {
+		cfg := BackupConfig{Encrypt: true, PasswordEnv: name}
+		if err := cfg.ValidateEncryption(); err == nil {
+			t.Errorf("invalid password_env %q accepted", name)
+		}
+		if _, err := cfg.EncryptionPassword(); err == nil {
+			t.Errorf("invalid password_env %q resolved", name)
+		}
+	}
+	plain := DefaultBackupConfig()
+	if password, err := plain.EncryptionPassword(); err != nil || password != "" {
+		t.Fatalf("existing plaintext configuration changed: %v", err)
 	}
 }

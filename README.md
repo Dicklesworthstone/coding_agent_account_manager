@@ -1968,18 +1968,47 @@ caam daemon start
 Use `caam daemon auto-backup` to inspect the schedule and latest result. Restart
 an already running daemon after changing its backup configuration.
 
+To encrypt scheduled archives, supply a nonempty passphrase through the daemon
+process's environment, then save only that variable's name in the schedule:
+
+```bash
+# Set CAAM_BACKUP_PASSWORD in the environment of the daemon process first.
+caam daemon auto-backup --enable --encrypt --password-env CAAM_BACKUP_PASSWORD
+caam daemon start
+```
+
+The config stores `backup.encrypt` and `backup.password_env`; the passphrase
+value is never written to the config or backup state. Each run reads the value
+once. A missing or empty value stops creation and retention, with no plaintext
+fallback. `caam daemon auto-backup --encrypt=false` explicitly disables
+encryption and clears the configured variable name.
+
 Each scheduled archive is assembled privately, checked through the bundle
 importer's recovery validation, and published under a unique
-`caam_auto_backup_...zip` name without replacing an existing file. Retention
+name without replacing an existing file. Plaintext archives use
+`caam_auto_backup_...zip`; encrypted archives use a private
+`caam_auto_backup_.../` directory containing `caam_auto_backup_bundle.enc.zip`
+and its required `.meta` sidecar. The pair is published together. Keep both
+files when moving an encrypted backup and pass its original passphrase to
+`caam bundle import` for recovery.
+
+Encrypted archives use the bundle format's AES-256-GCM encryption and Argon2id
+key derivation. Recovery verification authenticates and checks the complete
+archive before publication and before it can justify removing an older copy.
+Retention
 applies only to completed automatic backups recorded in the daemon's backup
-state whose contents still match their recorded size and SHA-256 checksum.
+state whose archive and, when encrypted, sidecar still match their recorded
+sizes, SHA-256 checksums, and captured file identities.
 Manual exports, older unrecorded archives, altered files, and ambiguous entries
 are preserved. Losing the ownership state leaves extra archives in place.
 
-Scheduled archives contain credentials and are unencrypted ZIP files; keep the
-backup directory private. If the destination filesystem cannot publish an
-archive exclusively using a hard link, the backup fails and keeps the older
-recovery copies.
+Changing the passphrase preserves older encrypted archives that the new value
+cannot open. Disabling encryption also leaves those encrypted copies untouched.
+Existing plaintext automatic backups remain readable and follow retention only
+after a recoverable set has been verified. A changed retained copy stops pruning.
+If the destination cannot publish the archive or encrypted pair exclusively,
+the backup fails and keeps the older recovery copies. Encryption is opt-in;
+the default plaintext archives contain credentials, so keep their directory private.
 
 ### Synchronizing Profiles over SSH
 

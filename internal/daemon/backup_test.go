@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -918,5 +919,317 @@ func TestBackupScheduler_RetentionUsesPublicationOrder(t *testing.T) {
 				t.Fatal("newest publication was not retained")
 			}
 		})
+	}
+}
+
+func TestBackupSchedulerEncryptedRecoveryAndRetention(t *testing.T) {
+	scheduler, authPath := newScheduledBackupFixture(t, 10)
+	plain := createDueBackup(t, scheduler)
+	const password = "synthetic-scheduled-backup-passphrase"
+	t.Setenv("CAAM_TEST_BACKUP_PASSWORD", password)
+	scheduler.config.Encrypt = true
+	scheduler.config.PasswordEnv = "CAAM_TEST_BACKUP_PASSWORD"
+	first := createDueBackup(t, scheduler)
+	writeBackupTestFile(t, authPath, []byte(`{"OPENAI_API_KEY":"synthetic-encrypted-latest-account"}`))
+	latest := createDueBackup(t, scheduler)
+	for _, path := range []string{first, latest} {
+		if !strings.HasSuffix(path, ".enc.zip") || filepath.Dir(filepath.Dir(path)) != scheduler.config.Location {
+			t.Fatalf("encrypted pair was not published in its own directory: %s", path)
+		}
+		entries, err := os.ReadDir(filepath.Dir(path))
+		if err != nil || len(entries) != 2 {
+			t.Fatalf("encrypted pair incomplete: %v", err)
+		}
+		for _, artifact := range []string{path, path + ".meta"} {
+			data := readBackupTestFile(t, artifact)
+			if bytes.Contains(data, []byte("synthetic-")) || bytes.Contains(data, []byte(password)) {
+				t.Fatal("published encrypted artifact exposes a credential or passphrase")
+			}
+			info, err := os.Stat(artifact)
+			if err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
+				t.Fatalf("encrypted artifact permissions: %v", err)
+			}
+		}
+	}
+	state := scheduler.GetState()
+	if len(state.OwnedBackups) != 3 || state.OwnedBackups[0].Encrypted || !state.OwnedBackups[1].Encrypted || state.OwnedBackups[1].MetadataSHA256 == "" {
+		t.Fatalf("encrypted pair ownership missing: %+v", state.OwnedBackups)
+	}
+	if bytes.Contains(readBackupTestFile(t, scheduler.statePath()), []byte(password)) {
+		t.Fatal("backup ownership persisted the passphrase")
+	}
+	captured, err := verifyBackupRecord(state.OwnedBackups[1], password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Matching bytes cannot let a replaced sidecar inherit an in-flight
+	// retention decision. A later operation may inspect the new generation.
+	metaBytes := readBackupTestFile(t, first+".meta")
+	if err := os.Rename(first+".meta", filepath.Join(t.TempDir(), "original-metadata")); err != nil {
+		t.Fatal(err)
+	}
+	writeBackupTestFile(t, first+".meta", metaBytes)
+	if err := captured.checkUnchanged(); err == nil {
+		t.Fatal("replacement sidecar inherited earlier deletion authority")
+	}
+	// Exercise ordinary authenticated bundle recovery, not just metadata parsing.
+	restoreRoot := t.TempDir()
+	result, err := (&bundle.VaultImporter{BundlePath: latest}).Import(&bundle.ImportOptions{
+		Password:     password,
+		Mode:         bundle.ImportModeReplace,
+		VaultPath:    filepath.Join(restoreRoot, "vault"),
+		ConfigPath:   filepath.Join(restoreRoot, "config.json"),
+		SkipProjects: true,
+		SkipHealth:   true,
+		SkipDatabase: true,
+		SkipSync:     true,
+	})
+	if err != nil || result == nil || result.NewProfiles != 1 || !result.VerificationResult.Valid {
+		t.Fatalf("encrypted scheduled recovery failed: %v", err)
+	}
+	if got := readBackupTestFile(t, filepath.Join(restoreRoot, "vault", "codex", "work", "auth.json")); !bytes.Equal(got, readBackupTestFile(t, authPath)) {
+		t.Fatal("encrypted recovery did not restore the captured account")
+	}
+	// Both old flat records and complete encrypted pairs survive restart.
+	restarted := NewBackupScheduler(scheduler.config, scheduler.vault, newTestLogger())
+	if err := restarted.LoadState(); err != nil {
+		t.Fatal(err)
+	}
+	listed, err := restarted.ListBackups()
+	if err != nil || len(listed) != 3 || !listed[0].Encrypted || listed[2].Encrypted {
+		t.Fatalf("mixed backup inventory failed: %+v (%v)", listed, err)
+	}
+	restarted.config.KeepLast = 1
+	if err := restarted.RotateBackups(); err != nil {
+		t.Fatal(err)
+	}
+	for _, removed := range []string{plain, first, first + ".meta", filepath.Dir(first)} {
+		if _, err := os.Lstat(removed); !os.IsNotExist(err) {
+			t.Fatalf("verified old backup retained: %s (%v)", removed, err)
+		}
+	}
+	for _, retained := range []string{latest, latest + ".meta"} {
+		if _, err := os.Stat(retained); err != nil {
+			t.Fatalf("newest recovery pair missing: %v", err)
+		}
+	}
+}
+
+func TestBackupSchedulerEncryptionMissingKeyAndRotationPreserveRecovery(t *testing.T) {
+	scheduler, _ := newScheduledBackupFixture(t, 10)
+	plain := createDueBackup(t, scheduler)
+	t.Setenv("CAAM_TEST_BACKUP_PASSWORD", "synthetic-original-passphrase")
+	scheduler.config.Encrypt = true
+	scheduler.config.PasswordEnv = "CAAM_TEST_BACKUP_PASSWORD"
+	old := createDueBackup(t, scheduler)
+	oldBytes := readBackupTestFile(t, old)
+	oldMeta := readBackupTestFile(t, old+".meta")
+	plainBytes := readBackupTestFile(t, plain)
+	scheduler.config.KeepLast = 1
+	t.Setenv("CAAM_TEST_BACKUP_PASSWORD", "")
+	scheduler.state.LastBackup = time.Time{}
+	before := scheduler.GetState().BackupCount
+	if path, err := scheduler.CreateBackup(); err == nil || path != "" {
+		t.Fatalf("missing secret allowed creation: %q (%v)", path, err)
+	}
+	if err := scheduler.RotateBackups(); err == nil {
+		t.Fatal("missing secret allowed retention")
+	}
+	if scheduler.GetState().BackupCount != before || !bytes.Equal(plainBytes, readBackupTestFile(t, plain)) ||
+		!bytes.Equal(oldBytes, readBackupTestFile(t, old)) || !bytes.Equal(oldMeta, readBackupTestFile(t, old+".meta")) {
+		t.Fatal("missing secret changed existing recovery files")
+	}
+	// A new secret can create a usable archive, while old undecryptable pairs
+	// stay intact and never count as disposable excess backups.
+	t.Setenv("CAAM_TEST_BACKUP_PASSWORD", "synthetic-replacement-passphrase")
+	latest := createDueBackup(t, scheduler)
+	if !bytes.Equal(oldBytes, readBackupTestFile(t, old)) || !bytes.Equal(oldMeta, readBackupTestFile(t, old+".meta")) {
+		t.Fatal("secret rotation removed an archive using the previous key")
+	}
+	if _, err := verifyBackupRecord(scheduler.GetState().OwnedBackups[0], "synthetic-original-passphrase"); err != nil {
+		t.Fatalf("original backup became unrecoverable: %v", err)
+	}
+	if _, err := os.Stat(latest); err != nil {
+		t.Fatal(err)
+	}
+	if entries, err := os.ReadDir(scheduler.config.Location); err != nil || len(entries) != 2 {
+		t.Fatalf("unexpected plaintext fallback or staging artifact: %v (%v)", entries, err)
+	}
+}
+
+func TestBackupSchedulerEncryptedRetentionPreservesUntrustedPairs(t *testing.T) {
+	seed, _ := newScheduledBackupFixture(t, 10)
+	const password = "synthetic-preservation-passphrase"
+	t.Setenv("CAAM_TEST_BACKUP_PASSWORD", password)
+	seed.config.Encrypt = true
+	seed.config.PasswordEnv = "CAAM_TEST_BACKUP_PASSWORD"
+	seedPath := createDueBackup(t, seed)
+	seedRecord := seed.GetState().OwnedBackups[0]
+	ciphertext := readBackupTestFile(t, seedPath)
+	metadata := readBackupTestFile(t, seedPath+".meta")
+	for _, kind := range []string{"missing metadata", "changed metadata", "invalid KDF", "changed ciphertext", "extra file", "directory symlink", "metadata symlink"} {
+		t.Run(kind, func(t *testing.T) {
+			scheduler, _ := newScheduledBackupFixture(t, 10)
+			record := seedRecord
+			record.Path = filepath.Join(scheduler.config.Location, filepath.Base(filepath.Dir(seedPath)), encryptedBackupFilename)
+			writeBackupTestFile(t, record.Path, ciphertext)
+			writeBackupTestFile(t, record.Path+".meta", metadata)
+			scheduler.state.OwnedBackups = append(scheduler.state.OwnedBackups, record)
+			// Plaintext fixtures keep this preservation matrix cheap while still
+			// forcing real retention to choose and delete another old archive.
+			older := createDueBackup(t, scheduler)
+			latest := createDueBackup(t, scheduler)
+			scheduler.config.Encrypt = true
+			scheduler.config.PasswordEnv = "CAAM_TEST_BACKUP_PASSWORD"
+			scheduler.config.KeepLast = 1
+			protected := record.Path
+			metaPath := protected + ".meta"
+			switch kind {
+			case "missing metadata":
+				if err := os.Rename(metaPath, metaPath+".preserved"); err != nil {
+					t.Fatal(err)
+				}
+			case "changed metadata":
+				writeBackupTestFile(t, metaPath, []byte("independently changed metadata"))
+			case "invalid KDF":
+				var meta bundle.EncryptionMetadata
+				if err := json.Unmarshal(metadata, &meta); err != nil {
+					t.Fatal(err)
+				}
+				meta.Argon2Params.Memory = ^uint32(0)
+				data, err := json.Marshal(meta)
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeBackupTestFile(t, metaPath, data)
+				scheduler.state.OwnedBackups[0].MetadataSize = int64(len(data))
+				scheduler.state.OwnedBackups[0].MetadataSHA256, _ = bundle.ComputeDataChecksum(data, bundle.AlgorithmSHA256)
+			case "changed ciphertext":
+				data := append([]byte(nil), ciphertext...)
+				data[0] ^= 0xff
+				writeBackupTestFile(t, protected, data)
+				// Even a matching content digest cannot replace authentication.
+				scheduler.state.OwnedBackups[0].SHA256, _ = bundle.ComputeDataChecksum(data, bundle.AlgorithmSHA256)
+			case "extra file":
+				writeBackupTestFile(t, filepath.Join(filepath.Dir(protected), "operator-notes"), []byte("keep operator data"))
+			case "directory symlink":
+				dir := filepath.Dir(protected)
+				if err := os.Rename(dir, dir+".preserved"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(dir+".preserved", dir); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+			case "metadata symlink":
+				outside := filepath.Join(t.TempDir(), "metadata")
+				if err := os.Rename(metaPath, outside); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(outside, metaPath); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+			}
+			before := readBackupTestFile(t, protected)
+			if err := scheduler.RotateBackups(); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(before, readBackupTestFile(t, protected)) {
+				t.Fatal("unverified encrypted backup changed during retention")
+			}
+			if _, err := os.Stat(older); !os.IsNotExist(err) {
+				t.Fatalf("valid old backup was not pruned: %v", err)
+			}
+			if _, err := os.Stat(latest); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestPublishEncryptedScheduledBackupIsCompleteAndExclusive(t *testing.T) {
+	for _, existing := range []string{"file", "directory", "symlink"} {
+		t.Run(existing, func(t *testing.T) {
+			root := t.TempDir()
+			staged := filepath.Join(t.TempDir(), "source.enc.zip")
+			writeBackupTestFile(t, staged, []byte("synthetic ciphertext"))
+			writeBackupTestFile(t, staged+".meta", []byte("synthetic decryption metadata"))
+			created := time.Date(2026, time.December, 14, 12, 30, 0, 0, time.UTC)
+			collision := filepath.Join(root, automaticBackupPrefix+created.Format(automaticBackupTimeFormat)+"_"+strings.Repeat("0", 32))
+			switch existing {
+			case "file":
+				writeBackupTestFile(t, collision, []byte("preserve existing output"))
+			case "directory":
+				writeBackupTestFile(t, filepath.Join(collision, "manual-file"), []byte("preserve manual file"))
+			case "symlink":
+				target := t.TempDir()
+				if err := os.Symlink(target, collision); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+			}
+			before, err := os.Lstat(collision)
+			if err != nil {
+				t.Fatal(err)
+			}
+			entropy := append(make([]byte, 16), bytes.Repeat([]byte{1}, 16)...)
+			published, err := publishEncryptedScheduledBackup(staged, root, created, bytes.NewReader(entropy))
+			if err != nil || filepath.Dir(published) == collision {
+				t.Fatalf("exclusive encrypted publication failed: %q (%v)", published, err)
+			}
+			for _, suffix := range []string{"", ".meta"} {
+				if !bytes.Equal(readBackupTestFile(t, staged+suffix), readBackupTestFile(t, published+suffix)) {
+					t.Fatal("published pair does not match staging")
+				}
+			}
+			after, err := os.Lstat(collision)
+			if err != nil || !os.SameFile(before, after) {
+				t.Fatalf("colliding output changed: %v", err)
+			}
+			if path, err := publishEncryptedScheduledBackup(staged, root, created, bytes.NewReader(make([]byte, 16*16))); err == nil || path != "" {
+				t.Fatalf("exhausted collisions accepted: %q (%v)", path, err)
+			}
+		})
+	}
+	root := t.TempDir()
+	staged := filepath.Join(t.TempDir(), "missing-meta.enc.zip")
+	writeBackupTestFile(t, staged, []byte("synthetic ciphertext"))
+	if path, err := publishEncryptedScheduledBackup(staged, root, time.Now(), bytes.NewReader(make([]byte, 16))); err == nil || path != "" {
+		t.Fatalf("incomplete pair published: %q (%v)", path, err)
+	}
+	if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
+		t.Fatalf("failed pair publication leaked output: %v (%v)", entries, err)
+	}
+}
+
+type backupEntropySource func([]byte) (int, error)
+
+func (read backupEntropySource) Read(data []byte) (int, error) { return read(data) }
+
+func TestEncryptedBackupPublicationPreservesReplacedStaging(t *testing.T) {
+	root := t.TempDir()
+	staged := filepath.Join(t.TempDir(), "source.enc.zip")
+	writeBackupTestFile(t, staged, []byte("synthetic ciphertext"))
+	writeBackupTestFile(t, staged+".meta", []byte("synthetic metadata"))
+	var marker string
+	entropy := backupEntropySource(func(data []byte) (int, error) {
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 1 || !strings.HasPrefix(entries[0].Name(), ".caam-auto-encrypted-") {
+			t.Fatalf("unexpected publication staging: %v", entries)
+		}
+		prepared := filepath.Join(root, entries[0].Name())
+		if err := os.Rename(prepared, prepared+".preserved"); err != nil {
+			t.Fatal(err)
+		}
+		marker = filepath.Join(prepared, "independent-data")
+		writeBackupTestFile(t, marker, []byte("preserve replacement directory"))
+		return len(data), nil
+	})
+	if path, err := publishEncryptedScheduledBackup(staged, root, time.Now(), entropy); err == nil || path != "" {
+		t.Fatalf("replacement staging published: %q (%v)", path, err)
+	}
+	if got := readBackupTestFile(t, marker); string(got) != "preserve replacement directory" {
+		t.Fatal("cleanup removed independently replaced staging")
 	}
 }

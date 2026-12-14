@@ -20,6 +20,7 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/bundle"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/config"
 	caamdb "github.com/Dicklesworthstone/coding_agent_account_manager/internal/db"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/fsutil"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/project"
 	syncstate "github.com/Dicklesworthstone/coding_agent_account_manager/internal/sync"
@@ -49,14 +50,18 @@ type BackupState struct {
 
 // BackupRecord binds automatic-backup ownership to exact, verified file bytes.
 type BackupRecord struct {
-	Path      string    `json:"path"`
-	CreatedAt time.Time `json:"created_at"`
-	Size      int64     `json:"size"`
-	SHA256    string    `json:"sha256"`
+	Path           string    `json:"path"`
+	CreatedAt      time.Time `json:"created_at"`
+	Size           int64     `json:"size"`
+	SHA256         string    `json:"sha256"`
+	Encrypted      bool      `json:"encrypted,omitempty"`
+	MetadataSize   int64     `json:"metadata_size,omitempty"`
+	MetadataSHA256 string    `json:"metadata_sha256,omitempty"`
 }
 
 const automaticBackupPrefix = "caam_auto_backup_"
 const automaticBackupTimeFormat = "20060102T150405.000000000Z"
+const encryptedBackupFilename = automaticBackupPrefix + "bundle.enc.zip"
 
 // BackupScheduler manages automatic backup scheduling.
 type BackupScheduler struct {
@@ -96,6 +101,8 @@ type BackupStatus struct {
 	IntervalSeconds int64         `json:"interval_seconds"`
 	KeepLast        int           `json:"keep_last"`
 	Location        string        `json:"location"`
+	Encrypted       bool          `json:"encrypted"`
+	PasswordEnv     string        `json:"password_env,omitempty"`
 	LastBackup      time.Time     `json:"last_backup,omitzero"`
 	LastBackupPath  string        `json:"last_backup_path,omitempty"`
 	BackupCount     int64         `json:"backup_count"`
@@ -129,6 +136,8 @@ func ReadBackupStatus(cfg config.BackupConfig) (BackupStatus, error) {
 		IntervalSeconds: int64(cfg.GetInterval() / time.Second),
 		KeepLast:        cfg.GetKeepLast(),
 		Location:        cfg.GetLocation(),
+		Encrypted:       cfg.Encrypt,
+		PasswordEnv:     cfg.PasswordEnv,
 		LastBackup:      state.LastBackup,
 		LastBackupPath:  state.LastBackupPath,
 		BackupCount:     state.BackupCount,
@@ -284,15 +293,21 @@ func (s *BackupScheduler) CreateBackup() (string, error) {
 	if !s.ShouldBackup() {
 		return "", nil
 	}
+	backupConfig := *s.config
+	password, err := backupConfig.EncryptionPassword()
+	if err != nil {
+		s.recordError(err)
+		return "", err
+	}
 
-	location := s.config.GetLocation()
+	location := backupConfig.GetLocation()
 
 	// Ensure backup directory exists
 	if err := os.MkdirAll(location, 0700); err != nil {
 		s.recordError(fmt.Errorf("create backup dir: %w", err))
 		return "", fmt.Errorf("create backup dir: %w", err)
 	}
-	location, err := filepath.EvalSymlinks(location)
+	location, err = filepath.EvalSymlinks(location)
 	if err == nil {
 		location, err = filepath.Abs(location)
 	}
@@ -329,19 +344,13 @@ func (s *BackupScheduler) CreateBackup() (string, error) {
 	opts.IncludeHealth = true
 	opts.IncludeDatabase = true
 	opts.IncludeSyncConfig = true
+	opts.Encrypt = backupConfig.Encrypt
+	opts.Password = password
 
 	result, err := exporter.Export(opts)
 	if err != nil {
 		s.recordError(fmt.Errorf("create backup: %w", err))
 		return "", fmt.Errorf("create backup: %w", err)
-	}
-
-	// Exercise the same manifest, checksum, and path validation as recovery
-	// before this archive can displace an older recovery copy. The destinations
-	// are private and dry-run never publishes imported credentials.
-	if err := verifyBackupRecovery(result.OutputPath, staging); err != nil {
-		s.recordError(fmt.Errorf("verify backup: %w", err))
-		return "", fmt.Errorf("verify backup: %w", err)
 	}
 
 	checksum, err := bundle.ComputeFileChecksum(result.OutputPath, bundle.AlgorithmSHA256)
@@ -350,12 +359,60 @@ func (s *BackupScheduler) CreateBackup() (string, error) {
 		return "", fmt.Errorf("checksum backup: %w", err)
 	}
 	created := time.Now().UTC()
-	backupPath, err := publishScheduledBackup(result.OutputPath, location, created, rand.Reader)
+	record := BackupRecord{Path: result.OutputPath, CreatedAt: created, Size: result.CompressedSize, SHA256: checksum, Encrypted: opts.Encrypt}
+	if opts.Encrypt {
+		metadata, metaErr := os.Stat(result.OutputPath + ".meta")
+		if metaErr == nil {
+			record.MetadataSize = metadata.Size()
+			record.MetadataSHA256, metaErr = bundle.ComputeFileChecksum(result.OutputPath+".meta", bundle.AlgorithmSHA256)
+		}
+		if metaErr != nil {
+			s.recordError(fmt.Errorf("checksum backup metadata: %w", metaErr))
+			return "", fmt.Errorf("checksum backup metadata: %w", metaErr)
+		}
+	}
+	prepared := verifiedBackup{record: record}
+	prepared.info, err = verifyBackupArtifact(record.Path, record.Size, record.SHA256)
+	if err == nil && record.Encrypted {
+		prepared.meta, err = verifyBackupArtifact(record.Path+".meta", record.MetadataSize, record.MetadataSHA256)
+	}
+	if err != nil {
+		s.recordError(fmt.Errorf("capture prepared backup: %w", err))
+		return "", fmt.Errorf("capture prepared backup: %w", err)
+	}
+	// Authenticate the exact captured bytes before publication; recovery must
+	// succeed without modifying any real destination. File identities and
+	// digests stay bound through publication, including the required sidecar.
+	if err := verifyBackupRecovery(result.OutputPath, staging, password); err != nil {
+		s.recordError(fmt.Errorf("verify backup: %w", err))
+		return "", fmt.Errorf("verify backup: %w", err)
+	}
+	if err := prepared.checkArtifacts(); err != nil {
+		s.recordError(fmt.Errorf("prepared backup changed: %w", err))
+		return "", fmt.Errorf("prepared backup changed: %w", err)
+	}
+	var backupPath string
+	if opts.Encrypt {
+		backupPath, err = publishEncryptedScheduledBackup(result.OutputPath, location, created, rand.Reader)
+	} else {
+		backupPath, err = publishScheduledBackup(result.OutputPath, location, created, rand.Reader)
+	}
 	if err != nil {
 		s.recordError(fmt.Errorf("publish backup: %w", err))
-		return "", fmt.Errorf("publish backup: %w", err)
+		return backupPath, fmt.Errorf("publish backup: %w", err)
 	}
-	record := BackupRecord{Path: backupPath, CreatedAt: created, Size: result.CompressedSize, SHA256: checksum}
+	record.Path = backupPath
+	prepared.record = record
+	if record.Encrypted {
+		prepared.dir, err = inspectEncryptedBackupDirectory(backupPath)
+	}
+	if err == nil {
+		err = prepared.checkUnchanged()
+	}
+	if err != nil {
+		s.recordError(fmt.Errorf("published backup changed: %w", err))
+		return backupPath, fmt.Errorf("published backup changed: %w", err)
+	}
 
 	// Update state
 	s.mu.Lock()
@@ -381,12 +438,75 @@ func (s *BackupScheduler) CreateBackup() (string, error) {
 	s.logger.Printf("Created automatic backup: %s", backupPath)
 
 	// Rotate old backups
-	if err := s.rotateBackups(); err != nil {
+	if err := s.rotateBackups(password); err != nil {
 		s.recordError(fmt.Errorf("rotate backups: %w", err))
 		s.logger.Printf("Warning: failed to rotate backups: %v", err)
 	}
 
 	return backupPath, nil
+}
+
+// Publish ciphertext and its required decryption metadata together. A private
+// directory rename is the publication boundary: observers can never discover
+// a completed archive whose sidecar has not landed. Keep the ordinary bundle
+// filename inside it so existing import commands need no new archive format.
+func publishEncryptedScheduledBackup(stagedPath, location string, created time.Time, entropy io.Reader) (string, error) {
+	prepared, err := os.MkdirTemp(location, ".caam-auto-encrypted-*")
+	if err != nil {
+		return "", err
+	}
+	owned, err := os.Lstat(prepared)
+	if err != nil {
+		return "", err
+	}
+	if !owned.IsDir() {
+		return "", errors.New("encrypted backup staging directory changed")
+	}
+	cleanup := true
+	defer func() {
+		if !cleanup {
+			return
+		}
+		current, err := os.Lstat(prepared)
+		if err == nil && current.IsDir() && os.SameFile(owned, current) {
+			_ = os.RemoveAll(prepared)
+		}
+	}()
+	for _, suffix := range []string{"", ".meta"} {
+		if err := os.Link(stagedPath+suffix, filepath.Join(prepared, encryptedBackupFilename)+suffix); err != nil {
+			return "", fmt.Errorf("prepare encrypted backup: %w", err)
+		}
+	}
+	if err := syncBackupDirectory(prepared); err != nil {
+		return "", err
+	}
+	for attempt := 0; attempt < 16; attempt++ {
+		var id [16]byte
+		if _, err := io.ReadFull(entropy, id[:]); err != nil {
+			return "", fmt.Errorf("generate backup name: %w", err)
+		}
+		current, err := os.Lstat(prepared)
+		if err != nil || !current.IsDir() || !os.SameFile(owned, current) {
+			return "", errors.New("encrypted backup staging directory changed")
+		}
+		name := automaticBackupPrefix + created.UTC().Format(automaticBackupTimeFormat) + "_" + hex.EncodeToString(id[:])
+		destination := filepath.Join(location, name)
+		if err := fsutil.RenameNoReplace(prepared, destination); err != nil {
+			if os.IsExist(err) {
+				continue
+			}
+			return "", err
+		}
+		cleanup = false // The old temporary name no longer belongs to this operation.
+		path := filepath.Join(destination, encryptedBackupFilename)
+		if err := syncBackupDirectory(location); err != nil {
+			// The whole pair stays recoverable, but an unacknowledged publication
+			// must not gain ownership or authorize retention of older backups.
+			return path, err
+		}
+		return path, nil
+	}
+	return "", errors.New("cannot reserve an unused encrypted backup name")
 }
 
 // publishScheduledBackup atomically creates a new name for a completed archive.
@@ -430,9 +550,10 @@ func syncBackupDirectory(path string) error {
 	return dir.Sync()
 }
 
-func verifyBackupRecovery(path, staging string) error {
+func verifyBackupRecovery(path, staging, password string) error {
 	_, err := (&bundle.VaultImporter{BundlePath: path}).Import(&bundle.ImportOptions{
 		DryRun:       true,
+		Password:     password,
 		Mode:         bundle.ImportModeReplace,
 		VaultPath:    filepath.Join(staging, "verify", "vault"),
 		ConfigPath:   filepath.Join(staging, "verify", "config.json"),
@@ -460,12 +581,16 @@ func (s *BackupScheduler) recordError(err error) {
 func (s *BackupScheduler) RotateBackups() error {
 	s.operationMu.Lock()
 	defer s.operationMu.Unlock()
-	return s.rotateBackups()
+	password, err := s.config.EncryptionPassword()
+	if err != nil {
+		return err
+	}
+	return s.rotateBackups(password)
 }
 
-func (s *BackupScheduler) rotateBackups() error {
+func (s *BackupScheduler) rotateBackups(password string) error {
 	keepLast := s.config.GetKeepLast()
-	backups, err := s.verifiedBackups()
+	backups, err := s.verifiedBackups(password)
 	if err != nil {
 		return err
 	}
@@ -477,14 +602,32 @@ func (s *BackupScheduler) rotateBackups() error {
 	var failures []error
 	for i := len(backups) - 1; i >= keepLast; i-- {
 		backup := backups[i]
-		current, err := os.Lstat(backup.record.Path)
-		if err != nil || !sameBackupFile(backup.info, current) {
+		if err := backup.checkUnchanged(); err != nil {
 			// A missing or replaced path is no longer ours to remove.
+			continue
+		}
+		for _, retained := range backups[:keepLast] {
+			if err := retained.checkUnchanged(); err != nil {
+				return errors.Join(append(failures, fmt.Errorf("retained recovery backup changed; stopping retention: %w", err))...)
+			}
+		}
+		if err := backup.checkGeneration(); err != nil {
 			continue
 		}
 		if err := os.Remove(backup.record.Path); err != nil {
 			failures = append(failures, fmt.Errorf("remove %s: %w", filepath.Base(backup.record.Path), err))
 			continue
+		}
+		if backup.record.Encrypted {
+			if err := os.Remove(backup.record.Path + ".meta"); err != nil {
+				failures = append(failures, fmt.Errorf("remove backup metadata: %w", err))
+				continue
+			}
+			// Remove only the now-empty owned directory, never a recursively
+			// traversed path that could contain an independently added file.
+			if err := os.Remove(filepath.Dir(backup.record.Path)); err != nil {
+				failures = append(failures, fmt.Errorf("remove backup directory: %w", err))
+			}
 		}
 		removed[backup.record.Path] = true
 		s.logger.Printf("Deleted old automatic backup: %s", filepath.Base(backup.record.Path))
@@ -519,7 +662,11 @@ func (s *BackupScheduler) GetState() BackupState {
 // ListBackups returns verified automatic backups owned by this scheduler.
 // Legacy and manual archives remain on disk but are outside retention.
 func (s *BackupScheduler) ListBackups() ([]BackupInfo, error) {
-	verified, err := s.verifiedBackups()
+	password, err := s.config.EncryptionPassword()
+	if err != nil {
+		return nil, err
+	}
+	verified, err := s.verifiedBackups(password)
 	if err != nil {
 		return nil, err
 	}
@@ -530,6 +677,7 @@ func (s *BackupScheduler) ListBackups() ([]BackupInfo, error) {
 			Path:      backup.record.Path,
 			Size:      backup.record.Size,
 			CreatedAt: backup.record.CreatedAt,
+			Encrypted: backup.record.Encrypted,
 		})
 	}
 	return backups, nil
@@ -538,9 +686,11 @@ func (s *BackupScheduler) ListBackups() ([]BackupInfo, error) {
 type verifiedBackup struct {
 	record BackupRecord
 	info   os.FileInfo
+	meta   os.FileInfo
+	dir    os.FileInfo
 }
 
-func (s *BackupScheduler) verifiedBackups() ([]verifiedBackup, error) {
+func (s *BackupScheduler) verifiedBackups(password string) ([]verifiedBackup, error) {
 	location, err := filepath.EvalSymlinks(s.config.GetLocation())
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -567,26 +717,41 @@ func (s *BackupScheduler) verifiedBackups() ([]verifiedBackup, error) {
 		if counts[record.Path] != 1 || !validBackupRecord(record, location) {
 			continue
 		}
-		info, err := verifyBackupRecord(record)
+		backup, err := verifyBackupRecord(record, password)
 		if err != nil {
 			s.logger.Printf("Preserving unverified automatic backup %s: %v", filepath.Base(record.Path), err)
 			continue
 		}
-		backups = append(backups, verifiedBackup{record: record, info: info})
+		backups = append(backups, backup)
 	}
 
 	return backups, nil
 }
 
 func validBackupRecord(record BackupRecord, location string) bool {
-	if !filepath.IsAbs(record.Path) || filepath.Clean(record.Path) != record.Path || filepath.Dir(record.Path) != location || record.Size <= 0 || record.CreatedAt.IsZero() {
+	if !filepath.IsAbs(record.Path) || filepath.Clean(record.Path) != record.Path || record.Size <= 0 || record.CreatedAt.IsZero() {
 		return false
 	}
 	name := filepath.Base(record.Path)
-	if !strings.HasPrefix(name, automaticBackupPrefix) || !strings.HasSuffix(name, ".zip") {
+	if record.Encrypted {
+		if name != encryptedBackupFilename || filepath.Dir(filepath.Dir(record.Path)) != location || record.MetadataSize <= 0 || record.MetadataSize > 16<<10 {
+			return false
+		}
+		checksum, err := hex.DecodeString(record.MetadataSHA256)
+		if err != nil || len(checksum) != sha256.Size {
+			return false
+		}
+		name = filepath.Base(filepath.Dir(record.Path))
+	} else {
+		if filepath.Dir(record.Path) != location || !strings.HasSuffix(name, ".zip") || record.MetadataSize != 0 || record.MetadataSHA256 != "" {
+			return false
+		}
+		name = strings.TrimSuffix(name, ".zip")
+	}
+	if !strings.HasPrefix(name, automaticBackupPrefix) {
 		return false
 	}
-	parts := strings.Split(strings.TrimSuffix(strings.TrimPrefix(name, automaticBackupPrefix), ".zip"), "_")
+	parts := strings.Split(strings.TrimPrefix(name, automaticBackupPrefix), "_")
 	if len(parts) != 2 || len(parts[1]) != 32 {
 		return false
 	}
@@ -601,15 +766,116 @@ func validBackupRecord(record BackupRecord, location string) bool {
 	return err == nil && len(checksum) == sha256.Size
 }
 
-func verifyBackupRecord(record BackupRecord) (os.FileInfo, error) {
-	before, err := os.Lstat(record.Path)
+func verifyBackupRecord(record BackupRecord, password string) (verifiedBackup, error) {
+	backup := verifiedBackup{record: record}
+	var err error
+	if record.Encrypted {
+		if password == "" {
+			return backup, errors.New("encrypted archive requires its original password")
+		}
+		backup.dir, err = inspectEncryptedBackupDirectory(record.Path)
+		if err != nil {
+			return backup, err
+		}
+		backup.meta, err = verifyBackupArtifact(record.Path+".meta", record.MetadataSize, record.MetadataSHA256)
+		if err != nil {
+			return backup, fmt.Errorf("encryption metadata: %w", err)
+		}
+	}
+	backup.info, err = verifyBackupArtifact(record.Path, record.Size, record.SHA256)
+	if err != nil {
+		return backup, err
+	}
+	staging, err := os.MkdirTemp("", "caam-backup-verify-*")
+	if err != nil {
+		return backup, err
+	}
+	defer os.RemoveAll(staging)
+	if err := verifyBackupRecovery(record.Path, staging, password); err != nil {
+		return backup, fmt.Errorf("archive is not recoverable: %w", err)
+	}
+	if err := backup.checkUnchanged(); err != nil {
+		return backup, err
+	}
+	return backup, nil
+}
+
+// Refuse redirected or extended pair directories. Retention never owns files
+// that an operator placed alongside an automatic encrypted backup.
+func inspectEncryptedBackupDirectory(path string) (os.FileInfo, error) {
+	dir := filepath.Dir(path)
+	info, err := os.Lstat(dir)
 	if err != nil {
 		return nil, err
 	}
-	if !before.Mode().IsRegular() || before.Size() != record.Size {
+	if !info.IsDir() {
+		return nil, errors.New("encrypted backup directory changed")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	if len(entries) != 2 || entries[0].Name() != encryptedBackupFilename || entries[1].Name() != encryptedBackupFilename+".meta" {
+		return nil, errors.New("encrypted backup directory contains unexpected files")
+	}
+	after, err := os.Lstat(dir)
+	if err != nil || !after.IsDir() || !os.SameFile(info, after) {
+		return nil, errors.New("encrypted backup directory changed")
+	}
+	return after, nil
+}
+
+func (backup verifiedBackup) checkUnchanged() error {
+	if err := backup.checkArtifacts(); err != nil {
+		return err
+	}
+	return backup.checkGeneration()
+}
+
+// Repeat cheap path-generation checks after hashing either a candidate or the
+// retained recovery set. A replaced directory or file never inherits deletion
+// authority merely because an earlier read saw matching bytes.
+func (backup verifiedBackup) checkGeneration() error {
+	if backup.record.Encrypted {
+		dir, err := inspectEncryptedBackupDirectory(backup.record.Path)
+		if err != nil || backup.dir == nil || !os.SameFile(backup.dir, dir) {
+			return errors.New("encrypted backup directory changed")
+		}
+		meta, err := os.Lstat(backup.record.Path + ".meta")
+		if err != nil || !sameBackupFile(backup.meta, meta) {
+			return errors.New("encryption metadata changed")
+		}
+	}
+	info, err := os.Lstat(backup.record.Path)
+	if err != nil || !sameBackupFile(backup.info, info) {
+		return errors.New("file changed since backup verification")
+	}
+	return nil
+}
+
+func (backup verifiedBackup) checkArtifacts() error {
+	if backup.record.Encrypted {
+		meta, err := verifyBackupArtifact(backup.record.Path+".meta", backup.record.MetadataSize, backup.record.MetadataSHA256)
+		if err != nil || !sameBackupFile(backup.meta, meta) {
+			return errors.New("encryption metadata changed")
+		}
+	}
+	info, err := verifyBackupArtifact(backup.record.Path, backup.record.Size, backup.record.SHA256)
+	if err != nil || !sameBackupFile(backup.info, info) {
+		return errors.New("file changed since backup verification")
+	}
+	return nil
+}
+
+func verifyBackupArtifact(path string, size int64, checksum string) (os.FileInfo, error) {
+	before, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !before.Mode().IsRegular() || before.Size() != size {
 		return nil, fmt.Errorf("file type or size changed")
 	}
-	f, err := os.Open(record.Path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
@@ -625,18 +891,10 @@ func verifyBackupRecord(record BackupRecord) (os.FileInfo, error) {
 	if _, err := io.Copy(hash, f); err != nil {
 		return nil, err
 	}
-	if hex.EncodeToString(hash.Sum(nil)) != record.SHA256 {
+	if hex.EncodeToString(hash.Sum(nil)) != checksum {
 		return nil, fmt.Errorf("file changed since backup publication")
 	}
-	staging, err := os.MkdirTemp("", "caam-backup-verify-*")
-	if err != nil {
-		return nil, err
-	}
-	defer os.RemoveAll(staging)
-	if err := verifyBackupRecovery(record.Path, staging); err != nil {
-		return nil, fmt.Errorf("archive is not recoverable: %w", err)
-	}
-	after, err := os.Lstat(record.Path)
+	after, err := os.Lstat(path)
 	if err != nil {
 		return nil, err
 	}
@@ -656,4 +914,5 @@ type BackupInfo struct {
 	Path      string    `json:"path"`
 	Size      int64     `json:"size"`
 	CreatedAt time.Time `json:"created_at"`
+	Encrypted bool      `json:"encrypted"`
 }

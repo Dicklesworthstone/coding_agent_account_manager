@@ -2,8 +2,10 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"time"
 )
 
@@ -25,6 +27,41 @@ type BackupConfig struct {
 	// Location is the directory where backups are stored.
 	// Default: ~/.caam-backups
 	Location string `json:"location,omitempty"`
+
+	// Encrypt protects scheduled archives with the existing bundle format.
+	// PasswordEnv names a variable in the daemon's environment, never its value.
+	Encrypt     bool   `json:"encrypt,omitempty"`
+	PasswordEnv string `json:"password_env,omitempty"`
+}
+
+var backupPasswordEnvironment = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// ValidateEncryption checks saved configuration without reading a secret. It
+// can be configured before the variable is supplied to the daemon service.
+func (c *BackupConfig) ValidateEncryption() error {
+	if c.PasswordEnv != "" && !backupPasswordEnvironment.MatchString(c.PasswordEnv) {
+		return fmt.Errorf("backup password_env must be an environment variable name")
+	}
+	if c.Encrypt && c.PasswordEnv == "" {
+		return fmt.Errorf("encrypted scheduled backups require password_env")
+	}
+	return nil
+}
+
+// EncryptionPassword resolves the secret for one operation. Never persist or
+// log the returned value, and never fall back to plaintext when it is missing.
+func (c *BackupConfig) EncryptionPassword() (string, error) {
+	if err := c.ValidateEncryption(); err != nil {
+		return "", err
+	}
+	if !c.Encrypt {
+		return "", nil
+	}
+	password := os.Getenv(c.PasswordEnv)
+	if password == "" {
+		return "", fmt.Errorf("encrypted scheduled backups require a nonempty %s in the daemon environment", c.PasswordEnv)
+	}
+	return password, nil
 }
 
 // DefaultBackupConfig returns a BackupConfig with sensible defaults.

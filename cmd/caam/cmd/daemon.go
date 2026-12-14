@@ -85,6 +85,8 @@ func init() {
 	daemonAutoBackupCmd.Flags().Duration("interval", 7*24*time.Hour, "time between backups (minimum 1h)")
 	daemonAutoBackupCmd.Flags().Int("keep", 5, "number of backups to keep")
 	daemonAutoBackupCmd.Flags().String("location", "", "directory for backup archives (default ~/.caam-backups)")
+	daemonAutoBackupCmd.Flags().Bool("encrypt", false, "encrypt scheduled archives (use --encrypt=false to disable)")
+	daemonAutoBackupCmd.Flags().String("password-env", "", "name of the daemon environment variable containing the backup passphrase")
 
 	// Start flags
 	daemonStartCmd.Flags().Bool("fg", false, "run in foreground (don't daemonize)")
@@ -463,6 +465,11 @@ func printAutoBackupStatus(out io.Writer, st daemon.BackupStatus, daemonRunning 
 		return
 	}
 	fmt.Fprintf(out, "Auto-backup: every %s, keeping %d, in %s\n", st.IntervalText, st.KeepLast, st.Location)
+	if st.Encrypted {
+		fmt.Fprintf(out, "  Encryption: AES-256-GCM (passphrase from daemon environment variable %s)\n", st.PasswordEnv)
+	} else {
+		fmt.Fprintln(out, "  Encryption: disabled")
+	}
 	if st.LastBackup.IsZero() {
 		fmt.Fprintln(out, "  Last backup: never")
 	} else {
@@ -497,8 +504,16 @@ Examples:
   caam daemon auto-backup                         # Show status
   caam daemon auto-backup --enable                # Weekly, keep 5
   caam daemon auto-backup --enable --interval 24h --keep 7
+  caam daemon auto-backup --enable --encrypt --password-env CAAM_BACKUP_PASSWORD
   caam daemon auto-backup --location ~/Backups/caam
   caam daemon auto-backup --disable
+
+Encryption stores only the environment variable's name. Supply its nonempty
+value to the daemon process before starting it. Missing passphrases stop backup
+creation and retention; the daemon never falls back to plaintext. Each encrypted
+archive and its required .meta sidecar are published together in a private
+directory. Keep both files when moving a backup for recovery. Archives encrypted
+with an earlier passphrase are preserved when the current one cannot open them.
 
 A running daemon picks up changes when restarted:
   caam daemon stop && caam daemon start`,
@@ -558,8 +573,25 @@ func runDaemonAutoBackup(cmd *cobra.Command, args []string) error {
 		cfg.Backup.Location = location
 		changed = true
 	}
+	if cmd.Flags().Changed("encrypt") {
+		cfg.Backup.Encrypt, _ = cmd.Flags().GetBool("encrypt")
+		if !cfg.Backup.Encrypt && !cmd.Flags().Changed("password-env") {
+			cfg.Backup.PasswordEnv = ""
+		}
+		changed = true
+	}
+	if cmd.Flags().Changed("password-env") {
+		if !cfg.Backup.Encrypt {
+			return fmt.Errorf("--password-env requires encrypted backups; use --encrypt")
+		}
+		cfg.Backup.PasswordEnv, _ = cmd.Flags().GetString("password-env")
+		changed = true
+	}
 
 	if changed {
+		if err := cfg.Backup.ValidateEncryption(); err != nil {
+			return fmt.Errorf("invalid backup encryption settings: %w", err)
+		}
 		if err := cfg.Save(); err != nil {
 			return fmt.Errorf("save config: %w", err)
 		}
