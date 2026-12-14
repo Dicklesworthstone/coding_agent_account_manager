@@ -153,6 +153,9 @@ var accountID = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9._:-]{0,255}$`)
 
 var errInventory = errors.New("invalid or ambiguous OpenCode V2 account inventory")
 
+// ErrSelectionChanged means a caller's selection is no longer current.
+var ErrSelectionChanged = errors.New("OpenCode selection changed, inspect the current accounts before retrying")
+
 // Disallow duplicate fields (including case aliases accepted by Go structs)
 // before interpreting either a selection or an exported credential.
 func validAccountJSON(data []byte) bool {
@@ -266,9 +269,31 @@ func selectable(accounts []Account, integration, id string) (Account, error) {
 
 // Switch selects a stored credential by exact ID, never by a label or index.
 func (a *Accounts) Switch(ctx context.Context, integration, id string) error {
+	return a.switchAccount(ctx, integration, id, nil)
+}
+
+// SwitchIfCurrent binds a delayed choice (such as a dashboard confirmation)
+// to the account that was active when the choice was made.
+func (a *Accounts) SwitchIfCurrent(ctx context.Context, integration, id, activeID string) error {
+	return a.switchAccount(ctx, integration, id, &activeID)
+}
+
+func (a *Accounts) switchAccount(ctx context.Context, integration, id string, expected *string) error {
 	accounts, err := a.List(ctx)
 	if err != nil {
 		return err
+	}
+	if expected != nil {
+		active := ""
+		for _, row := range accounts {
+			if row.Integration == integration && row.Active {
+				active = row.ID
+				break
+			}
+		}
+		if *expected != active {
+			return ErrSelectionChanged
+		}
 	}
 	target, err := selectable(accounts, integration, id)
 	if err != nil || target.Active {

@@ -113,6 +113,12 @@ esac`)
 			t.Fatal("accepted a label, option, or nonexistent credential")
 		}
 	}
+	if err := a.SwitchIfCurrent(ctx, "openai", "cred_new", "different"); !errors.Is(err, ErrSelectionChanged) {
+		t.Fatalf("accepted a stale active ID: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(a.home, "switched")); !os.IsNotExist(err) {
+		t.Fatal("stale switch reached provider")
+	}
 	for range 2 {
 		if err := a.Switch(ctx, "openai", "cred_new"); err != nil {
 			t.Fatal(err)
@@ -215,6 +221,28 @@ import)
 *) exit 1;;
 esac`
 	from, to := fakeAccounts(t, source), fakeAccounts(t, destination)
+	for _, stale := range []AccountSelection{
+		{SourceID: "new"},
+		{SourceID: "unused", DestinationID: "old"},
+		{SourceID: "new", DestinationID: "different"},
+	} {
+		if _, err := TransferIfCurrent(t.Context(), from, to, "ai", stale); !errors.Is(err, ErrSelectionChanged) {
+			t.Fatalf("accepted a stale transfer: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(to.home, "input")); !os.IsNotExist(err) {
+			t.Fatal("stale transfer attempted import")
+		}
+	}
+	t.Run("changed destination before import", func(t *testing.T) {
+		script := strings.Replace(destination, "'list --format json')", `'list --format json')
+  if test -e seen; then : > imported; fi
+  : > seen`, 1)
+		target := fakeAccounts(t, script)
+		_, err := TransferIfCurrent(t.Context(), from, target, "ai", AccountSelection{SourceID: "new", DestinationID: "old"})
+		if !errors.Is(err, ErrSelectionChanged) {
+			t.Fatalf("accepted an intervening import: %v", err)
+		}
+	})
 	for range 2 {
 		id, err := TransferSelected(t.Context(), from, to, "ai")
 		if err != nil || id != "new" {
@@ -265,4 +293,31 @@ esac`
 			t.Fatal("published stale login")
 		}
 	})
+}
+
+func TestTransferToEnvironmentOnlyDestination(t *testing.T) {
+	const stored = `
+case "$*" in
+  'list --format json') echo '[{"id":"ai","connections":[{"type":"credential","id":"key1","method":"key"},{"type":"env","name":"AI_KEY"}]}]';;
+  'export ai') echo '[{"integrationID":"ai","id":"key1","label":"key","active":true,"value":{"type":"key","key":"SYNTHETIC"}}]';;
+  *) exit 2;;
+esac`
+	const empty = `
+if ! test -e input; then
+  case "$*" in
+    'list --format json') echo '[{"id":"ai","connections":[{"type":"env","name":"AI_KEY"}]}]';;
+    'export ai') echo '[]';;
+    'import') cat >input;;
+    *) exit 1;;
+  esac
+  exit 0
+fi
+`
+	source, target := fakeAccounts(t, stored), fakeAccounts(t, empty+stored)
+	if _, err := TransferSelected(t.Context(), target, source, "ai"); err == nil {
+		t.Fatal("transferred an environment-only login")
+	}
+	if id, err := TransferIfCurrent(t.Context(), source, target, "ai", AccountSelection{SourceID: "key1"}); err != nil || id != "key1" {
+		t.Fatalf("could not seed the first stored account: %s %v", id, err)
+	}
 }

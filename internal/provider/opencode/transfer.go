@@ -58,9 +58,12 @@ func (a *Accounts) inspect(ctx context.Context, integration string) (selection, 
 		if row.Integration != integration {
 			continue
 		}
-		if row.Shared || row.Active && row.Method == "env" {
-			return s, errors.New("cannot transfer an environment or shared OpenCode selection")
+		if row.Shared {
+			return s, errors.New("cannot independently transfer a shared OpenCode selection")
 		}
+		// Environment-only connections are not stored credentials. They
+		// cannot supply a source, but an empty destination may have them.
+		// OpenCode gives its stored connections precedence after import.
 		if row.ID != "" {
 			local[row.ID] = row
 		}
@@ -107,9 +110,31 @@ func (s selection) matches(c credential) bool {
 // previous selection. Verify both steps through the native API. Never use
 // logout as a rollback: it can revoke the source's grant.
 func TransferSelected(ctx context.Context, from, to *Accounts, integration string) (id string, err error) {
+	return transferSelected(ctx, from, to, integration, nil)
+}
+
+// AccountSelection identifies the two selected stored accounts the operator
+// saw. An empty DestinationID means no stored selection at the destination.
+type AccountSelection struct {
+	SourceID      string
+	DestinationID string
+}
+
+// TransferIfCurrent rejects stale choices before either import or switch.
+func TransferIfCurrent(ctx context.Context, from, to *Accounts, integration string, expected AccountSelection) (string, error) {
+	if !accountID.MatchString(expected.SourceID) || expected.DestinationID != "" && !accountID.MatchString(expected.DestinationID) {
+		return "", ErrSelectionChanged
+	}
+	return transferSelected(ctx, from, to, integration, &expected)
+}
+
+func transferSelected(ctx context.Context, from, to *Accounts, integration string, expected *AccountSelection) (id string, err error) {
 	source, err := from.inspect(ctx, integration)
 	if err != nil {
 		return "", fmt.Errorf("inspect source: %w", err)
+	}
+	if expected != nil && source.active != expected.SourceID {
+		return "", ErrSelectionChanged
 	}
 	selected, found := source.byID[source.active]
 	if !found || !selected.portable() {
@@ -118,6 +143,9 @@ func TransferSelected(ctx context.Context, from, to *Accounts, integration strin
 	dest, err := to.inspect(ctx, integration)
 	if err != nil {
 		return "", fmt.Errorf("inspect destination: %w", err)
+	}
+	if expected != nil && dest.active != expected.DestinationID {
+		return "", ErrSelectionChanged
 	}
 	_, exists := dest.byID[selected.ID]
 	if exists && !dest.matches(selected) {
@@ -129,7 +157,7 @@ func TransferSelected(ctx context.Context, from, to *Accounts, integration strin
 			return err
 		}
 		if current.active != selected.ID || !current.matches(selected) {
-			return errors.New("selected OpenCode credential changed during transfer")
+			return ErrSelectionChanged
 		}
 		return nil
 	}
@@ -143,6 +171,15 @@ func TransferSelected(ctx context.Context, from, to *Accounts, integration strin
 		}
 	}()
 	if !exists {
+		// Exporting and checking the source can take several seconds. Avoid
+		// importing into a destination that changed during that interval.
+		before, err := to.inspect(ctx, integration)
+		if err != nil {
+			return "", err
+		}
+		if !reflect.DeepEqual(before, dest) {
+			return "", ErrSelectionChanged
+		}
 		payload, err := json.Marshal([]credential{selected})
 		if err != nil {
 			return "", errInventory
@@ -172,7 +209,7 @@ func TransferSelected(ctx context.Context, from, to *Accounts, integration strin
 			return "", err
 		}
 		modified = true
-		if err := to.Switch(ctx, integration, selected.ID); err != nil {
+		if err := to.SwitchIfCurrent(ctx, integration, selected.ID, current.active); err != nil {
 			return "", err
 		}
 		current, err = to.inspect(ctx, integration)
