@@ -391,6 +391,278 @@ func TestVaultSourceRejectsExpiredAccessDespiteRenewal(t *testing.T) {
 	}
 }
 
+func TestVaultNativeGrantFormatsDeliverOnlySelectedAccess(t *testing.T) {
+	future := time.Now().Add(time.Hour).Truncate(time.Second)
+	for _, tt := range []struct {
+		name, tool, file, access string
+		data                     []byte
+		expiry                   time.Time
+	}{
+		{
+			name: "grok-flat", tool: "grok", file: "auth.json", access: "synthetic-grok-access", expiry: future,
+			data: leaseVaultJSON(t, map[string]any{"access_token": "synthetic-grok-access", "refresh_token": "synthetic-private-renewal", "expires_at": future.Unix(), "email": "private@example.test"}),
+		},
+		{
+			name: "grok-keyed", tool: "grok", file: "auth.json", access: "synthetic-grok-keyed-access", expiry: future,
+			data: leaseVaultJSON(t, map[string]any{"https://issuer.example.test::client": map[string]any{"key": "synthetic-grok-keyed-access", "refresh_token": "synthetic-private-renewal", "expires_at": future.Format(time.RFC3339)}}),
+		},
+		{
+			name: "grok-camel", tool: "grok", file: "auth.json", access: "synthetic-grok-camel-access", expiry: future,
+			data: leaseVaultJSON(t, map[string]any{"accessToken": "synthetic-grok-camel-access", "refreshToken": "synthetic-private-renewal", "expiresAt": future.UnixMilli()}),
+		},
+		{
+			name: "agy-nested", tool: "agy", file: "antigravity-oauth-token", access: "synthetic-agy-access", expiry: future,
+			data: leaseVaultJSON(t, map[string]any{"auth_method": "oauth-personal", "id_token_email": "private@example.test", "token": map[string]any{"access_token": "synthetic-agy-access", "refresh_token": "synthetic-private-renewal", "expiry": future.Format(time.RFC3339)}}),
+		},
+		{
+			name: "agy-flat", tool: "agy", file: "antigravity-oauth-token", access: "synthetic-agy-flat-access", expiry: future,
+			data: leaseVaultJSON(t, map[string]any{"accessToken": "synthetic-agy-flat-access", "refreshToken": "synthetic-private-renewal", "expiresAt": future.UnixMilli()}),
+		},
+		{
+			name: "agy-string-field", tool: "agy", file: "antigravity-oauth-token", access: "synthetic-agy-string-access", expiry: future,
+			data: leaseVaultJSON(t, map[string]any{"token": "synthetic-agy-string-access", "expiry": future.Format(time.RFC3339)}),
+		},
+		{
+			name: "agy-opaque", tool: "agy", file: "antigravity-oauth-token", access: "synthetic-agy-opaque-access",
+			data: []byte("synthetic-agy-opaque-access\n"),
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, tt.tool, "private-profile", tt.file)
+			writeLeaseVaultFile(t, path, tt.data)
+			if tt.tool == "grok" {
+				writeLeaseVaultFile(t, filepath.Join(filepath.Dir(path), "config.toml"), []byte("unrelated = 'synthetic-private-config'\n"))
+			} else {
+				writeLeaseVaultFile(t, filepath.Join(filepath.Dir(path), "oauth_creds.json"), []byte(`{"access_token":"synthetic-other-gemini-access"}`))
+				writeLeaseVaultFile(t, filepath.Join(filepath.Dir(path), "google_accounts.json"), []byte(`{"active":"other@example.test"}`))
+			}
+			before, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			source := leaseVaultSource(t, root, tt.tool, "private-profile", "")
+			snapshot, err := source.Capture(context.Background(), "primary")
+			if err != nil {
+				t.Fatal(err)
+			}
+			credential := snapshot.Credential()
+			var values map[string]string
+			if json.Unmarshal(credential.Bytes(), &values) != nil ||
+				!reflect.DeepEqual(values, map[string]string{"access_token": tt.access}) ||
+				credential.Provider() != tt.tool || credential.Method() != "oauth" ||
+				!snapshot.ExpiresAt().Equal(tt.expiry) {
+				t.Fatalf("wrong selected native grant: provider=%s method=%s expiry=%s", credential.Provider(), credential.Method(), snapshot.ExpiresAt())
+			}
+			pool, err := New(Config{Scope: "tenant", Pool: tt.tool, Accounts: []string{"primary"}, Purposes: []string{"completion"}, MaxTTL: time.Minute}, source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				if err := pool.Shutdown(ctx); err != nil {
+					t.Error(err)
+				}
+			})
+			deadline := time.Now().Add(30 * time.Second)
+			lease, err := pool.Acquire(context.Background(), Request{RequestID: "work", AccountID: "primary", Purpose: "completion", Deadline: deadline})
+			if err != nil || !lease.ExpiresAt.Equal(deadline) {
+				t.Fatalf("native grant could not enter bounded lease lifecycle: %v", err)
+			}
+			if err := pool.Use(context.Background(), lease, func(_ context.Context, selected Credential) error {
+				if !bytes.Equal(selected.Bytes(), credential.Bytes()) {
+					t.Error("lease delivered a different selected native grant")
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			diagnostics := fmt.Sprintf("%v %#v %v %#v %v %#v", source, source, snapshot, snapshot, credential, credential)
+			for _, marker := range []string{root, tt.access, "synthetic-private", "private@example.test", "private-profile"} {
+				if strings.Contains(diagnostics, marker) {
+					t.Fatal("native grant diagnostics exposed private source material")
+				}
+			}
+			after, readErr := os.ReadFile(path)
+			afterInfo, statErr := os.Stat(path)
+			if readErr != nil || statErr != nil || !bytes.Equal(after, tt.data) ||
+				!os.SameFile(before, afterInfo) || !before.ModTime().Equal(afterInfo.ModTime()) {
+				t.Fatal("leasing mutated the selected native grant")
+			}
+		})
+	}
+}
+
+func TestVaultNativeGrantRefusesAmbiguousOrMissingAuthority(t *testing.T) {
+	for _, tt := range []struct{ name, tool, file, data string }{
+		{"grok-multiple-grants", "grok", "auth.json", `{"issuer-a":{"key":"synthetic-a"},"issuer-b":{"key":"synthetic-b"}}`},
+		{"grok-conflicting-alias", "grok", "auth.json", `{"key":"synthetic-a","access_token":"synthetic-b"}`},
+		{"grok-duplicate-key", "grok", "auth.json", `{"access_token":"synthetic-a","access_token":"synthetic-b"}`},
+		{"grok-case-shadow", "grok", "auth.json", `{"access_token":"synthetic-a","ACCESS_TOKEN":"synthetic-b"}`},
+		{"grok-keyed-shadow", "grok", "auth.json", `{"issuer":{"key":"synthetic-a","KEY":"synthetic-b"}}`},
+		{"grok-deployment-key", "grok", "auth.json", `{"access_token":"synthetic-a","deployment_key":"synthetic-other"}`},
+		{"grok-api-key", "grok", "auth.json", `{"api_key":"synthetic-a"}`},
+		{"grok-renewal-only", "grok", "auth.json", `{"refresh_token":"synthetic-a"}`},
+		{"grok-invalid-expiry", "grok", "auth.json", `{"key":"synthetic-a","expires_at":"tomorrow"}`},
+		{"grok-null-expiry", "grok", "auth.json", `{"key":"synthetic-a","expires_at":null}`},
+		{"grok-expiry-shadow", "grok", "auth.json", `{"key":"synthetic-a","expires_at":4102444800,"EXPIRES_AT":1}`},
+		{"grok-wrong-filename", "grok", "Auth.json", `{"key":"synthetic-a"}`},
+		{"agy-mixed-grants", "agy", "antigravity-oauth-token", `{"access_token":"synthetic-a","token":{"access_token":"synthetic-b"}}`},
+		{"agy-conflicting-alias", "agy", "antigravity-oauth-token", `{"token":{"access_token":"synthetic-a","accessToken":"synthetic-b"}}`},
+		{"agy-renewal-only", "agy", "antigravity-oauth-token", `{"refresh_token":"synthetic-a"}`},
+		{"agy-shared-gemini-only", "agy", "oauth_creds.json", `{"access_token":"synthetic-other-gemini"}`},
+		{"agy-api-key", "agy", "antigravity-oauth-token", `{"access_token":"synthetic-a","apiKey":"synthetic-other"}`},
+		{"agy-duplicate-grant", "agy", "antigravity-oauth-token", `{"token":{"access_token":"synthetic-a"},"token":{"access_token":"synthetic-b"}}`},
+		{"agy-case-shadow", "agy", "antigravity-oauth-token", `{"token":{"access_token":"synthetic-a","ACCESS_TOKEN":"synthetic-b"}}`},
+		{"agy-root-shadow", "agy", "antigravity-oauth-token", `{"token":{"access_token":"synthetic-a"},"TOKEN":{"access_token":"synthetic-b"}}`},
+		{"agy-null-expiry", "agy", "antigravity-oauth-token", `{"access_token":"synthetic-a","expiry":null}`},
+		{"agy-invalid-expiry", "agy", "antigravity-oauth-token", `{"token":{"access_token":"synthetic-a","expiry":"tomorrow"}}`},
+		{"agy-invalid-opaque", "agy", "antigravity-oauth-token", "synthetic-a synthetic-b"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeLeaseVaultFile(t, filepath.Join(root, tt.tool, "private-profile", tt.file), []byte(tt.data))
+			source := leaseVaultSource(t, root, tt.tool, "private-profile", "")
+			if _, err := source.Capture(context.Background(), "primary"); !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("invalid native source was admitted: %v", err)
+			} else if strings.Contains(err.Error(), "synthetic-") || strings.Contains(err.Error(), root) || strings.Contains(err.Error(), "private-profile") {
+				t.Fatal("native source error exposed credential or location")
+			}
+		})
+	}
+}
+
+func TestVaultNativeGrantDeadlinesBoundAccessWithoutRenewal(t *testing.T) {
+	future := time.Now().Add(time.Hour).Truncate(time.Second)
+	past := time.Now().Add(-time.Hour).Truncate(time.Second)
+	for _, tt := range []struct {
+		name, tool, file string
+		data             []byte
+		expiry           time.Time
+		expired          bool
+	}{
+		{"grok-expired-with-renewal", "grok", "auth.json", leaseVaultJSON(t, map[string]any{"key": "synthetic-access", "refresh_token": "synthetic-renewal", "expires_at": past.Unix()}), past, true},
+		{"grok-earlier-alias", "grok", "auth.json", leaseVaultJSON(t, map[string]any{"key": "synthetic-access", "expires_at": future.Unix(), "expiresAt": past.UnixMilli()}), past, true},
+		{"grok-earlier-jwt", "grok", "auth.json", leaseVaultJSON(t, map[string]any{"key": leaseVaultJWT(t, past), "expires_at": future.Unix()}), past, true},
+		{"grok-relative-unknown", "grok", "auth.json", leaseVaultJSON(t, map[string]any{"key": "synthetic-access", "expires_in": 3600}), time.Time{}, false},
+		{"grok-relative-issued", "grok", "auth.json", leaseVaultJSON(t, map[string]any{"key": "synthetic-access", "issued_at": future.Add(-time.Hour).Unix(), "expires_in": 3600}), future, false},
+		{"agy-expired-with-renewal", "agy", "antigravity-oauth-token", leaseVaultJSON(t, map[string]any{"token": map[string]any{"access_token": "synthetic-access", "refresh_token": "synthetic-renewal", "expiry": past.Format(time.RFC3339)}}), past, true},
+		{"agy-earlier-alias", "agy", "antigravity-oauth-token", leaseVaultJSON(t, map[string]any{"access_token": "synthetic-access", "expires_at": future.Unix(), "expiry": past.Format(time.RFC3339)}), past, true},
+		{"agy-earlier-jwt", "agy", "antigravity-oauth-token", leaseVaultJSON(t, map[string]any{"token": map[string]any{"access_token": leaseVaultJWT(t, past), "expiry": future.Format(time.RFC3339)}}), past, true},
+		{"agy-opaque-jwt", "agy", "antigravity-oauth-token", []byte(leaseVaultJWT(t, past)), past, true},
+		{"agy-relative-unknown", "agy", "antigravity-oauth-token", leaseVaultJSON(t, map[string]any{"token": map[string]any{"access_token": "synthetic-access", "expires_in": 3600}}), time.Time{}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeLeaseVaultFile(t, filepath.Join(root, tt.tool, "saved", tt.file), tt.data)
+			source := leaseVaultSource(t, root, tt.tool, "saved", "")
+			snapshot, err := source.Capture(context.Background(), "primary")
+			if tt.expired {
+				if !errors.Is(err, ErrExpired) {
+					t.Fatalf("known expired native access was not refused: %v", err)
+				}
+				return
+			}
+			if err != nil || !snapshot.ExpiresAt().Equal(tt.expiry) {
+				t.Fatalf("native access lifetime was not tied to its issuance: %v", err)
+			}
+		})
+	}
+}
+
+func TestVaultNativeGrantRechecksRejectionAndSourceGeneration(t *testing.T) {
+	for _, tool := range []string{"grok", "agy"} {
+		t.Run(tool, func(t *testing.T) {
+			file := "auth.json"
+			if tool == "agy" {
+				file = "antigravity-oauth-token"
+			}
+			grant := func(access, renewal string) []byte {
+				return leaseVaultJSON(t, map[string]any{"access_token": access, "refresh_token": renewal, "expires_at": time.Now().Add(time.Hour).Unix()})
+			}
+			root, native := t.TempDir(), t.TempDir()
+			t.Setenv("HOME", native)
+			t.Setenv("GROK_HOME", filepath.Join(native, ".grok"))
+			t.Setenv("GEMINI_HOME", filepath.Join(native, ".gemini"))
+			t.Setenv("GROK_DEPLOYMENT_KEY", "synthetic-ambient-key")
+			t.Setenv("GEMINI_API_KEY", "synthetic-ambient-key")
+			nativePath := filepath.Join(native, ".grok", file)
+			if tool == "agy" {
+				nativePath = filepath.Join(native, ".gemini", "antigravity-cli", file)
+			}
+			nativeData := grant("synthetic-native-access", "synthetic-native-renewal")
+			writeLeaseVaultFile(t, nativePath, nativeData)
+			nativeInfo, err := os.Stat(nativePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(root, tool, "saved", file)
+			original := grant("synthetic-selected-access", "synthetic-selected-renewal")
+			writeLeaseVaultFile(t, path, original)
+			healthPath := filepath.Join(t.TempDir(), "health.json")
+			source := leaseVaultSource(t, root, tool, "saved", healthPath)
+			snapshot, err := source.Capture(context.Background(), "primary")
+			if err != nil {
+				t.Fatal(err)
+			}
+			reference, err := health.ParseCredentialExpiry(tool, file, original)
+			if err != nil || reference == nil || reference.Fingerprint == "" || reference.Fingerprint != snapshot.(*vaultSnapshot).fingerprint {
+				t.Fatalf("native lease rejection identity disagrees with shared health: %v", err)
+			}
+			store := health.NewStorage(healthPath)
+			if err := store.RecordProviderVerification(tool, "saved", health.ProviderVerification{Fingerprint: reference.Fingerprint, Reason: "access_token_rejected", At: time.Now()}); err != nil {
+				t.Fatal(err)
+			}
+			if err := snapshot.Check(context.Background()); !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("new provider rejection was not honored: %v", err)
+			}
+			if _, err := source.Capture(context.Background(), "primary"); !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("rejected grant was reacquired: %v", err)
+			}
+			replacement := grant("synthetic-replacement-access", "synthetic-replacement-renewal")
+			writeLeaseVaultFile(t, path, replacement)
+			successor, err := source.Capture(context.Background(), "primary")
+			if err != nil {
+				t.Fatalf("old rejection poisoned a replacement grant: %v", err)
+			}
+			if err := snapshot.Check(context.Background()); !errors.Is(err, ErrStale) {
+				t.Fatalf("old source generation survived replacement: %v", err)
+			}
+			pool, err := New(Config{Scope: "tenant", Pool: tool, Accounts: []string{"primary"}, Purposes: []string{"completion"}, MaxTTL: time.Minute}, source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				if err := pool.Shutdown(ctx); err != nil {
+					t.Error(err)
+				}
+			})
+			lease, err := pool.Acquire(context.Background(), Request{RequestID: "work", Purpose: "completion", AccountID: "primary", Deadline: time.Now().Add(30 * time.Second)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = pool.Use(context.Background(), lease, func(_ context.Context, _ Credential) error {
+				writeLeaseVaultFile(t, path, grant("synthetic-independent-access", "synthetic-independent-renewal"))
+				return nil
+			})
+			if !errors.Is(err, ErrStale) {
+				t.Fatalf("work acknowledged a replaced native grant: %v", err)
+			}
+			if err := successor.Check(context.Background()); !errors.Is(err, ErrStale) {
+				t.Fatalf("changed successor remained available: %v", err)
+			}
+			after, readErr := os.ReadFile(nativePath)
+			afterInfo, statErr := os.Stat(nativePath)
+			if readErr != nil || statErr != nil || !bytes.Equal(after, nativeData) || !os.SameFile(nativeInfo, afterInfo) || !nativeInfo.ModTime().Equal(afterInfo.ModTime()) {
+				t.Fatal("saved-source operations changed native account state")
+			}
+		})
+	}
+}
+
 func TestVaultSnapshotRejectsIdenticalByteReplacement(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "codex", "saved", "auth.json")
@@ -539,7 +811,7 @@ func TestVaultSourceRefusesUnsupportedSourcesAndPrivateErrors(t *testing.T) {
 	root := t.TempDir()
 	for _, accounts := range []map[string]VaultAccount{
 		nil,
-		{"primary": {Provider: "grok", Profile: "saved"}},
+		{"primary": {Provider: "opencode", Profile: "saved"}},
 		{"primary": {Provider: "codex", Profile: "../outside"}},
 		{"primary": {Provider: "codex", Profile: "_original"}},
 		{"outside/primary": {Provider: "codex", Profile: "saved"}},

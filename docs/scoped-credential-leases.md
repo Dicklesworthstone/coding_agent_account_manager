@@ -165,6 +165,8 @@ The built-in vault source emits a small access-only JSON document through
 | Gemini selected saved API key | `api-key` | `api_key` |
 | Cursor saved session | `session` | `access_token` |
 | Cursor selected saved API key | `api-key` | `api_key` |
+| Grok single native OAuth grant in `auth.json` | `oauth` | `access_token` |
+| Antigravity file-backed `antigravity-oauth-token` | `oauth` | `access_token` |
 
 Renewal tokens, ID tokens, cached credentials for an unselected method, settings,
 helper commands, and account labels are omitted. The source uses existing
@@ -182,9 +184,21 @@ a selected key is ambiguous and is refused. Key leases use the same persisted
 verification fingerprint as CAAM's active Claude verifier: changing unrelated
 settings cannot clear a rejection, while replacing the key starts a new grant.
 
+Grok supports one flat or keyed native OAuth grant. Antigravity supports its
+flat, nested and opaque native token formats. Their machine configuration and
+shared Google caches cannot select or supplement a credential. Ambiguous
+grants, conflicting aliases, duplicate fields and noncanonical field casing
+are refused. Each known selected access deadline, including an access JWT's
+expiry, can shorten the lease; ID-token expiry is not an access deadline.
+Relative lifetimes require a captured issuance timestamp and never start at
+inspection time. A saved renewal token does not make expired access usable.
+Provider rejection checks retain the existing health fingerprint semantics;
+an opaque Antigravity grant with an unknown fingerprint cannot clear a stored
+rejection merely because it cannot be fingerprinted.
+
 Unsupported selections fail closed. This initial adapter does not serve
 legacy Claude OAuth sources or helpers, external Vertex ADC, native keychain-only accounts,
-Grok, Antigravity, or OpenCode's database. Those providers' existing CLI
+Grok API/deployment keys, or OpenCode's database. Those providers' existing CLI
 features remain available through their established routes.
 
 The source detects changes before delivery and after callback completion.

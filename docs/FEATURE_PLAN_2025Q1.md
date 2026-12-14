@@ -988,14 +988,21 @@ cannot restore an earlier account. Cooldown and automatic failover remain
 inside the authorized pool. Revocation, expiry, rotation and shutdown cancel
 pending uses, and shutdown joins admitted source work as well as callbacks.
 
-The read-only vault adapter captures Claude OAuth, Codex OAuth/API keys, Gemini
-saved OAuth/API keys, and Cursor sessions/API keys. It shares saved-auth
+The read-only vault adapter captures Claude OAuth/API keys, Codex OAuth/API keys,
+Gemini saved OAuth/API keys, Cursor sessions/API keys, Grok OAuth grants and
+Antigravity native tokens. It shares saved-auth
 selection, captured file generation checks, Claude ownership validation,
 consumed-renewal evidence, and credential expiry/fingerprints with the existing
 subsystems. Optional explicit health evidence rejects a grant already refused
 by its provider. Ambiguous credential and evidence fields fail closed.
 Only selected access material reaches trusted host callbacks; refresh tokens,
 ID tokens, settings, labels and default diagnostic rendering stay private.
+Grok and Antigravity use the same single-grant validators as isolated snapshots
+and guarded synchronization. Lease expiry is bounded by every known selected
+access deadline, including access-token JWT expiry, and relative lifetimes need
+a captured issuance time. Machine configuration and shared Google caches cannot
+choose another account. These providers participate in the same scoped replay,
+cooldown, failover and source-generation checks as the other saved accounts.
 
 This route does not activate or renew accounts, read ambient credentials or
 keychains, or mutate shared native state. Existing CLI profile modes retain

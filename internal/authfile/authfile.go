@@ -3423,7 +3423,8 @@ func (v *Vault) geminiProfileIdentity(profileDir string) string {
 // ReadCapturedCredential selects authentication from caller-captured saved
 // files without reading paths, consulting native stores or changing the input.
 // It uses the same selector and shape checks as ReadProfileCredential for
-// Claude, Codex, Gemini and Cursor. The caller owns source-generation and
+// Claude, Codex, Gemini and Cursor, and the strict single-grant validators for
+// Grok and Antigravity. The caller owns source-generation and
 // account-ownership checks; selection alone does not verify either one.
 //
 // Keys must be basenames. Gemini's older OAuth filename is normalized only
@@ -3431,7 +3432,7 @@ func (v *Vault) geminiProfileIdentity(profileDir string) string {
 // A selected Vertex method is reported without opening its external ADC.
 func ReadCapturedCredential(tool string, files map[string][]byte) (name, method string, data []byte, err error) {
 	switch tool {
-	case "claude", "codex", "gemini", "cursor":
+	case "claude", "codex", "gemini", "cursor", "grok", "agy":
 	default:
 		return "", "", nil, ErrInvalidCredentials
 	}
@@ -3442,6 +3443,24 @@ func ReadCapturedCredential(tool string, files map[string][]byte) (name, method 
 			return "", "", nil, ErrInvalidCredentials
 		}
 		captured[name] = data
+	}
+	// These providers have one authoritative native artifact. Machine
+	// configuration and shared Google caches cannot supply a missing grant or
+	// select between several accounts. Share the same strict shape checks as
+	// isolated snapshots and guarded peer transfer.
+	if tool == "grok" || tool == "agy" {
+		name, validate := "auth.json", ValidateGrokOAuthGrant
+		if tool == "agy" {
+			name, validate = agyTokenFile, ValidateAgyGrant
+		}
+		data, present := captured[name]
+		if !present {
+			return "", "", nil, ErrNoCredentials
+		}
+		if err := validate(data); err != nil {
+			return "", "", nil, fmt.Errorf("%w: invalid captured native grant", ErrInvalidCredentials)
+		}
+		return name, "oauth", append([]byte(nil), data...), nil
 	}
 	if tool == "gemini" {
 		if _, present := captured["oauth_creds.json"]; !present {

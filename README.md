@@ -182,8 +182,9 @@ cooldowns, and availability remain inside that sharing scope. This route reads
 captured credentials without switching native authentication files or changing
 the process environment.
 
-The saved-source adapter supports Claude OAuth, Codex and Gemini OAuth/API keys,
-and Cursor sessions/API keys. It delivers only the selected access material,
+The saved-source adapter supports Claude, Codex and Gemini OAuth/API keys,
+Cursor sessions/API keys, Grok OAuth grants, and Antigravity native tokens.
+It delivers only the selected access material,
 checks source generations before and after use, and supports replay protection,
 revocation, and cancellation-aware shutdown. See the
 [embedding guide](docs/scoped-credential-leases.md) for construction, supported

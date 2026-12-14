@@ -1617,10 +1617,62 @@ func ParseCapturedExpiry(provider, name string, data []byte) (*ExpiryInfo, error
 		if _, err := capturedExpiryObject(data, "accessToken", "apiKey"); err != nil {
 			return nil, err
 		}
+	case "grok":
+		if name != "auth.json" {
+			return nil, ErrNoExpiry
+		}
+		if authfile.ValidateGrokOAuthGrant(data) != nil {
+			return nil, fmt.Errorf("%w: invalid captured Grok grant", authfile.ErrInvalidCredentials)
+		}
+		root, err := capturedNativeExpiryObject(data)
+		if err != nil {
+			return nil, err
+		}
+		_, key := root["key"]
+		_, snake := root["access_token"]
+		_, camel := root["accessToken"]
+		if !key && !snake && !camel {
+			// Validation above established exactly one dynamic native entry.
+			for _, grant := range root {
+				if _, err := capturedNativeExpiryObject(grant); err != nil {
+					return nil, err
+				}
+			}
+		}
+	case "agy":
+		if name != "antigravity-oauth-token" {
+			return nil, ErrNoExpiry
+		}
+		if authfile.ValidateAgyGrant(data) != nil {
+			return nil, fmt.Errorf("%w: invalid captured Antigravity grant", authfile.ErrInvalidCredentials)
+		}
+		if bytes.TrimSpace(data)[0] != '{' {
+			// Native opaque grants have no health fingerprint today. Keep it
+			// unknown so existing rejection evidence remains conservative.
+			return nil, ErrNoExpiry
+		}
+		root, err := capturedNativeExpiryObject(data)
+		if err != nil {
+			return nil, err
+		}
+		if grant := bytes.TrimSpace(root["token"]); len(grant) > 0 && grant[0] == '{' {
+			if _, err := capturedNativeExpiryObject(grant); err != nil {
+				return nil, err
+			}
+		}
 	default:
 		return nil, ErrNoExpiry
 	}
 	return ParseCredentialExpiry(provider, name, data)
+}
+
+func capturedNativeExpiryObject(data []byte) (map[string]json.RawMessage, error) {
+	return capturedExpiryObject(data, "key", "access_token", "accessToken", "token",
+		"refresh_token", "refreshToken", "id_token", "idToken", "auth_mode", "auth_method",
+		"api_key", "apiKey", "deployment_key", "deploymentKey", "GROK_DEPLOYMENT_KEY", "GEMINI_API_KEY",
+		"expires_at", "expiresAt", "expires", "expiry_date", "expiry", "expires_in", "expiresIn",
+		"issued_at", "issuedTime", "token_type", "tokenType", "client_id", "clientId", "client_secret",
+		"clientSecret", "id_token_email", "email", "user_id", "account_id", "accountId")
 }
 
 // Typed JSON decoders accept case variants and merge duplicate objects. Native

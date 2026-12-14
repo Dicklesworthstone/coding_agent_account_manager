@@ -3,11 +3,13 @@ package credentiallease
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -41,8 +43,9 @@ type vaultSource struct {
 // Supported sources are Claude's canonical .credentials.json OAuth grant and
 // unambiguous directly stored API keys,
 // Codex OAuth and API keys, Gemini saved OAuth and API keys, and Cursor's
-// auth.json sessions and API keys. Helpers, external ADC, native keychains,
-// legacy Claude OAuth sources, Grok, Antigravity and OpenCode are unsupported.
+// auth.json sessions and API keys. Grok's single native OAuth grant and
+// Antigravity's saved native token are also supported. Helpers, external ADC,
+// native keychains, legacy Claude OAuth sources and OpenCode are unsupported.
 //
 // Credential.Bytes contains normalized JSON with api_key, or access_token
 // and an optional account_id for Codex workspace routing. It never contains
@@ -73,7 +76,7 @@ func NewVaultSource(root string, accounts map[string]VaultAccount, healthPath st
 			return nil, ErrInvalidRequest
 		}
 		switch account.Provider {
-		case "claude", "codex", "gemini", "cursor":
+		case "claude", "codex", "gemini", "cursor", "grok", "agy":
 		default:
 			return nil, ErrInvalidRequest
 		}
@@ -190,6 +193,17 @@ func readCapturedVaultFiles(tree *vaulttransfer.Snapshot, tool string) (map[stri
 		names = []string{"settings.json", "oauth_creds.json", ".env"}
 	case "cursor":
 		names = []string{"auth.json", "cli-config.json"}
+	case "grok":
+		names = []string{"auth.json"}
+	case "agy":
+		names = []string{"antigravity-oauth-token"}
+	}
+	if tool == "grok" || tool == "agy" {
+		for _, entry := range tree.Entries() {
+			if strings.EqualFold(entry.Name, names[0]) && entry.Name != names[0] {
+				return nil, ErrUnavailable
+			}
+		}
 	}
 	files := make(map[string][]byte, len(names))
 	for _, name := range names {
@@ -476,6 +490,13 @@ func selectedVaultCredential(tool, name, method string, data []byte, files map[s
 				expiry = claims.ExpiresAt
 			}
 		}
+	case "grok", "agy":
+		var err error
+		access, expiry, err = selectedVaultNativeAccess(tool, data)
+		if err != nil {
+			return Credential{}, expiry, "", ErrUnavailable
+		}
+		method = "oauth"
 	default:
 		return Credential{}, expiry, "", ErrUnavailable
 	}
@@ -499,6 +520,180 @@ func selectedVaultCredential(tool, name, method string, data []byte, files map[s
 		return Credential{}, expiry, "", ErrUnavailable
 	}
 	return NewCredential(tool, method, normalized), expiry, fingerprint, nil
+}
+
+// Selection has already passed the native single-grant validator. Interpret
+// only that grant, never Grok configuration, sibling Google credentials, or an
+// identity token. Health applies its strict case checks separately before the
+// resulting snapshot can be returned to a caller.
+func selectedVaultNativeAccess(tool string, data []byte) (string, time.Time, error) {
+	trimmed := bytes.TrimSpace(data)
+	if tool == "agy" && len(trimmed) > 0 && trimmed[0] != '{' {
+		access := string(trimmed)
+		expiry, err := vaultNativeAccessExpiry(nil, access)
+		return access, expiry, err
+	}
+	root, err := vaultJSONObject(data)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	grant := root
+	keys := []string{"access_token", "accessToken", "token"}
+	if tool == "grok" {
+		keys = []string{"key", "access_token", "accessToken"}
+		flat := false
+		for _, key := range keys {
+			if _, present := root[key]; present {
+				flat = true
+			}
+		}
+		if !flat {
+			if len(root) != 1 {
+				return "", time.Time{}, ErrUnavailable
+			}
+			for _, raw := range root {
+				grant, err = vaultJSONObject(raw)
+			}
+		}
+	} else if raw := bytes.TrimSpace(root["token"]); len(raw) > 0 && raw[0] == '{' {
+		grant, err = vaultJSONObject(raw)
+	}
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	var access string
+	for _, key := range keys {
+		raw, present := grant[key]
+		if !present || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			continue
+		}
+		var value string
+		if json.Unmarshal(raw, &value) != nil {
+			return "", time.Time{}, ErrUnavailable
+		}
+		value = strings.TrimSpace(value)
+		if value != "" {
+			if access != "" && access != value {
+				return "", time.Time{}, ErrUnavailable
+			}
+			access = value
+		}
+	}
+	if access == "" {
+		return "", time.Time{}, ErrUnavailable
+	}
+	expiry, err := vaultNativeAccessExpiry(grant, access)
+	return access, expiry, err
+}
+
+// Access-only leases cannot rely on a native CLI renewing the grant. Each
+// declared absolute access deadline and the access JWT may shorten the lease;
+// an expired alias cannot be hidden behind a later one. Relative lifetimes
+// count only with a captured issuance timestamp, never with the read time.
+func vaultNativeAccessExpiry(grant map[string]json.RawMessage, access string) (time.Time, error) {
+	var expiry time.Time
+	bound := func(candidate time.Time) {
+		if !candidate.IsZero() && (expiry.IsZero() || candidate.Before(expiry)) {
+			expiry = candidate
+		}
+	}
+	for _, key := range []string{"expires_at", "expiresAt", "expires", "expiry_date", "expiry"} {
+		if raw, present := grant[key]; present {
+			candidate, err := vaultNativeAbsoluteExpiry(key, raw)
+			if err != nil {
+				return time.Time{}, err
+			}
+			bound(candidate)
+		}
+	}
+	var issued time.Time
+	for _, key := range []string{"issued_at", "issuedTime"} {
+		if raw, present := grant[key]; present {
+			candidate, err := vaultNativeAbsoluteExpiry(key, raw)
+			if err != nil {
+				return time.Time{}, err
+			}
+			if issued.IsZero() || candidate.Before(issued) {
+				issued = candidate
+			}
+		}
+	}
+	for _, key := range []string{"expires_in", "expiresIn"} {
+		if raw, present := grant[key]; present {
+			var number json.Number
+			if json.Unmarshal(raw, &number) != nil {
+				return time.Time{}, ErrUnavailable
+			}
+			seconds, err := number.Int64()
+			const maxLifetime = int64((1<<63 - 1) / time.Second)
+			if err != nil || seconds <= 0 || seconds > maxLifetime {
+				return time.Time{}, ErrUnavailable
+			}
+			if !issued.IsZero() {
+				candidate := issued.Add(time.Duration(seconds) * time.Second)
+				if candidate.UTC().Year() > 9999 {
+					return time.Time{}, ErrUnavailable
+				}
+				bound(candidate)
+			}
+		}
+	}
+	jwtExpiry, err := vaultNativeJWTExpiry(access)
+	if err != nil {
+		return time.Time{}, err
+	}
+	bound(jwtExpiry)
+	return expiry, nil
+}
+
+func vaultNativeAbsoluteExpiry(key string, raw json.RawMessage) (time.Time, error) {
+	// Native Grok also writes numeric strings. Normalize their representation
+	// before using the shared bounded seconds/milliseconds parser.
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		text = strings.TrimSpace(text)
+		if number, err := strconv.ParseInt(text, 10, 64); err == nil {
+			raw = []byte(strconv.FormatInt(number, 10))
+		} else {
+			raw, _ = json.Marshal(text)
+		}
+	}
+	expiry, err := authfile.GeminiCredentialExpiry(key, raw)
+	if err != nil {
+		return time.Time{}, ErrUnavailable
+	}
+	return expiry, nil
+}
+
+func vaultNativeJWTExpiry(access string) (time.Time, error) {
+	parts := strings.Split(access, ".")
+	if len(parts) != 3 {
+		return time.Time{}, nil
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		payload, err = base64.URLEncoding.DecodeString(parts[1])
+	}
+	if err != nil || !bytes.HasPrefix(bytes.TrimSpace(payload), []byte("{")) {
+		return time.Time{}, nil // Dots alone do not make an opaque token a JWT.
+	}
+	claims, err := vaultJSONObject(payload)
+	if err != nil || vaultShadowedFields(claims, "exp") {
+		return time.Time{}, ErrUnavailable
+	}
+	raw, present := claims["exp"]
+	if !present {
+		return time.Time{}, nil
+	}
+	var number json.Number
+	if json.Unmarshal(raw, &number) != nil {
+		return time.Time{}, ErrUnavailable
+	}
+	seconds, err := number.Int64()
+	if err != nil || seconds <= 0 || seconds > 253402300799 {
+		return time.Time{}, ErrUnavailable
+	}
+	return time.Unix(seconds, 0), nil
 }
 
 // A primary OAuth file does not override Claude's preserved settings. Share the
