@@ -198,6 +198,54 @@ func TestMonitorLiveCommandMeasuresOnlySelectedNativeGrant(t *testing.T) {
 	require.NoError(t, before.Check(), "live monitor wrote credentials, health metadata, or a usage database")
 }
 
+func TestMonitorLiveCommandMeasuresRenewedAntigravity(t *testing.T) {
+	setupAgyQuotaProfiles(t)
+	root := t.TempDir()
+	t.Setenv("CAAM_HOME", filepath.Join(root, "caam"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "data"))
+	t.Setenv("HOME", filepath.Join(root, "native"))
+	t.Setenv("GEMINI_HOME", filepath.Join(root, "native", "gemini"))
+	v := authfile.NewVault(authfile.DefaultVaultPath())
+	files := authfile.AntigravityAuthFiles()
+	for path, body := range map[string]string{
+		v.BackupPath("agy", "work", "antigravity-oauth-token"): `{"token":{"access_token":"synthetic-old-ready","refresh_token":"synthetic-renewal","expiry":"2000-01-01T00:00:00Z"},"id_token_email":"ready@example.invalid"}`,
+		files.Files[0].Path: `{"token":{"access_token":"synthetic-ready-renewed","refresh_token":"synthetic-renewal","expiry":"2099-01-01T00:00:00Z"},"id_token_email":"ready@example.invalid"}`,
+		v.BackupPath("agy", "other", "antigravity-oauth-token"): `{"token":{"access_token":"synthetic-unselected","refresh_token":"other-renewal"}}`,
+	} {
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0700))
+		require.NoError(t, os.WriteFile(path, []byte(body), 0600))
+	}
+	before, err := vaulttransfer.Capture(root)
+	require.NoError(t, err)
+	cmd := &cobra.Command{Use: "caam", PersistentPreRunE: func(*cobra.Command, []string) error {
+		t.Error("live monitoring ran parent credential migration or warnings")
+		return nil
+	}}
+	cmd.AddCommand(newMonitorCommand())
+	cmd.SetContext(t.Context())
+	var output bytes.Buffer
+	cmd.SetOut(&output)
+	cmd.SetErr(&output)
+	cmd.SetArgs([]string{"monitor", "--source", "live", "--provider", "antigravity", "--profile", "work", "--format", "json", "--once"})
+	require.NoError(t, cmd.Execute())
+	var response struct {
+		Profiles []struct {
+			Provider string  `json:"provider"`
+			Name     string  `json:"profile_name"`
+			Source   string  `json:"credential_source"`
+			Used     float64 `json:"usage_percent"`
+		} `json:"profiles"`
+	}
+	require.NoError(t, json.Unmarshal(output.Bytes(), &response))
+	require.Len(t, response.Profiles, 1)
+	assert.Equal(t, "agy", response.Profiles[0].Provider)
+	assert.Equal(t, "work", response.Profiles[0].Name)
+	assert.Equal(t, "live", response.Profiles[0].Source)
+	assert.Equal(t, 100.0, response.Profiles[0].Used, "model-specific exhaustion must remain visible")
+	assert.NotContains(t, output.String(), "synthetic-")
+	require.NoError(t, before.Check(), "live monitor wrote credentials, health metadata, or a usage database")
+}
+
 func TestE2E_MonitorTableFormat(t *testing.T) {
 	h := testutil.NewHarness(t)
 	defer h.Close()

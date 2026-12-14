@@ -75,7 +75,7 @@ func TestQuotaRouteRequiresExplicitBoundedAuthorizedRequest(t *testing.T) {
 		`{"source":"vault","credential_source":"live","tool":"codex","profiles":["work","other"]}`,
 		`{"source":"vault","credential_source":"live","tool":"grok","profiles":["work"]}`,
 		`{"source":"vault","credential_source":"live","tool":"cursor","profiles":["work"]}`,
-		`{"source":"vault","credential_source":"live","tool":"agy","profiles":["work"]}`,
+		`{"source":"vault","credential_source":"live","tool":"agy","profiles":["work","other"]}`,
 		`{"source":"vault","tool":"codex","profiles":["work"],"token":"synthetic-secret"}`,
 		valid + ` {}`,
 		`{"source":"vault","tool":"codex","profiles":["` + strings.Repeat("x", 17000) + `"]}`,
@@ -180,6 +180,95 @@ func TestQuotaRoutePropagatesLiveRequestCancellation(t *testing.T) {
 	row := result.Results[0]
 	if row.Code != "quota_canceled" || row.Status != "unavailable" || row.HeadroomPercent != nil || len(row.Windows) != 0 || len(h.quotaSlots) != 0 || len(server.eventCh) != 0 {
 		t.Fatalf("HTTP cancellation retained capacity or leaked work: %+v", row)
+	}
+}
+
+func TestQuotaRouteMeasuresRenewedAntigravityAndRejectsMismatch(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("native Antigravity quota requires Linux or macOS file-backed credentials")
+	}
+	h, files := apiLiveQuotaFixture(t, "agy")
+	h.quotaFetch = func(context.Context, *usage.SavedQuotaCredential) (*usage.UsageInfo, error) {
+		t.Error("live Antigravity read fell back to saved access")
+		return nil, errors.New("unexpected saved fetch")
+	}
+	binDir := t.TempDir()
+	calls, captured := filepath.Join(t.TempDir(), "calls"), filepath.Join(t.TempDir(), "capture")
+	t.Setenv("CAAM_API_QUOTA_CALLS", calls)
+	t.Setenv("CAAM_API_QUOTA_CAPTURE", captured)
+	t.Setenv("GEMINI_API_KEY", "synthetic-ambient-key")
+	const script = `#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "$CAAM_API_QUOTA_CALLS"
+if [ "$1" = --version ]; then
+  [ ! -e "$GEMINI_HOME/antigravity-cli/antigravity-oauth-token" ] || exit 81
+  printf '%s\n' '1.5.22'
+  exit 0
+fi
+[ "$*" = 'usage --output-format json' ] || exit 82
+[ -z "${GEMINI_API_KEY-}" ] || exit 83
+[ "${AGY_CLI_FORCE_FILE_TOKEN_STORAGE-}" = 1 ] || exit 84
+cat "$GEMINI_HOME/antigravity-cli/antigravity-oauth-token" > "$CAAM_API_QUOTA_CAPTURE"
+printf '%s\n' '{"status":"SUCCESS","num_turns":0,"usage":{"total_tokens":0},"command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.25,"reset_time":"2099-01-01T00:00:00Z"},{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.1,"reset_time":"2099-01-08T00:00:00Z"}]}]}}}'
+`
+	if err := os.WriteFile(filepath.Join(binDir, "agy"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	// Shared Google state cannot supplement or select Antigravity's login.
+	for _, spec := range files.Files[1:] {
+		writeAPIActivationFile(t, spec.Path, []byte(`{"access_token":"synthetic-google-decoy"}`))
+	}
+	server, err := NewServer(Config{TokenPath: filepath.Join(t.TempDir(), "api-token")}, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, scenario := range []string{"measured", "mismatch", "canceled"} {
+		if scenario == "mismatch" {
+			writeAPIActivationFile(t, files.Files[0].Path, []byte(`{"token":{"access_token":"synthetic-other-access","refresh_token":"synthetic-other-renewal","expiry":"2099-01-01T00:00:00Z"},"id_token_email":"seat@example.invalid"}`))
+		}
+		before, err := vaulttransfer.Capture(filepath.Dir(h.vault.BasePath()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		if scenario == "canceled" {
+			cancel()
+		}
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/actions/quota", strings.NewReader(`{"source":"vault","credential_source":"live","tool":"agy","profiles":["work"]}`)).WithContext(ctx)
+		r.Header.Set("Authorization", "Bearer "+server.Token())
+		w := httptest.NewRecorder()
+		server.handler().ServeHTTP(w, r)
+		cancel()
+		var result QuotaResponse
+		if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" || json.Unmarshal(w.Body.Bytes(), &result) != nil || result.CredentialSource != "live" || result.Tool != "agy" || len(result.Results) != 1 {
+			t.Fatalf("Antigravity live route lost provenance: %d %s", w.Code, w.Body.String())
+		}
+		row := result.Results[0]
+		if scenario == "measured" {
+			if row.Status != "ok" || row.HeadroomPercent == nil || *row.HeadroomPercent != 10 || len(row.Windows) != 2 {
+				t.Fatalf("Antigravity native quota was not measured: %+v", row)
+			}
+		} else {
+			want := "credential_mismatch"
+			if scenario == "canceled" {
+				want = "quota_canceled"
+			}
+			if row.Status != "unavailable" || row.Code != want || row.HeadroomPercent != nil || len(row.Windows) != 0 {
+				t.Fatalf("invalid live request retained quota: %+v", row)
+			}
+		}
+		invocations, err := os.ReadFile(calls)
+		if err != nil || string(invocations) != "--version\nusage --output-format json\n" || before.Check() != nil || len(server.eventCh) != 0 || len(h.quotaSlots) != 0 {
+			t.Fatal("live request changed sources, probed a mismatch/canceled selection, or retained work")
+		}
+		if strings.Contains(w.Body.String(), "synthetic-") || strings.Contains(w.Body.String(), filepath.Dir(h.vault.BasePath())) {
+			t.Fatal("HTTP quota response disclosed credentials or private paths")
+		}
+	}
+	staged, err := os.ReadFile(captured)
+	if err != nil || !strings.Contains(string(staged), "synthetic-live-access") || strings.Contains(string(staged), "renewal") || strings.Contains(string(staged), "decoy") {
+		t.Fatal("Antigravity native probe received more than the selected access grant")
 	}
 }
 

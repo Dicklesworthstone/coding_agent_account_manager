@@ -68,6 +68,7 @@ func apiLiveQuotaFixture(t *testing.T, tool string) (*Handlers, authfile.AuthFil
 	t.Setenv("USERPROFILE", root)
 	t.Setenv("CODEX_HOME", filepath.Join(root, "codex"))
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(root, "claude"))
+	t.Setenv("GEMINI_HOME", filepath.Join(root, "gemini"))
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
 	files := tools[tool]()
 	saved := []byte(`{"auth_mode":"chatgpt","tokens":{"access_token":"synthetic-saved-access","refresh_token":"synthetic-saved-renewal","account_id":"saved-workspace","expires_at":"2000-01-01T00:00:00Z"}}`)
@@ -76,6 +77,9 @@ func apiLiveQuotaFixture(t *testing.T, tool string) (*Handlers, authfile.AuthFil
 		saved = apiActivationCredentials("synthetic-saved-access", 946684800000)
 		live = apiActivationCredentials("synthetic-live-access", 4070908800000)
 		writeAPIActivationBinding(t, h.vault.BackupPath(tool, "work", "meta.json"), saved, "work")
+	} else if tool == "agy" {
+		saved = []byte(`{"token":{"access_token":"synthetic-saved-access","refresh_token":"synthetic-saved-renewal","expiry":"2000-01-01T00:00:00Z"},"id_token_email":"seat@example.invalid"}`)
+		live = []byte(`{"token":{"access_token":"synthetic-live-access","refresh_token":"synthetic-saved-renewal","expiry":"2099-01-01T00:00:00Z"},"id_token_email":"seat@example.invalid"}`)
 	}
 	writeAPIActivationFile(t, h.vault.BackupPath(tool, "work", filepath.Base(files.Files[0].Path)), saved)
 	writeAPIActivationFile(t, files.Files[0].Path, live)

@@ -677,7 +677,7 @@ export function parseQuota(value: unknown): QuotaResponse {
         record(window) && typeof window.label === "string" && optionalStrings(window, ["model"]) &&
         (window.used_percent === undefined || percent(window.used_percent)) &&
         (window.resets_at === undefined || timestamp(window.resets_at))))) invalid("quota");
-  if (value.credential_source === "live" && (!["claude", "codex"].includes(String(value.tool)) || value.results.length !== 1)) invalid("quota");
+  if (value.credential_source === "live" && (!["claude", "codex", "agy"].includes(String(value.tool)) || value.results.length !== 1)) invalid("quota");
   const result = value as unknown as QuotaResponse;
   return { ...result, results: result.results.map((row) => ({
     ...row,
@@ -726,8 +726,8 @@ export const api = {
     }),
   quota: async (conn: Connection, tool: QuotaTool, profiles: string[], credentialSource: QuotaCredentialSource = "saved", signal?: AbortSignal) => {
     if (!["saved", "live"].includes(credentialSource) ||
-      (credentialSource === "live" && (!["claude", "codex"].includes(tool) || profiles.length !== 1))) {
-      throw new ApiError(0, "Current native quota requires one selected Claude or Codex vault account.");
+      (credentialSource === "live" && (!["claude", "codex", "agy"].includes(tool) || profiles.length !== 1))) {
+      throw new ApiError(0, "Current native quota requires one selected Claude, Codex, or Antigravity vault account.");
     }
     return request(conn, "/api/v1/actions/quota", signal, (value) => {
       const result = parseQuota(value);

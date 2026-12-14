@@ -31,6 +31,7 @@ func monitorLiveFixture(t *testing.T, provider string) (*authfile.Vault, authfil
 	t.Setenv("USERPROFILE", native)
 	t.Setenv("CODEX_HOME", filepath.Join(native, "codex"))
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(native, "claude"))
+	t.Setenv("GEMINI_HOME", filepath.Join(native, "gemini"))
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(native, "config"))
 	vault := authfile.NewVault(filepath.Join(root, "vault"))
 	files, ok := authfile.GetAuthFileSet(provider)
@@ -55,6 +56,9 @@ func monitorLiveFixture(t *testing.T, provider string) (*authfile.Vault, authfil
 			t.Fatal(err)
 		}
 		writeProfileFile(t, vault, provider, "work", "meta.json", string(data))
+	} else if provider == "agy" {
+		saved = `{"token":{"access_token":"synthetic-saved","refresh_token":"synthetic-renewal","expiry":"2000-01-01T00:00:00Z"}}`
+		live = `{"token":{"access_token":"synthetic-native","refresh_token":"synthetic-renewal","expiry":"2099-01-01T00:00:00Z"}}`
 	}
 	writeProfileFile(t, vault, provider, "work", filepath.Base(files.Files[0].Path), saved)
 	if err := os.MkdirAll(filepath.Dir(files.Files[0].Path), 0700); err != nil {

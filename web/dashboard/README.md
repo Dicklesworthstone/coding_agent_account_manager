@@ -140,12 +140,20 @@ publication and never retries an uncertain mutation automatically.
 
 The Usage page also offers explicit subscription measurements. Choose **Saved
 vault snapshot** for one or more Claude, Codex, Grok, Cursor, or Antigravity
-accounts, or **Current native login** for one explicitly selected Claude or Codex
-account. Current native reads verify ownership against that saved account and
+accounts, or **Current native login** for one explicitly selected Claude, Codex,
+or Antigravity account. Current native reads verify ownership against that saved account and
 can use access renewed by the owning CLI. They never activate accounts, renew
-tokens, or copy native credentials into the vault. A rotated Codex renewal
+tokens, or copy native credentials into the vault. A rotated Codex or Antigravity renewal
 token requires a fresh explicit snapshot. Results identify their credential
 source; unsupported or unproven logins show unknown headroom.
+
+Antigravity live reads use the same token pair or unchanged renewal token with
+consistent method, client, and account evidence. The API host needs AGY >= 1.1.11
+on Linux or >= 1.5.22 on macOS, with file-backed native credentials and usable
+access. A native keychain-owned file mirror cannot supply the live source.
+The private quota process receives captured access without renewal tokens or
+shared Google caches, and source changes during discovery or execution discard
+the measurement.
 
 Quota reads happen only after **Refresh quota**. Selecting a different source or
 account cancels outstanding work, as do observed source changes. The client

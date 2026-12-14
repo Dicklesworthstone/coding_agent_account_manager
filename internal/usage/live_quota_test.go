@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -28,10 +30,178 @@ func liveQuotaFixture(t *testing.T, provider, saved, live string) (*authfile.Vau
 	if provider == "claude" {
 		files = authfile.ResolveClaudeAuthFiles(filepath.Join(root, "native"), getenv)
 		file = ".credentials.json"
+	} else if provider == "agy" {
+		file = agyCredentialName
+		files = authfile.AuthFileSet{Tool: "agy", Files: []authfile.AuthFileSpec{{Tool: "agy", Path: filepath.Join(root, "native", file), Required: true}}}
 	}
 	writeSavedQuotaFixture(t, vault.BackupPath(provider, "work", file), saved)
 	writeSavedQuotaFixture(t, files.Files[0].Path, live)
 	return vault, files, root
+}
+
+func TestLiveAgyQuotaResolvesRelativeNativeHome(t *testing.T) {
+	if !agySupportedOS(runtime.GOOS) {
+		t.Skip("native quota supports Linux and macOS file-backed credentials")
+	}
+	const saved = `{"token":{"access_token":"synthetic-saved","refresh_token":"synthetic-renewal","expiry":"2000-01-01T00:00:00Z"}}`
+	const live = `{"token":{"access_token":"synthetic-native","refresh_token":"synthetic-renewal","expiry":"2099-01-01T00:00:00Z"}}`
+	vault, _, root := liveQuotaFixture(t, "agy", saved, live)
+	t.Chdir(root)
+	t.Setenv("GEMINI_HOME", "relative-native")
+	files := authfile.AntigravityAuthFiles()
+	writeSavedQuotaFixture(t, files.Files[0].Path, live)
+	workingDir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := CaptureLiveQuotaCredential(t.Context(), vault, files, "work")
+	if err != nil {
+		t.Fatalf("relative GEMINI_HOME cannot select the matching native grant: %v", err)
+	}
+	want := filepath.Join(workingDir, "relative-native", "antigravity-cli", agyCredentialName)
+	if source.Path() != want || source.Check() != nil {
+		t.Fatalf("relative native source was not pinned to its absolute path: %q, want %q", source.Path(), want)
+	}
+	writeSavedQuotaFixture(t, want, strings.Replace(live, "synthetic-native", "synthetic-renewed-again", 1))
+	if err := source.Check(); !errors.Is(err, ErrLiveQuotaChanged) {
+		t.Fatalf("normalized native path lost its generation guard: %v", err)
+	}
+}
+
+func TestLiveAgyQuotaMeasuresRenewedNativeGrantWithoutWriting(t *testing.T) {
+	const saved = `{"token":{"access_token":"synthetic-saved","refresh_token":"synthetic-renewal","expiry":"2000-01-01T00:00:00Z"},"id_token_email":"seat@example.invalid"}`
+	const live = `{"token":{"access_token":"synthetic-native","refresh_token":"synthetic-renewal","expiry":"2099-01-01T00:00:00Z"},"id_token_email":"seat@example.invalid"}`
+	vault, files, root := liveQuotaFixture(t, "agy", saved, live)
+	before, err := vaulttransfer.Capture(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged := filepath.Join(t.TempDir(), "staged.json")
+	action := "cat \"$GEMINI_HOME/antigravity-cli/antigravity-oauth-token\" > " + agyShellQuote(staged) + "\n" +
+		"printf '%s' " + agyShellQuote(agyQuotaFixture(time.Now()))
+	bin, calls := fakeAgyQuotaCLI(t, "1.5.22", action)
+	t.Setenv("PATH", filepath.Dir(bin)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	source, err := CaptureLiveQuotaCredential(t.Context(), vault, files, "work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if source.Path() != files.Files[0].Path || source.ExpiresAt().Year() != 2099 {
+		t.Fatal("live quota describes saved access instead of the native generation")
+	}
+	rows := NewMultiProfileFetcher().FetchAllProfiles(t.Context(), "agy", map[string]ProfileCredential{"work": {LiveQuota: source}})
+	if len(rows) != 1 || rows[0].Usage == nil || !rows[0].Usage.NumericQuotaKnown() || len(rows[0].Usage.ScopedWindows) != 4 || rows[0].AccessToken != "" {
+		t.Fatalf("renewed Antigravity quota unavailable or raw access entered profile row: %+v", rows)
+	}
+	current, err := authfile.CaptureLiveIdentity(files)
+	if err != nil || rows[0].Usage.CredentialIdentity == nil || !rows[0].Usage.CredentialIdentity.SameCredential(current) {
+		t.Fatal("quota was not attributed to the captured native generation")
+	}
+	data, err := os.ReadFile(staged)
+	if err != nil || !strings.Contains(string(data), "synthetic-native") || strings.Contains(string(data), "synthetic-saved") || strings.Contains(string(data), "renewal") {
+		t.Fatal("private native process did not receive only the selected access grant")
+	}
+	invocations, err := os.ReadFile(calls)
+	if err != nil || string(invocations) != "--version\nusage --output-format json\n" || before.Check() != nil {
+		t.Fatal("quota read made unexpected native calls or changed a source")
+	}
+	for _, rendered := range []string{fmt.Sprint(source), fmt.Sprintf("%#v", source)} {
+		if strings.Contains(rendered, "synthetic-") || strings.Contains(rendered, root) {
+			t.Fatal("credential diagnostics exposed native access or paths")
+		}
+	}
+}
+
+func TestLiveAgyQuotaRejectsUnprovenExpiredAndAmbiguousSources(t *testing.T) {
+	if !agySupportedOS(runtime.GOOS) {
+		t.Skip("native quota supports Linux and macOS file-backed credentials")
+	}
+	const saved = `{"token":{"access_token":"synthetic-saved","refresh_token":"synthetic-renewal","expiry":"2000-01-01T00:00:00Z"},"id_token_email":"seat@example.invalid"}`
+	const live = `{"token":{"access_token":"synthetic-native","refresh_token":"synthetic-renewal","expiry":"2099-01-01T00:00:00Z"},"id_token_email":"seat@example.invalid"}`
+	for _, tc := range []struct {
+		name, data string
+		want       error
+	}{
+		{"different grant with same email", strings.Replace(live, "synthetic-renewal", "different-renewal", 1), ErrLiveQuotaMismatch},
+		{"conflicting email", strings.Replace(live, "seat@example.invalid", "other@example.invalid", 1), ErrLiveQuotaMismatch},
+		{"different client", strings.Replace(live, `"token":{`, `"token":{"client_id":"another-client",`, 1), ErrLiveQuotaMismatch},
+		{"ambiguous access", strings.Replace(live, `"access_token":"synthetic-native"`, `"access_token":"synthetic-native","accessToken":"other-access"`, 1), ErrLiveQuotaUnsupported},
+		{"expired access", strings.Replace(live, "2099-01-01", "2000-01-01", 1), ErrLiveQuotaExpired},
+		{"expiring access", strings.Replace(live, "2099-01-01T00:00:00Z", time.Now().Add(30*time.Second).UTC().Format(time.RFC3339), 1), ErrLiveQuotaExpired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vault, files, root := liveQuotaFixture(t, "agy", saved, tc.data)
+			before, err := vaulttransfer.Capture(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			source, err := CaptureLiveQuotaCredential(t.Context(), vault, files, "work")
+			if source != nil || !errors.Is(err, tc.want) || strings.Contains(err.Error(), "synthetic-") || before.Check() != nil {
+				t.Fatalf("invalid live selection result=%v err=%v, want %v without mutation", source, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestLiveAgyQuotaGuardsVersionProbeAndCancellation(t *testing.T) {
+	const saved = `{"token":{"access_token":"synthetic-saved","refresh_token":"synthetic-renewal","expiry":"2000-01-01T00:00:00Z"}}`
+	const live = `{"token":{"access_token":"synthetic-native","refresh_token":"synthetic-renewal","expiry":"2099-01-01T00:00:00Z"}}`
+	for _, change := range []string{"native before probe", "saved before probe", "native during probe", "saved during probe", "canceled"} {
+		t.Run(change, func(t *testing.T) {
+			vault, files, _ := liveQuotaFixture(t, "agy", saved, live)
+			changedPath := files.Files[0].Path
+			want := ErrLiveQuotaChanged
+			if strings.HasPrefix(change, "saved") {
+				changedPath = vault.BackupPath("agy", "work", agyCredentialName)
+				want = ErrSavedQuotaChanged
+			}
+			mutation := "printf '%s' '{}' > " + agyShellQuote(changedPath) + "\n"
+			action := "printf '%s' " + agyShellQuote(agyQuotaFixture(time.Now()))
+			if strings.HasSuffix(change, "during probe") {
+				action = mutation + action
+			}
+			bin, calls := fakeAgyQuotaCLI(t, "1.5.22", action)
+			if strings.HasSuffix(change, "before probe") {
+				data, err := os.ReadFile(bin)
+				if err != nil {
+					t.Fatal(err)
+				}
+				script := strings.Replace(string(data), "if [ \"$1\" = --version ]; then\n", "if [ \"$1\" = --version ]; then\n"+mutation, 1)
+				if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("PATH", filepath.Dir(bin)+string(os.PathListSeparator)+os.Getenv("PATH"))
+			source, err := CaptureLiveQuotaCredential(t.Context(), vault, files, "work")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if change == "canceled" {
+				cancel()
+				want = context.Canceled
+			}
+			info, err := source.Fetch(ctx)
+			if info != nil || !errors.Is(err, want) {
+				t.Fatalf("changed/canceled source retained quota: %+v, %v; want %v", info, err, want)
+			}
+			invocations, readErr := os.ReadFile(calls)
+			switch {
+			case change == "canceled":
+				if !os.IsNotExist(readErr) {
+					t.Fatal("canceled read launched a native process")
+				}
+			case strings.HasSuffix(change, "before probe"):
+				if readErr != nil || string(invocations) != "--version\n" {
+					t.Fatal("source changed during version discovery but access was still staged")
+				}
+			default:
+				if readErr != nil || string(invocations) != "--version\nusage --output-format json\n" {
+					t.Fatal("unexpected probe calls")
+				}
+			}
+		})
+	}
 }
 
 func writeLiveQuotaClaudeProof(t *testing.T, path, auth, account, organization string) {

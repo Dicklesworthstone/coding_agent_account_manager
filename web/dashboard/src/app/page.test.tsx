@@ -364,9 +364,9 @@ function quotaFixture(status = "ok") {
 }
 
 describe("explicit subscription quota", () => {
-  it.each(["claude", "codex"])("requires an explicit saved account before reading the current %s login", async (tool) => {
+  it.each(["claude", "codex", "agy"])("requires an explicit saved account before reading the current %s login", async (tool) => {
     const data = fixtures();
-    if (tool === "codex") data.profiles.profiles.push({ tool, name: "work", active: false, system: false });
+    if (tool !== "claude") data.profiles.profiles.push({ tool, name: "work", active: false, system: false });
     const fetcher = mockAPI(data, (url) => url.pathname === "/api/v1/actions/quota"
       ? json({ ...quotaFixture(), tool, credential_source: "live" }) : undefined);
     connect(conn);
@@ -422,7 +422,7 @@ describe("explicit subscription quota", () => {
     fireEvent.change(screen.getByLabelText("Credential source"), { target: { value: "live" } });
     fireEvent.change(screen.getByLabelText("Quota provider"), { target: { value: "grok" } });
     expect(screen.getByLabelText("Credential source")).toHaveValue("saved");
-    expect(screen.getByRole("option", { name: "Current native login (Claude / Codex)" })).toBeDisabled();
+    expect(screen.getByRole("option", { name: "Current native login (Claude / Codex / Antigravity)" })).toBeDisabled();
     expect(screen.getByRole("option", { name: "All saved grok accounts" })).toBeInTheDocument();
     expect(requestCount(fetcher, "/api/v1/actions/quota")).toBe(0);
   });

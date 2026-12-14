@@ -76,7 +76,7 @@ describe("explicit quota credential sources", () => {
     expect(init).toMatchObject({ method: "POST", cache: "no-store", redirect: "error" });
   });
 
-  it.each(["claude", "codex"] as const)("binds current native %s credentials to one explicit saved account", async (tool) => {
+  it.each(["claude", "codex", "agy"] as const)("binds current native %s credentials to one explicit saved account", async (tool) => {
     const fetcher = vi.fn(async () => new Response(JSON.stringify({ ...result, tool, credential_source: "live" })));
     vi.stubGlobal("fetch", fetcher);
     const controller = new AbortController();
@@ -88,8 +88,9 @@ describe("explicit quota credential sources", () => {
   });
 
   it.each([
-    { tool: "grok", profiles: ["work"] }, { tool: "cursor", profiles: ["work"] }, { tool: "agy", profiles: ["work"] },
+    { tool: "grok", profiles: ["work"] }, { tool: "cursor", profiles: ["work"] },
     { tool: "claude", profiles: [] }, { tool: "codex", profiles: ["work", "personal"] },
+    { tool: "agy", profiles: [] }, { tool: "agy", profiles: ["work", "personal"] },
   ] as const)("refuses an unsupported native selection before making requests: %j", async ({ tool, profiles }) => {
     const fetcher = vi.fn();
     vi.stubGlobal("fetch", fetcher);

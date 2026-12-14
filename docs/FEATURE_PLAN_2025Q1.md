@@ -852,12 +852,14 @@ is bound to the complete saved profile generation and its selected subscription
 credential, with fixed provider endpoints or private access-only native probes
 and unchanged-source checks before and after the request.
 Native and isolated same-named accounts cannot substitute for a saved-source
-request. The explicit `credential_source:"live"` mode supports one named Claude
-or Codex vault account, verifies its ownership of the native login, and reads
+request. The explicit `credential_source:"live"` mode supports one named Claude,
+Codex, or Antigravity vault account, verifies its ownership of the native login, and reads
 the current access credential without renewing or copying it. This makes a
 native CLI's completed renewal usable without silently changing sources.
 Claude requires verified account and organization evidence; Codex requires the
 same selected workspace and original token pair or unchanged renewal token.
+Antigravity requires the original token pair or unchanged renewal token with
+consistent method, client, and account evidence, using its selected native file.
 Every response states `credential_source`, with omitted request mode defaulting
 to `saved`. Native policy and credential changes invalidate the capture.
 
@@ -869,7 +871,9 @@ processes retain their existing expiry, version, browser, and renewal guards;
 AGY also rechecks the source after credential-free version discovery. Cursor's
 selected API key blocks an ignored cached session, and the API quota path needs
 no native Cursor process or ambient endpoint configuration. Grok requires its
-installed CLI and fresh access; Antigravity's private probe remains Linux-only.
+installed CLI and fresh access. Antigravity's private probe supports Linux and
+version-gated macOS file storage; native keychain-owned file mirrors cannot
+supply its live source.
 
 The dashboard shows reported general and model limits, reset times, observation
 timestamps, and conservative remaining headroom. Unsupported, unavailable,
@@ -894,7 +898,7 @@ never change measured headroom, account selection or rotation eligibility.
 
 #### 5.6 Antigravity quota after native token renewal
 
-`limits agy --profile <saved-name> --source live` follows the Linux file-backed
+`limits agy --profile <saved-name> --source live` follows the file-backed
 native login selected by `GEMINI_HOME`. It binds that login to an immutable
 capture of the saved vault grant: the token pair must match exactly, or the
 renewal token must remain the same with consistent method, client and account
@@ -903,8 +907,22 @@ authorize a different grant. Ambiguous aliases and changed source files fail
 the read. The existing bounded, version-gated native quota process receives
 only the selected access credential in a private home, and both sources are
 checked again after it exits. No renewal, backup, activation, or mutation occurs.
-Native macOS and Windows quota probes remain unavailable pending system-keyring
-isolation qualification.
+Linux requires a recognized AGY version >= 1.1.11; macOS requires >= 1.5.22
+before staging access with forced file storage. Native Windows quota probes
+remain unavailable, and macOS live reads refuse a file mirror owned by the
+native login keychain.
+
+The same captured native-grant reader now serves explicit dashboard and monitor
+requests. `monitor --provider agy --profile <saved-name> --source live` recaptures
+the current matching native generation on every refresh, so native access-token
+renewal no longer requires replacing a saved snapshot. Each API request and
+monitor selection requires one named saved account, retains full saved-profile
+and native-source guards, and never falls back to expired saved access.
+Quota subprocesses receive only captured access in their private homes; shared
+Google caches cannot select an account. Changed, expired, mismatched and canceled
+sources lose numeric quota and alerts. Synthetic process-backed tests cover
+HTTP provenance, repeated native renewal, source changes during version discovery
+and quota execution, read-only storage, and absence of renewal secrets in staging.
 
 The Linux `run --precheck` path now uses the same strict live-grant reader for
 the current Antigravity account, so an expired saved access token does not hide

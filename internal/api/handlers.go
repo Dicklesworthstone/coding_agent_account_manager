@@ -267,7 +267,7 @@ func (h *Handlers) QueryQuota(ctx context.Context, req QuotaRequest) (*QuotaResp
 		return nil, errInvalidQuotaRequest
 	}
 	if req.CredentialSource != "saved" && req.CredentialSource != "live" ||
-		req.CredentialSource == "live" && (len(req.Profiles) != 1 || req.Tool != "claude" && req.Tool != "codex") {
+		req.CredentialSource == "live" && (len(req.Profiles) != 1 || !usage.SupportsLiveQuota(req.Tool)) {
 		return nil, errInvalidQuotaRequest
 	}
 	seen := make(map[string]bool, len(req.Profiles))
@@ -393,7 +393,7 @@ func quotaFailure(row *QuotaResult, err error) {
 	case errors.Is(err, usage.ErrLiveQuotaChanged):
 		row.Status, row.Code, row.Message = "changed", "credential_changed", "The native login or its authentication policy changed during the request. Finish login or renewal in its CLI, then refresh quota."
 	case errors.Is(err, usage.ErrLiveQuotaExpired):
-		row.Code, row.Message = "credential_expired", "The current native access credential has expired. Renew it in its owning CLI, then refresh quota."
+		row.Code, row.Message = "credential_expired", "The current native access credential is expired or too close to expiry for a quota read. Renew it in its owning CLI, then refresh quota."
 	case errors.Is(err, usage.ErrSavedQuotaUnsupported):
 		row.Status, row.Code, row.Message = "unsupported", "authentication_unsupported", "This saved login does not select a supported subscription session with the standard provider endpoint."
 	case errors.Is(err, usage.ErrSavedQuotaChanged):

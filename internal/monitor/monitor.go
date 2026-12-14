@@ -90,8 +90,8 @@ func ValidateSelection(source string, providers []string, name string) error {
 		return fmt.Errorf("monitor requires an exact visible saved profile name")
 	}
 	if source == CredentialSourceLive {
-		if len(providers) != 1 || providers[0] != "claude" && providers[0] != "codex" {
-			return fmt.Errorf("live monitoring requires exactly one --provider: claude or codex")
+		if len(providers) != 1 || !usage.SupportsLiveQuota(providers[0]) {
+			return fmt.Errorf("live monitoring requires exactly one --provider: claude, codex, or agy")
 		}
 		if name == "" {
 			return fmt.Errorf("live monitoring requires an explicit --profile")

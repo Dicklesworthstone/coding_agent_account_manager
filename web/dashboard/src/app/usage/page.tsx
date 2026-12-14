@@ -146,16 +146,16 @@ function SubscriptionQuota() {
   const selected = profile ? names.filter((name) => name === profile) : credentialSource === "saved" ? names : [];
   return <Panel title="Subscription quota">
     <div className="space-y-4 px-6 pt-6">
-      <p className="text-sm text-muted">Measure Claude, Codex, Grok, Cursor, and Antigravity subscription limits from saved vault credentials. For Claude and Codex, you can also read a matching current native login after its owning CLI renews access. API-key and external-store quota are unavailable here.</p>
+      <p className="text-sm text-muted">Measure Claude, Codex, Grok, Cursor, and Antigravity subscription limits from saved vault credentials. For Claude, Codex, and Antigravity, you can also read a matching current native login after its owning CLI renews access. API-key and external-store quota are unavailable here.</p>
       <p className="text-xs text-muted">Headroom is the lowest remaining percentage across reported general and model limits. Results describe the observation time; quota can change as you work. Provider requests never activate or refresh a saved login.</p>
-      {credentialSource === "live" && <p className="text-xs text-muted">The current login on the API host must match the selected saved account. If ownership cannot be proven, quota stays unavailable. A rotated Codex renewal token requires a fresh vault snapshot. This read never copies native credentials into the vault.</p>}
+      {credentialSource === "live" && <p className="text-xs text-muted">The current login on the API host must match the selected saved account. If ownership cannot be proven, quota stays unavailable. A rotated Codex or Antigravity renewal token requires a fresh vault snapshot. This read never copies native credentials into the vault.</p>}
       {tool === "grok" && <p className="text-xs text-muted">Grok must be installed on the API host. The snapshot must contain one native OAuth grant with more than 15 minutes of access-token validity. The quota probe cannot renew a login.</p>}
-      {tool === "agy" && <p className="text-xs text-muted">Antigravity quota requires AGY 1.1.11 or newer on a Linux API host and a usable saved access token. Gemini and third-party model pools appear as separate windows.</p>}
+      {tool === "agy" && <p className="text-xs text-muted">Antigravity quota requires AGY 1.1.11 or newer on Linux, or 1.5.22 or newer on macOS, and a usable selected access token. Current native reads require a file-backed login; a keychain-owned file mirror is unavailable. Gemini and third-party model pools appear as separate windows.</p>}
       <div className="flex flex-wrap gap-4">
         <label className="text-sm">Quota provider<select aria-label="Quota provider" value={tool} onChange={(event) => {
           const nextTool = event.target.value as QuotaTool;
           setTool(nextTool); setProfile("");
-          if (nextTool !== "claude" && nextTool !== "codex") setCredentialSource("saved");
+          if (nextTool !== "claude" && nextTool !== "codex" && nextTool !== "agy") setCredentialSource("saved");
         }}
           className="mt-1 block h-10 rounded-lg border border-border bg-background px-3"><option value="claude">Claude</option><option value="codex">Codex</option>
           <option value="grok">Grok</option><option value="cursor">Cursor</option><option value="agy">Antigravity</option></select></label>
@@ -163,7 +163,7 @@ function SubscriptionQuota() {
           onChange={(event) => setCredentialSource(event.target.value as QuotaCredentialSource)}
           className="mt-1 block h-10 rounded-lg border border-border bg-background px-3">
           <option value="saved">Saved vault snapshot</option>
-          <option value="live" disabled={tool !== "claude" && tool !== "codex"}>Current native login (Claude / Codex)</option>
+          <option value="live" disabled={tool !== "claude" && tool !== "codex" && tool !== "agy"}>Current native login (Claude / Codex / Antigravity)</option>
         </select></label>
         <label className="text-sm">Vault account<select aria-label="Vault account" value={profile} onChange={(event) => setProfile(event.target.value)}
           className="mt-1 block h-10 rounded-lg border border-border bg-background px-3"><option value="">{credentialSource === "live" ? "Choose one saved account" : `All saved ${tool} accounts`}</option>

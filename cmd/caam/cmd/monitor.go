@@ -42,10 +42,11 @@ Examples:
   caam monitor --provider claude            # Monitor specific provider
   caam monitor --provider agy --once        # Measure saved Antigravity accounts
   caam monitor --provider codex --profile work --source live --once
+  caam monitor --provider agy --profile work --source live --once
   caam monitor --interval 10s               # Faster refresh rate
 
 Measurements use saved vault credentials by default. --profile selects one
-exact saved account. --source live requires one explicit Claude or Codex
+exact saved account. --source live requires one explicit Claude, Codex, or Antigravity
 provider and profile, and reads the proven matching native login in memory.
 It never renews credentials, copies them to the vault, or falls back to saved
 access. Each output identifies the credential source. A login changed during
@@ -53,6 +54,9 @@ the request is reported as unavailable. Up to four accounts are queried at a
 time; identity reads, provider requests and queue waits share a 30-second deadline.
 Unavailable quota is never shown as 0%.
 Antigravity quota requires a supported native agy CLI on Linux or macOS.
+Live Antigravity reads require file-backed native credentials and the same
+selected grant or unchanged renewal token as the saved account. A keychain-owned
+file mirror cannot supply live quota. macOS probes require agy 1.5.22 or newer.
 
 Keyboard shortcuts (table mode):
   r - Refresh immediately
@@ -66,7 +70,7 @@ Keyboard shortcuts (table mode):
 
 	cmd.Flags().DurationP("interval", "i", 30*time.Second, "refresh interval")
 	cmd.Flags().StringSliceP("provider", "p", nil, "providers to monitor (default: all)")
-	cmd.Flags().String("source", monitor.CredentialSourceSaved, "credential source: saved or live (Claude/Codex only)")
+	cmd.Flags().String("source", monitor.CredentialSourceSaved, "credential source: saved or live (Claude/Codex/Antigravity)")
 	cmd.Flags().String("profile", "", "exact saved profile name (required with --source live)")
 	cmd.Flags().StringP("format", "f", "table", "output format: table, brief, json, alerts")
 	cmd.Flags().Float64P("threshold", "t", 80.0, "alert threshold percentage")

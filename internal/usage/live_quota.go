@@ -18,10 +18,10 @@ var (
 	ErrLiveQuotaUnsupported = errors.New("native authentication does not support a read-only subscription quota check")
 	ErrLiveQuotaMismatch    = errors.New("native login does not match the saved account's proven grant")
 	ErrLiveQuotaChanged     = errors.New("native quota source changed; finish native login or renewal and retry")
-	ErrLiveQuotaExpired     = errors.New("native access credential expired; renew it in the owning CLI and retry the quota read")
+	ErrLiveQuotaExpired     = errors.New("native access credential is expired or too close to expiry; renew it in the owning CLI and retry the quota read")
 )
 
-// LiveQuotaCredential binds one native Claude/Codex measurement to a saved
+// LiveQuotaCredential binds one native subscription measurement to a saved
 // account. It owns immutable request credentials and guards both sources; it
 // never publishes a native renewal into the vault or persists provider health.
 type LiveQuotaCredential struct {
@@ -31,6 +31,8 @@ type LiveQuotaCredential struct {
 	request     ProfileCredential
 	identity    *authfile.AccountIdentity
 	configCheck func() error
+	nativeAuth  []byte
+	nativeCheck func() error
 	path        string
 	expiresAt   time.Time
 }
@@ -47,16 +49,25 @@ func (s *LiveQuotaCredential) Path() string { return s.path }
 // refreshes, exchanges, or copies credentials.
 func (s *LiveQuotaCredential) ExpiresAt() time.Time { return s.expiresAt }
 
+// SupportsLiveQuota identifies providers with a grant-bound native quota
+// reader. Individual authentication modes and native platforms can still be
+// unsupported; callers must name exactly one saved account for this source.
+func SupportsLiveQuota(tool string) bool {
+	return tool == "claude" || tool == "codex" || tool == "agy"
+}
+
 // CaptureLiveQuotaCredential admits only an explicitly selected saved account.
 // Claude renewal requires exact-token-bound account and organization proof;
 // Codex requires the same exact grant or unchanged nonempty refresh token and
-// selected workspace. Descriptive labels and unsigned claims cannot authorize
+// selected workspace. Antigravity uses its exact token pair or unchanged
+// renewal token with consistent method, client and identity evidence.
+// Descriptive labels and unsigned claims cannot authorize
 // an unrelated grant, even when they name the same user.
 func CaptureLiveQuotaCredential(ctx context.Context, vault *authfile.Vault, files authfile.AuthFileSet, name string) (*LiveQuotaCredential, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if files.Tool != "claude" && files.Tool != "codex" {
+	if !SupportsLiveQuota(files.Tool) {
 		return nil, ErrLiveQuotaUnsupported
 	}
 	saved, err := CaptureSavedQuotaCredential(vault, files.Tool, name)
@@ -65,6 +76,9 @@ func CaptureLiveQuotaCredential(ctx context.Context, vault *authfile.Vault, file
 	}
 	source := &LiveQuotaCredential{saved: saved, files: files}
 	source.files.Files = append([]authfile.AuthFileSpec(nil), files.Files...)
+	if files.Tool == "agy" {
+		return source.captureAgy(ctx)
+	}
 	if files.Tool == "codex" {
 		var authPath string
 		for _, spec := range files.Files {
@@ -148,6 +162,54 @@ func CaptureLiveQuotaCredential(ctx context.Context, vault *authfile.Vault, file
 	return source, nil
 }
 
+func (s *LiveQuotaCredential) captureAgy(ctx context.Context) (*LiveQuotaCredential, error) {
+	// Only the native Antigravity credential selects this login. Shared Gemini
+	// caches and machine settings cannot supplement it, including on macOS
+	// when the login keychain owns the default file mirror.
+	var selected []authfile.AuthFileSpec
+	for _, spec := range s.files.Files {
+		if filepath.Base(spec.Path) == agyCredentialName {
+			selected = append(selected, authfile.AuthFileSpec{Tool: "agy", Path: spec.Path, Required: true})
+		}
+	}
+	if len(selected) != 1 {
+		return nil, ErrLiveQuotaUnsupported
+	}
+	path, err := filepath.Abs(selected[0].Path)
+	if err != nil {
+		return nil, ErrLiveQuotaUnsupported
+	}
+	selected[0].Path = path
+	s.files = authfile.AuthFileSet{Tool: "agy", Files: selected}
+	s.path = s.files.Files[0].Path
+	saved, present, err := s.saved.snapshot.ReadFile(agyCredentialName)
+	if err != nil || !present {
+		return nil, ErrSavedQuotaChanged
+	}
+	s.nativeAuth, s.nativeCheck, err = captureAgyNativeQuota(s.path, saved)
+	if err != nil {
+		return nil, err
+	}
+	expiry, err := health.ParseAgyToken(s.nativeAuth)
+	if err != nil && !errors.Is(err, health.ErrNoExpiry) {
+		return nil, ErrLiveQuotaUnsupported
+	}
+	if expiry != nil {
+		s.expiresAt = expiry.ExpiresAt
+	}
+	s.identity, err = authfile.CaptureLiveIdentity(s.files)
+	if err != nil || s.identity == nil {
+		return nil, ErrLiveQuotaUnsupported
+	}
+	if err := s.Check(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
 func sameCodexQuotaGrant(saved, live authfile.CodexCredential) bool {
 	if saved.Mode != "oauth" || live.Mode != "oauth" || saved.AccountID != live.AccountID ||
 		(saved.Subject != "" && live.Subject != "" && saved.Subject != live.Subject) {
@@ -166,17 +228,30 @@ func (s *LiveQuotaCredential) Check() error {
 	if err := s.saved.Check(); err != nil {
 		return err
 	}
-	if s.live == nil || s.live.CheckUnchanged(s.files) != nil || s.configCheck != nil && s.configCheck() != nil {
+	if s.nativeCheck != nil {
+		if err := s.nativeCheck(); err != nil {
+			return err
+		}
+	} else if s.live == nil || s.live.CheckUnchanged(s.files) != nil {
 		return ErrLiveQuotaChanged
 	}
-	if !s.expiresAt.IsZero() && !s.expiresAt.After(time.Now()) {
+	if s.configCheck != nil && s.configCheck() != nil {
+		return ErrLiveQuotaChanged
+	}
+	deadline := time.Now()
+	if s.saved.provider == "agy" {
+		// Match the native probe's one-minute safety margin without attempting
+		// renewal or silently using an older saved access credential.
+		deadline = deadline.Add(time.Minute)
+	}
+	if !s.expiresAt.IsZero() && !s.expiresAt.After(deadline) {
 		return ErrLiveQuotaExpired
 	}
 	return nil
 }
 
-// Fetch presents only captured access to a fixed provider endpoint, with no
-// redirects, refresh, native process, health update or credential publication.
+// Fetch presents only captured access to a fixed provider endpoint or private
+// native quota process, without refresh, health updates or publication.
 func (s *LiveQuotaCredential) Fetch(ctx context.Context) (*UsageInfo, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -197,6 +272,8 @@ func (s *LiveQuotaCredential) Fetch(ctx context.Context) (*UsageInfo, error) {
 		fetcher.baseURL = CodexDefaultBaseURL
 		fetcher.client.CheckRedirect = noRedirect
 		info, err = fetcher.FetchWithOptions(ctx, s.request.AccessToken, &CodexFetchOptions{AccountID: s.request.AccountID})
+	case "agy":
+		info, err = NewAgyFetcher().fetchCaptured(ctx, s.nativeAuth, s.Check)
 	default:
 		return nil, ErrLiveQuotaUnsupported
 	}

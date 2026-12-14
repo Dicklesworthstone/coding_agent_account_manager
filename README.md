@@ -1456,21 +1456,29 @@ presence instead of interpreting a missing field as zero. Credit balances
 remain separate metadata and do not establish a quota percentage.
 
 Monitoring uses saved vault credentials by default. Select one account with
-`--profile`, or explicitly follow a matching current native login for Claude or
-Codex after its owning CLI renews access:
+`--profile`, or explicitly follow a matching current native login for Claude,
+Codex, or Antigravity after its owning CLI renews access:
 
 ```bash
 caam monitor --provider codex --profile work --source live --once --format json
 caam monitor --provider claude --profile work --source live --format brief
+caam monitor --provider agy --profile work --source live --once --format json
 caam monitor --provider codex --profile work --source saved --once
 ```
 
 `--source live` requires exactly one explicit provider and saved profile. It
 verifies that the native login belongs to that account, never falls back to the
 saved token, and does not activate, renew, copy, or write credentials. A rotated
-Codex renewal token requires a fresh explicit backup. Unsupported providers,
+Codex or Antigravity renewal token requires a fresh explicit backup. Unsupported providers,
 unproven ownership, expired access, and changed credentials show unavailable
 quota. Native mode also avoids opening the optional activity database.
+
+Antigravity uses the same selected token pair or unchanged renewal token with
+consistent method, client, and account evidence. Live reads require file-backed
+native credentials; a keychain-owned file mirror cannot select the login.
+The private probe requires AGY >= 1.1.11 on Linux or >= 1.5.22 on macOS, and
+known access expiry must be more than one minute away. Each refresh captures
+the current matching native generation without changing the saved snapshot.
 
 Every output format identifies `saved` or `live`; JSON includes
 `credential_source` for each profile and omits native account/workspace IDs.
@@ -3354,8 +3362,8 @@ snapshots can queue guarded credential replication under the default
 The **Usage → Subscription quota** panel measures Claude, Codex, Grok, Cursor,
 and Antigravity quota from selected vault accounts. Choose a provider, credential
 source, and account, then **Refresh quota**. **Saved vault snapshot** is the
-default. **Current native login** supports one explicitly selected Claude or
-Codex account, including access renewed by its owning CLI since the snapshot
+default. **Current native login** supports one explicitly selected Claude,
+Codex, or Antigravity account, including access renewed by its owning CLI since the snapshot
 was saved. The result labels which credential source supplied the measurement.
 The result includes the provider's general and model-specific windows, reset
 times, and the lowest remaining percentage across the reported limits. Each
@@ -3376,7 +3384,9 @@ the rest of the result.
 Current native reads must prove that the selected saved account owns the native
 login. Claude uses verified account and organization evidence. Codex requires
 the same selected workspace and either the original token pair or the same
-renewal token; a rotated renewal token requires a fresh explicit backup. An
+renewal token. Antigravity requires the original token pair or unchanged renewal
+token with consistent method, client, and account evidence. A rotated Codex or
+Antigravity renewal token requires a fresh explicit backup. An
 expired native token, a different or unproven login, a selected API key, an
 external credential store, or a custom Codex backend produces no quota reading.
 
@@ -3392,14 +3402,17 @@ work, identity checks, and queue waits.
 Integrations can use `POST /api/v1/actions/quota` with
 `{"source":"vault","credential_source":"saved","tool":"codex","profiles":["work"]}`
 or `{"source":"vault","credential_source":"live","tool":"codex","profiles":["work"]}`.
+Use `"tool":"agy"` with one profile to measure a matching native Antigravity login.
 Omitting `credential_source` selects saved credentials. Every quota response
 explicitly includes its `credential_source`; `source:"vault"` identifies the
 saved account namespace in both modes.
 
 Grok requires its native CLI on the API host and one saved native OAuth grant
 with more than 15 minutes of remaining validity. Ambiguous grant collections
-and API or deployment keys cannot supply subscription quota. Antigravity requires Linux, AGY 1.1.11
-or newer, and a usable saved access token. Both native probes receive only
+and API or deployment keys cannot supply subscription quota. Antigravity requires
+AGY 1.1.11 or newer on Linux or 1.5.22 or newer on macOS, and a usable selected
+access token. Its live source must be file-backed; a keychain-owned mirror is
+refused. Both native probes receive only
 captured access credentials in a private home; renewal tokens and user settings
 are excluded. Cursor uses its saved session directly against the standard
 quota endpoint. A selected Cursor API key cannot borrow an ignored cached

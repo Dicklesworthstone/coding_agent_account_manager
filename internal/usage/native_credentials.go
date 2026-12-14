@@ -177,33 +177,60 @@ func (s agyLiveCredential) capture() ([]byte, func() error, error) {
 	if err := agyLiveFileAuthority(s.AuthPath); err != nil {
 		return nil, nil, err
 	}
-	selected := authfile.AuthFileSet{Tool: "agy", Files: []authfile.AuthFileSpec{{Tool: "agy", Path: s.AuthPath, Required: true}}}
-	authority, err := authfile.CaptureLiveAuth(selected)
-	if err != nil {
-		return nil, nil, fmt.Errorf("cannot capture the selected live agy credential authority")
-	}
 	saved, savedCheck, err := authfile.CaptureIsolatedFile(s.SavedPath, authfile.MaxDiscoveryFileBytes)
 	if err != nil || saved == nil || fmt.Sprintf("%x", sha256.Sum256(saved)) != s.SavedDigest {
 		return nil, nil, fmt.Errorf("saved agy credential changed after live source selection; retry")
 	}
+	live, liveCheck, err := captureAgyNativeQuota(s.AuthPath, saved)
+	if err != nil {
+		return nil, nil, err
+	}
+	check := func() error {
+		if savedCheck() != nil {
+			return ErrSavedQuotaChanged
+		}
+		return liveCheck()
+	}
+	if err := check(); err != nil {
+		return nil, nil, err
+	}
+	return live, check, nil
+}
+
+// captureAgyNativeQuota is shared by native CLI locators and explicit
+// dashboard/monitor reads. The saved bytes establish grant continuity; mutable
+// account labels never authorize a different renewal token. The returned
+// credential is immutable and its guard covers native authority and paths.
+func captureAgyNativeQuota(authPath string, saved []byte) ([]byte, func() error, error) {
+	if !filepath.IsAbs(authPath) || filepath.Base(authPath) != agyCredentialName || strings.ContainsAny(authPath, "\r\n\x00") {
+		return nil, nil, ErrLiveQuotaUnsupported
+	}
+	if err := agyLiveFileAuthority(authPath); err != nil {
+		return nil, nil, fmt.Errorf("%w: %v", ErrLiveQuotaUnsupported, err)
+	}
+	selected := authfile.AuthFileSet{Tool: "agy", Files: []authfile.AuthFileSpec{{Tool: "agy", Path: authPath, Required: true}}}
+	authority, err := authfile.CaptureLiveAuth(selected)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: cannot capture the selected live agy credential authority", ErrLiveQuotaUnsupported)
+	}
 	expected, err := parseAgyLiveGrant(saved)
 	if err != nil {
-		return nil, nil, fmt.Errorf("cannot verify live agy account: saved credential is invalid or ambiguous")
+		return nil, nil, fmt.Errorf("%w: saved agy credential is invalid or ambiguous", ErrSavedQuotaUnsupported)
 	}
-	live, liveCheck, err := authfile.CaptureIsolatedFile(s.AuthPath, authfile.MaxDiscoveryFileBytes)
+	live, liveCheck, err := authfile.CaptureIsolatedFile(authPath, authfile.MaxDiscoveryFileBytes)
 	if err != nil || live == nil {
-		return nil, nil, fmt.Errorf("live agy credential is missing or unreadable")
+		return nil, nil, fmt.Errorf("%w: live agy credential is missing or unreadable", ErrLiveQuotaUnsupported)
 	}
 	observed, err := parseAgyLiveGrant(live)
 	if err != nil {
-		return nil, nil, fmt.Errorf("cannot verify live agy account: native credential is invalid or ambiguous")
+		return nil, nil, fmt.Errorf("%w: native agy credential is invalid or ambiguous", ErrLiveQuotaUnsupported)
 	}
 	if !expected.matches(observed) {
-		return nil, nil, fmt.Errorf("live agy grant does not match the requested saved profile; save the intended native login before querying it")
+		return nil, nil, fmt.Errorf("%w: live agy grant does not match the requested saved profile; save the intended native login before querying it", ErrLiveQuotaMismatch)
 	}
 	check := func() error {
-		if agyLiveFileAuthority(s.AuthPath) != nil || authority.CheckUnchanged(selected) != nil || savedCheck() != nil || liveCheck() != nil {
-			return fmt.Errorf("live agy credential source changed; retry")
+		if agyLiveFileAuthority(authPath) != nil || authority.CheckUnchanged(selected) != nil || liveCheck() != nil {
+			return ErrLiveQuotaChanged
 		}
 		return nil
 	}
