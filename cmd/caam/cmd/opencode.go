@@ -67,11 +67,11 @@ profile. These commands never read or replace legacy auth.json snapshots.`,
 		parent.AddCommand(sub)
 	}
 	for _, action := range []string{"capture", "activate"} {
-		help := "Copy the native selection into an existing isolated OpenCode profile"
+		help := "Copy the native selection into an isolated OpenCode profile"
 		if action == "activate" {
 			help = "Make the isolated OpenCode selection active in the native database"
 		}
-		parent.AddCommand(&cobra.Command{
+		sub := &cobra.Command{
 			Use:   action + " <integration-id> <profile>",
 			Short: help,
 			Args:  cobra.ExactArgs(2),
@@ -82,13 +82,37 @@ and an OAuth renewal can invalidate the other copy.`,
 			RunE: func(cmd *cobra.Command, args []string) error {
 				return transferOpenCode(cmd, args[0], args[1])
 			},
-		})
+		}
+		if action == "capture" {
+			sub.Flags().Bool("create", false, "Enroll a new isolated profile and refuse any existing destination")
+			sub.Long += `
+
+The destination must already exist unless you use --create. With --create,
+CAAM verifies the new database before publishing the profile. The native
+selection stays unchanged.`
+			sub.Example = "  caam opencode capture openai work --create\n  caam opencode list --profile work"
+		}
+		parent.AddCommand(sub)
 	}
 	return parent
 }
 
 func transferOpenCode(cmd *cobra.Command, integration, name string) error {
 	ctx := cmd.Context()
+	if cmd.Name() == "capture" {
+		create, err := cmd.Flags().GetBool("create")
+		if err != nil {
+			return err
+		}
+		if create {
+			account, err := opencode.CaptureNewProfile(ctx, profileStore, vault, integration, name)
+			if err != nil {
+				return err
+			}
+			cmd.Printf("Created OpenCode profile %s with %s for %s. Both copies share this login.\n", strings.TrimSpace(name), account.ID, account.Integration)
+			return nil
+		}
+	}
 	native, err := opencode.NativeAccounts()
 	if err != nil {
 		return err

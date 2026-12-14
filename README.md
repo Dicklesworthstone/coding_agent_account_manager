@@ -2109,16 +2109,17 @@ get private data, configuration, cache and service state directories.
 ```bash
 caam opencode list --json
 caam opencode switch openai <credential-id>
-caam profile add opencode work
-caam opencode capture openai work
+caam opencode capture openai work --create
 caam opencode list --profile work
 caam opencode switch openai <credential-id> --profile work
 caam opencode activate openai work
 ```
 
 Use the exact integration and credential IDs from the list. Stop the sessions
-before transferring a login. Capture copies the selected key or OAuth account
-into an existing isolated profile. Activate copies its selection back to the
+before transferring a login. Capture with `--create` verifies a new private
+database before publishing the profile and refuses to overwrite a name.
+Omit `--create` to copy the selected key or OAuth account into an existing
+isolated profile. Activate copies its selection back to the
 native database. Both verify the effective account and leave other integrations
 alone. Shared identities, environment-only logins and external credentials
 cannot be transferred independently.
