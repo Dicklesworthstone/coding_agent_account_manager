@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"os/exec"
-	"time"
 )
 
 // Login opens the native interactive flow. A successful process exit alone
@@ -32,7 +31,7 @@ func (a *Accounts) Login(ctx context.Context, integration string, in io.Reader, 
 	cmd := exec.CommandContext(ctx, a.binary, args...)
 	cmd.Dir, cmd.Env = a.home, a.env
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = in, out, diagnostics
-	cmd.WaitDelay = time.Second
+	configureRunCancellation(cmd)
 	err = cmd.Run()
 	if ctx.Err() != nil {
 		return Account{}, ctx.Err()

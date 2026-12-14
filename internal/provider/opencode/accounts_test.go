@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
@@ -200,6 +201,161 @@ echo '[]'`)
 	}
 	if _, err := a.List(t.Context()); err == nil {
 		t.Fatal("redirected database was accepted")
+	}
+}
+
+func TestAccountCancellationJoinsNativeCleanupBeforeUnlock(t *testing.T) {
+	for _, operation := range []string{"inventory", "login"} {
+		t.Run(operation, func(t *testing.T) {
+			// The native client must receive TERM and join its private server.
+			// Keep that real child alive until the test permits cleanup, so a
+			// successful assertion cannot depend on a short scheduling delay.
+			fixture := fakeAccounts(t, `
+case "$*" in
+  'list --format json')
+    if test -e "$HOME/login-only"; then printf '[]'; exit 0; fi;;
+  'login openai') ;;
+  *) exit 1;;
+esac
+(
+  while ! test -e "$HOME/allow-cleanup"; do sleep 0.01; done
+  printf cleaned > "$HOME/cleaned"
+) &
+server=$!
+cleanup() {
+  printf cleaning > "$HOME/cleanup-started"
+  wait "$server"
+  exit 0
+}
+trap cleanup TERM INT
+printf ready > "$HOME/ready"
+wait "$server"
+`)
+			t.Setenv("PATH", filepath.Dir(fixture.binary)+string(os.PathListSeparator)+os.Getenv("PATH"))
+			store := profile.NewStore(t.TempDir())
+			p, err := store.Create("opencode", "managed", "oauth")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := New().PrepareProfile(t.Context(), p); err != nil {
+				t.Fatal(err)
+			}
+			if operation == "login" {
+				if err := os.WriteFile(filepath.Join(p.HomePath(), "login-only"), nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			guardReady := make(chan func() error, 1)
+			done := make(chan struct{})
+			var result error
+			allowCleanup := filepath.Join(p.HomePath(), "allow-cleanup")
+			t.Cleanup(func() {
+				// Also release the fixture child on an assertion failure.
+				if err := os.WriteFile(allowCleanup, nil, 0600); err != nil {
+					t.Error(err)
+				}
+				cancel()
+				select {
+				case <-done:
+				case <-time.After(10 * time.Second):
+					t.Error("native credential operation did not stop")
+				}
+			})
+			go func() {
+				result = store.WithStoppedProfile(ctx, "opencode", p.Name, func(locked *profile.Profile, check func() error) error {
+					a, err := ProfileAccounts(ctx, locked, check)
+					if err != nil {
+						return err
+					}
+					guardReady <- check
+					if operation == "login" {
+						_, err = a.Login(ctx, "openai", nil, io.Discard, io.Discard)
+					} else {
+						_, err = a.List(ctx)
+					}
+					return errors.Join(err, check())
+				})
+				close(done)
+			}()
+			var check func() error
+			select {
+			case check = <-guardReady:
+			case <-done:
+				t.Fatalf("could not reserve native profile: %v", result)
+			case <-time.After(5 * time.Second):
+				t.Fatal("profile reservation did not start")
+			}
+			waitFor := func(name string) {
+				t.Helper()
+				deadline := time.NewTimer(5 * time.Second)
+				defer deadline.Stop()
+				ticker := time.NewTicker(time.Millisecond)
+				defer ticker.Stop()
+				for {
+					if _, err := os.Stat(filepath.Join(p.HomePath(), name)); err == nil {
+						return
+					}
+					select {
+					case <-done:
+						t.Fatalf("native operation returned before %s: %v", name, result)
+					case <-deadline.C:
+						t.Fatalf("native operation did not reach %s", name)
+					case <-ticker.C:
+					}
+				}
+			}
+			waitFor("ready")
+			cancel()
+			waitFor("cleanup-started")
+			if err := check(); err != nil || !p.IsLocked() {
+				t.Fatalf("profile reservation ended before native cleanup: %v", err)
+			}
+			select {
+			case <-done:
+				t.Fatalf("native cleanup was not joined: %v", result)
+			default:
+			}
+			if err := os.WriteFile(allowCleanup, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-done:
+				if !errors.Is(result, context.Canceled) {
+					t.Fatalf("cancellation not propagated: %v", result)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("native cleanup did not complete")
+			}
+			if data, err := os.ReadFile(filepath.Join(p.HomePath(), "cleaned")); err != nil || string(data) != "cleaned" {
+				t.Fatalf("returned before private server exit: %q, %v", data, err)
+			}
+			if p.IsLocked() {
+				t.Fatal("completed native cleanup retained the profile lock")
+			}
+		})
+	}
+}
+
+func TestAccountCancellationBeforeStartDoesNotLaunchNativeProcess(t *testing.T) {
+	for _, operation := range []string{"inventory", "login"} {
+		t.Run(operation, func(t *testing.T) {
+			a := fakeAccounts(t, "printf started > started\nprintf '[]'\n")
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			var err error
+			if operation == "login" {
+				_, err = a.Login(ctx, "openai", nil, io.Discard, io.Discard)
+			} else {
+				_, err = a.List(ctx)
+			}
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("cancellation not propagated: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(a.home, "started")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("canceled operation launched a native process: %v", err)
+			}
+		})
 	}
 }
 

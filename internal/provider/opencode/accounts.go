@@ -131,7 +131,7 @@ func (a *Accounts) run(ctx context.Context, input []byte, args ...string) ([]byt
 	defer cancel()
 	cmd := exec.CommandContext(ctx, a.binary, append([]string{"--standalone", "auth"}, args...)...)
 	cmd.Dir, cmd.Env = a.home, a.env
-	cmd.WaitDelay = time.Second
+	configureRunCancellation(cmd)
 	if input != nil {
 		cmd.Stdin = bytes.NewReader(input)
 	}
