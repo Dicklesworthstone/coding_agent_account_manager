@@ -3377,11 +3377,15 @@ snapshots can queue guarded credential replication under the default
 `replicate` policy. Peers preserve a different existing login as a conflict.
 
 The **Usage → Subscription quota** panel measures Claude, Codex, Grok, Cursor,
-and Antigravity quota from selected vault accounts. Choose a provider, credential
+and Antigravity quota from selected vault or isolated accounts. Choose a provider, credential
 source, and account, then **Refresh quota**. **Saved vault snapshot** is the
 default. **Current native login** supports one explicitly selected Claude,
 Codex, or Antigravity account, including access renewed by its owning CLI since the snapshot
-was saved. The result labels which credential source supplied the measurement.
+was saved. **Isolated account** reads the selected stopped registration directly,
+including imported accounts with no vault snapshot. It has its own account list;
+an identically named vault account or the host login cannot supply its quota.
+Locked accounts are excluded from the all-accounts selection. The result labels
+which credential source supplied the measurement.
 The result includes the provider's general and model-specific windows, reset
 times, and the lowest remaining percentage across the reported limits. Each
 row shows when it was observed. Unsupported API-key or external-store logins,
@@ -3407,22 +3411,36 @@ Antigravity renewal token requires a fresh explicit backup. An
 expired native token, a different or unproven login, a selected API key, an
 external credential store, or a custom Codex backend produces no quota reading.
 
+Isolated reads capture the registration, selected credential and authentication
+policy together. A session lock, expired access, ambiguous credentials, selected
+API key, or unsupported storage policy produces an explicit failure result.
+The read creates no vault snapshot and never clears a lock or renews a token.
+Changes to the registration, native selector, credential bytes
+or session state invalidate the measurement before it is returned.
+
 Quota requests are explicit and can be canceled. They use standard provider
 endpoints or private native quota probes without switching accounts, renewing
-tokens, writing credentials, or changing credential health. Observed saved or
-native source changes cancel pending reads and invalidate displayed results;
+tokens, writing credentials, or changing credential health. Observed saved,
+native or isolated source changes cancel pending reads and invalidate displayed results;
 live updates do not trigger provider probes. Changing the provider, account,
 source, or connection also discards obsolete results.
-Saved-source requests accept up to 32 accounts. Both sources share a four-probe
+Saved and isolated requests accept up to 32 accounts. All sources share a four-probe
 concurrency limit across dashboard clients and a 15-second deadline for provider
 work, identity checks, and queue waits.
 Integrations can use `POST /api/v1/actions/quota` with
-`{"source":"vault","credential_source":"saved","tool":"codex","profiles":["work"]}`
-or `{"source":"vault","credential_source":"live","tool":"codex","profiles":["work"]}`.
-Use `"tool":"agy"` with one profile to measure a matching native Antigravity login.
-Omitting `credential_source` selects saved credentials. Every quota response
-explicitly includes its `credential_source`; `source:"vault"` identifies the
-saved account namespace in both modes.
+
+```json
+{"source":"vault","credential_source":"saved","tool":"codex","profiles":["work"]}
+{"source":"vault","credential_source":"live","tool":"codex","profiles":["work"]}
+{"source":"isolated","credential_source":"isolated","tool":"codex","profiles":["work"]}
+```
+
+Each line is a separate request. Use `"tool":"agy"` with one profile to measure
+a matching native Antigravity login. Omitting `credential_source` selects `saved`
+for the vault namespace and `isolated` for the isolated namespace. Every response
+includes both `source` and `credential_source`; incompatible combinations are
+rejected. Isolated inventory and quota remain available when the vault inventory
+is unavailable.
 
 Grok requires its native CLI on the API host and one saved native OAuth grant
 with more than 15 minutes of remaining validity. Ambiguous grant collections

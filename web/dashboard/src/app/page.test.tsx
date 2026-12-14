@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, renderHook, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { connect, disconnect, resetConnectionForTests, useApi, useConnection } from "@/lib/connection";
-import { api, type ActivityResponse, type ApiResource, type ProfileInfo } from "@/lib/api";
+import { api, type ActivityResponse, type ApiResource, type IsolatedProfileInfo, type ProfileInfo } from "@/lib/api";
 import DashboardPage from "./page";
 import SettingsPage from "./settings/page";
 import UsagePage from "./usage/page";
@@ -42,6 +42,9 @@ function fixtures() {
       { tool: "grok", name: "fresh", active: false, system: false, health: { status: "warning", cooldown_remaining: "4m" } },
       { tool: "claude", name: "_backup_1", active: false, system: true },
     ] as ProfileInfo[] },
+    isolated: { available: true, supported_tools: ["claude", "codex", "gemini", "grok", "cursor", "agy"], profiles: [
+      { source: "isolated", tool: "claude", name: "work", locked: false, snapshot_available: true },
+    ] as IsolatedProfileInfo[] },
     usage: { period: "24h", since: "2026-10-06T18:00:00Z", until: now, available: true, usage: [
       { tool: "grok", profile: "fresh", activations: 3, error_count: 1, active_seconds: 5400, last_activity: now },
     ] },
@@ -62,6 +65,7 @@ function mockAPI(data = fixtures(), intercept?: Intercept) {
     switch (url.pathname) {
       case "/api/v1/status": return json(data.status);
       case "/api/v1/profiles": return json(data.profiles);
+      case "/api/v1/isolated-profiles": return json(data.isolated);
       case "/api/v1/usage": return json({ ...data.usage, period: url.searchParams.get("period") });
       case "/api/v1/activity": return json(data.activity);
       case "/api/v1/coordinators": return json(data.coordinators);
@@ -364,6 +368,143 @@ function quotaFixture(status = "ok") {
 }
 
 describe("explicit subscription quota", () => {
+  it.each(["claude", "codex", "grok", "cursor", "agy"] as const)("measures registered %s accounts without a matching vault entry", async (tool) => {
+    const data = fixtures();
+    data.profiles.profiles = [];
+    data.isolated.profiles = [
+      { source: "isolated", tool, name: "work", locked: false, snapshot_available: true },
+      { source: "isolated", tool, name: "running", locked: true, snapshot_available: false },
+      { source: "isolated", tool, name: ".hidden", locked: false, snapshot_available: true },
+    ];
+    const fetcher = mockAPI(data, (url) => url.pathname === "/api/v1/actions/quota"
+      ? json({ ...quotaFixture(), source: "isolated", credential_source: "isolated", tool }) : undefined);
+    connect(conn);
+    render(<UsagePage />);
+    fireEvent.change(await screen.findByLabelText("Credential source"), { target: { value: "isolated" } });
+    fireEvent.change(screen.getByLabelText("Quota provider"), { target: { value: tool } });
+    await screen.findByRole("option", { name: "work" });
+    expect(screen.getByLabelText("Credential source")).toHaveValue("isolated");
+    expect(screen.getByRole("option", { name: "running (in use)" })).toBeDisabled();
+    expect(screen.queryByRole("option", { name: ".hidden" })).not.toBeInTheDocument();
+    expect(screen.getByRole("option", { name: `All stopped ${tool} accounts` })).toBeInTheDocument();
+    expect(requestCount(fetcher, "/api/v1/actions/quota")).toBe(0);
+    fireEvent.click(screen.getByRole("button", { name: "Refresh quota" }));
+    const table = await screen.findByRole("table", { name: "Measured isolated subscription quota" });
+    expect(within(table).getByText(`${tool}/work`)).toBeInTheDocument();
+    expect(within(table).getByText("Registered isolated account")).toBeInTheDocument();
+    expect(within(table).getByText("5% remaining")).toBeInTheDocument();
+    const call = fetcher.mock.calls.find(([url]) => String(url).endsWith("/actions/quota"));
+    expect(JSON.parse(String(call?.[1]?.body))).toEqual({ source: "isolated", credential_source: "isolated", tool, profiles: ["work"] });
+    expect(fetcher.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+  });
+
+  it("keeps same-named vault and isolated accounts separate through source changes", async () => {
+    const quota = quotaFixture();
+    const fetcher = mockAPI(undefined, (url, init) => {
+      if (url.pathname !== "/api/v1/actions/quota") return;
+      const request = JSON.parse(String(init.body));
+      return json({ ...quota, source: request.source, credential_source: request.credential_source,
+        results: [{ ...quota.results[0], headroom_percent: request.source === "isolated" ? 80 : 5,
+          windows: [{ label: "Primary window", used_percent: request.source === "isolated" ? 20 : 95 }] }] });
+    });
+    connect(conn);
+    render(<UsagePage />);
+    await screen.findByRole("option", { name: "work" });
+    fireEvent.change(screen.getByLabelText("Vault account"), { target: { value: "work" } });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh quota" }));
+    await screen.findByText("5% remaining");
+    fireEvent.change(screen.getByLabelText("Credential source"), { target: { value: "isolated" } });
+    expect(screen.queryByText("5% remaining")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Isolated account")).toHaveValue("");
+    expect(requestCount(fetcher, "/api/v1/actions/quota")).toBe(1);
+    fireEvent.change(screen.getByLabelText("Isolated account"), { target: { value: "work" } });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh quota" }));
+    await screen.findByText("80% remaining");
+    fireEvent.change(screen.getByLabelText("Credential source"), { target: { value: "saved" } });
+    expect(screen.queryByText("80% remaining")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Vault account")).toHaveValue("");
+    expect(requestCount(fetcher, "/api/v1/actions/quota")).toBe(2);
+  });
+
+  it.each(["fails", "is loading"])("can measure an isolated account when the separate vault inventory %s", async (state) => {
+    const pending = pendingResponse();
+    mockAPI(undefined, (url) => url.pathname === "/api/v1/profiles" ? state === "fails" ? json({ error: "vault unavailable" }, 503) : pending.promise
+      : url.pathname === "/api/v1/actions/quota" ? json({ ...quotaFixture(), source: "isolated", credential_source: "isolated" }) : undefined);
+    connect(conn);
+    render(<UsagePage />);
+    if (state === "fails") await screen.findByText(/vault unavailable/);
+    fireEvent.change(screen.getByLabelText("Credential source"), { target: { value: "isolated" } });
+    await screen.findByRole("option", { name: "work" });
+    expect(screen.getByRole("button", { name: "Refresh quota" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh quota" }));
+    expect(await screen.findByText("5% remaining")).toBeInTheDocument();
+    if (state === "is loading") await act(async () => { pending.resolve(json(fixtures().profiles)); });
+    expect(screen.getByText("Registered isolated account")).toBeInTheDocument();
+  });
+
+  it("reports unavailable registrations without reusing vault accounts", async () => {
+    const data = fixtures();
+    data.isolated = { ...data.isolated, available: false, profiles: [] };
+    const fetcher = mockAPI(data);
+    connect(conn);
+    render(<UsagePage />);
+    await screen.findByRole("option", { name: "work" });
+    fireEvent.change(screen.getByLabelText("Credential source"), { target: { value: "isolated" } });
+    expect(await screen.findByText("The isolated account store is unavailable on the API host.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Refresh quota" })).toBeDisabled();
+    expect(screen.queryByRole("option", { name: "work" })).not.toBeInTheDocument();
+    expect(requestCount(fetcher, "/api/v1/actions/quota")).toBe(0);
+    fireEvent.change(screen.getByLabelText("Credential source"), { target: { value: "saved" } });
+    expect(screen.getByRole("button", { name: "Refresh quota" })).toBeEnabled();
+  });
+
+  it.each(["source", "account"])("cancels an isolated request when its %s selection changes", async (selection) => {
+    const data = fixtures();
+    data.isolated.profiles.push({ source: "isolated", tool: "claude", name: "personal", locked: false, snapshot_available: true });
+    const pending = pendingResponse();
+    const fetcher = mockAPI(data, (url) => url.pathname === "/api/v1/actions/quota" ? pending.promise : undefined);
+    connect(conn);
+    render(<UsagePage />);
+    await screen.findByRole("option", { name: "work" });
+    fireEvent.change(screen.getByLabelText("Credential source"), { target: { value: "isolated" } });
+    fireEvent.change(screen.getByLabelText("Isolated account"), { target: { value: "work" } });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh quota" }));
+    await screen.findByRole("button", { name: "Cancel quota refresh" });
+    fireEvent.change(screen.getByLabelText(selection === "source" ? "Credential source" : "Isolated account"), {
+      target: { value: selection === "source" ? "saved" : "personal" },
+    });
+    const signal = fetcher.mock.calls.find(([url]) => String(url).endsWith("/actions/quota"))?.[1]?.signal;
+    expect(signal?.aborted).toBe(true);
+    await act(async () => { pending.resolve(json({ ...quotaFixture(), source: "isolated", credential_source: "isolated" })); });
+    expect(screen.queryByText("5% remaining")).not.toBeInTheDocument();
+    expect(screen.getByText(/Quota has not been measured/)).toBeInTheDocument();
+    expect(requestCount(fetcher, "/api/v1/actions/quota")).toBe(1);
+  });
+
+  it("refuses a late isolated measurement after a session-lock notification", async () => {
+    vi.useFakeTimers();
+    const data = fixtures();
+    const feed = liveFeed();
+    const pending = pendingResponse();
+    const fetcher = mockAPI(data, (url) => url.pathname === "/api/v1/events" ? feed.response
+      : url.pathname === "/api/v1/actions/quota" ? pending.promise : undefined);
+    connect(conn);
+    render(<UsagePage />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    fireEvent.change(screen.getByLabelText("Credential source"), { target: { value: "isolated" } });
+    fireEvent.change(screen.getByLabelText("Isolated account"), { target: { value: "work" } });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh quota" }));
+    data.isolated.profiles[0].locked = true;
+    data.isolated.profiles[0].snapshot_available = false;
+    await act(async () => { feed.send(resyncFrame("profiles")); });
+    await act(async () => { pending.resolve(json({ ...quotaFixture(), source: "isolated", credential_source: "isolated" })); });
+    expect(screen.queryByText("5% remaining")).not.toBeInTheDocument();
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    expect(screen.getByRole("option", { name: "work (in use)" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Refresh quota" })).toBeDisabled();
+    expect(requestCount(fetcher, "/api/v1/actions/quota")).toBe(1);
+  });
+
   it.each(["claude", "codex", "agy"])("requires an explicit saved account before reading the current %s login", async (tool) => {
     const data = fixtures();
     if (tool !== "claude") data.profiles.profiles.push({ tool, name: "work", active: false, system: false });
@@ -372,8 +513,8 @@ describe("explicit subscription quota", () => {
     connect(conn);
     render(<UsagePage />);
     await screen.findByRole("option", { name: "work" });
-    fireEvent.change(screen.getByLabelText("Quota provider"), { target: { value: tool } });
     fireEvent.change(screen.getByLabelText("Credential source"), { target: { value: "live" } });
+    fireEvent.change(screen.getByLabelText("Quota provider"), { target: { value: tool } });
     expect(screen.getByRole("button", { name: "Refresh quota" })).toBeDisabled();
     expect(screen.getByRole("option", { name: "Choose one saved account" })).toBeInTheDocument();
     expect(requestCount(fetcher, "/api/v1/actions/quota")).toBe(0);

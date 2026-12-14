@@ -62,7 +62,12 @@ func TestQuotaRouteRequiresExplicitBoundedAuthorizedRequest(t *testing.T) {
 	}
 	for _, body := range []string{
 		`{"tool":"codex","profiles":["work"]}`,
-		`{"source":"isolated","tool":"codex","profiles":["work"]}`,
+		`{"source":"isolated","credential_source":"saved","tool":"codex","profiles":["work"]}`,
+		`{"source":"isolated","credential_source":"live","tool":"codex","profiles":["work"]}`,
+		`{"source":"vault","credential_source":"isolated","tool":"codex","profiles":["work"]}`,
+		`{"source":"isolated","tool":"codex","profiles":["../work"]}`,
+		`{"source":"isolated","tool":"codex","profiles":["work","work"]}`,
+		`{"source":"isolated","tool":"gemini","profiles":["work"]}`,
 		`{"source":"vault","tool":"gemini","profiles":["work"]}`,
 		`{"source":"vault","tool":"codex","profiles":[]}`,
 		`{"source":"vault","tool":"codex","profiles":["work","work"]}`,
@@ -105,6 +110,41 @@ func TestQuotaRouteRequiresExplicitBoundedAuthorizedRequest(t *testing.T) {
 	}
 	if len(server.eventCh) != 0 {
 		t.Fatal("read-only quota falsely emitted a mutation event")
+	}
+}
+
+func TestQuotaRouteUsesIsolatedStoreWithoutVault(t *testing.T) {
+	h := apiIsolatedQuotaFixture(t, "codex", "work")
+	h.vault = nil
+	var calls int
+	h.isolatedQuotaFetch = func(context.Context, *usage.IsolatedQuotaCredential) (*usage.UsageInfo, error) {
+		calls++
+		return &usage.UsageInfo{Provider: "codex", PrimaryWindow: &usage.UsageWindow{UsedPercent: 60, Utilization: .6}}, nil
+	}
+	server, err := NewServer(Config{TokenPath: filepath.Join(t.TempDir(), "api-token")}, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, explicit := range []bool{false, true} {
+		body := QuotaRequest{Source: "isolated", Tool: "codex", Profiles: []string{"work"}}
+		if explicit {
+			body.CredentialSource = "isolated"
+		}
+		encoded, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/actions/quota", bytes.NewReader(encoded))
+		req.Header.Set("Authorization", "Bearer "+server.Token())
+		got := httptest.NewRecorder()
+		server.handler().ServeHTTP(got, req)
+		var result QuotaResponse
+		if got.Code != http.StatusOK || got.Header().Get("Cache-Control") != "no-store" || json.Unmarshal(got.Body.Bytes(), &result) != nil || result.Source != "isolated" || result.CredentialSource != "isolated" || len(result.Results) != 1 || result.Results[0].HeadroomPercent == nil || *result.Results[0].HeadroomPercent != 40 {
+			t.Fatalf("isolated quota route: status=%d body=%s", got.Code, got.Body.String())
+		}
+	}
+	if calls != 2 || len(server.eventCh) != 0 {
+		t.Fatal("isolated quota mixed namespaces, skipped a probe, or emitted a mutation event")
 	}
 }
 
@@ -1749,6 +1789,113 @@ func TestIsolatedRegistrationWatchesExcludePrivateHomes(t *testing.T) {
 	}
 	if watcher.dirs[filepath.Join(root, "new-account")] == nil {
 		t.Fatal("new registration directory was not watched")
+	}
+}
+
+func TestIsolatedQuotaWatchesOnlyRegisteredCredentialCandidates(t *testing.T) {
+	for _, tool := range []string{"claude", "codex", "grok", "cursor", "agy"} {
+		t.Run(tool, func(t *testing.T) {
+			h := apiIsolatedQuotaFixture(t, tool, "work")
+			root := h.profiles.ProfilePath(tool, "")
+			directory := h.profiles.ProfilePath(tool, "work")
+			files := h.isolatedQuotaStateFiles(tool, "work")
+			if len(files) == 0 {
+				t.Fatal("registered quota source has no invalidation candidates")
+			}
+			for _, file := range files {
+				// Invalid native contents are intentional: discovery must not
+				// parse credentials or depend on a working login.
+				writeStateFixture(t, filepath.Join(directory, file), "private-unparsed-credential")
+			}
+			cache := filepath.Join(directory, "home", ".cache", "nested", "state")
+			orphan := filepath.Join(root, "unregistered", files[0])
+			writeStateFixture(t, cache, "private-cache")
+			writeStateFixture(t, orphan, "private-orphan")
+			var sources []stateChangeSource
+			for _, source := range h.stateChangeSources() {
+				if source.registrations && source.path == root {
+					sources = append(sources, source)
+				}
+			}
+			watcher, err := newStateChangeWatcher(sources)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer watcher.watcher.Close()
+			for _, file := range files {
+				path := filepath.Join(directory, file)
+				if !watcher.matches(fsnotify.Event{Name: path, Op: fsnotify.Write}) || watcher.dirs[filepath.Dir(path)] == nil {
+					t.Fatalf("native candidate cannot invalidate quota: %s", file)
+				}
+			}
+			for _, path := range []string{cache, orphan, filepath.Join(directory, "home", "history.json"), filepath.Join(directory, filepath.Dir(files[0]), "unrelated.json")} {
+				if watcher.matches(fsnotify.Event{Name: path, Op: fsnotify.Write}) {
+					t.Fatalf("private or unregistered state invalidated quota: %s", path)
+				}
+			}
+			for path := range watcher.dirs {
+				if withinStatePath(filepath.Join(directory, "home", ".cache"), path) || withinStatePath(filepath.Dir(orphan), path) {
+					t.Fatalf("private or unregistered state consumed a watch: %s", path)
+				}
+			}
+			writeStateFixture(t, filepath.Join(directory, "profile.json"), "invalid-registration")
+			if err := watcher.reconcile(); err != nil {
+				t.Fatal(err)
+			}
+			if watcher.matches(fsnotify.Event{Name: filepath.Join(directory, files[0]), Op: fsnotify.Write}) {
+				t.Fatal("invalid registration retained private credential watches")
+			}
+		})
+	}
+	if runtime.GOOS != "windows" {
+		h := apiIsolatedQuotaFixture(t, "codex", "work")
+		root := h.profiles.BasePath()
+		if err := os.Rename(root, root+"-retained"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(root+"-retained", root); err != nil {
+			t.Fatal(err)
+		}
+		if files := h.isolatedQuotaStateFiles("codex", "work"); len(files) != 0 {
+			t.Fatal("linked isolated store enabled credential observation")
+		}
+	}
+}
+
+func TestStateNotificationsInvalidateCompletedIsolatedQuota(t *testing.T) {
+	h := apiIsolatedQuotaFixture(t, "codex", "work")
+	var calls int
+	h.isolatedQuotaFetch = func(context.Context, *usage.IsolatedQuotaCredential) (*usage.UsageInfo, error) {
+		calls++
+		return &usage.UsageInfo{Provider: "codex", PrimaryWindow: &usage.UsageWindow{UsedPercent: 20, Utilization: .2}}, nil
+	}
+	measured, err := h.QueryQuota(context.Background(), QuotaRequest{Source: "isolated", Tool: "codex", Profiles: []string{"work"}})
+	if err != nil || measured == nil || len(measured.Results) != 1 || measured.Results[0].Status != "ok" {
+		t.Fatalf("isolated quota = %+v, %v", measured, err)
+	}
+	server := stateNotificationServer(t, h)
+	directory := h.profiles.ProfilePath("codex", "work")
+	authPath := filepath.Join(directory, "codex_home", "auth.json")
+	credential, err := os.ReadFile(authPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Even an in-place, same-sized replacement invalidates a finished read.
+	writeStateFixture(t, authPath, strings.ReplaceAll(string(credential), "synthetic-isolated-access", "synthetic-replaced-access"))
+	awaitStateResync(t, server)
+	writeStateFixture(t, filepath.Join(directory, "codex_home", "config.toml"), "cli_auth_credentials_store = \"keyring\"\n")
+	awaitStateResync(t, server)
+	writeStateFixture(t, filepath.Join(directory, ".lock"), "private-session-owner")
+	awaitStateResync(t, server)
+	registered, err := h.profiles.Create("codex", "new-account", "oauth")
+	if err != nil {
+		t.Fatal(err)
+	}
+	awaitStateResync(t, server)
+	writeStateFixture(t, filepath.Join(registered.CodexHomePath(), "auth.json"), "private-new-account-credential")
+	awaitStateResync(t, server)
+	if calls != 1 {
+		t.Fatal("passive isolated state notifications queried a provider")
 	}
 }
 

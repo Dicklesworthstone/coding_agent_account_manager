@@ -847,8 +847,8 @@ checks, and native macOS qualification remains open.
 #### 5.5 Measured subscription quota in the dashboard
 
 The Usage page can explicitly measure selected Claude, Codex, Grok, Cursor and
-Antigravity vault accounts through `POST /api/v1/actions/quota`. Each observation
-is bound to the complete saved profile generation and its selected subscription
+Antigravity vault or isolated accounts through `POST /api/v1/actions/quota`. Each observation
+is bound to the complete selected account generation and its subscription
 credential, with fixed provider endpoints or private access-only native probes
 and unchanged-source checks before and after the request.
 Native and isolated same-named accounts cannot substitute for a saved-source
@@ -861,7 +861,17 @@ same selected workspace and original token pair or unchanged renewal token.
 Antigravity requires the original token pair or unchanged renewal token with
 consistent method, client, and account evidence, using its selected native file.
 Every response states `credential_source`, with omitted request mode defaulting
-to `saved`. Native policy and credential changes invalidate the capture.
+to `saved` in the vault namespace. Native policy and credential changes invalidate the capture.
+
+The explicit `source:"isolated"` namespace reads a stopped registration directly,
+without making a vault copy or borrowing a same-named saved/native account.
+Its credential mode defaults to `isolated`; mixing namespaces and credential
+modes is rejected. Registration, selected native layout, authentication policy,
+session-lock absence and captured credential bytes stay bound through batch
+publication. Known expired access is unavailable even when a renewal token is
+present. No profile lock is created or cleared. The dashboard uses independent
+isolated inventory and excludes locked accounts from batch selection, so a
+missing or unavailable vault does not block imported-account quota.
 
 Grok and Antigravity readers receive immutable captured credential bytes,
 never a saved-name locator that can resolve to a replacement login. Grok requires
@@ -871,19 +881,23 @@ processes retain their existing expiry, version, browser, and renewal guards;
 AGY also rechecks the source after credential-free version discovery. Cursor's
 selected API key blocks an ignored cached session, and the API quota path needs
 no native Cursor process or ambient endpoint configuration. Grok requires its
-installed CLI and fresh access. Antigravity's private probe supports Linux and
-version-gated macOS file storage; native keychain-owned file mirrors cannot
-supply its live source.
+installed CLI and fresh access. Antigravity's private probe supports Linux with
+AGY 1.1.11 or newer and macOS with AGY 1.5.22 or newer and forced private
+file-backed storage. Native keychain-owned file mirrors cannot supply its live
+source, and Windows quota probes remain unavailable.
 
 The dashboard shows reported general and model limits, reset times, observation
 timestamps, and conservative remaining headroom. Unsupported, unavailable,
 changed, and degraded results remain distinct; valid windows in a degraded
 response are retained without a headroom claim. Requests are cancelable, accept
-up to 32 explicit vault names, share four concurrent provider slots, and use a
+up to 32 explicit saved or isolated names, share four concurrent provider slots, and use a
 15-second deadline for queue waits and network work. Existing synchronous local
 snapshot inspection is bounded by artifact limits, not by that deadline.
 Source notifications invalidate displayed measurements without automatically
-contacting providers. Changing source, provider, account, or connection cancels
+contacting providers. Isolated notifications cover a finite allowlist of
+registration, session-lock, credential and selector paths; they do not read
+credential contents or recursively watch private caches and history.
+Changing source, provider, account, or connection cancels
 obsolete work; source invalidations also cancel pending reads and reject replies
 before the UI's coalesced update. Measurements do not activate or renew
 credentials, mutate health, or persist a quota cache.
@@ -898,8 +912,9 @@ never change measured headroom, account selection or rotation eligibility.
 
 #### 5.6 Antigravity quota after native token renewal
 
-`limits agy --profile <saved-name> --source live` follows the file-backed
-native login selected by `GEMINI_HOME`. It binds that login to an immutable
+`limits agy --profile <saved-name> --source live` follows the file-backed native
+login selected by `GEMINI_HOME` on Linux or supported macOS. It binds that login
+to an immutable
 capture of the saved vault grant: the token pair must match exactly, or the
 renewal token must remain the same with consistent method, client and account
 evidence. Email labels and unsigned token claims can reject conflicts but never

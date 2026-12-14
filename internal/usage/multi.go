@@ -185,49 +185,67 @@ func (s *SavedQuotaCredential) Fetch(ctx context.Context) (*UsageInfo, error) {
 	if err := s.Check(); err != nil {
 		return nil, err
 	}
+	var auth []byte
+	if s.nativeFile != "" {
+		// ReadFile checks the original file identity AND content digest.
+		// No mutable path or saved-profile name reaches the native reader.
+		data, present, err := s.snapshot.ReadFile(s.nativeFile)
+		if err != nil || !present {
+			return nil, ErrSavedQuotaChanged
+		}
+		auth = data
+	}
+	info, err := fetchCapturedQuota(ctx, s.provider, s.request, auth, s.Check)
+	if info != nil {
+		// Selection and activation must compare the exact credential used
+		// for this read, never a fresh lookup by the saved profile name.
+		info.CredentialIdentity = s.identity
+	}
+	return info, err
+}
+
+// Both saved and isolated quota sources use the same fixed endpoints and
+// private native probes. The caller supplies immutable access material and
+// a generation check; this function never resolves an account by name.
+func fetchCapturedQuota(ctx context.Context, tool string, request ProfileCredential, auth []byte, check func() error) (*UsageInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := check(); err != nil {
+		return nil, err
+	}
 	var info *UsageInfo
 	var err error
 	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	switch s.provider {
+	switch tool {
 	case "claude":
 		fetcher := NewClaudeFetcher()
 		fetcher.client.CheckRedirect = noRedirect
-		info, err = fetcher.Fetch(ctx, s.request.AccessToken)
+		info, err = fetcher.Fetch(ctx, request.AccessToken)
 	case "codex":
 		fetcher := NewCodexFetcher()
 		fetcher.baseURL = CodexDefaultBaseURL
 		fetcher.client.CheckRedirect = noRedirect
-		info, err = fetcher.FetchWithOptions(ctx, s.request.AccessToken, &CodexFetchOptions{AccountID: s.request.AccountID})
+		info, err = fetcher.FetchWithOptions(ctx, request.AccessToken, &CodexFetchOptions{AccountID: request.AccountID})
 	case "cursor":
 		fetcher := NewCursorFetcher()
 		// The API needs no native version discovery or ambient CLI process.
 		fetcher.ClientVersion = "cli-caam"
-		info, err = fetcher.fetchAccessToken(ctx, s.request.AccessToken)
-	case "grok", "agy":
-		// ReadFile checks the original file identity AND content digest.
-		// No mutable path or saved-profile name reaches the native reader.
-		auth, present, readErr := s.snapshot.ReadFile(s.nativeFile)
-		if readErr != nil || !present {
-			return nil, ErrSavedQuotaChanged
-		}
-		if s.provider == "grok" {
-			info, err = NewGrokFetcher().fetchCaptured(ctx, auth)
-		} else {
-			info, err = NewAgyFetcher().fetchCaptured(ctx, auth, s.Check)
-		}
+		info, err = fetcher.fetchAccessToken(ctx, request.AccessToken)
+	case "grok":
+		info, err = NewGrokFetcher().fetchCaptured(ctx, auth)
+	case "agy":
+		info, err = NewAgyFetcher().fetchCaptured(ctx, auth, check)
 	default:
 		return nil, ErrSavedQuotaUnsupported
 	}
-	if checkErr := s.Check(); checkErr != nil {
+	if checkErr := check(); checkErr != nil {
 		return nil, checkErr
 	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
 	if info != nil {
-		// Selection and activation must compare the exact credential used
-		// for this read, never a fresh lookup by the saved profile name.
-		info.CredentialIdentity = s.identity
 		markIncompleteNativeQuota(info)
 	}
 	return info, err

@@ -40,6 +40,7 @@ function QuotaMeasurements({ tool, names, credentialSource, available }: {
   tool: QuotaTool; names: string[]; credentialSource: QuotaCredentialSource; available: boolean;
 }) {
   const { conn } = useConnection();
+  const sourceLabel = credentialSource === "isolated" ? "isolated" : "vault";
   const revision = useResourceVersion("profiles");
   const [result, setResult] = useState<QuotaResponse>();
   const [requestRevision, setRequestRevision] = useState<number>();
@@ -102,27 +103,29 @@ function QuotaMeasurements({ tool, names, credentialSource, available }: {
       </button>
       {busy && <button type="button" onClick={() => controller.current?.abort()}
         className="rounded-lg border border-border px-4 py-2 text-sm">Cancel quota refresh</button>}
-      <span className="text-xs text-muted">{names.length} vault account(s) selected · {credentialSource === "live" ? "one matching native login" : "up to 32 per request"}</span>
+      <span className="text-xs text-muted">{names.length} {sourceLabel} account(s) selected · {credentialSource === "live" ? "one matching native login" : "up to 32 per request"}</span>
     </div>
-    {names.length > 32 && <p role="status" className="text-sm text-muted">Choose one vault account to measure quota; this provider has more than 32 saved accounts.</p>}
-    {names.length === 0 && <p className="text-sm text-muted">{credentialSource === "live"
+    {names.length > 32 && <p role="status" className="text-sm text-muted">Choose one {sourceLabel} account to measure quota; this selection has more than 32 accounts.</p>}
+    {available && names.length === 0 && <p className="text-sm text-muted">{credentialSource === "isolated"
+      ? `Choose a stopped ${tool} isolated account. If none is listed, register an isolated account or finish its active session.`
+      : credentialSource === "live"
       ? `Choose one saved ${tool} account to match against the current native login. Save a vault snapshot from Profiles if the account is missing.`
       : `No saved ${tool} accounts are available. Save a vault snapshot from Profiles to measure its subscription quota.`}</p>}
     <ErrorBanner error={error} />
-    {canceled && <p role="status" className="text-sm text-muted">Quota refresh canceled. Saved logins are unchanged.</p>}
-    {stale && <p role="status" className="rounded-lg bg-warning/10 px-4 py-3 text-sm">{credentialSource === "live" ? "Saved or native account state" : "Saved-account state"} changed after this request began. Refresh quota to measure the current credentials.</p>}
-    {!rows && !busy && !stale && !error && names.length > 0 && !canceled && <p className="text-sm text-muted">Quota has not been measured. Refresh makes a read-only provider request for the selected vault accounts.</p>}
+    {canceled && <p role="status" className="text-sm text-muted">Quota refresh canceled. {credentialSource === "isolated" ? "Isolated" : "Saved"} logins are unchanged.</p>}
+    {stale && <p role="status" className="rounded-lg bg-warning/10 px-4 py-3 text-sm">{credentialSource === "isolated" ? "Isolated account state" : credentialSource === "live" ? "Saved or native account state" : "Saved-account state"} changed after this request began. Refresh quota to measure the current credentials.</p>}
+    {!rows && !busy && !stale && !error && names.length > 0 && !canceled && <p className="text-sm text-muted">Quota has not been measured. Refresh makes a read-only provider request for the selected {sourceLabel} accounts.</p>}
     {rows && <div className="overflow-x-auto"><table className="w-full text-left text-sm">
-      <caption className="sr-only">Measured vault subscription quota</caption>
+      <caption className="sr-only">Measured {sourceLabel} subscription quota</caption>
       <thead className="text-xs uppercase text-muted"><tr>
-        <th scope="col" className="py-3 pr-4 font-medium">Vault account</th>
+        <th scope="col" className="py-3 pr-4 font-medium">{credentialSource === "isolated" ? "Isolated account" : "Vault account"}</th>
         <th scope="col" className="py-3 pr-4 font-medium">Headroom</th>
         <th scope="col" className="py-3 pr-4 font-medium">Reported windows</th>
         {tool === "claude" && <th scope="col" className="py-3 pr-4 font-medium">Banked resets</th>}
         <th scope="col" className="py-3 font-medium">Observation</th>
       </tr></thead>
-      <tbody className="divide-y divide-border">{rows.map((row) => <tr key={`vault/${tool}/${row.profile}`}>
-        <th scope="row" className="py-4 pr-4 align-top font-medium">{tool}/{row.profile}<span className="block text-xs font-normal text-muted">{result?.credential_source === "live" ? "Matching current native login" : "Saved vault snapshot"}</span></th>
+      <tbody className="divide-y divide-border">{rows.map((row) => <tr key={`${sourceLabel}/${tool}/${row.profile}`}>
+        <th scope="row" className="py-4 pr-4 align-top font-medium">{tool}/{row.profile}<span className="block text-xs font-normal text-muted">{result?.credential_source === "isolated" ? "Registered isolated account" : result?.credential_source === "live" ? "Matching current native login" : "Saved vault snapshot"}</span></th>
         <td className="py-4 pr-4 align-top tabular-nums">{row.headroom_percent === undefined ? "Unknown" : `${row.headroom_percent}% remaining`}</td>
         <td className="py-4 pr-4 align-top">{row.windows.length === 0 ? "No measured windows" : <ul className="space-y-2">{row.windows.map((window, index) => <li key={index}>
           <p>{window.label}{window.model && window.model !== window.label ? ` (${window.model})` : ""}: {window.used_percent === undefined ? "Utilization unmeasured" : `${window.used_percent}% used`}</p>
@@ -138,44 +141,61 @@ function QuotaMeasurements({ tool, names, credentialSource, available }: {
 
 function SubscriptionQuota() {
   const profiles = useApi("profiles", api.profiles);
+  const isolated = useApi("profiles", api.isolatedProfiles);
   const [tool, setTool] = useState<QuotaTool>("claude");
   const [profile, setProfile] = useState("");
   const [credentialSource, setCredentialSource] = useState<QuotaCredentialSource>("saved");
-  const names = (profiles.data?.profiles ?? []).filter((row) => row.tool === tool && !row.system && !row.name.startsWith("."))
-    .map((row) => row.name).sort();
-  const selected = profile ? names.filter((name) => name === profile) : credentialSource === "saved" ? names : [];
+  const isIsolated = credentialSource === "isolated";
+  const isolatedRows = (isolated.data?.profiles ?? []).filter((row) => row.tool === tool && !row.name.startsWith("."))
+    .sort((left, right) => left.name.localeCompare(right.name));
+  const names = isIsolated ? isolatedRows.filter((row) => !row.locked).map((row) => row.name)
+    : (profiles.data?.profiles ?? []).filter((row) => row.tool === tool && !row.system && !row.name.startsWith("."))
+      .map((row) => row.name).sort();
+  const selected = profile ? names.filter((name) => name === profile) : credentialSource !== "live" ? names : [];
+  const inventory = isIsolated ? isolated : profiles;
+  const available = isIsolated ? !!isolated.data?.available && !isolated.error : !!profiles.data && !profiles.error;
+  const lockedCount = isolatedRows.filter((row) => row.locked).length;
   return <Panel title="Subscription quota">
     <div className="space-y-4 px-6 pt-6">
-      <p className="text-sm text-muted">Measure Claude, Codex, Grok, Cursor, and Antigravity subscription limits from saved vault credentials. For Claude, Codex, and Antigravity, you can also read a matching current native login after its owning CLI renews access. API-key and external-store quota are unavailable here.</p>
-      <p className="text-xs text-muted">Headroom is the lowest remaining percentage across reported general and model limits. Results describe the observation time; quota can change as you work. Provider requests never activate or refresh a saved login.</p>
+      <p className="text-sm text-muted">Measure Claude, Codex, Grok, Cursor, and Antigravity subscription limits from saved vault credentials or registered isolated accounts. For Claude, Codex, and Antigravity, you can also read a matching current native login after its owning CLI renews access. API-key and external-store quota are unavailable here.</p>
+      <p className="text-xs text-muted">Headroom is the lowest remaining percentage across reported general and model limits. Results describe the observation time; quota can change as you work. Provider requests never activate or renew a login.</p>
+      {isIsolated && <p className="text-xs text-muted">Read the current credential in a stopped isolated account without creating a vault snapshot. Vault accounts with the same name are separate logins. Finish the account&apos;s active session before measuring quota.</p>}
       {credentialSource === "live" && <p className="text-xs text-muted">The current login on the API host must match the selected saved account. If ownership cannot be proven, quota stays unavailable. A rotated Codex or Antigravity renewal token requires a fresh vault snapshot. This read never copies native credentials into the vault.</p>}
-      {tool === "grok" && <p className="text-xs text-muted">Grok must be installed on the API host. The snapshot must contain one native OAuth grant with more than 15 minutes of access-token validity. The quota probe cannot renew a login.</p>}
+      {tool === "grok" && <p className="text-xs text-muted">Grok must be installed on the API host. The selected account must contain one native OAuth grant with more than 15 minutes of access-token validity. The quota probe cannot renew a login.</p>}
       {tool === "agy" && <p className="text-xs text-muted">Antigravity quota requires AGY 1.1.11 or newer on Linux, or 1.5.22 or newer on macOS, and a usable selected access token. Current native reads require a file-backed login; a keychain-owned file mirror is unavailable. Gemini and third-party model pools appear as separate windows.</p>}
       <div className="flex flex-wrap gap-4">
         <label className="text-sm">Quota provider<select aria-label="Quota provider" value={tool} onChange={(event) => {
           const nextTool = event.target.value as QuotaTool;
           setTool(nextTool); setProfile("");
-          if (nextTool !== "claude" && nextTool !== "codex" && nextTool !== "agy") setCredentialSource("saved");
+          if (credentialSource === "live" && nextTool !== "claude" && nextTool !== "codex" && nextTool !== "agy") setCredentialSource("saved");
         }}
           className="mt-1 block h-10 rounded-lg border border-border bg-background px-3"><option value="claude">Claude</option><option value="codex">Codex</option>
           <option value="grok">Grok</option><option value="cursor">Cursor</option><option value="agy">Antigravity</option></select></label>
         <label className="text-sm">Credential source<select aria-label="Credential source" value={credentialSource}
-          onChange={(event) => setCredentialSource(event.target.value as QuotaCredentialSource)}
+          onChange={(event) => {
+            const nextSource = event.target.value as QuotaCredentialSource;
+            if ((nextSource === "isolated") !== isIsolated) setProfile("");
+            setCredentialSource(nextSource);
+          }}
           className="mt-1 block h-10 rounded-lg border border-border bg-background px-3">
           <option value="saved">Saved vault snapshot</option>
+          <option value="isolated">Isolated account</option>
           <option value="live" disabled={tool !== "claude" && tool !== "codex" && tool !== "agy"}>Current native login (Claude / Codex / Antigravity)</option>
         </select></label>
-        <label className="text-sm">Vault account<select aria-label="Vault account" value={profile} onChange={(event) => setProfile(event.target.value)}
-          className="mt-1 block h-10 rounded-lg border border-border bg-background px-3"><option value="">{credentialSource === "live" ? "Choose one saved account" : `All saved ${tool} accounts`}</option>
-          {names.map((name) => <option key={name} value={name}>{name}</option>)}
-          {profile && !names.includes(profile) && <option value={profile}>{profile} (unavailable)</option>}
+        <label className="text-sm">{isIsolated ? "Isolated account" : "Vault account"}<select aria-label={isIsolated ? "Isolated account" : "Vault account"} value={profile} onChange={(event) => setProfile(event.target.value)}
+          className="mt-1 block h-10 rounded-lg border border-border bg-background px-3"><option value="">{isIsolated ? `All stopped ${tool} accounts` : credentialSource === "live" ? "Choose one saved account" : `All saved ${tool} accounts`}</option>
+          {isIsolated ? isolatedRows.map((row) => <option key={row.name} value={row.name} disabled={row.locked}>{row.name}{row.locked ? " (in use)" : ""}</option>)
+            : names.map((name) => <option key={name} value={name}>{name}</option>)}
+          {profile && !(isIsolated ? isolatedRows.some((row) => row.name === profile) : names.includes(profile)) && <option value={profile}>{profile} (unavailable)</option>}
         </select></label>
       </div>
-      <ErrorBanner error={profiles.error} stale={!!profiles.data} />
-      {!profiles.data && profiles.loading && <Loading />}
+      {isIsolated && lockedCount > 0 && <p className="text-xs text-muted">{lockedCount} isolated account(s) are in use and excluded from quota requests.</p>}
+      <ErrorBanner error={inventory.error} stale={!!inventory.data} />
+      {!inventory.data && inventory.loading && <Loading />}
+      {isIsolated && isolated.data && !isolated.data.available && <p role="status" className="text-sm text-muted">The isolated account store is unavailable on the API host.</p>}
     </div>
     <QuotaMeasurements key={JSON.stringify([tool, credentialSource, selected])} tool={tool} names={selected}
-      credentialSource={credentialSource} available={!!profiles.data && !profiles.error} />
+      credentialSource={credentialSource} available={available} />
   </Panel>;
 }
 

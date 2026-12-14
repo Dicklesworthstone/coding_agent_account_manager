@@ -486,6 +486,354 @@ func TestQuotaMeasuresSelectedVaultWithoutMutation(t *testing.T) {
 	}
 }
 
+func apiIsolatedQuotaFixture(t *testing.T, tool string, names ...string) *Handlers {
+	t.Helper()
+	h := apiQuotaFixture(t, tool, names...)
+	root := filepath.Dir(h.vault.BasePath())
+	t.Setenv("HOME", filepath.Join(root, "native"))
+	t.Setenv("USERPROFILE", filepath.Join(root, "native"))
+	t.Setenv("CODEX_HOME", filepath.Join(root, "native", "codex"))
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(root, "native", "claude"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "native", "config"))
+	t.Setenv("CAAM_KEYCHAIN", "0")
+	for _, name := range names {
+		registered, err := h.profiles.Create(tool, name, "oauth")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var path string
+		var data []byte
+		switch tool {
+		case "claude":
+			path = filepath.Join(registered.XDGConfigPath(), "claude-code", ".credentials.json")
+			data = apiActivationCredentials("synthetic-isolated-access", time.Now().Add(time.Hour).UnixMilli())
+		case "codex":
+			path = filepath.Join(registered.CodexHomePath(), "auth.json")
+			data = []byte(`{"auth_mode":"chatgpt","tokens":{"access_token":"synthetic-isolated-access","refresh_token":"synthetic-isolated-renewal","account_id":"isolated-workspace","expires_at":"2099-01-01T00:00:00Z"}}`)
+		case "cursor":
+			home := registered.HomePath()
+			path = authfile.ResolveCursorPaths(home, runtime.GOOS, func(key string) string {
+				switch key {
+				case "XDG_CONFIG_HOME":
+					return filepath.Join(home, ".config")
+				case "CURSOR_CONFIG_DIR":
+					return filepath.Join(home, ".cursor")
+				case "APPDATA":
+					return filepath.Join(home, "AppData", "Roaming")
+				}
+				return ""
+			}).AuthFile
+			data = []byte(`{"accessToken":"synthetic-isolated-access","refreshToken":"synthetic-isolated-renewal"}`)
+		case "grok":
+			path = filepath.Join(registered.HomePath(), ".grok", "auth.json")
+			data = []byte(`{"key":"synthetic-isolated-access","refresh_token":"synthetic-isolated-renewal","expires_at":"2099-01-01T00:00:00Z"}`)
+		case "agy":
+			path = filepath.Join(registered.HomePath(), ".gemini", "antigravity-cli", "antigravity-oauth-token")
+			data = []byte(`{"token":{"access_token":"synthetic-isolated-access","refresh_token":"synthetic-isolated-renewal","expiry":"2099-01-01T00:00:00Z"}}`)
+		default:
+			t.Fatalf("unsupported isolated quota fixture %q", tool)
+		}
+		writeAPIActivationFile(t, path, data)
+	}
+	return h
+}
+
+func TestQuotaIsolatedUsesExplicitRegistrationWithoutMutation(t *testing.T) {
+	for _, tool := range []string{"claude", "codex", "grok", "cursor", "agy"} {
+		t.Run(tool, func(t *testing.T) {
+			h := apiIsolatedQuotaFixture(t, tool, "work")
+			before, err := vaulttransfer.Capture(filepath.Dir(h.vault.BasePath()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var isolatedCalls, savedCalls int
+			h.isolatedQuotaFetch = func(ctx context.Context, source *usage.IsolatedQuotaCredential) (*usage.UsageInfo, error) {
+				isolatedCalls++
+				if err := source.Check(); err != nil {
+					t.Errorf("isolated source invalid at fetch: %v", err)
+				}
+				if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > 15*time.Second {
+					t.Error("isolated quota did not inherit the shared request deadline")
+				}
+				return &usage.UsageInfo{Provider: tool, QuotaStatus: usage.QuotaOK, Source: usage.SourceAPI, FetchedAt: time.Now(), PrimaryWindow: &usage.UsageWindow{UsedPercent: 25, Utilization: .25}}, nil
+			}
+			h.quotaFetch = func(context.Context, *usage.SavedQuotaCredential) (*usage.UsageInfo, error) {
+				savedCalls++
+				return &usage.UsageInfo{Provider: tool, QuotaStatus: usage.QuotaOK, Source: usage.SourceAPI, FetchedAt: time.Now(), PrimaryWindow: &usage.UsageWindow{UsedPercent: 80, Utilization: .8}}, nil
+			}
+			response, err := h.QueryQuota(context.Background(), QuotaRequest{Source: "isolated", Tool: tool, Profiles: []string{"work"}})
+			if err != nil || response == nil || len(response.Results) != 1 {
+				t.Fatalf("isolated quota = %+v, %v", response, err)
+			}
+			row := response.Results[0]
+			if response.Source != "isolated" || response.CredentialSource != "isolated" || row.Profile != "work" || row.Status != "ok" || row.HeadroomPercent == nil || *row.HeadroomPercent != 75 || isolatedCalls != 1 || savedCalls != 0 {
+				t.Fatalf("isolated request mixed source namespaces: %+v", response)
+			}
+			saved, err := h.QueryQuota(context.Background(), QuotaRequest{Source: "vault", Tool: tool, Profiles: []string{"work"}})
+			if err != nil || saved == nil || len(saved.Results) != 1 || saved.Source != "vault" || saved.CredentialSource != "saved" || saved.Results[0].HeadroomPercent == nil || *saved.Results[0].HeadroomPercent != 20 || isolatedCalls != 1 || savedCalls != 1 {
+				t.Fatalf("same-named saved quota was not independent: %+v, %v", saved, err)
+			}
+			if err := before.Check(); err != nil {
+				t.Fatalf("quota changed registered or saved account state: %v", err)
+			}
+		})
+	}
+}
+
+func TestQuotaIsolatedClaudeFetchesSelectedGrantAndResetCredits(t *testing.T) {
+	h := apiIsolatedQuotaFixture(t, "claude", "work")
+	writeAPIActivationFile(t, tools["claude"]().Files[0].Path, apiActivationCredentials("synthetic-native-decoy", time.Now().Add(time.Hour).UnixMilli()))
+	before, err := vaulttransfer.Capture(filepath.Dir(h.vault.BasePath()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls int
+	setAPIQuotaTransport(t, func(req *http.Request) (*http.Response, error) {
+		calls++
+		if req.Method != http.MethodGet || req.URL.Host != "api.anthropic.com" || req.URL.Path != "/api/oauth/usage" || req.Header.Get("Authorization") != "Bearer synthetic-isolated-access" {
+			t.Error("isolated quota contacted the wrong endpoint or selected another account")
+		}
+		return apiQuotaHTTPResponse(req, `{"five_hour":{"utilization":30},"seven_day":{"utilization":50},"cedar_ember":{"eligible":true,"grants":[{"id":"private-reset-handle","resets_left":1,"paused":false,"clears":["five_hour"]}]}}`), nil
+	})
+	response, err := h.QueryQuota(context.Background(), QuotaRequest{Source: "isolated", CredentialSource: "isolated", Tool: "claude", Profiles: []string{"work"}})
+	if err != nil || response == nil || len(response.Results) != 1 {
+		t.Fatalf("isolated quota = %+v, %v", response, err)
+	}
+	row := response.Results[0]
+	if row.Status != "ok" || row.HeadroomPercent == nil || *row.HeadroomPercent != 50 || row.ResetCredits == nil || row.ResetCredits.AvailableCount != 1 || calls != 1 {
+		t.Fatalf("isolated quota did not preserve its measured windows and reset inventory: %+v", row)
+	}
+	encoded, err := json.Marshal(response)
+	if err != nil || bytes.Contains(encoded, []byte("synthetic-")) || bytes.Contains(encoded, []byte("private-reset-handle")) || bytes.Contains(encoded, []byte(h.profiles.BasePath())) {
+		t.Fatal("isolated quota exposed credentials, raw reset handles, or source paths")
+	}
+	if err := before.Check(); err != nil {
+		t.Fatalf("isolated quota mutated local state: %v", err)
+	}
+}
+
+func TestQuotaIsolatedNeverFallsBackAndRejectsMixedSources(t *testing.T) {
+	for _, scenario := range []string{"missing registration", "missing credential", "locked", "expired", "API key", "no explicit store"} {
+		t.Run(scenario, func(t *testing.T) {
+			h := apiIsolatedQuotaFixture(t, "codex", "work")
+			directory := h.profiles.ProfilePath("codex", "work")
+			wantStatus, wantCode := "unavailable", "credential_unavailable"
+			switch scenario {
+			case "missing registration":
+				writeAPIActivationFile(t, filepath.Join(directory, "profile.json"), []byte(`{"private":"invalid-registration"}`))
+			case "missing credential":
+				if err := os.Rename(filepath.Join(directory, "codex_home", "auth.json"), filepath.Join(directory, "retained-auth.json")); err != nil {
+					t.Fatal(err)
+				}
+			case "locked":
+				writeAPIActivationFile(t, filepath.Join(directory, ".lock"), []byte("private-session-owner"))
+				wantCode = "credential_locked"
+			case "expired":
+				writeAPIActivationFile(t, filepath.Join(directory, "codex_home", "auth.json"), []byte(`{"auth_mode":"chatgpt","tokens":{"access_token":"synthetic-expired","refresh_token":"synthetic-renewal","account_id":"isolated-workspace","expires_at":"2000-01-01T00:00:00Z"}}`))
+				wantCode = "credential_expired"
+			case "API key":
+				writeAPIActivationFile(t, filepath.Join(directory, "codex_home", "auth.json"), []byte(`{"auth_mode":"apikey","OPENAI_API_KEY":"private-key"}`))
+				wantStatus, wantCode = "unsupported", "authentication_unsupported"
+			case "no explicit store":
+				h.profiles = nil
+			}
+			var fetches int
+			h.quotaFetch = func(context.Context, *usage.SavedQuotaCredential) (*usage.UsageInfo, error) {
+				fetches++
+				return nil, errors.New("private-saved-fallback")
+			}
+			h.isolatedQuotaFetch = func(context.Context, *usage.IsolatedQuotaCredential) (*usage.UsageInfo, error) {
+				fetches++
+				return nil, errors.New("private-isolated-fetch")
+			}
+			response, err := h.QueryQuota(context.Background(), QuotaRequest{Source: "isolated", Tool: "codex", Profiles: []string{"work"}})
+			if err != nil || response == nil || len(response.Results) != 1 {
+				t.Fatalf("isolated quota = %+v, %v", response, err)
+			}
+			row := response.Results[0]
+			if row.Status != wantStatus || row.Code != wantCode || row.HeadroomPercent != nil || row.ResetCredits != nil || len(row.Windows) != 0 || fetches != 0 {
+				t.Fatalf("failed isolated capture used unrelated credentials or measurements: %+v, fetches=%d", row, fetches)
+			}
+			encoded, _ := json.Marshal(response)
+			if bytes.Contains(encoded, []byte("private-")) || bytes.Contains(encoded, []byte("synthetic-")) || bytes.Contains(encoded, []byte(directory)) {
+				t.Fatal("isolated source failure exposed private diagnostics")
+			}
+		})
+	}
+	h := apiIsolatedQuotaFixture(t, "codex", "work")
+	for _, request := range []QuotaRequest{
+		{Source: "isolated", CredentialSource: "saved", Tool: "codex", Profiles: []string{"work"}},
+		{Source: "isolated", CredentialSource: "live", Tool: "codex", Profiles: []string{"work"}},
+		{Source: "vault", CredentialSource: "isolated", Tool: "codex", Profiles: []string{"work"}},
+		{CredentialSource: "isolated", Tool: "codex", Profiles: []string{"work"}},
+		{Source: "isolated", Tool: "gemini", Profiles: []string{"work"}},
+	} {
+		if response, err := h.QueryQuota(context.Background(), request); !errors.Is(err, errInvalidQuotaRequest) || response != nil {
+			t.Fatalf("mixed or unsupported namespace accepted: %+v => %+v, %v", request, response, err)
+		}
+	}
+}
+
+func TestQuotaIsolatedDiscardsChangesAndCanceledMeasurements(t *testing.T) {
+	for _, scenario := range []string{"credential", "registration", "selector", "session lock", "canceled"} {
+		t.Run(scenario, func(t *testing.T) {
+			h := apiIsolatedQuotaFixture(t, "claude", "work")
+			directory := h.profiles.ProfilePath("claude", "work")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			h.isolatedQuotaFetch = func(context.Context, *usage.IsolatedQuotaCredential) (*usage.UsageInfo, error) {
+				switch scenario {
+				case "credential":
+					writeAPIActivationFile(t, filepath.Join(directory, "xdg_config", "claude-code", ".credentials.json"), apiActivationCredentials("synthetic-replaced", time.Now().Add(time.Hour).UnixMilli()))
+				case "registration":
+					writeAPIActivationFile(t, filepath.Join(directory, "profile.json"), []byte(`{"private":"registration-replaced"}`))
+				case "selector":
+					writeAPIActivationFile(t, filepath.Join(directory, "xdg_config", "claude-code", "settings.json"), []byte(`{"env":{"ANTHROPIC_API_KEY":"private-new-selector"}}`))
+				case "session lock":
+					writeAPIActivationFile(t, filepath.Join(directory, ".lock"), []byte("private-new-session"))
+				case "canceled":
+					cancel()
+				}
+				return &usage.UsageInfo{Provider: "claude", PrimaryWindow: &usage.UsageWindow{UsedPercent: 20, Utilization: .2}, ResetCredits: &usage.ResetCreditInfo{Eligible: true, Grants: []usage.ResetCreditGrant{{Kind: usage.ResetCreditFull, ResetsLeft: 1}}}}, nil
+			}
+			response, err := h.QueryQuota(ctx, QuotaRequest{Source: "isolated", Tool: "claude", Profiles: []string{"work"}})
+			if err != nil || response == nil || len(response.Results) != 1 {
+				t.Fatalf("isolated quota = %+v, %v", response, err)
+			}
+			row := response.Results[0]
+			wantCode := "credential_changed"
+			if scenario == "canceled" {
+				wantCode = "quota_canceled"
+			}
+			if row.Code != wantCode || row.Status == "ok" || row.HeadroomPercent != nil || row.ResetCredits != nil || len(row.Windows) != 0 {
+				t.Fatalf("isolated measurement survived its source or request: %+v", row)
+			}
+		})
+	}
+}
+
+func TestQuotaIsolatedSharesSlotsAndQueuedCancellationWithVault(t *testing.T) {
+	names := []string{"one", "two", "three", "four"}
+	h := apiIsolatedQuotaFixture(t, "codex", names...)
+	entered := make(chan struct{}, 4)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	defer releaseOnce.Do(func() { close(release) })
+	h.isolatedQuotaFetch = func(ctx context.Context, _ *usage.IsolatedQuotaCredential) (*usage.UsageInfo, error) {
+		entered <- struct{}{}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-release:
+			return &usage.UsageInfo{Provider: "codex", PrimaryWindow: &usage.UsageWindow{UsedPercent: 20, Utilization: .2}}, nil
+		}
+	}
+	var savedCalls atomic.Int32
+	h.quotaFetch = func(context.Context, *usage.SavedQuotaCredential) (*usage.UsageInfo, error) {
+		savedCalls.Add(1)
+		return &usage.UsageInfo{Provider: "codex", PrimaryWindow: &usage.UsageWindow{}}, nil
+	}
+	isolatedDone := make(chan *QuotaResponse, 1)
+	go func() {
+		response, _ := h.QueryQuota(context.Background(), QuotaRequest{Source: "isolated", Tool: "codex", Profiles: names})
+		isolatedDone <- response
+	}()
+	for range names {
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("isolated quota did not fill shared concurrency slots")
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	savedDone := make(chan *QuotaResponse, 1)
+	go func() {
+		response, _ := h.QueryQuota(ctx, QuotaRequest{Source: "vault", Tool: "codex", Profiles: []string{"one"}})
+		savedDone <- response
+	}()
+	cancel()
+	select {
+	case response := <-savedDone:
+		if response == nil || len(response.Results) != 1 || response.Results[0].Code != "quota_canceled" || response.Results[0].HeadroomPercent != nil || savedCalls.Load() != 0 {
+			t.Fatalf("queued saved request bypassed shared isolated slots or cancellation: %+v", response)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("queued request did not honor cancellation while isolated quota occupied slots")
+	}
+	releaseOnce.Do(func() { close(release) })
+	select {
+	case response := <-isolatedDone:
+		if response == nil || len(response.Results) != len(names) {
+			t.Fatalf("isolated quota batch = %+v", response)
+		}
+		for _, row := range response.Results {
+			if row.Status != "ok" || row.HeadroomPercent == nil || *row.HeadroomPercent != 80 {
+				t.Fatalf("independent isolated batch was canceled by another client: %+v", row)
+			}
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("isolated quota batch did not complete")
+	}
+}
+
+func TestQuotaIsolatedRechecksCompletedRowsAtBatchBoundary(t *testing.T) {
+	h := apiIsolatedQuotaFixture(t, "codex", "first", "second")
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	defer releaseOnce.Do(func() { close(release) })
+	var calls atomic.Int32
+	h.isolatedQuotaFetch = func(ctx context.Context, _ *usage.IsolatedQuotaCredential) (*usage.UsageInfo, error) {
+		call := calls.Add(1)
+		entered <- struct{}{}
+		if call == 2 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-release:
+			}
+		}
+		return &usage.UsageInfo{Provider: "codex", PrimaryWindow: &usage.UsageWindow{UsedPercent: 20, Utilization: .2}}, nil
+	}
+	done := make(chan *QuotaResponse, 1)
+	go func() {
+		response, _ := h.QueryQuota(context.Background(), QuotaRequest{Source: "isolated", Tool: "codex", Profiles: []string{"first", "second"}})
+		done <- response
+	}()
+	for range 2 {
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("isolated batch did not reach both provider requests")
+		}
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for len(h.quotaSlots) != 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if len(h.quotaSlots) != 1 {
+		t.Fatal("first isolated measurement did not complete before the slower row")
+	}
+	for _, name := range []string{"first", "second"} {
+		writeAPIActivationFile(t, filepath.Join(h.profiles.ProfilePath("codex", name), ".lock"), []byte("private-session-started"))
+	}
+	releaseOnce.Do(func() { close(release) })
+	select {
+	case response := <-done:
+		if response == nil || len(response.Results) != 2 {
+			t.Fatalf("isolated quota batch = %+v", response)
+		}
+		for _, row := range response.Results {
+			if row.Status != "changed" || row.Code != "credential_changed" || row.HeadroomPercent != nil || row.ResetCredits != nil || len(row.Windows) != 0 {
+				t.Fatalf("completed isolated row survived a session started before batch publication: %+v", row)
+			}
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("isolated quota batch did not finish")
+	}
+}
+
 func TestQuotaResetCreditsAreReadOnlyAndDoNotCreateHeadroom(t *testing.T) {
 	for _, source := range []string{"saved", "live"} {
 		t.Run(source, func(t *testing.T) {

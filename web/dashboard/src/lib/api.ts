@@ -189,10 +189,10 @@ export interface QuotaResult {
 }
 
 export type QuotaTool = "claude" | "codex" | "grok" | "cursor" | "agy";
-export type QuotaCredentialSource = "saved" | "live";
+export type QuotaCredentialSource = "saved" | "live" | "isolated";
 
 export interface QuotaResponse {
-  source: "vault";
+  source: "vault" | "isolated";
   credential_source: QuotaCredentialSource;
   tool: QuotaTool;
   checked_at: string;
@@ -665,7 +665,7 @@ function parseResetCredits(value: unknown): ResetCreditInfo | undefined {
 export function parseQuota(value: unknown): QuotaResponse {
   const percent = (value: unknown) => typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 100;
   const timestamp = (value: unknown) => typeof value === "string" && Number.isFinite(Date.parse(value));
-  if (!record(value) || value.source !== "vault" || !["saved", "live"].includes(String(value.credential_source)) ||
+  if (!record(value) || !["vault", "isolated"].includes(String(value.source)) || !["saved", "live", "isolated"].includes(String(value.credential_source)) ||
     !["claude", "codex", "grok", "cursor", "agy"].includes(String(value.tool)) ||
     !timestamp(value.checked_at) || !Array.isArray(value.results) || value.results.length > 32 || !value.results.every((row) =>
       record(row) && typeof row.profile === "string" && row.profile.length > 0 &&
@@ -678,6 +678,7 @@ export function parseQuota(value: unknown): QuotaResponse {
         (window.used_percent === undefined || percent(window.used_percent)) &&
         (window.resets_at === undefined || timestamp(window.resets_at))))) invalid("quota");
   if (value.credential_source === "live" && (!["claude", "codex", "agy"].includes(String(value.tool)) || value.results.length !== 1)) invalid("quota");
+  if ((value.source === "isolated") !== (value.credential_source === "isolated")) invalid("quota");
   const result = value as unknown as QuotaResponse;
   return { ...result, results: result.results.map((row) => ({
     ...row,
@@ -725,20 +726,23 @@ export const api = {
       return result;
     }),
   quota: async (conn: Connection, tool: QuotaTool, profiles: string[], credentialSource: QuotaCredentialSource = "saved", signal?: AbortSignal) => {
-    if (!["saved", "live"].includes(credentialSource) ||
-      (credentialSource === "live" && (!["claude", "codex", "agy"].includes(tool) || profiles.length !== 1))) {
+    if (!["saved", "live", "isolated"].includes(credentialSource)) {
+      throw new ApiError(0, "Select a supported quota credential source.");
+    }
+    if (credentialSource === "live" && (!["claude", "codex", "agy"].includes(tool) || profiles.length !== 1)) {
       throw new ApiError(0, "Current native quota requires one selected Claude, Codex, or Antigravity vault account.");
     }
+    const source = credentialSource === "isolated" ? "isolated" : "vault";
     return request(conn, "/api/v1/actions/quota", signal, (value) => {
       const result = parseQuota(value);
       const names = result.results.map((row) => row.profile);
-      if (result.tool !== tool || result.credential_source !== credentialSource ||
+      if (result.source !== source || result.tool !== tool || result.credential_source !== credentialSource ||
         names.length !== profiles.length || new Set(names).size !== names.length ||
         names.some((name) => !profiles.includes(name))) {
         throw new ApiError(0, "The API returned quota for a different credential source or account selection.");
       }
       return result;
-    }, { source: "vault", credential_source: credentialSource, tool, profiles });
+    }, { source, credential_source: credentialSource, tool, profiles });
   },
   activity: (conn: Connection, signal?: AbortSignal) => request(conn, "/api/v1/activity?limit=50", signal, parseActivity),
   coordinators: (conn: Connection, signal?: AbortSignal) => request(conn, "/api/v1/coordinators", signal, parseCoordinators),

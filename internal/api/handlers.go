@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -43,7 +44,8 @@ type Handlers struct {
 	quotaSlots chan struct{}
 	// Tests replace only the provider exchange; source capture and all guards
 	// remain production code. The function must respect its context.
-	quotaFetch func(context.Context, *usage.SavedQuotaCredential) (*usage.UsageInfo, error)
+	quotaFetch         func(context.Context, *usage.SavedQuotaCredential) (*usage.UsageInfo, error)
+	isolatedQuotaFetch func(context.Context, *usage.IsolatedQuotaCredential) (*usage.UsageInfo, error)
 }
 
 // NewHandlers creates a new Handlers instance.
@@ -69,7 +71,11 @@ func (h *Handlers) stateChangeSources() []stateChangeSource {
 	}
 	if h.profiles != nil && strings.TrimSpace(h.profiles.BasePath()) != "" {
 		for _, tool := range isolatedSnapshotTools {
-			sources = append(sources, stateChangeSource{path: h.profiles.ProfilePath(tool, ""), registrations: true})
+			source := stateChangeSource{path: h.profiles.ProfilePath(tool, ""), registrations: true}
+			if usage.SupportsSavedQuota(tool) {
+				source.registeredFiles = func(name string) []string { return h.isolatedQuotaStateFiles(tool, name) }
+			}
+			sources = append(sources, source)
 		}
 	}
 	if h.healthStore != nil {
@@ -102,6 +108,68 @@ func (h *Handlers) stateChangeSources() []stateChangeSource {
 		}
 	}
 	return sources
+}
+
+// isolatedQuotaStateFiles identifies the finite credential and selector files
+// that can invalidate a registered account's quota. Discovery reads registration
+// metadata only; native credentials, caches and history are never opened here.
+// Missing candidate files still matter because their creation can change which
+// login or authentication policy the native CLI selects.
+func (h *Handlers) isolatedQuotaStateFiles(tool, name string) []string {
+	if h.profiles == nil || !authfile.IsAutoSelectableProfile(name) {
+		return nil
+	}
+	root, err := filepath.Abs(h.profiles.BasePath())
+	if err != nil {
+		return nil
+	}
+	rootInfo, err := os.Lstat(root)
+	if err != nil || !rootInfo.IsDir() {
+		return nil
+	}
+	registered, check, err := h.profiles.LoadRegistration(tool, name)
+	if err != nil {
+		return nil
+	}
+	var files []string
+	switch tool {
+	case "claude":
+		for _, directory := range []string{filepath.Join("xdg_config", "claude-code"), filepath.Join("home", ".claude")} {
+			for _, file := range []string{".credentials.json", ".claude.json", "auth.json", "settings.json", identity.ClaudeIdentityCacheFile} {
+				files = append(files, filepath.Join(directory, file))
+			}
+		}
+		files = append(files, filepath.Join("home", ".claude.json"))
+	case "codex":
+		files = []string{filepath.Join("codex_home", "auth.json"), filepath.Join("codex_home", "config.toml")}
+	case "grok":
+		files = []string{filepath.Join("home", ".grok", "auth.json")}
+	case "agy":
+		files = []string{filepath.Join("home", ".gemini", "antigravity-cli", "antigravity-oauth-token")}
+	case "cursor":
+		home := registered.HomePath()
+		paths := authfile.ResolveCursorPaths(home, runtime.GOOS, func(key string) string {
+			switch key {
+			case "XDG_CONFIG_HOME":
+				return filepath.Join(home, ".config")
+			case "CURSOR_CONFIG_DIR":
+				return filepath.Join(home, ".cursor")
+			case "APPDATA":
+				return filepath.Join(home, "AppData", "Roaming")
+			}
+			return ""
+		})
+		relative, err := filepath.Rel(registered.BasePath, paths.AuthFile)
+		if err != nil || !withinStatePath(registered.BasePath, paths.AuthFile) {
+			return nil
+		}
+		files = []string{relative, filepath.Join("home", ".cursor", "auth.json")}
+	}
+	current, err := os.Lstat(root)
+	if err != nil || !current.IsDir() || !os.SameFile(rootInfo, current) || check() != nil {
+		return nil
+	}
+	return files
 }
 
 // Event represents a server-sent event.
@@ -210,7 +278,8 @@ type UsageEntry struct {
 // Quota reads are explicit, bounded provider requests, separate from the local
 // recorded-activity endpoint. The source namespace is mandatory. A live
 // credential must be explicitly requested and prove ownership of the selected
-// saved account; the default always reads the saved credential.
+// saved account. Isolated requests select their own registered credential and
+// never resolve a same-named vault account or native login.
 type QuotaRequest struct {
 	Source           string   `json:"source"`
 	CredentialSource string   `json:"credential_source,omitempty"`
@@ -260,14 +329,26 @@ type quotaCredential interface {
 // queue waits, native identity verification and provider requests share the
 // same request deadline.
 func (h *Handlers) QueryQuota(ctx context.Context, req QuotaRequest) (*QuotaResponse, error) {
-	if req.CredentialSource == "" {
-		req.CredentialSource = "saved"
-	}
-	if req.Source != "vault" || !usage.SupportsSavedQuota(req.Tool) || len(req.Profiles) == 0 || len(req.Profiles) > quotaBatchLimit {
+	if !usage.SupportsSavedQuota(req.Tool) || len(req.Profiles) == 0 || len(req.Profiles) > quotaBatchLimit {
 		return nil, errInvalidQuotaRequest
 	}
-	if req.CredentialSource != "saved" && req.CredentialSource != "live" ||
-		req.CredentialSource == "live" && (len(req.Profiles) != 1 || !usage.SupportsLiveQuota(req.Tool)) {
+	switch req.Source {
+	case "vault":
+		if req.CredentialSource == "" {
+			req.CredentialSource = "saved"
+		}
+		if req.CredentialSource != "saved" && req.CredentialSource != "live" ||
+			req.CredentialSource == "live" && (len(req.Profiles) != 1 || !usage.SupportsLiveQuota(req.Tool)) {
+			return nil, errInvalidQuotaRequest
+		}
+	case "isolated":
+		if req.CredentialSource == "" {
+			req.CredentialSource = "isolated"
+		}
+		if req.CredentialSource != "isolated" {
+			return nil, errInvalidQuotaRequest
+		}
+	default:
 		return nil, errInvalidQuotaRequest
 	}
 	seen := make(map[string]bool, len(req.Profiles))
@@ -280,7 +361,7 @@ func (h *Handlers) QueryQuota(ctx context.Context, req QuotaRequest) (*QuotaResp
 	ctx, cancel := context.WithTimeout(ctx, quotaRequestTimeout)
 	defer cancel()
 	h.quotaOnce.Do(func() { h.quotaSlots = make(chan struct{}, quotaConcurrency) })
-	response := &QuotaResponse{Source: "vault", CredentialSource: req.CredentialSource, Tool: req.Tool, CheckedAt: time.Now().UTC().Format(time.RFC3339Nano), Results: make([]QuotaResult, len(req.Profiles))}
+	response := &QuotaResponse{Source: req.Source, CredentialSource: req.CredentialSource, Tool: req.Tool, CheckedAt: time.Now().UTC().Format(time.RFC3339Nano), Results: make([]QuotaResult, len(req.Profiles))}
 	sources := make([]quotaCredential, len(req.Profiles))
 	var pending sync.WaitGroup
 	for index, name := range req.Profiles {
@@ -302,7 +383,9 @@ func (h *Handlers) QueryQuota(ctx context.Context, req QuotaRequest) (*QuotaResp
 			}
 			var source quotaCredential
 			var err error
-			if req.CredentialSource == "live" {
+			if req.Source == "isolated" {
+				source, err = usage.CaptureIsolatedQuotaCredential(ctx, h.profiles, req.Tool, name)
+			} else if req.CredentialSource == "live" {
 				source, err = usage.CaptureLiveQuotaCredential(ctx, h.vault, tools[req.Tool](), name)
 			} else {
 				source, err = usage.CaptureSavedQuotaCredential(h.vault, req.Tool, name)
@@ -319,6 +402,8 @@ func (h *Handlers) QueryQuota(ctx context.Context, req QuotaRequest) (*QuotaResp
 			var info *usage.UsageInfo
 			if saved, ok := source.(*usage.SavedQuotaCredential); ok && h.quotaFetch != nil {
 				info, err = h.quotaFetch(ctx, saved)
+			} else if isolated, ok := source.(*usage.IsolatedQuotaCredential); ok && h.isolatedQuotaFetch != nil {
+				info, err = h.isolatedQuotaFetch(ctx, isolated)
 			} else {
 				info, err = source.Fetch(ctx)
 			}
@@ -352,8 +437,8 @@ func (h *Handlers) QueryQuota(ctx context.Context, req QuotaRequest) (*QuotaResp
 	}
 	pending.Wait()
 	// A fast account may have finished while another request was still
-	// waiting on its provider. Its saved name or native source can now refer
-	// to a new login.
+	// waiting on its provider. Its saved, isolated, or native source can now
+	// refer to a new login or a newly started isolated session.
 	// Recheck every measured source at the batch publication boundary, just
 	// as the monitor does, and discard all numeric evidence after cancellation.
 	for index, source := range sources {
@@ -386,6 +471,16 @@ func quotaFailure(row *QuotaResult, err error) {
 	row.Windows = []QuotaWindow{}
 	row.ResetCredits = nil
 	switch {
+	case errors.Is(err, usage.ErrIsolatedQuotaUnsupported):
+		row.Status, row.Code, row.Message = "unsupported", "authentication_unsupported", "This isolated registration does not select a supported subscription session with the standard provider endpoint."
+	case errors.Is(err, usage.ErrIsolatedQuotaChanged):
+		row.Status, row.Code, row.Message = "changed", "credential_changed", "The isolated account, authentication policy, or session state changed during the request. Stop its session and refresh quota."
+	case errors.Is(err, usage.ErrIsolatedQuotaLocked):
+		row.Code, row.Message = "credential_locked", "The isolated account has a session lock. Stop the owning session before measuring quota."
+	case errors.Is(err, usage.ErrIsolatedQuotaExpired):
+		row.Code, row.Message = "credential_expired", "The isolated access credential has expired. Renew it in the owning isolated CLI, then stop its session and refresh quota."
+	case errors.Is(err, usage.ErrIsolatedQuotaUnavailable):
+		row.Code, row.Message = "credential_unavailable", "The selected isolated credential or registration is missing, invalid, or unreadable."
 	case errors.Is(err, usage.ErrLiveQuotaUnsupported):
 		row.Status, row.Code, row.Message = "unsupported", "authentication_unsupported", "The current native login does not select a supported subscription session with the standard provider endpoint."
 	case errors.Is(err, usage.ErrLiveQuotaMismatch):

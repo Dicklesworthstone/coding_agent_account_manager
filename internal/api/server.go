@@ -299,13 +299,16 @@ func resyncEvent() Event {
 	}
 }
 
-// stateChangeSource is either one authoritative file or the saved-profile tree.
-// Observation reads directory metadata only; credential contents never enter an
-// event. REST handlers remain responsible for loading and redacting state.
+// stateChangeSource is one authoritative file, the saved-profile tree, or a
+// registered isolated inventory. Observation reads directory and registration
+// metadata only; credential contents never enter an event. REST handlers remain
+// responsible for loading and redacting state.
 type stateChangeSource struct {
-	path          string
-	tree          bool
-	registrations bool
+	path            string
+	tree            bool
+	registrations   bool
+	registeredFiles func(string) []string
+	profileFiles    map[string][]string
 }
 
 const maxStateWatchDirectories = 4096
@@ -349,9 +352,9 @@ func withinStatePath(root, path string) bool {
 	return err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
 }
 
-// Isolated inventory observes one registration and session lock per account.
-// Its HOME, tool caches and logs must not consume the recursive vault watch
-// budget or produce invalidations for credentials that this view never reads.
+// Isolated inventory observes registration and session locks plus the finite
+// credential candidates supplied for validated accounts. Only the ancestors
+// of those files can consume watches; tool caches and history stay excluded.
 func (source stateChangeSource) contains(path string, directory bool) bool {
 	if !withinStatePath(source.path, path) {
 		return false
@@ -367,7 +370,19 @@ func (source stateChangeSource) contains(path string, directory bool) bool {
 		return false
 	}
 	parts := strings.Split(relative, string(filepath.Separator))
-	return len(parts) == 1 || (!directory && len(parts) == 2 && (parts[1] == "profile.json" || parts[1] == ".lock"))
+	if len(parts) == 1 || (!directory && len(parts) == 2 && (parts[1] == "profile.json" || parts[1] == ".lock")) {
+		return true
+	}
+	relative = filepath.Join(parts[1:]...)
+	for _, file := range source.profileFiles[parts[0]] {
+		if relative == file {
+			return !directory
+		}
+		if withinStatePath(relative, file) {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *stateChangeWatcher) matches(event fsnotify.Event) bool {
@@ -396,6 +411,23 @@ func (w *stateChangeWatcher) matches(event fsnotify.Event) bool {
 func (w *stateChangeWatcher) reconcile() error {
 	active := make([]stateChangeSource, 0, len(w.sources)*2)
 	for _, source := range w.sources {
+		if source.registeredFiles != nil {
+			// Refresh names on registration changes without opening any native
+			// credential file or descending into arbitrary private directories.
+			source.profileFiles = make(map[string][]string)
+			entries, err := os.ReadDir(source.path)
+			if err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			for _, entry := range entries {
+				if !entry.IsDir() || !authfile.IsAutoSelectableProfile(entry.Name()) {
+					continue
+				}
+				if files := source.registeredFiles(entry.Name()); len(files) != 0 {
+					source.profileFiles[entry.Name()] = files
+				}
+			}
+		}
 		active = append(active, source)
 		if resolved, err := filepath.EvalSymlinks(source.path); err == nil && resolved != source.path {
 			alias := source
@@ -551,7 +583,7 @@ func (s *Server) watchStateChanges() func() {
 				if event.Op&(fsnotify.Remove|fsnotify.Rename) != 0 {
 					w.forget(filepath.Clean(event.Name))
 				}
-				if event.Op&(fsnotify.Create|fsnotify.Remove|fsnotify.Rename|fsnotify.Chmod) != 0 {
+				if event.Op&(fsnotify.Create|fsnotify.Remove|fsnotify.Rename|fsnotify.Chmod) != 0 || filepath.Base(event.Name) == "profile.json" {
 					reconcile = true
 				}
 				queue()
@@ -882,7 +914,7 @@ func (s *Server) handleQuota(w http.ResponseWriter, r *http.Request) {
 	}
 	result, err := s.handlers.QueryQuota(r.Context(), req)
 	if err != nil {
-		s.jsonError(w, http.StatusBadRequest, "select source vault with credential_source saved for 1 to 32 distinct Claude, Codex, Grok, Cursor, or Antigravity profiles, or credential_source live for one Claude, Codex, or Antigravity profile")
+		s.jsonError(w, http.StatusBadRequest, "select source vault with credential_source saved or source isolated with credential_source isolated for 1 to 32 distinct Claude, Codex, Grok, Cursor, or Antigravity profiles; source vault with credential_source live supports one Claude, Codex, or Antigravity profile")
 		return
 	}
 	s.jsonResponse(w, result)

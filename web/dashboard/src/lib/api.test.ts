@@ -87,6 +87,33 @@ describe("explicit quota credential sources", () => {
     expect(init.signal).toBe(controller.signal);
   });
 
+  it.each(["claude", "codex", "grok", "cursor", "agy"] as const)("measures the exact registered %s account without a vault snapshot", async (tool) => {
+    const fetcher = vi.fn(async () => new Response(JSON.stringify({ ...result, source: "isolated", credential_source: "isolated", tool })));
+    vi.stubGlobal("fetch", fetcher);
+    const controller = new AbortController();
+    expect(await api.quota(conn, tool, ["work"], "isolated", controller.signal))
+      .toMatchObject({ source: "isolated", credential_source: "isolated", tool, results: [{ profile: "work", headroom_percent: 40 }] });
+    const [, init] = fetcher.mock.calls[0] as unknown as [string, RequestInit];
+    expect(JSON.parse(String(init.body))).toEqual({ source: "isolated", credential_source: "isolated", tool, profiles: ["work"] });
+    expect(init.signal).toBe(controller.signal);
+  });
+
+  it.each([
+    { source: "vault", credential_source: "saved" }, { source: "vault", credential_source: "live" },
+    { source: "vault", credential_source: "isolated" }, { source: "isolated", credential_source: "saved" },
+    { source: "isolated", credential_source: "live" }, { source: "isolated", credential_source: undefined },
+  ])("refuses a same-named isolated response from the wrong source %j", async (change) => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ ...result, ...change }))));
+    await expect(api.quota(conn, "codex", ["work"], "isolated")).rejects.toBeInstanceOf(ApiError);
+  });
+
+  it("does not accept an isolated account as a saved or current native measurement", async () => {
+    const fetcher = vi.fn(async () => new Response(JSON.stringify({ ...result, source: "isolated", credential_source: "isolated" })));
+    vi.stubGlobal("fetch", fetcher);
+    await expect(api.quota(conn, "codex", ["work"], "saved")).rejects.toThrow(/different credential source/);
+    await expect(api.quota(conn, "codex", ["work"], "live")).rejects.toThrow(/different credential source/);
+  });
+
   it.each([
     { tool: "grok", profiles: ["work"] }, { tool: "cursor", profiles: ["work"] },
     { tool: "claude", profiles: [] }, { tool: "codex", profiles: ["work", "personal"] },
