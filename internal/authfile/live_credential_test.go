@@ -90,6 +90,22 @@ func TestReadLiveCredentialClaudeAuthorityWithoutMirror(t *testing.T) {
 				if err != nil || name != ".credentials.json" || string(data) != want {
 					t.Fatalf("wrong captured authority: name=%q err=%v", name, err)
 				}
+				captured, err := CaptureLiveAuth(f.fileSet)
+				if err != nil {
+					t.Fatal(err)
+				}
+				name, path, selected, err := captured.ReadOAuthCredential()
+				wantPath := "keychain:claude"
+				if mode == "explicit_config" {
+					wantPath = f.credPath
+				}
+				if err != nil || name != ".credentials.json" || path != wantPath || string(selected) != want {
+					t.Fatalf("OAuth snapshot lost selected authority: source=%q err=%v", path, err)
+				}
+				selected[0] = 'x'
+				if err := captured.CheckUnchanged(f.fileSet); err != nil {
+					t.Fatal("returned credential aliases the captured source")
+				}
 			}
 			after, readErr := os.ReadFile(f.credPath)
 			if mode == "missing_mirror" {

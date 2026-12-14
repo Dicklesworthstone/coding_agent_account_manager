@@ -89,6 +89,7 @@ func credStateRank(state string) int {
 // credentialLookup holds the roots the three namespaces live under. Every path
 // is injected so the resolver can be tested against temp directories.
 type credentialLookup struct {
+	Context    context.Context // bounds optional read-only live identity proof
 	VaultDir   string
 	Profiles   *profile.Store
 	Shallow    *shallow.Manager
@@ -110,6 +111,7 @@ type credentialCandidate struct {
 	ClaudeJSON string
 	Token      string
 	AccountID  string
+	LiveQuota  *usage.LiveQuotaCredential
 	State      string
 	ExpiresAt  time.Time
 	// Err makes a present but unusable source different from an absent one.
@@ -545,11 +547,43 @@ func resolveProfileCredential(l credentialLookup, provider, name, source string)
 // explicit saved profile by account identity, never by the active marker or
 // a filename; native CLIs can rotate credentials or switch logins themselves.
 func resolveLiveCredential(l credentialLookup, provider, name string) (*resolvedCredential, error) {
-	if provider != "grok" && provider != "cursor" && provider != "agy" {
-		return nil, fmt.Errorf("--source live supports grok, cursor and agy only")
+	if !isLimitsProvider(provider) {
+		return nil, fmt.Errorf("--source live supports %s", strings.Join(limitsProviders, ", "))
 	}
 	if name == "" || authfile.IsSystemProfile(name) {
 		return nil, fmt.Errorf("--source live requires a saved account selected with --profile")
+	}
+	if provider == "claude" || provider == "codex" {
+		if l.LiveHome == "" {
+			return nil, fmt.Errorf("cannot resolve live %s credential path", provider)
+		}
+		getenv := l.LiveEnv
+		if getenv == nil {
+			getenv = os.Getenv
+		}
+		files := authfile.ResolveClaudeAuthFiles(l.LiveHome, getenv)
+		if provider == "codex" {
+			files = authfile.ResolveCodexAuthFiles(l.LiveHome, getenv)
+		}
+		ctx := l.Context
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		selected, err := usage.CaptureLiveQuotaCredential(ctx, authfile.NewVault(l.VaultDir), files, name)
+		if err != nil {
+			return nil, fmt.Errorf("%s/%s: --source live: %w", provider, name, err)
+		}
+		state, expires := l.credentialExpiryState(selected.ExpiresAt(), false)
+		res := &resolvedCredential{
+			Selected: credentialCandidate{Namespace: credNamespaceLive, Path: selected.Path(), LiveQuota: selected, State: state, ExpiresAt: expires},
+			Explicit: true,
+		}
+		for _, ns := range credNamespaces {
+			if c := l.inspect(ns, provider, name); c.Found() {
+				res.Alternatives = append(res.Alternatives, c)
+			}
+		}
+		return res, nil
 	}
 	if provider == "agy" {
 		goos := l.LiveOS

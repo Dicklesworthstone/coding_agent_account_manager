@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"os"
@@ -13,7 +14,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/config"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/usage"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/vaulttransfer"
 	"github.com/spf13/cobra"
 )
 
@@ -352,7 +356,7 @@ func TestLimitsLiveSourceRequiresProviderAndSavedProfile(t *testing.T) {
 		cached                           bool
 	}{
 		{"provider required", "", "work", "one provider", false},
-		{"unsupported provider", "claude", "work", "grok, cursor or agy", false},
+		{"unsupported provider", "gemini", "work", "one provider", false},
 		{"saved profile required", "cursor", "", "requires --profile", false},
 		{"offline unsupported", "grok", "work", "unavailable with --cached", true},
 	} {
@@ -369,6 +373,81 @@ func TestLimitsLiveSourceRequiresProviderAndSavedProfile(t *testing.T) {
 			err := runLimits(cmd, args)
 			if err == nil || !strings.Contains(err.Error(), tc.message) {
 				t.Fatalf("error = %v, want %q", err, tc.message)
+			}
+		})
+	}
+}
+
+func TestLimitsLiveSubscriptionRootStartupAndRequestAreReadOnly(t *testing.T) {
+	for _, provider := range []string{"claude", "codex"} {
+		t.Run(provider, func(t *testing.T) {
+			rootDir := setupInitImport(t)
+			t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(rootDir, "native-claude"))
+			oldVault, oldProject, oldHealth, oldConfig, oldRunner := vault, projectStore, healthStore, cfg, runner
+			t.Cleanup(func() {
+				vault, projectStore, healthStore, cfg, runner = oldVault, oldProject, oldHealth, oldConfig, oldRunner
+			})
+			files, _ := authfile.GetAuthFileSet(provider)
+			auth := `{"tokens":{"access_token":"synthetic-access","refresh_token":"synthetic-refresh","account_id":"workspace"}}`
+			file := "auth.json"
+			if provider == "claude" {
+				file = ".credentials.json"
+				auth = `{"claudeAiOauth":{"accessToken":"synthetic-access","refreshToken":"synthetic-refresh"}}`
+			}
+			writeNativeTestCredential(t, files.Files[0].Path, auth)
+			writeNativeTestCredential(t, filepath.Join(authfile.DefaultVaultPath(), provider, "work", file), auth)
+			writeNativeTestCredential(t, filepath.Join(config.LegacyDataPath(), "migration-marker"), "unrelated saved account")
+			before, err := vaulttransfer.Capture(rootDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			oldTransport := http.DefaultTransport
+			t.Cleanup(func() { http.DefaultTransport = oldTransport })
+			calls := 0
+			status := http.StatusOK
+			http.DefaultTransport = quotaTestTransport(func(req *http.Request) (*http.Response, error) {
+				calls++
+				body := `{"five_hour":{"utilization":25,"resets_at":"2099-01-01T00:00:00Z"}}`
+				if provider == "codex" {
+					body = `{"rate_limit":{"primary_window":{"used_percent":25,"reset_at":4070908800,"limit_window_seconds":18000}}}`
+					if req.Header.Get("ChatGPT-Account-Id") != "workspace" {
+						t.Error("CLI discarded the selected Codex workspace")
+					}
+				}
+				return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+			})
+			cmd := quotaAdviceCommand("", "", false)
+			cmd.RunE = runLimits
+			root := &cobra.Command{Use: "caam", PersistentPreRunE: rootCmd.PersistentPreRunE, SilenceErrors: true, SilenceUsage: true}
+			root.AddCommand(cmd)
+			var output bytes.Buffer
+			root.SetOut(&output)
+			root.SetErr(&output)
+			root.SetArgs([]string{"limits", provider, "--source", " LiVe ", "--profile", "work"})
+			if err := root.Execute(); err != nil {
+				t.Fatalf("live CLI failed: %v\n%s", err, output.String())
+			}
+			var rows []usage.ProfileUsage
+			if err := json.Unmarshal(output.Bytes(), &rows); err != nil || len(rows) != 1 || rows[0].Usage == nil || !rows[0].Usage.NumericQuotaKnown() {
+				t.Fatalf("live CLI lost measured quota: %s; %v", output.String(), err)
+			}
+			if rows[0].CredentialSource == nil || rows[0].CredentialSource.Namespace != credNamespaceLive || rows[0].CredentialSource.Path != files.Files[0].Path || !rows[0].CredentialSource.Explicit {
+				t.Fatalf("live CLI lost source provenance: %+v", rows[0].CredentialSource)
+			}
+			if calls != 1 || shouldShowWarnings(cmd) || before.Check() != nil || strings.Contains(output.String(), "synthetic-") {
+				t.Fatalf("live CLI inspected unrelated credentials, migrated/wrote state or exposed a token; calls=%d", calls)
+			}
+			status = http.StatusUnauthorized
+			output.Reset()
+			if err := root.Execute(); err != nil {
+				t.Fatalf("live rejection did not render its explicit measurement failure: %v", err)
+			}
+			rows = nil
+			if err := json.Unmarshal(output.Bytes(), &rows); err != nil || len(rows) != 1 || rows[0].Usage == nil || rows[0].Usage.Error != usage.ErrorUnauthorized || rows[0].Usage.NumericQuotaKnown() {
+				t.Fatalf("live rejection was treated as quota: %s; %v", output.String(), err)
+			}
+			if calls != 2 || before.Check() != nil {
+				t.Fatal("live rejection persisted provider health or changed the saved/native source")
 			}
 		})
 	}

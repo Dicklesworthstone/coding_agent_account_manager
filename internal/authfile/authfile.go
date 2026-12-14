@@ -110,9 +110,15 @@ func CheckOpenCodeLegacyStore(dir string, native bool) error {
 // CodexAuthFiles returns the auth files for Codex CLI.
 // Codex stores auth in $CODEX_HOME/auth.json (default ~/.codex/auth.json).
 func CodexAuthFiles() AuthFileSet {
-	home := os.Getenv("CODEX_HOME")
+	homeDir, _ := os.UserHomeDir()
+	return ResolveCodexAuthFiles(homeDir, os.Getenv)
+}
+
+// ResolveCodexAuthFiles resolves native credential paths without changing the
+// process environment. The supplied home is the user's HOME, not CODEX_HOME.
+func ResolveCodexAuthFiles(homeDir string, getenv func(string) string) AuthFileSet {
+	home := getenv("CODEX_HOME")
 	if home == "" {
-		homeDir, _ := os.UserHomeDir()
 		home = filepath.Join(homeDir, ".codex")
 	}
 
@@ -141,12 +147,18 @@ func CodexAuthFiles() AuthFileSet {
 //     encrypted OAuth token cache; only its oauth:tokenCache* fields are tracked)
 func ClaudeAuthFiles() AuthFileSet {
 	homeDir, _ := os.UserHomeDir()
-	claudeConfigDir := os.Getenv("CLAUDE_CONFIG_DIR")
+	return ResolveClaudeAuthFiles(homeDir, os.Getenv)
+}
+
+// ResolveClaudeAuthFiles shares native path selection with read-only callers
+// whose HOME and configuration roots are supplied explicitly.
+func ResolveClaudeAuthFiles(homeDir string, getenv func(string) string) AuthFileSet {
+	claudeConfigDir := getenv("CLAUDE_CONFIG_DIR")
 	userConfigDir := filepath.Join(homeDir, ".claude")
 	statePath := filepath.Join(homeDir, ".claude.json")
 	explicitConfigDir := claudeConfigDir != ""
 	if claudeConfigDir == "" {
-		xdgConfig := os.Getenv("XDG_CONFIG_HOME")
+		xdgConfig := getenv("XDG_CONFIG_HOME")
 		if xdgConfig == "" {
 			xdgConfig = filepath.Join(homeDir, ".config")
 		}

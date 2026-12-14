@@ -1,4 +1,4 @@
-# Native Grok and Cursor quota reads
+# Native account quota reads
 
 `caam limits` and the usage monitor can read Grok and Cursor quota data for
 saved profiles. `caam next --usage-aware` can use those reads when selecting
@@ -32,7 +32,7 @@ as the provider on main, not the caller's ambient XDG or APPDATA settings.
 An invalid selected credential does not cause a search in a different tree.
 Usage-aware activation reads the same vault and candidate set it will restore.
 
-For a native CLI running under the host's own HOME, use `--source live` with
+For Grok or Cursor running under the host's own HOME, use `--source live` with
 `--profile` to keep quota polling on its current login as tokens rotate. This
 source supports Grok and Cursor and requires one explicit provider and a saved
 account profile. Grok honors `GROK_HOME`; Cursor uses the same platform and
@@ -73,6 +73,52 @@ remain separate errors.
 Cursor's production endpoint is fixed rather than read from an ambient
 endpoint override. Credential-bearing redirects are not followed. Requests
 have deadlines and bounded response bodies, including with injected clients.
+
+## Claude and Codex after native renewal
+
+Claude and Codex also support explicit live quota reads. A native session can
+renew its access without updating CAAM's saved credential; this source measures
+the current native grant while keeping it bound to the named saved account.
+
+```sh
+caam limits claude --profile work --source live
+caam limits codex --profile work --source live --format json
+```
+
+Claude follows `CLAUDE_CONFIG_DIR`, the legacy native paths and the selected
+macOS keychain authority. Keychain reads report `credential_source.path` as
+`keychain:claude`; they do not create or update an on-disk credential mirror.
+An exact saved token pair can be matched locally. A renewed pair requires
+proof of the same account UUID **and** organization UUID, bound to each exact
+pair. When the saved profile already has that proof, CAAM can make one bounded,
+read-only Claude identity request to verify the current native pair. It does
+not save the new proof or credential. Email labels, `.claude.json` account
+labels and the active-profile marker cannot establish ownership.
+
+If a saved Claude profile has no bound ownership evidence, inspect it with
+`caam verify identity claude work`. The separate `--repair` operation can
+verify and persist proof for that saved grant while it is still usable. A
+live quota request does not repair the profile or guess an expired grant's
+owner from matching labels.
+
+Codex follows `CODEX_HOME` and pairs the selected access token with its
+ChatGPT workspace. It accepts an exact token pair or an unchanged nonempty
+refresh token for the same workspace; conflicting subject evidence is refused.
+Matching unsigned JWT claims cannot admit an unrelated grant. If the native
+client has rotated the refresh token too, CAAM cannot prove continuity through
+this source and asks for a new explicit backup after the account is confirmed.
+API-key modes, external credential stores, custom ChatGPT backends and Claude
+settings that select a helper or another authentication method are refused.
+
+The entire saved profile and the captured native credential authority remain
+pinned through identity verification and quota fetching. A credential, proof
+or storage-policy change discards the measurement; retry after the native
+login or renewal has finished. Quota requests use fixed provider endpoints,
+reject redirects and never refresh tokens, activate a profile, migrate stores
+or update saved health from a live rejection. `--cached` is unavailable with
+`--source live`. Known-expired access is refused even when a refresh token is
+present; only the owning native CLI can renew it. The normal default remains
+`--source vault`.
 
 ## Measured quota versus metadata
 

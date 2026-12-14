@@ -253,6 +253,9 @@ func markIncompleteNativeQuota(info *UsageInfo) {
 type ProfileCredential struct {
 	AccessToken string `json:"-"`
 	AccountID   string `json:"-"`
+	// LiveQuota carries its own immutable access credential and source guards.
+	// Raw tokens from this source are never placed in a profile row.
+	LiveQuota *LiveQuotaCredential `json:"-"`
 }
 
 // ProfileUsage combines usage info with profile metadata.
@@ -273,10 +276,10 @@ type ProfileUsage struct {
 
 // CredentialSource describes the credential namespace a row was read from.
 type CredentialSource struct {
-	// Namespace is "vault", "isolated" or "shallow".
+	// Namespace is "vault", "isolated", "shallow" or explicit "live".
 	Namespace string `json:"namespace"`
 	// Path is the credential file (or, for an offline read, the .claude.json)
-	// that was actually opened.
+	// that was actually opened, or keychain:claude for that native authority.
 	Path string `json:"path"`
 	// State is caam's offline read of that credential: "healthy", "expired",
 	// "unknown", or "missing".
@@ -381,66 +384,74 @@ func (m *MultiProfileFetcher) FetchAllProfiles(ctx context.Context, provider str
 			var info *UsageInfo
 			var err error
 
-			switch provider {
-			case "claude":
-				if m.claudeFetcher == nil {
+			if credential.LiveQuota != nil {
+				if credential.LiveQuota.saved == nil || credential.LiveQuota.saved.provider != provider {
+					err = ErrLiveQuotaUnsupported
+				} else {
+					info, err = credential.LiveQuota.Fetch(ctx)
+				}
+			} else {
+				switch provider {
+				case "claude":
+					if m.claudeFetcher == nil {
+						info = &UsageInfo{
+							Provider:  provider,
+							FetchedAt: time.Now(),
+							Error:     "claude fetcher unavailable",
+						}
+					} else {
+						info, err = m.claudeFetcher.Fetch(ctx, token)
+					}
+				case "codex":
+					if m.codexFetcher == nil {
+						info = &UsageInfo{
+							Provider:  provider,
+							FetchedAt: time.Now(),
+							Error:     "codex fetcher unavailable",
+						}
+					} else {
+						info, err = m.codexFetcher.FetchWithOptions(ctx, token, &CodexFetchOptions{AccountID: credential.AccountID})
+					}
+				case "grok":
+					if m.grokFetcher == nil {
+						info = &UsageInfo{
+							Provider:    provider,
+							FetchedAt:   time.Now(),
+							QuotaStatus: QuotaUnavailable,
+							Error:       "grok fetcher unavailable",
+						}
+					} else {
+						info, err = m.grokFetcher.Fetch(ctx, token)
+					}
+				case "cursor":
+					if m.cursorFetcher == nil {
+						info = &UsageInfo{
+							Provider:    provider,
+							FetchedAt:   time.Now(),
+							QuotaStatus: QuotaUnavailable,
+							Error:       "cursor fetcher unavailable",
+						}
+					} else {
+						info, err = m.cursorFetcher.Fetch(ctx, token)
+					}
+				case "agy":
+					if m.agyFetcher == nil {
+						info = &UsageInfo{Provider: provider, FetchedAt: time.Now(), QuotaStatus: QuotaUnavailable, Error: "agy fetcher unavailable"}
+					} else {
+						select {
+						case agySlots <- struct{}{}:
+							info, err = m.agyFetcher.Fetch(ctx, token)
+							<-agySlots
+						case <-ctx.Done():
+							info = &UsageInfo{Provider: provider, FetchedAt: time.Now(), QuotaStatus: QuotaUnavailable, Error: "agy quota request was canceled"}
+						}
+					}
+				default:
 					info = &UsageInfo{
 						Provider:  provider,
 						FetchedAt: time.Now(),
-						Error:     "claude fetcher unavailable",
+						Error:     fmt.Sprintf("unsupported provider: %s", provider),
 					}
-				} else {
-					info, err = m.claudeFetcher.Fetch(ctx, token)
-				}
-			case "codex":
-				if m.codexFetcher == nil {
-					info = &UsageInfo{
-						Provider:  provider,
-						FetchedAt: time.Now(),
-						Error:     "codex fetcher unavailable",
-					}
-				} else {
-					info, err = m.codexFetcher.FetchWithOptions(ctx, token, &CodexFetchOptions{AccountID: credential.AccountID})
-				}
-			case "grok":
-				if m.grokFetcher == nil {
-					info = &UsageInfo{
-						Provider:    provider,
-						FetchedAt:   time.Now(),
-						QuotaStatus: QuotaUnavailable,
-						Error:       "grok fetcher unavailable",
-					}
-				} else {
-					info, err = m.grokFetcher.Fetch(ctx, token)
-				}
-			case "cursor":
-				if m.cursorFetcher == nil {
-					info = &UsageInfo{
-						Provider:    provider,
-						FetchedAt:   time.Now(),
-						QuotaStatus: QuotaUnavailable,
-						Error:       "cursor fetcher unavailable",
-					}
-				} else {
-					info, err = m.cursorFetcher.Fetch(ctx, token)
-				}
-			case "agy":
-				if m.agyFetcher == nil {
-					info = &UsageInfo{Provider: provider, FetchedAt: time.Now(), QuotaStatus: QuotaUnavailable, Error: "agy fetcher unavailable"}
-				} else {
-					select {
-					case agySlots <- struct{}{}:
-						info, err = m.agyFetcher.Fetch(ctx, token)
-						<-agySlots
-					case <-ctx.Done():
-						info = &UsageInfo{Provider: provider, FetchedAt: time.Now(), QuotaStatus: QuotaUnavailable, Error: "agy quota request was canceled"}
-					}
-				}
-			default:
-				info = &UsageInfo{
-					Provider:  provider,
-					FetchedAt: time.Now(),
-					Error:     fmt.Sprintf("unsupported provider: %s", provider),
 				}
 			}
 

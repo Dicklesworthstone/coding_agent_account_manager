@@ -740,8 +740,8 @@ func TestResolveLiveCredentialFailsClosed(t *testing.T) {
 		{"grok", "unsaved", "saved credential is missing"},
 		{"grok", "", "requires a saved account"},
 		{"grok", "_original", "requires a saved account"},
-		{"claude", "work", "grok, cursor and agy only"},
-		{"codex", "work", "grok, cursor and agy only"},
+		{"claude", "work", "saved quota credential is unavailable"},
+		{"codex", "work", "saved quota credential is unavailable"},
 	} {
 		t.Run(tc.provider+"/"+tc.name, func(t *testing.T) {
 			_, err := resolveProfileCredential(f.lookup, tc.provider, tc.name, credNamespaceLive)
@@ -752,6 +752,44 @@ func TestResolveLiveCredentialFailsClosed(t *testing.T) {
 	}
 	if _, err := namespaceProfileNames(f.lookup, credNamespaceLive, "grok"); err == nil {
 		t.Fatal("live source listed unnamed or unverified accounts")
+	}
+}
+
+func TestResolveLiveSubscriptionQuotaUsesNativeConfiguration(t *testing.T) {
+	for _, tc := range []struct{ name, provider, variable, path string }{
+		{"Claude default", "claude", "", "home/.claude/.credentials.json"},
+		{"Claude explicit root", "claude", "CLAUDE_CONFIG_DIR", "native/.credentials.json"},
+		{"Codex default", "codex", "", "home/.codex/auth.json"},
+		{"Codex explicit root", "codex", "CODEX_HOME", "native/auth.json"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newNamespaceFixture(t)
+			f.lookup.LiveEnv = func(key string) string {
+				if tc.variable != "" && key == tc.variable {
+					return filepath.Join(f.root, "native")
+				}
+				return ""
+			}
+			auth := `{"tokens":{"access_token":"synthetic-access","refresh_token":"synthetic-refresh","account_id":"workspace","expires_at":"2099-01-01T00:00:00Z"}}`
+			file := "auth.json"
+			if tc.provider == "claude" {
+				file = ".credentials.json"
+				auth = `{"claudeAiOauth":{"accessToken":"synthetic-access","refreshToken":"synthetic-refresh","expiresAt":4070908800000}}`
+			}
+			livePath := filepath.Join(f.root, filepath.FromSlash(tc.path))
+			writeNativeTestCredential(t, livePath, auth)
+			writeNativeTestCredential(t, filepath.Join(f.vaultDir, tc.provider, "work", file), auth)
+			res, err := resolveProfileCredential(f.lookup, tc.provider, "work", credNamespaceLive)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Selected.LiveQuota == nil || res.Selected.Token != "" || res.Selected.Path != livePath || res.Selected.State != credStateHealthy || !res.Explicit {
+				t.Fatalf("native source lost its guard, path or access state: %+v", res.report())
+			}
+			if len(res.Alternatives) != 1 || res.Alternatives[0].Namespace != credNamespaceVault {
+				t.Fatalf("saved source disappeared from provenance: %+v", res.report())
+			}
+		})
 	}
 }
 

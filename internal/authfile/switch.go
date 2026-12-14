@@ -558,6 +558,51 @@ func (s *LiveAuthSnapshot) MatchesAccount(account *AccountIdentity) bool {
 		account.SameAccount(accountIdentity(s.state))
 }
 
+// ReadOAuthCredential returns the captured Claude/Codex subscription source,
+// including its actual authority. It does not re-open a mutable path or create
+// a keychain mirror. The caller owns the returned copy and must parse it before
+// using it; account proof and source-generation checks remain separate steps.
+func (s *LiveAuthSnapshot) ReadOAuthCredential() (name, path string, data []byte, err error) {
+	if s == nil {
+		return "", "", nil, ErrNoCredentials
+	}
+	if err := validateSelectionState(s.fileSet, s.state); err != nil {
+		return "", "", nil, err
+	}
+	switch s.fileSet.Tool {
+	case "claude":
+		if settings, present := s.state.files["settings.json"]; present {
+			if err := ValidateClaudeOAuthSettings(settings); err != nil {
+				return "", "", nil, err
+			}
+		}
+		if legacy, present := s.state.files[".claude.json"]; present {
+			if err := ValidateClaudeOAuthState(legacy); err != nil {
+				return "", "", nil, err
+			}
+		}
+	case "codex":
+		selected, err := ParseCodexCredential(s.state.credential)
+		if err != nil || selected.Mode != "oauth" {
+			return "", "", nil, fmt.Errorf("selected Codex authentication is not subscription OAuth")
+		}
+	default:
+		return "", "", nil, fmt.Errorf("subscription credential capture does not support %s", s.fileSet.Tool)
+	}
+	name = s.state.credentialName
+	if _, selected := s.state.keychainCredentials[name]; selected {
+		path = "keychain:" + s.fileSet.Tool
+	} else {
+		for _, spec := range s.fileSet.Files {
+			if filepath.Base(spec.Path) == name {
+				path = spec.Path
+				break
+			}
+		}
+	}
+	return name, path, bytes.Clone(s.state.credential), nil
+}
+
 // HasFiles includes policy-only artifacts, so enrollment can avoid deleting
 // an existing configuration when no restorable login was captured.
 func (s *LiveAuthSnapshot) HasFiles() bool {

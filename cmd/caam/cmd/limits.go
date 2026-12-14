@@ -61,6 +61,8 @@ Examples:
   caam limits claude --profile work --source isolated   # Read a specific credential store
   caam limits grok --profile work --source live         # Read the same account's current host login
   caam limits cursor --profile work --source live --format json
+  caam limits claude --profile work --source live       # Read verified native renewal
+  caam limits codex --profile work --source live        # Keep the selected workspace
   caam limits agy --profile work --source live --model gemini  # Linux: follow native renewal
 
 Claude reports a separate weekly allowance per model on top of the 5-hour and
@@ -86,11 +88,20 @@ name, and refuses to report a verdict when an unselected namespace holds a
 strictly healthier credential. Pass --source vault|isolated|shallow to choose
 explicitly. Credentials are never copied between namespaces.
 
-For Grok, Cursor and Antigravity, --source live reads the host's current file-backed login.
+--source live reads the host's current login for Claude, Codex, Grok, Cursor
+and Antigravity.
 It requires a provider and --profile, and verifies that the live credential
 belongs to that saved account. Unknown or different identities are refused.
 This follows native token rotation without repeatedly backing up the login.
-It does not change the vault or the live credential. Cursor uses its platform
+It does not change the vault, native credentials or saved health. Claude honors
+CLAUDE_CONFIG_DIR and the native keychain authority. A renewed Claude token pair
+requires matching token-bound account and organization proof; an identity-only
+provider read can verify the current grant against the saved profile's proof.
+Codex honors CODEX_HOME and requires the same selected workspace plus an exact
+token pair or unchanged refresh token. Matching labels or unsigned token claims
+alone do not admit another grant. API-key, helper, external-store and custom
+backend selections cannot supply Claude/Codex subscription quota here.
+Cursor uses its platform
 credential path; Grok honors GROK_HOME. Antigravity honors GEMINI_HOME on Linux
 and requires the same selected grant or an unchanged renewal token, with no
 conflicting account evidence. Matching email labels alone are insufficient.
@@ -148,7 +159,7 @@ func init() {
 	limitsCmd.Flags().Bool("recommend", false, "show smart rotation recommendations")
 	limitsCmd.Flags().Bool("forecast", false, "show usage forecasts and optimal switch times")
 	limitsCmd.Flags().String("model", "", "model the work will run on (e.g. opus, fable); scores and eligibility then honor that model's own quota")
-	limitsCmd.Flags().String("source", "", "credential namespace: vault (default), isolated, shallow, or live (grok/cursor/agy; requires --profile; agy is Linux-only)")
+	limitsCmd.Flags().String("source", "", "credential namespace: vault (default), isolated, shallow, or live (requires --profile; agy is Linux-only)")
 	limitsCmd.Flags().Bool("cached", false, "read the usage snapshot Claude Code cached on disk instead of querying the API (offline, presents no token; claude only)")
 	addLimitsRankFlags(limitsCmd)
 }
@@ -186,14 +197,14 @@ func runLimitsWithFetcher(cmd *cobra.Command, args []string, fetcher *usage.Mult
 		return fmt.Errorf("unknown --source %q (want one of: %s)", source, credentialSourceNames)
 	}
 	if source == credNamespaceLive {
-		if len(args) != 1 || (strings.ToLower(args[0]) != "grok" && strings.ToLower(args[0]) != "cursor" && strings.ToLower(args[0]) != "agy") {
-			return fmt.Errorf("--source live requires one provider: grok, cursor or agy")
+		if len(args) != 1 || !isLimitsProvider(strings.ToLower(args[0])) {
+			return fmt.Errorf("--source live requires one provider: %s", strings.Join(limitsProviders, ", "))
 		}
 		if strings.TrimSpace(profileArg) == "" {
 			return fmt.Errorf("--source live requires --profile to verify the live account against its saved identity")
 		}
 		if cached {
-			return fmt.Errorf("--source live is unavailable with --cached: Grok, Cursor and Antigravity have no offline usage cache")
+			return fmt.Errorf("--source live is unavailable with --cached: live quota requires a current provider measurement")
 		}
 	}
 
@@ -258,6 +269,7 @@ func runLimitsWithFetcher(cmd *cobra.Command, args []string, fetcher *usage.Mult
 	vaultDir := getVaultDir()
 	out := cmd.OutOrStdout()
 	lookup := buildCredentialLookup(vaultDir)
+	lookup.Context = ctx
 	now := time.Now()
 	var sourceNotes []string
 
@@ -292,7 +304,7 @@ func runLimitsWithFetcher(cmd *cobra.Command, args []string, fetcher *usage.Mult
 				results = []usage.ProfileUsage{cachedProfileUsage(provider, profileArg, res.Selected.ClaudeJSON, now)}
 			} else {
 				results = fetchLimitsUsage(ctx, fetcher, vaultDir, provider, res.Selected.Namespace, map[string]usage.ProfileCredential{
-					profileArg: {AccessToken: res.Selected.Token, AccountID: res.Selected.AccountID},
+					profileArg: {AccessToken: res.Selected.Token, AccountID: res.Selected.AccountID, LiveQuota: res.Selected.LiveQuota},
 				})
 			}
 			report := res.report()
