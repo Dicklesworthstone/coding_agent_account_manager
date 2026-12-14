@@ -358,7 +358,7 @@ func writeAPIError(w http.ResponseWriter, status int, msg string) {
 }
 
 func (a *APIServer) handleListPanes(w http.ResponseWriter, r *http.Request) {
-	panes, err := a.coordinator.paneClient.ListPanes(r.Context())
+	panes, _, err := a.coordinator.listPanes(r.Context())
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, err.Error())
 		return

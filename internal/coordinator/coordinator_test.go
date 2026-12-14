@@ -2018,6 +2018,234 @@ func TestAutoBackendPrefersWezTermWhenBothRun(t *testing.T) {
 	}
 }
 
+type recoveryBackend struct {
+	fakePaneClient
+	name   string
+	up     atomic.Bool
+	onRead func()
+}
+
+func (p *recoveryBackend) ListPanes(ctx context.Context) ([]Pane, error) {
+	if !p.up.Load() {
+		return nil, fmt.Errorf("%s is unavailable", p.name)
+	}
+	return p.fakePaneClient.ListPanes(ctx)
+}
+
+func (p *recoveryBackend) GetText(ctx context.Context, paneID, startLine int) (string, error) {
+	if p.onRead != nil {
+		p.onRead()
+	}
+	return p.fakePaneClient.GetText(ctx, paneID, startLine)
+}
+
+func (p *recoveryBackend) IsAvailable(context.Context) bool { return p.up.Load() }
+func (p *recoveryBackend) Backend() string                  { return p.name }
+
+func newBackendRecovery(t *testing.T) (*Coordinator, *autoPaneClient, *recoveryBackend, *recoveryBackend, *AuthRequest) {
+	t.Helper()
+	wezterm := &recoveryBackend{name: "wezterm"}
+	tmux := &recoveryBackend{name: "tmux"}
+	wezterm.panes = []Pane{{PaneID: 7, Title: "original session"}}
+	tmux.panes = []Pane{{PaneID: 7, Title: "unrelated session"}}
+	wezterm.output = "https://claude.ai/oauth/authorize?code_challenge=backend-test\nPaste code here if prompted >"
+	tmux.output = resumeTestPrompt
+	wezterm.up.Store(true)
+	tmux.up.Store(true)
+	auto := newAutoPaneClient(context.Background(), slog.Default(), wezterm, tmux)
+	cfg := DefaultConfig()
+	cfg.PaneClient = auto
+	coord := New(cfg)
+	coord.pollPanes(context.Background()) // Adopt the current native challenge.
+	coord.pollPanes(context.Background()) // Publish work for this exact backend.
+	requests := coord.GetQueuedRequests()
+	if len(requests) != 1 {
+		t.Fatalf("expected one native authentication request, got %d", len(requests))
+	}
+	return coord, auto, wezterm, tmux, requests[0]
+}
+
+func TestAutoBackendRetiresRecoveryForOverlappingPaneIDs(t *testing.T) {
+	for _, state := range []PaneState{StateAuthPending, StateCodeReceived, StateAwaitingConfirm, StateResuming, StateFailed} {
+		t.Run(state.String(), func(t *testing.T) {
+			coord, _, wezterm, tmux, req := newBackendRecovery(t)
+			tracker := coord.trackers[7]
+			response := AuthResponse{RequestID: req.ID, Code: "fixture-auth-code", Account: "original@example.com"}
+			accepted := state == StateCodeReceived || state == StateAwaitingConfirm || state == StateResuming
+			if accepted {
+				if err := coord.ReceiveAuthResponse(response); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tracker.SetState(state)
+			tracker.SetHoldUntil(time.Now().Add(time.Hour))
+			tracker.SetCooldown("login", time.Hour)
+			completed := 0
+			coord.OnAuthComplete = func(int, string) { completed++ }
+
+			wezterm.up.Store(false)
+			coord.pollPanes(context.Background())
+
+			if coord.Backend() != "tmux" || completed != 0 || len(wezterm.sentText()) != 0 || len(tmux.sentText()) != 0 {
+				t.Fatalf("failover delivered old recovery: backend=%s completed=%d wezterm=%q tmux=%q", coord.Backend(), completed, wezterm.sentText(), tmux.sentText())
+			}
+			current := coord.trackers[7]
+			if current == nil || current == tracker || current.GetState() != StateIdle || current.GetRequestID() != "" || !current.GetHoldUntil().IsZero() || current.IsOnCooldown("login") {
+				t.Fatal("unrelated pane inherited the previous backend's recovery state")
+			}
+			if closed := coord.closed[req.ID]; closed == nil || closed.Status != RequestExpired {
+				t.Fatalf("previous request was not retired: %+v", closed)
+			}
+			if len(coord.GetQueuedRequests()) != 0 || len(coord.ClaimPendingRequests()) != 0 {
+				t.Fatal("previous backend's request is still offered to agents")
+			}
+			if _, err := coord.ClaimAuthRequest(context.Background(), req.ID, req.URL, "late-claim"); !errors.Is(err, ErrAuthRequestClosed) {
+				t.Fatalf("old request claim = %v, want closed", err)
+			}
+			// A previously acknowledged delivery remains replay-safe, but it
+			// cannot put its code or completion into the replacement pane.
+			err := coord.ReceiveAuthResponse(response)
+			if (accepted && err != nil) || (!accepted && !errors.Is(err, ErrAuthRequestClosed)) {
+				t.Fatalf("late delivery: accepted=%v error=%v", accepted, err)
+			}
+			coord.pollPanes(context.Background())
+			if len(tmux.sentText()) != 0 || completed != 0 {
+				t.Fatal("late delivery resumed an unrelated pane")
+			}
+		})
+	}
+}
+
+func TestAutoBackendHTTPInventoryCannotRedirectObservedResume(t *testing.T) {
+	for _, switchAtRead := range []int{1, 2} {
+		t.Run(fmt.Sprintf("read-%d", switchAtRead), func(t *testing.T) {
+			coord, _, wezterm, tmux, req := newBackendRecovery(t)
+			if err := coord.ReceiveAuthResponse(AuthResponse{RequestID: req.ID, Code: "fixture-auth-code", Account: "original@example.com"}); err != nil {
+				t.Fatal(err)
+			}
+			coord.trackers[7].SetState(StateResuming)
+			wezterm.output = resumeTestPrompt
+			completed := 0
+			coord.OnAuthComplete = func(int, string) { completed++ }
+			api := NewAPIServer(coord, "", 0, nil)
+			reads, inventoryStatus := 0, 0
+			wezterm.onRead = func() {
+				reads++
+				if reads != switchAtRead {
+					return
+				}
+				wezterm.up.Store(false)
+				w := httptest.NewRecorder()
+				api.handleListPanes(w, httptest.NewRequest(http.MethodGet, "/panes", nil))
+				inventoryStatus = w.Code
+			}
+
+			coord.pollPanes(context.Background())
+			if reads != switchAtRead || inventoryStatus != http.StatusOK || coord.Backend() != "tmux" {
+				t.Fatalf("inventory did not switch during observation: reads=%d status=%d backend=%s", reads, inventoryStatus, coord.Backend())
+			}
+			if len(wezterm.sentText()) != 0 || len(tmux.sentText()) != 0 || completed != 0 {
+				t.Fatalf("stale observation delivered input: wezterm=%q tmux=%q completed=%d", wezterm.sentText(), tmux.sentText(), completed)
+			}
+			if closed := coord.closed[req.ID]; closed == nil || closed.Status != RequestExpired {
+				t.Fatal("HTTP inventory failed to retire the previous request")
+			}
+		})
+	}
+}
+
+func TestAutoBackendBindingsDoNotReviveAfterSwitchingBack(t *testing.T) {
+	coord, auto, wezterm, tmux, _ := newBackendRecovery(t)
+	_, bound, err := coord.listPanes(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wezterm.up.Store(false)
+	if _, _, err := coord.listPanes(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	wezterm.up.Store(true)
+	tmux.up.Store(false)
+	if _, _, err := coord.listPanes(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if coord.Backend() != "wezterm" {
+		t.Fatal("expected the original backend to return")
+	}
+	if _, err := auto.GetText(bound, 7, -100); !errors.Is(err, errPaneBackendChanged) {
+		t.Fatalf("stale observation = %v, want changed backend", err)
+	}
+	if err := auto.SendText(bound, 7, "fixture-auth-code\n", true); !errors.Is(err, errPaneBackendChanged) {
+		t.Fatalf("stale injection = %v, want changed backend", err)
+	}
+	if len(wezterm.sentText()) != 0 || len(tmux.sentText()) != 0 {
+		t.Fatal("an earlier backend generation delivered input")
+	}
+}
+
+func TestAutoBackendClaimRejectsInventoryChangeDuringRead(t *testing.T) {
+	coord, _, wezterm, tmux, req := newBackendRecovery(t)
+	// Identical visible content cannot authorize an old request on a new
+	// multiplexer; the native source generation must still match.
+	tmux.output = wezterm.output
+	api := NewAPIServer(coord, "", 0, nil)
+	wezterm.onRead = func() {
+		wezterm.up.Store(false)
+		w := httptest.NewRecorder()
+		api.handleListPanes(w, httptest.NewRequest(http.MethodGet, "/panes", nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("replacement inventory returned %d", w.Code)
+		}
+	}
+	if _, err := coord.ClaimAuthRequest(context.Background(), req.ID, req.URL, "old-browser-attempt"); err == nil {
+		t.Fatal("browser claim was accepted across a native backend change")
+	}
+	closed := coord.closed[req.ID]
+	if closed == nil || closed.Status != RequestExpired || !closed.ClaimedAt.IsZero() {
+		t.Fatalf("old claim was not retired without a lease: %+v", closed)
+	}
+	if err := coord.ReceiveAuthResponse(AuthResponse{RequestID: req.ID, ClaimID: "old-browser-attempt", Code: "fixture-auth-code"}); !errors.Is(err, ErrAuthRequestClosed) {
+		t.Fatalf("old browser response returned %v, want closed", err)
+	}
+	if len(wezterm.sentText()) != 0 || len(tmux.sentText()) != 0 {
+		t.Fatal("interrupted claim delivered terminal input")
+	}
+}
+
+func TestAutoBackendTransientOutagePreservesRecovery(t *testing.T) {
+	coord, _, wezterm, tmux, req := newBackendRecovery(t)
+	tracker := coord.trackers[7]
+	backend := coord.backend
+	wezterm.up.Store(false)
+	tmux.up.Store(false)
+	coord.pollPanes(context.Background())
+	if coord.trackers[7] != tracker || coord.requests[req.ID] == nil || !backend.same(coord.backend) {
+		t.Fatal("failed inventory discarded an active recovery without a backend change")
+	}
+	wezterm.up.Store(true)
+	coord.pollPanes(context.Background())
+	if coord.trackers[7] != tracker || !backend.same(coord.backend) || tracker.GetState() != StateAuthPending {
+		t.Fatal("returning original backend lost its pending challenge")
+	}
+	if _, err := coord.ClaimAuthRequest(context.Background(), req.ID, req.URL, "original-claim"); err != nil {
+		t.Fatalf("original request is no longer claimable: %v", err)
+	}
+	if err := coord.ReceiveAuthResponse(AuthResponse{RequestID: req.ID, ClaimID: "original-claim", Code: "fixture-auth-code", Account: "original@example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	coord.pollPanes(context.Background())
+	coord.pollPanes(context.Background())
+	wezterm.output = "Login successful.\n" + resumeTestPrompt
+	coord.pollPanes(context.Background())
+	coord.pollPanes(context.Background())
+	if got, want := wezterm.sentText(), []string{"fixture-auth-code\n", coord.config.ResumePrompt}; !slices.Equal(got, want) || coord.closed[req.ID].Status != RequestCompleted {
+		t.Fatalf("recovered session did not complete: writes=%q want=%q", got, want)
+	}
+	if len(tmux.sentText()) != 0 {
+		t.Fatal("unused fallback received recovery input")
+	}
+}
+
 func TestResumeDismissesPostLoginScreenBeforePrompting(t *testing.T) {
 	client := &fakePaneClient{panes: []Pane{{PaneID: 1, Title: "claude"}}}
 	cfg := DefaultConfig()

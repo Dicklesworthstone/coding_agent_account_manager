@@ -305,6 +305,7 @@ type AuthRequest struct {
 	response *AuthResponse
 	closedAt time.Time
 	claimID  string // opaque owner of a just-in-time claim; never published in listings
+	backend  *paneBackendSnapshot
 }
 
 // AuthResponse contains the result from the local agent.
@@ -333,6 +334,7 @@ type Coordinator struct {
 	doneCh     chan struct{}
 	running    bool
 	runID      string // Correlation ID for this coordinator run
+	backend    *paneBackendSnapshot
 
 	// Callbacks
 	OnAuthRequest  func(req *AuthRequest)
@@ -491,7 +493,7 @@ func (c *Coordinator) monitorLoop(ctx context.Context) {
 
 // pollPanes checks all panes for state changes.
 func (c *Coordinator) pollPanes(ctx context.Context) {
-	panes, err := c.paneClient.ListPanes(ctx)
+	panes, ctx, err := c.listPanes(ctx)
 	if err != nil {
 		c.logger.Error("failed to list panes", "error", err)
 		return
@@ -514,6 +516,10 @@ func (c *Coordinator) pollPanes(ctx context.Context) {
 	// Clean up trackers for panes that no longer exist. Their open requests
 	// can never be delivered, so they stop being offered to agents.
 	c.mu.Lock()
+	if !paneBackendFromContext(ctx).current() {
+		c.mu.Unlock()
+		return
+	}
 	for paneID, tracker := range c.trackers {
 		if !seenPanes[paneID] {
 			c.logger.Debug("pane disappeared, removing tracker", "pane_id", paneID)
@@ -527,9 +533,43 @@ func (c *Coordinator) pollPanes(ctx context.Context) {
 	c.mu.Unlock()
 }
 
+// listPanes captures the backend used by an inventory and retires recovery
+// state when that source changes. The HTTP inventory uses this same boundary:
+// a read-only status request can discover a newly available multiplexer too.
+func (c *Coordinator) listPanes(ctx context.Context) ([]Pane, context.Context, error) {
+	auto, ok := c.paneClient.(*autoPaneClient)
+	if !ok {
+		panes, err := c.paneClient.ListPanes(ctx)
+		return panes, ctx, err
+	}
+	panes, backend, err := auto.listPanesWithSnapshot(ctx)
+	if err != nil {
+		return nil, ctx, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !backend.current() {
+		return nil, ctx, errPaneBackendChanged
+	}
+	if c.backend != nil && !c.backend.same(backend) {
+		for id := range c.requests {
+			c.closeRequestLocked(id, RequestExpired)
+		}
+		c.trackers = make(map[int]*PaneTracker)
+		c.logger.Info("retired recovery state after multiplexer change",
+			"from", c.backend.client.Backend(), "to", backend.client.Backend())
+	}
+	c.backend = backend
+	return panes, backend.bind(ctx), nil
+}
+
 // processPaneState handles state transitions for a single pane.
 func (c *Coordinator) processPaneState(ctx context.Context, pane Pane) {
 	c.mu.Lock()
+	if ctx.Err() != nil || !paneBackendFromContext(ctx).current() {
+		c.mu.Unlock()
+		return
+	}
 	tracker, exists := c.trackers[pane.PaneID]
 	if !exists {
 		tracker = NewPaneTracker(pane.PaneID)
@@ -1255,14 +1295,19 @@ func (c *Coordinator) handleAwaitingURLState(ctx context.Context, tracker *PaneT
 			LimitReset:            reset,
 			LimitedAccountID:      accountID,
 			LimitedOrganizationID: organizationID,
+			backend:               paneBackendFromContext(ctx),
 		}
 
 		c.mu.Lock()
+		if ctx.Err() != nil || !req.backend.current() || c.trackers[tracker.PaneID] != tracker {
+			c.mu.Unlock()
+			return
+		}
 		c.requests[req.ID] = req
-		c.mu.Unlock()
-
 		tracker.SetRequestID(req.ID)
 		tracker.SetState(StateAuthPending)
+		snapshot := *req
+		c.mu.Unlock()
 
 		c.logger.Info("auth request created",
 			"pane_id", tracker.PaneID,
@@ -1273,7 +1318,6 @@ func (c *Coordinator) handleAwaitingURLState(ctx context.Context, tracker *PaneT
 			"action", "auth_request_created")
 
 		if c.OnAuthRequest != nil {
-			snapshot := *req
 			c.OnAuthRequest(&snapshot)
 		}
 	}
@@ -1597,6 +1641,11 @@ func (c *Coordinator) ReceiveAuthResponse(resp AuthResponse) error {
 		c.mu.Unlock()
 		return c.replayResult(req, resp)
 	}
+	if !req.backend.current() {
+		c.closeRequestLocked(resp.RequestID, RequestExpired)
+		c.mu.Unlock()
+		return ErrAuthRequestClosed
+	}
 	if req.claimID != resp.ClaimID {
 		c.mu.Unlock()
 		return ErrAuthClaimConflict
@@ -1701,7 +1750,7 @@ func (c *Coordinator) ClaimPendingRequests() []*AuthRequest {
 	defer c.mu.Unlock()
 	now := time.Now()
 	for _, req := range c.requests {
-		if req.Status == RequestPending && req.ClaimedAt.IsZero() {
+		if req.Status == RequestPending && req.ClaimedAt.IsZero() && req.backend.current() {
 			req.ClaimedAt = now
 		}
 	}
@@ -1743,6 +1792,7 @@ func (c *Coordinator) ClaimAuthRequest(ctx context.Context, requestID, requestUR
 	paneID := 0
 	if err == nil {
 		paneID = req.PaneID
+		ctx = req.backend.bind(ctx)
 	}
 	c.mu.RUnlock()
 	if err != nil {
@@ -1785,7 +1835,7 @@ func (c *Coordinator) claimableRequestLocked(requestID, requestURL, claimID stri
 		return nil, ErrUnknownAuthRequest
 	}
 	tracker := c.trackers[req.PaneID]
-	if req.Status != RequestPending || req.response != nil || tracker == nil ||
+	if req.Status != RequestPending || req.response != nil || tracker == nil || !req.backend.current() ||
 		tracker.GetRequestID() != requestID || tracker.GetState() != StateAuthPending ||
 		req.URL != requestURL || tracker.GetOAuthURL() != requestURL {
 		return nil, ErrAuthRequestClosed
@@ -1817,7 +1867,7 @@ func (c *Coordinator) requestClaimedAt(requestID string) time.Time {
 func (c *Coordinator) pendingSnapshotsLocked() []*AuthRequest {
 	pending := make([]*AuthRequest, 0, len(c.requests))
 	for _, req := range c.requests {
-		if req.Status == RequestPending {
+		if req.Status == RequestPending && req.backend.current() {
 			snapshot := *req
 			snapshot.response = nil
 			pending = append(pending, &snapshot)

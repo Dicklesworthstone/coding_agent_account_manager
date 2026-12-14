@@ -3,6 +3,7 @@ package coordinator
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"strings"
 	"sync"
@@ -135,12 +136,52 @@ type autoPaneClient struct {
 	clients []PaneClient
 	logger  *slog.Logger
 
-	mu      sync.Mutex
-	current PaneClient
+	listMu     sync.Mutex
+	mu         sync.RWMutex
+	current    PaneClient
+	generation uint64
+}
+
+var errPaneBackendChanged = errors.New("terminal multiplexer backend changed")
+
+// paneBackendSnapshot binds one inventory, its observations and its writes to
+// the same native multiplexer. Pane IDs are only unique within that backend;
+// switching away and back must not revive an earlier recovery attempt.
+type paneBackendSnapshot struct {
+	owner      *autoPaneClient
+	client     PaneClient
+	generation uint64
+}
+
+type paneBackendContextKey struct{}
+
+func (s *paneBackendSnapshot) same(other *paneBackendSnapshot) bool {
+	return s != nil && other != nil && s.owner == other.owner && s.generation == other.generation
+}
+
+func (s *paneBackendSnapshot) current() bool {
+	if s == nil {
+		return true // Explicit and injected clients do not switch backends.
+	}
+	s.owner.mu.RLock()
+	defer s.owner.mu.RUnlock()
+	return s.owner.generation == s.generation
+}
+
+func (s *paneBackendSnapshot) bind(ctx context.Context) context.Context {
+	if s == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, paneBackendContextKey{}, s)
+}
+
+func paneBackendFromContext(ctx context.Context) *paneBackendSnapshot {
+	snapshot, _ := ctx.Value(paneBackendContextKey{}).(*paneBackendSnapshot)
+	return snapshot
 }
 
 func newAutoPaneClient(ctx context.Context, logger *slog.Logger, clients ...PaneClient) *autoPaneClient {
-	a := &autoPaneClient{clients: clients, logger: logger, current: clients[0]}
+	a := &autoPaneClient{clients: clients, logger: logger, current: clients[0], generation: 1}
 	for _, c := range clients {
 		if c.IsAvailable(ctx) {
 			a.current = c
@@ -151,43 +192,91 @@ func newAutoPaneClient(ctx context.Context, logger *slog.Logger, clients ...Pane
 }
 
 func (a *autoPaneClient) active() PaneClient {
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	a.mu.RLock()
+	defer a.mu.RUnlock()
 	return a.current
+}
+
+func (a *autoPaneClient) snapshot() *paneBackendSnapshot {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return &paneBackendSnapshot{owner: a, client: a.current, generation: a.generation}
 }
 
 // ListPanes lists the current backend's panes, switching to the first other
 // backend that answers when the current one fails.
 func (a *autoPaneClient) ListPanes(ctx context.Context) ([]Pane, error) {
-	current := a.active()
-	panes, err := current.ListPanes(ctx)
+	panes, _, err := a.listPanesWithSnapshot(ctx)
+	return panes, err
+}
+
+func (a *autoPaneClient) listPanesWithSnapshot(ctx context.Context) ([]Pane, *paneBackendSnapshot, error) {
+	// Both the monitor and the HTTP inventory can discover a failover. Serialize
+	// discoveries so a slower old inventory cannot publish a stale selection.
+	a.listMu.Lock()
+	defer a.listMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	current := a.snapshot()
+	panes, err := current.client.ListPanes(ctx)
 	if err == nil {
-		return panes, nil
+		return panes, current, ctx.Err()
 	}
 	for _, c := range a.clients {
-		if c == current {
+		if c == current.client {
 			continue
 		}
 		if other, otherErr := c.ListPanes(ctx); otherErr == nil {
+			if err := ctx.Err(); err != nil {
+				return nil, nil, err
+			}
 			a.mu.Lock()
 			a.current = c
+			a.generation++
+			next := &paneBackendSnapshot{owner: a, client: c, generation: a.generation}
 			a.mu.Unlock()
 			a.logger.Info("terminal multiplexer backend changed",
-				"from", current.Backend(),
+				"from", current.client.Backend(),
 				"to", c.Backend(),
 				"reason", err.Error())
-			return other, nil
+			return other, next, nil
 		}
 	}
-	return nil, err
+	return nil, nil, err
 }
 
 func (a *autoPaneClient) GetText(ctx context.Context, paneID int, startLine int) (string, error) {
-	return a.active().GetText(ctx, paneID, startLine)
+	snapshot := paneBackendFromContext(ctx)
+	if snapshot == nil {
+		snapshot = a.snapshot()
+	}
+	if snapshot.owner != a || !snapshot.current() {
+		return "", errPaneBackendChanged
+	}
+	output, err := snapshot.client.GetText(ctx, paneID, startLine)
+	if !snapshot.current() {
+		return "", errPaneBackendChanged
+	}
+	return output, err
 }
 
 func (a *autoPaneClient) SendText(ctx context.Context, paneID int, text string, noPaste bool) error {
-	return a.active().SendText(ctx, paneID, text, noPaste)
+	snapshot := paneBackendFromContext(ctx)
+	if snapshot == nil {
+		snapshot = a.snapshot()
+	}
+	// Keep publication of a backend change outside this write. The selected
+	// client never changes between the final generation check and native I/O.
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if snapshot.owner != a || snapshot.generation != a.generation {
+		return errPaneBackendChanged
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return snapshot.client.SendText(ctx, paneID, text, noPaste)
 }
 
 func (a *autoPaneClient) IsAvailable(ctx context.Context) bool {
