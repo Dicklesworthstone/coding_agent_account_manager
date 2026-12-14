@@ -95,7 +95,7 @@ func TestAgyQuotaRejectsIncompleteOrNonReadOnlyResponses(t *testing.T) {
 }
 
 func TestAgyQuotaVersionGateNeverSendsAnUnknownPrompt(t *testing.T) {
-	for _, tc := range []struct {
+	linuxCases := []struct {
 		version string
 		want    []string
 	}{
@@ -104,11 +104,36 @@ func TestAgyQuotaVersionGateNeverSendsAnUnknownPrompt(t *testing.T) {
 		{"Antigravity CLI 1.5.21", []string{"-p", "/usage", "--output-format", "json"}},
 		{"agy version 1.5.22", []string{"usage", "--output-format", "json"}},
 		{"v2.0.0", []string{"usage", "--output-format", "json"}},
-	} {
-		got, err := agyQuotaArgs(tc.version)
+	}
+	for _, tc := range linuxCases {
+		got, err := agyQuotaArgsForOS(tc.version, "linux")
 		if !reflect.DeepEqual(got, tc.want) || (err != nil) != (tc.want == nil) {
-			t.Errorf("version %q: %v, %v; want %v", tc.version, got, err, tc.want)
+			t.Errorf("linux version %q: %v, %v; want %v", tc.version, got, err, tc.want)
 		}
+	}
+
+	// macOS requires agy >= 1.5.22 so AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 and
+	// `agy usage` are guaranteed supported and older binaries never touch the
+	// login keychain.
+	darwinCases := []struct {
+		version string
+		want    []string
+	}{
+		{"1.1.10", nil}, {"1.1.11", nil}, {"1.5.15", nil}, {"Antigravity CLI 1.5.21", nil},
+		{"1.5.22-preview", nil}, {"unrecognized output", nil}, {"", nil},
+		{"1.5.22", []string{"usage", "--output-format", "json"}},
+		{"agy version 1.5.30", []string{"usage", "--output-format", "json"}},
+		{"v2.0.0", []string{"usage", "--output-format", "json"}},
+	}
+	for _, tc := range darwinCases {
+		got, err := agyQuotaArgsForOS(tc.version, "darwin")
+		if !reflect.DeepEqual(got, tc.want) || (err != nil) != (tc.want == nil) {
+			t.Errorf("darwin version %q: %v, %v; want %v", tc.version, got, err, tc.want)
+		}
+	}
+
+	if got, err := agyQuotaArgsForOS("1.5.30", "windows"); got != nil || err == nil {
+		t.Fatalf("windows should fail closed, got %v, %v", got, err)
 	}
 }
 
@@ -138,8 +163,8 @@ func agyShellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'
 
 func fakeAgyQuotaCLI(t *testing.T, version, action string) (bin, calls string) {
 	t.Helper()
-	if runtime.GOOS != "linux" {
-		t.Skip("native quota probes require Linux file-backed credential isolation")
+	if !agySupportedOS(runtime.GOOS) {
+		t.Skip("native quota probes require Linux or macOS file-backed credential isolation")
 	}
 	dir := t.TempDir()
 	bin, calls = filepath.Join(dir, "agy"), filepath.Join(dir, "calls")
@@ -214,8 +239,8 @@ func TestAgyQuotaFetcherUsesPrivateSelectedCredential(t *testing.T) {
 }
 
 func TestAgyLiveQuotaFollowsRenewalWithoutUpdatingSavedCredential(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("native quota probes require Linux file-backed credential isolation")
+	if !agySupportedOS(runtime.GOOS) {
+		t.Skip("native quota probes require Linux or macOS file-backed credential isolation")
 	}
 	dir := t.TempDir()
 	savedPath, livePath := filepath.Join(dir, "saved", agyCredentialName), filepath.Join(dir, "live", agyCredentialName)
@@ -263,8 +288,8 @@ func TestAgyLiveQuotaFollowsRenewalWithoutUpdatingSavedCredential(t *testing.T) 
 }
 
 func TestAgyLiveQuotaRejectsSourceChangesThroughoutProbe(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("native quota probes require Linux file-backed credential isolation")
+	if !agySupportedOS(runtime.GOOS) {
+		t.Skip("native quota probes require Linux or macOS file-backed credential isolation")
 	}
 	for _, phase := range []string{"version", "quota"} {
 		for _, source := range []string{"saved", "live"} {
@@ -406,4 +431,91 @@ func TestAgyQuotaExpiresAtTheApplicableGroupReset(t *testing.T) {
 	if !codex.QuotaValidUntil("").IsZero() || !codex.QuotaKnownForModel("", reset) {
 		t.Fatal("Antigravity's reset contract changed another quota reader")
 	}
+}
+
+func TestAgyMacOSVersionGatedIsolatedProbeAndFailClosed(t *testing.T) {
+	if !agySupportedOS(runtime.GOOS) {
+		t.Skip("uses a POSIX test executable")
+	}
+
+	t.Run("supported_macos_probe_isolates_keychain", func(t *testing.T) {
+		path, original := agyTestCredential(t)
+		t.Setenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "0")
+		t.Setenv("CAAM_KEYCHAIN", "1")
+		t.Setenv("CAAM_KEYCHAIN_BIN", filepath.Join(t.TempDir(), "must-not-run-security"))
+		observed := filepath.Join(t.TempDir(), "staged.json")
+		action := "[ \"${AGY_CLI_FORCE_FILE_TOKEN_STORAGE-}\" = 1 ] || exit 85\n" +
+			"[ \"${CAAM_KEYCHAIN-}\" = 0 ] || exit 86\n" +
+			"[ -z \"${CAAM_KEYCHAIN_BIN-}\" ] || exit 87\n" +
+			"[ \"${AGY_CLI_DISABLE_AUTO_UPDATE-}\" = true ] || exit 88\n" +
+			"[ \"${CFFIXED_USER_HOME-}\" = \"$HOME\" ] || exit 89\n" +
+			"[ \"$PWD\" = \"$HOME\" ] || exit 83\n" +
+			"cat \"$GEMINI_HOME/antigravity-cli/antigravity-oauth-token\" > " + agyShellQuote(observed) + "\n" +
+			"printf '%s' " + agyShellQuote(agyQuotaFixture(time.Now()))
+		bin, calls := fakeAgyQuotaCLI(t, "1.5.30", action)
+		u, err := (&AgyFetcher{Bin: bin, goos: "darwin"}).Fetch(context.Background(), "agy-file:"+path)
+		if err != nil || !u.NumericQuotaKnown() || u.AvailabilityScoreForModel("gemini") != 40 {
+			t.Fatalf("macOS isolated probe failed: %+v, %v", u, err)
+		}
+		staged, err := os.ReadFile(observed)
+		if err != nil || !strings.Contains(string(staged), "synthetic-access") || strings.Contains(string(staged), "renewal") {
+			t.Fatalf("macOS staged credential not access-only: %v", err)
+		}
+		invocations, err := os.ReadFile(calls)
+		if err != nil || string(invocations) != "--version\nusage --output-format json\n" {
+			t.Fatalf("unexpected macOS invocations: %q, %v", invocations, err)
+		}
+		after, err := os.ReadFile(path)
+		if err != nil || string(after) != original {
+			t.Fatal("macOS quota probe mutated saved credential")
+		}
+	})
+
+	for _, tc := range []struct {
+		name    string
+		version string
+	}{
+		{"older_1_1_11", "1.1.11"},
+		{"older_1_5_21", "1.5.21"},
+		{"preview_1_5_22", "1.5.22-preview"},
+		{"unrecognized_version", "custom-build"},
+	} {
+		t.Run("fails_closed_"+tc.name, func(t *testing.T) {
+			path, original := agyTestCredential(t)
+			bin, calls := fakeAgyQuotaCLI(t, tc.version, "exit 99")
+			u, err := (&AgyFetcher{Bin: bin, goos: "darwin"}).Fetch(context.Background(), "agy-file:"+path)
+			if err != nil || u.NumericQuotaKnown() || !strings.Contains(u.Error, "1.5.22") || !strings.Contains(u.Error, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE") {
+				t.Fatalf("macOS older/unrecognized version %q did not fail closed clearly: %+v, %v", tc.version, u, err)
+			}
+			invocations, err := os.ReadFile(calls)
+			if err != nil || string(invocations) != "--version\n" {
+				t.Fatalf("older macOS binary must stop after --version without probing quota: %q, %v", invocations, err)
+			}
+			after, err := os.ReadFile(path)
+			if err != nil || string(after) != original {
+				t.Fatal("failed macOS probe modified saved credential")
+			}
+		})
+	}
+
+	t.Run("missing_binary_fails_closed", func(t *testing.T) {
+		path, _ := agyTestCredential(t)
+		missing := filepath.Join(t.TempDir(), "nonexistent-agy")
+		u, err := (&AgyFetcher{Bin: missing, goos: "darwin"}).Fetch(context.Background(), "agy-file:"+path)
+		if err != nil || u.NumericQuotaKnown() || !strings.Contains(u.Error, "agy is not installed") {
+			t.Fatalf("missing agy binary on macOS did not fail closed cleanly: %+v, %v", u, err)
+		}
+	})
+
+	t.Run("windows_still_fails_closed", func(t *testing.T) {
+		path, _ := agyTestCredential(t)
+		bin, calls := fakeAgyQuotaCLI(t, "1.5.30", "exit 99")
+		u, err := (&AgyFetcher{Bin: bin, goos: "windows"}).Fetch(context.Background(), "agy-file:"+path)
+		if err != nil || u.NumericQuotaKnown() || !strings.Contains(u.Error, "native system keyring") {
+			t.Fatalf("windows probe did not fail closed cleanly: %+v, %v", u, err)
+		}
+		if _, err := os.Stat(calls); !os.IsNotExist(err) {
+			t.Fatalf("windows probe should fail closed before running agy: %v", err)
+		}
+	})
 }

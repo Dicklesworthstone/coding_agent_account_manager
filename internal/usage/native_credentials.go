@@ -142,9 +142,10 @@ func newAgyLiveCredentialLocator(authPath, savedPath string) (string, error) {
 
 func agyLiveFileAuthority(authPath string) error {
 	// Reject unsupported native platforms before reading a keychain or its
-	// potentially stale mirror. Private quota processes remain Linux-only.
-	if runtime.GOOS != "linux" {
-		return fmt.Errorf("agy live quota inspection requires Linux file-backed credentials; use /usage inside the selected agy account")
+	// potentially stale mirror. Private quota processes support Linux and
+	// version-gated macOS file-backed storage.
+	if !agySupportedOS(runtime.GOOS) {
+		return fmt.Errorf("agy live quota inspection requires Linux or macOS file-backed credentials; use /usage inside the selected agy account")
 	}
 	home, err := os.UserHomeDir()
 	if err != nil || (keychain.AgyEnabled() && filepath.Clean(authPath) == filepath.Join(home, ".gemini", "antigravity-cli", agyCredentialName)) {

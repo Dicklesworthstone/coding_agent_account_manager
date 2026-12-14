@@ -24,7 +24,19 @@ import (
 // the selected access credential. It cannot renew the saved grant or execute
 // the user's hooks, plugins or project configuration.
 type AgyFetcher struct {
-	Bin string
+	Bin  string
+	goos string
+}
+
+func (f *AgyFetcher) targetOS() string {
+	if f != nil && f.goos != "" {
+		return f.goos
+	}
+	return runtime.GOOS
+}
+
+func agySupportedOS(goos string) bool {
+	return goos == "linux" || goos == "darwin"
 }
 
 func NewAgyFetcher() *AgyFetcher { return &AgyFetcher{} }
@@ -38,10 +50,11 @@ func (f *AgyFetcher) Fetch(ctx context.Context, locator string) (*UsageInfo, err
 		return info, nil
 	}
 	// Native AGY uses the system keychain on macOS and Windows. A private
-	// HOME does not isolate those stores. Linux explicitly falls back to its
-	// file when no D-Bus session bus is present. The child also explicitly
-	// selects its private file store on versions that support that setting.
-	if runtime.GOOS != "linux" {
+	// HOME does not isolate those stores by itself. Linux falls back to its
+	// file when no D-Bus session bus is present, and macOS enforces an
+	// agy >= 1.5.22 version floor before setting AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1
+	// so older binaries can never consult the login keychain.
+	if !agySupportedOS(f.targetOS()) {
 		return fail("agy quota inspection cannot yet isolate the native system keyring on this platform; use /usage inside the selected agy account")
 	}
 	var auth []byte
@@ -73,7 +86,8 @@ func (f *AgyFetcher) fetchCaptured(ctx context.Context, auth []byte, unchanged f
 		info.Error, info.QuotaNote = message, message
 		return info, nil
 	}
-	if runtime.GOOS != "linux" {
+	goos := f.targetOS()
+	if !agySupportedOS(goos) {
 		return fail("agy quota inspection cannot yet isolate the native system keyring on this platform; use /usage inside the selected agy account")
 	}
 	accessOnly, err := agyAccessOnlyAuth(auth, time.Now())
@@ -96,11 +110,15 @@ func (f *AgyFetcher) fetchCaptured(ctx context.Context, auth []byte, unchanged f
 	if err != nil {
 		return fail("agy executable path is unavailable")
 	}
-	home, err := os.MkdirTemp("", "caam-agy-quota-")
+	rawHome, err := os.MkdirTemp("", "caam-agy-quota-")
 	if err != nil {
 		return fail("cannot prepare private agy quota home")
 	}
-	defer os.RemoveAll(home)
+	defer os.RemoveAll(rawHome)
+	home := rawHome
+	if resolved, err := filepath.EvalSymlinks(rawHome); err == nil && resolved != "" {
+		home = resolved
+	}
 	dir := filepath.Join(home, ".gemini", "antigravity-cli")
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return fail("cannot prepare private agy quota home")
@@ -118,7 +136,7 @@ func (f *AgyFetcher) fetchCaptured(ctx context.Context, auth []byte, unchanged f
 	if err != nil {
 		return fail("cannot inspect agy version for a read-only quota request")
 	}
-	args, err := agyQuotaArgs(string(version))
+	args, err := agyQuotaArgsForOS(string(version), goos)
 	if err != nil {
 		return fail(err.Error())
 	}
@@ -150,12 +168,24 @@ func (f *AgyFetcher) fetchCaptured(ctx context.Context, auth []byte, unchanged f
 
 // Official CLI changelog: 1.1.11 introduced read-only print-mode /usage;
 // earlier versions may send the slash command to a model. 1.5.22 introduced
-// the dedicated usage subcommand. Unknown versions never get a prompt.
+// the dedicated usage subcommand and honors AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1
+// on macOS without consulting the login keychain. Unknown versions never run a
+// quota probe.
 var agyVersionPattern = regexp.MustCompile(`(?i)^(?:(?:antigravity(?: cli)?|agy)(?: version)?[: ]+)?v?(\d+)\.(\d+)\.(\d+)(?:[ \t].*)?$`)
 
 func agyQuotaArgs(version string) ([]string, error) {
+	return agyQuotaArgsForOS(version, runtime.GOOS)
+}
+
+func agyQuotaArgsForOS(version, goos string) ([]string, error) {
+	if !agySupportedOS(goos) {
+		return nil, errors.New("agy quota inspection cannot yet isolate the native system keyring on this platform; use /usage inside the selected agy account")
+	}
 	matches := agyVersionPattern.FindStringSubmatch(strings.TrimSpace(version))
 	unsupported := errors.New("read-only quota requires a recognized agy version >= 1.1.11; update agy")
+	if goos == "darwin" {
+		unsupported = errors.New("read-only macOS quota requires a recognized agy version >= 1.5.22 with AGY_CLI_FORCE_FILE_TOKEN_STORAGE support; update agy")
+	}
 	if len(matches) != 4 {
 		return nil, unsupported
 	}
@@ -167,10 +197,25 @@ func agyQuotaArgs(version string) ([]string, error) {
 		}
 		v[i] = n
 	}
-	if v[0] < 1 || v[0] == 1 && (v[1] < 1 || v[1] == 1 && v[2] < 11) {
+	atLeast := func(major, minor, patch int) bool {
+		if v[0] != major {
+			return v[0] > major
+		}
+		if v[1] != minor {
+			return v[1] > minor
+		}
+		return v[2] >= patch
+	}
+	if goos == "darwin" {
+		if !atLeast(1, 5, 22) {
+			return nil, unsupported
+		}
+		return []string{"usage", "--output-format", "json"}, nil
+	}
+	if !atLeast(1, 1, 11) {
 		return nil, unsupported
 	}
-	if v[0] > 1 || v[1] > 5 || v[1] == 5 && v[2] >= 22 {
+	if atLeast(1, 5, 22) {
 		return []string{"usage", "--output-format", "json"}, nil
 	}
 	return []string{"-p", "/usage", "--output-format", "json"}, nil
@@ -262,13 +307,14 @@ func agyQuotaEnv(home string) []string {
 	// Reuse the private HOME/XDG/browser guard, then remove every inherited
 	// Google/Antigravity selector and keyring transport from that environment.
 	base := grokChildEnv(home)
-	out := make([]string, 0, len(base)+8)
+	out := make([]string, 0, len(base)+9)
 	for _, entry := range base {
 		key, _, _ := strings.Cut(entry, "=")
 		upper := strings.ToUpper(key)
 		if strings.HasPrefix(upper, "GEMINI_") || strings.HasPrefix(upper, "GOOGLE_") ||
 			strings.HasPrefix(upper, "AGY_") || strings.HasPrefix(upper, "ANTIGRAVITY_") ||
-			strings.HasPrefix(upper, "GCLOUD_") || strings.HasPrefix(upper, "CLOUDSDK_") {
+			strings.HasPrefix(upper, "GCLOUD_") || strings.HasPrefix(upper, "CLOUDSDK_") ||
+			strings.HasPrefix(upper, "CAAM_KEYCHAIN") {
 			continue
 		}
 		switch upper {
@@ -279,6 +325,7 @@ func agyQuotaEnv(home string) []string {
 	}
 	return append(out, "GEMINI_HOME="+filepath.Join(home, ".gemini"),
 		"AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1",
+		"CAAM_KEYCHAIN=0",
 		"USERPROFILE="+home, "CFFIXED_USER_HOME="+home,
 		"APPDATA="+filepath.Join(home, "AppData", "Roaming"),
 		"LOCALAPPDATA="+filepath.Join(home, "AppData", "Local"),

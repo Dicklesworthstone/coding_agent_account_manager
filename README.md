@@ -1295,10 +1295,11 @@ replication is not yet supported by the automatic transfer protocol: an enabled
 sync pool reports that limitation while preserving the successful local snapshot.
 An explicitly configured `host-local` policy can queue profile metadata.
 
-On Linux, `caam limits agy` reads the native CLI's five-hour and weekly quota
-for each model group. Use `--model gemini` or `--model claude` to select the
-Gemini or Claude/GPT group; without a model, every group constrains account
-selection. An exhausted third-party group does not hide usable Gemini capacity.
+On Linux (`agy >= 1.1.11`) and macOS (`agy >= 1.5.22`), `caam limits agy` reads
+the native CLI's five-hour and weekly quota for each model group. Use
+`--model gemini` or `--model claude` to select the Gemini or Claude/GPT group;
+without a model, every group constrains account selection. An exhausted
+third-party group does not hide usable Gemini capacity.
 
 ```bash
 caam limits agy --model gemini
@@ -1307,26 +1308,30 @@ caam limits agy --profile work --source isolated --format json
 caam limits agy --profile work --source live --model gemini
 ```
 
-The probe requires a recognized AGY version at least 1.1.11. It uses the native
-read-only `/usage` command, or `agy usage` from version 1.5.22, in a temporary
-home containing only the selected access credential. It does not copy refresh
-tokens, user hooks, plugins, or project configuration. Expired access tokens
-need native renewal; the quota probe never renews a saved grant. For saved-source
-queries, back up the renewed login before measuring it. Missing, incomplete, or
-failed measurements cannot become available
-capacity. macOS and Windows probes report unavailable because their native
-system-keyring selection cannot yet be isolated; use `/usage` inside the selected
-Antigravity account on those platforms.
+The probe requires a recognized AGY version at least `1.1.11` on Linux, or at
+least `1.5.22` on macOS (where `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` and the
+dedicated `agy usage` subcommand prevent consulting the macOS login keychain;
+older or unrecognized macOS binaries fail closed). It uses the native read-only
+`/usage` command, or `agy usage` from version `1.5.22`, in a temporary home
+containing only the selected access credential. It does not copy refresh tokens,
+user hooks, plugins, or project configuration. Expired access tokens need native
+renewal; the quota probe never renews a saved grant. For saved-source queries,
+back up the renewed login before measuring it. Missing, incomplete, or failed
+measurements cannot become available capacity. Windows probes report unavailable
+because native system-keyring selection cannot yet be isolated there; use
+`/usage` inside the selected Antigravity account on Windows.
 
-On Linux, `--source live --profile work` can instead follow the native login's
-renewed access token without replacing the saved `work` snapshot. It honors
-`GEMINI_HOME` and requires either the exact saved token pair or the same renewal
-token, with consistent OAuth method, client and account evidence. Matching email
-labels alone cannot establish that relationship. If the native login belongs to
-another account, its renewal token changed, or either source changes during the
-probe, the reading is refused. A changed renewal token requires a fresh backup
-of the intended login. Shared Gemini account files are not used to identify the
-AGY account, and neither the saved credential nor the native login is modified.
+On Linux and macOS (for file-backed logins), `--source live --profile work` can
+instead follow the native login's renewed access token without replacing the
+saved `work` snapshot. It honors `GEMINI_HOME` and requires either the exact
+saved token pair or the same renewal token, with consistent OAuth method, client
+and account evidence. Matching email labels alone cannot establish that
+relationship. If the native login belongs to another account, its renewal token
+changed, the native keychain is authoritative for the default file mirror, or
+either source changes during the probe, the reading is refused. A changed
+renewal token requires a fresh backup of the intended login. Shared Gemini
+account files are not used to identify the AGY account, and neither the saved
+credential nor the native login is modified.
 
 A quota reading expires at the reported reset for the selected model group.
 If that window resets while CAAM is choosing or switching accounts, CAAM

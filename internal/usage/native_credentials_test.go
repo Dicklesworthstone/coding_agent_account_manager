@@ -155,8 +155,8 @@ func writeNativeLiveFixture(t *testing.T, path string, data []byte) {
 }
 
 func TestAgyLiveCredentialRequiresGrantContinuity(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("native quota probes require Linux file-backed credential isolation")
+	if !agySupportedOS(runtime.GOOS) {
+		t.Skip("native quota probes require Linux or macOS file-backed credential isolation")
 	}
 	jwt := func(subject string) string {
 		return "e30." + base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"sub":%q,"email":"seat@example.test"}`, subject))) + ".SYNTHETIC"
@@ -234,8 +234,8 @@ func TestAgyLiveCredentialRejectsAmbiguousGrant(t *testing.T) {
 }
 
 func TestAgyLiveCredentialRejectsChangedSourcesAndKeychainAuthority(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("native quota probes require Linux file-backed credential isolation")
+	if !agySupportedOS(runtime.GOOS) {
+		t.Skip("native quota probes require Linux or macOS file-backed credential isolation")
 	}
 	for _, change := range []string{"native account", "native renewal", "saved account", "saved symlink", "native symlink", "keychain authority"} {
 		t.Run(change, func(t *testing.T) {

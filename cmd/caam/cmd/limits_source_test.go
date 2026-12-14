@@ -794,8 +794,8 @@ func TestResolveLiveSubscriptionQuotaUsesNativeConfiguration(t *testing.T) {
 }
 
 func TestResolveAgyLiveCredentialFollowsNativeHomeAndRenewal(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("native quota probes require Linux file-backed credential isolation")
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("native quota probes require Linux or macOS file-backed credential isolation")
 	}
 	for _, custom := range []bool{false, true} {
 		t.Run(fmt.Sprintf("custom-home=%t", custom), func(t *testing.T) {
@@ -844,11 +844,24 @@ func TestResolveAgyLiveCredentialFollowsNativeHomeAndRenewal(t *testing.T) {
 
 func TestResolveAgyLiveCredentialRejectsUnqualifiedPlatformsBeforeReading(t *testing.T) {
 	f := newNamespaceFixture(t)
-	for _, goos := range []string{"darwin", "windows"} {
-		f.lookup.LiveOS = goos
+	f.lookup.LiveOS = "windows"
+	_, err := resolveProfileCredential(f.lookup, "agy", "work", credNamespaceLive)
+	if err == nil || !strings.Contains(err.Error(), "requires Linux or macOS") {
+		t.Fatalf("windows attempted a missing credential or keychain read: %v", err)
+	}
+	if runtime.GOOS == "darwin" {
+		// On macOS, when the native keychain is authoritative for the default
+		// file path, live resolution must refuse to read the file mirror.
+		t.Setenv("HOME", f.lookup.LiveHome)
+		t.Setenv("GEMINI_HOME", "")
+		t.Setenv("CAAM_KEYCHAIN", "1")
+		t.Setenv("CAAM_KEYCHAIN_BIN", filepath.Join(f.root, "must-not-run"))
+		t.Setenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "")
+		f.lookup.LiveOS = "darwin"
+		f.lookup.LiveEnv = os.Getenv
 		_, err := resolveProfileCredential(f.lookup, "agy", "work", credNamespaceLive)
-		if err == nil || !strings.Contains(err.Error(), "requires Linux") {
-			t.Fatalf("%s attempted a missing credential or keychain read: %v", goos, err)
+		if err == nil || !strings.Contains(err.Error(), "native keychain") {
+			t.Fatalf("darwin with keychain authority should refuse default file mirror: %v", err)
 		}
 	}
 }

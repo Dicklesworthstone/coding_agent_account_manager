@@ -590,8 +590,8 @@ func resolveLiveCredential(l credentialLookup, provider, name string) (*resolved
 		if goos == "" {
 			goos = runtime.GOOS
 		}
-		if goos != "linux" {
-			return nil, fmt.Errorf("agy live quota inspection requires Linux file-backed credentials; use /usage inside the selected agy account")
+		if goos != "linux" && goos != "darwin" {
+			return nil, fmt.Errorf("agy live quota inspection requires Linux or macOS file-backed credentials; use /usage inside the selected agy account")
 		}
 	}
 	paths := l.candidatePaths(credNamespaceLive, provider, name)

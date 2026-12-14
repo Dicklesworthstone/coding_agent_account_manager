@@ -37,13 +37,15 @@ to estimate token burn rate and predict when limits will be hit.
 
 Live limit fetching is available for claude, codex, grok, cursor, and agy.
 
-On Linux, Antigravity quota is read through the native agy CLI (version 1.1.11 or newer).
-The command uses a private home with the selected access credential, without
-renewing its grant, opening a login, or sending a model prompt. It reports the
-five-hour and weekly allowances for each model group. --model gemini or
---model claude selects a group; an omitted model considers every group.
-On macOS and Windows, native system-keyring selection cannot yet be isolated;
-caam reports quota unavailable and directs you to /usage inside agy.
+On Linux (agy >= 1.1.11) and macOS (agy >= 1.5.22), Antigravity quota is read
+through the native agy CLI in a private home with AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1
+and only the selected access credential, without renewing its grant, consulting
+the macOS login keychain, opening a login, or sending a model prompt. Older or
+unrecognized macOS agy binaries fail closed. It reports the five-hour and weekly
+allowances for each model group. --model gemini or --model claude selects a
+group; an omitted model considers every group. On Windows, native system-keyring
+selection cannot yet be isolated; caam reports quota unavailable and directs you
+to /usage inside agy.
 
 Examples:
   caam limits                     # Show limits for all supported providers

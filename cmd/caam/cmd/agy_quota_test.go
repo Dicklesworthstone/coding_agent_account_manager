@@ -21,8 +21,8 @@ import (
 
 func setupAgyQuotaProfiles(t *testing.T) {
 	t.Helper()
-	if runtime.GOOS != "linux" {
-		t.Skip("native quota probes require Linux file-backed credential isolation")
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("native quota probes require Linux or macOS file-backed credential isolation")
 	}
 	t.Setenv("CAAM_HOME", t.TempDir())
 	oldVault, oldHealth := vault, healthStore
