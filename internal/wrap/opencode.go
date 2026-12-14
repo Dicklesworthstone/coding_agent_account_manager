@@ -12,6 +12,7 @@ import (
 	caamdb "github.com/Dicklesworthstone/coding_agent_account_manager/internal/db"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/opencode"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/ratelimit"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/rotation"
 )
 
 // OpenCodeAccounts operates on a single captured V2 database. A caller may
@@ -137,6 +138,7 @@ func RunOpenCode(ctx context.Context, accounts OpenCodeAccounts, cfg Config, int
 	}
 	scope := accounts.CooldownScope(integration)
 	tried := make(map[string]bool)
+	automaticSwitches := 0
 	for {
 		if err := ctx.Err(); err != nil {
 			result.Err = err
@@ -149,8 +151,38 @@ func RunOpenCode(ctx context.Context, accounts OpenCodeAccounts, cfg Config, int
 				return result
 			}
 			if cooldown != nil {
-				result.Err = errors.New("the selected OpenCode account is cooling down; select another account or wait for its cooldown")
-				return result
+				if !cfg.ShouldRetry(automaticSwitches) {
+					result.Err = errors.New("the selected OpenCode account is cooling down; automatic switching is disabled or its retry budget is exhausted")
+					return result
+				}
+				// A persisted limit may predate this invocation. Skip that account
+				// before starting work. It shares the switch budget with retries,
+				// but does not count as replayed work or run backoff again.
+				tried[current.ID] = true
+				backup, err := openCodeBackup(ctx, accounts, integration, current, tried, db)
+				if err != nil {
+					result.Err = err
+					return result
+				}
+				if backup == nil {
+					result.Err = errors.New("the selected OpenCode account is cooling down and no eligible alternative is available")
+					return result
+				}
+				if err := ctx.Err(); err != nil {
+					result.Err = err
+					return result
+				}
+				if err := accounts.SwitchIfCurrent(ctx, integration, backup.ID, current.ID); err != nil {
+					result.Err = err
+					return result
+				}
+				automaticSwitches++
+				if cfg.NotifyOnSwitch {
+					fmt.Fprintf(cfg.Stderr, "caam: OpenCode %s account %s is cooling down; selected %s\n", integration, current.ID, backup.ID)
+				}
+				current = *backup
+				current.Active = true
+				continue
 			}
 		}
 		if err := input.Rewind(); err != nil {
@@ -193,14 +225,14 @@ func RunOpenCode(ctx context.Context, accounts OpenCodeAccounts, cfg Config, int
 				return result
 			}
 		}
-		if !cfg.ShouldRetry(result.RetryCount) {
+		if !cfg.ShouldRetry(automaticSwitches) {
 			return result
 		}
 		if !input.CanRetry() {
 			result.Err = errors.New("cannot safely retry consumed or untracked stdin; redirect input from a file (< file) to enable replay")
 			return result
 		}
-		backup, err := openCodeBackup(ctx, accounts, integration, current, tried, scope, db)
+		backup, err := openCodeBackup(ctx, accounts, integration, current, tried, db)
 		if err != nil || backup == nil {
 			result.Err = err
 			return result
@@ -219,7 +251,7 @@ func RunOpenCode(ctx context.Context, accounts OpenCodeAccounts, cfg Config, int
 		}
 		// Rebuild eligibility after waiting. An external sign-in or selection
 		// change is never overwritten to rescue a stale failed attempt.
-		backup, err = openCodeBackup(ctx, accounts, integration, current, tried, scope, db)
+		backup, err = openCodeBackup(ctx, accounts, integration, current, tried, db)
 		if err != nil || backup == nil {
 			result.Err = err
 			return result
@@ -232,46 +264,27 @@ func RunOpenCode(ctx context.Context, accounts OpenCodeAccounts, cfg Config, int
 			result.Err = err
 			return result
 		}
+		automaticSwitches++
 		current = *backup
 		current.Active = true
 	}
 }
 
 func openCodeCurrent(rows []opencode.Account, integration string) (opencode.Account, error) {
-	for _, row := range rows {
-		if row.Integration == integration && row.Active {
-			if row.ID == "" || row.Shared || row.NeedsAuth || row.Method != "key" && row.Method != "oauth" {
-				return opencode.Account{}, errors.New("OpenCode retries require an active local stored key or OAuth account; inspect caam opencode list")
-			}
-			return row, nil
-		}
+	current, err := rotation.OpenCodeCurrent(rows, integration)
+	if err != nil {
+		return current, err
 	}
-	return opencode.Account{}, errors.New("OpenCode integration has no selected account; inspect caam opencode list")
+	if current.NeedsAuth {
+		return opencode.Account{}, errors.New("OpenCode retries require a connected account; inspect caam opencode list")
+	}
+	return current, nil
 }
 
-func openCodeBackup(ctx context.Context, accounts OpenCodeAccounts, integration string, current opencode.Account, tried map[string]bool, scope string, db *caamdb.DB) (*opencode.Account, error) {
-	rows, err := accounts.List(ctx)
-	if err != nil {
+func openCodeBackup(ctx context.Context, accounts OpenCodeAccounts, integration string, current opencode.Account, tried map[string]bool, db *caamdb.DB) (*opencode.Account, error) {
+	selected, err := rotation.SelectNextOpenCode(ctx, accounts, integration, &current, tried, db, false)
+	if err != nil || selected == nil {
 		return nil, err
 	}
-	active, err := openCodeCurrent(rows, integration)
-	if err != nil || active != current {
-		return nil, opencode.ErrSelectionChanged
-	}
-	for _, row := range rows {
-		if row.Integration != integration || row.Active || row.ID == "" || row.Shared || row.NeedsAuth || tried[row.ID] || row.Method != "key" && row.Method != "oauth" {
-			continue
-		}
-		if db != nil {
-			cooldown, err := db.ActiveCooldown(scope, row.ID, time.Now())
-			if err != nil {
-				return nil, fmt.Errorf("read OpenCode backup cooldown: %w", err)
-			}
-			if cooldown != nil {
-				continue
-			}
-		}
-		return &row, nil
-	}
-	return nil, nil
+	return &selected.Selected, nil
 }

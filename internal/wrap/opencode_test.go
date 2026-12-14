@@ -245,7 +245,7 @@ func TestOpenCodeV2PersistentCooldownsAndProviderDeadline(t *testing.T) {
 		t.Fatalf("provider deadline lost: hold=%+v error=%v", hold, err)
 	}
 	a.runs = 0
-	result = RunOpenCode(t.Context(), a, v2RunConfig(), "openai", history)
+	result = RunOpenCode(t.Context(), a, cfg, "openai", history)
 	if result.Err == nil || a.runs != 0 {
 		t.Fatalf("cooldown ignored: result=%+v runs=%d", result, a.runs)
 	}
@@ -261,6 +261,116 @@ func TestOpenCodeV2PersistentCooldownsAndProviderDeadline(t *testing.T) {
 	result = RunOpenCode(t.Context(), a, v2RunConfig(), "openai", history)
 	if result.Err != nil || !reflect.DeepEqual(a.switches, []string{"openai/third"}) {
 		t.Fatalf("backup cooldown ignored: result=%+v switches=%q", result, a.switches)
+	}
+}
+
+func TestOpenCodeV2RoutesAroundPersistedCooldownBeforeStartingWork(t *testing.T) {
+	for _, held := range [][]string{{"first"}, {"first", "second"}, {"first", "second", "third"}} {
+		t.Run(strings.Join(held, "+"), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "history.db")
+			history, err := caamdb.OpenAt(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a := v2RunAccounts()
+			for _, id := range held {
+				if _, err := history.SetCooldown(a.CooldownScope("openai"), id, time.Now(), time.Hour, "previous invocation"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := history.Close(); err != nil {
+				t.Fatal(err)
+			}
+			history, err = caamdb.OpenAt(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer history.Close()
+			a.onRun = func(_ int, opts opencode.RunOptions) (opencode.RunResult, error) {
+				data, err := io.ReadAll(opts.Stdin)
+				a.inputs = append(a.inputs, string(data))
+				return opencode.RunResult{Started: true}, err
+			}
+			result := RunOpenCode(t.Context(), a, v2RunConfig(), "openai", history)
+			if len(held) == 3 {
+				if result.Err == nil || !strings.Contains(result.Err.Error(), "no eligible alternative") || a.runs != 0 || len(a.switches) != 0 {
+					t.Fatalf("exhausted pool changed or started work: %+v; %q", result, a.switches)
+				}
+				return
+			}
+			want := "second"
+			if len(held) == 2 {
+				want = "third"
+			}
+			if result.Err != nil || result.ExitCode != 0 || result.RetryCount != 0 || result.RateLimitHit || a.runs != 1 ||
+				!reflect.DeepEqual(result.ProfilesUsed, []string{want}) || !reflect.DeepEqual(a.switches, []string{"openai/" + want}) ||
+				!reflect.DeepEqual(a.inputs, []string{"replayed prompt"}) || !a.rows[1].Active {
+				t.Fatalf("initial routing failed or replayed input: %+v; switches=%q input=%q", result, a.switches, a.inputs)
+			}
+		})
+	}
+}
+
+func TestOpenCodeV2InitialRecoverySharesAutomaticSwitchBudget(t *testing.T) {
+	for _, budget := range []int{0, 1, 2} {
+		t.Run(fmt.Sprint(budget), func(t *testing.T) {
+			history, err := caamdb.OpenAt(filepath.Join(t.TempDir(), "history.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer history.Close()
+			a := v2RunAccounts()
+			if _, err := history.SetCooldown(a.CooldownScope("openai"), "first", time.Now(), time.Hour, "prior limit"); err != nil {
+				t.Fatal(err)
+			}
+			cfg := v2RunConfig()
+			cfg.MaxRetries = budget
+			result := RunOpenCode(t.Context(), a, cfg, "openai", history)
+			if budget == 0 {
+				if result.Err == nil || a.runs != 0 || len(a.switches) != 0 {
+					t.Fatal("disabled automatic recovery switched or launched the cooling account")
+				}
+				return
+			}
+			if result.Err != nil || a.runs != budget || len(a.switches) != budget || result.RetryCount != budget-1 {
+				t.Fatalf("automatic switch budget not respected: %+v; runs=%d switches=%q", result, a.runs, a.switches)
+			}
+		})
+	}
+}
+
+func TestOpenCodeV2InitialRecoveryRechecksSelectionAndCancellation(t *testing.T) {
+	for _, changed := range []bool{false, true} {
+		t.Run(fmt.Sprint(changed), func(t *testing.T) {
+			history, err := caamdb.OpenAt(filepath.Join(t.TempDir(), "history.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer history.Close()
+			a := v2RunAccounts()
+			if _, err := history.SetCooldown(a.CooldownScope("openai"), "first", time.Now(), time.Hour, "prior limit"); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			a.onList = func(n int) {
+				if n == 2 {
+					if changed {
+						a.rows[0].ID = "different-login"
+					} else {
+						cancel()
+					}
+				}
+			}
+			result := RunOpenCode(ctx, a, v2RunConfig(), "openai", history)
+			want := error(context.Canceled)
+			if changed {
+				want = opencode.ErrSelectionChanged
+			}
+			if !errors.Is(result.Err, want) || a.runs != 0 || len(a.switches) != 0 {
+				t.Fatalf("obsolete recovery changed accounts: %+v; switches=%q", result, a.switches)
+			}
+		})
 	}
 }
 
