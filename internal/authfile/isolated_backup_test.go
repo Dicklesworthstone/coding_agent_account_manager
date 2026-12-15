@@ -305,6 +305,58 @@ func TestCaptureIsolatedCredentialRequiresExactRegistration(t *testing.T) {
 	}
 }
 
+func TestMatchesIsolatedRegistrationPathCanonicalStoreParent(t *testing.T) {
+	realParent := t.TempDir()
+	realRoot := filepath.Join(realParent, "profiles")
+	profileDir := filepath.Join(realRoot, "codex", "work")
+	if err := os.MkdirAll(profileDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	parentAlias := filepath.Join(t.TempDir(), "linked-parent")
+	if err := os.Symlink(realParent, parentAlias); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	aliasProfile := filepath.Join(parentAlias, "profiles", "codex", "work")
+	if !MatchesIsolatedRegistrationPath(aliasProfile, profileDir) {
+		t.Fatalf("expected symlinked-ancestor store path %s to match recorded %s", aliasProfile, profileDir)
+	}
+	if !MatchesIsolatedRegistrationPath(profileDir, aliasProfile) {
+		t.Fatalf("expected canonical store path %s to match symlinked-ancestor recorded %s", profileDir, aliasProfile)
+	}
+
+	// A symlink at the store root, provider, or profile component in recorded
+	// metadata must still be rejected.
+	linkedStore := filepath.Join(t.TempDir(), "linked-store")
+	if err := os.Symlink(realRoot, linkedStore); err != nil {
+		t.Fatal(err)
+	}
+	if MatchesIsolatedRegistrationPath(profileDir, filepath.Join(linkedStore, "codex", "work")) {
+		t.Fatalf("accepted symlinked store root in recorded path: %s", linkedStore)
+	}
+
+	evilRoot := t.TempDir()
+	evilProvider := filepath.Join(evilRoot, "codex")
+	if err := os.MkdirAll(evilProvider, 0700); err != nil {
+		t.Fatal(err)
+	}
+	evilProfile := filepath.Join(evilProvider, "work")
+	if err := os.Symlink(profileDir, evilProfile); err != nil {
+		t.Fatal(err)
+	}
+	if MatchesIsolatedRegistrationPath(profileDir, evilProfile) {
+		t.Fatalf("accepted symlinked profile directory in recorded path: %s", evilProfile)
+	}
+
+	evilProviderRoot := t.TempDir()
+	linkedProvider := filepath.Join(evilProviderRoot, "codex")
+	if err := os.Symlink(filepath.Dir(profileDir), linkedProvider); err != nil {
+		t.Fatal(err)
+	}
+	if MatchesIsolatedRegistrationPath(profileDir, filepath.Join(linkedProvider, "work")) {
+		t.Fatalf("accepted symlinked provider directory in recorded path: %s", linkedProvider)
+	}
+}
+
 func TestCaptureIsolatedCredentialGuardsObservedFileLinks(t *testing.T) {
 	for _, target := range []string{"registration", "codex-credential", "codex-selector", "claude-credential", "claude-selector", "claude-proof", "claude-alternative", "claude-home-state"} {
 		for _, afterCapture := range []bool{false, true} {

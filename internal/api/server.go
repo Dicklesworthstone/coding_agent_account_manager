@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -448,49 +449,112 @@ func (w *stateChangeWatcher) reconcile() error {
 		}
 		info, err := os.Stat(path)
 		if !needed || err != nil || !info.IsDir() || !os.SameFile(previous, info) {
-			_ = w.watcher.Remove(path)
-			delete(w.dirs, path)
+			w.removeWatchedDir(path)
 		}
 	}
 	desired := make(map[string]bool)
-	add := func(path string) error {
+	desiredInfos := make([]os.FileInfo, 0, len(w.dirs)+len(active))
+	sameDesired := func(info os.FileInfo) bool {
+		for _, seen := range desiredInfos {
+			if os.SameFile(seen, info) {
+				return true
+			}
+		}
+		return false
+	}
+	add := func(path string) (bool, error) {
 		if desired[path] {
-			return nil
+			return true, nil
 		}
 		info, err := os.Stat(path)
 		if errors.Is(err, os.ErrNotExist) {
-			return nil
+			return false, nil
 		}
 		if err != nil {
-			return err
+			return false, err
 		}
 		if !info.IsDir() {
-			return fmt.Errorf("state watch parent is not a directory")
+			return true, fmt.Errorf("state watch parent is not a directory")
+		}
+		// Do not register duplicate OS watches for the same directory inode
+		// reached via a host symlink alias (for example macOS /var -> /private/var).
+		if sameDesired(info) {
+			return true, nil
 		}
 		if previous := w.dirs[path]; previous != nil && !os.SameFile(previous, info) {
-			_ = w.watcher.Remove(path)
-			delete(w.dirs, path)
+			w.removeWatchedDir(path)
 		}
-		if w.dirs[path] == nil && len(w.dirs) >= w.limit {
-			return fmt.Errorf("state watch directory limit reached")
-		}
-		// Add is idempotent and also rearms watches removed by the OS.
-		if err := w.watcher.Add(path); err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil
+		if w.dirs[path] == nil {
+			for watched, watchedInfo := range w.dirs {
+				if !desired[watched] && os.SameFile(watchedInfo, info) {
+					w.removeWatchedDir(watched)
+				}
 			}
-			return err
+			if len(w.dirs) >= w.limit {
+				return true, fmt.Errorf("state watch directory limit reached")
+			}
+			// Clear any stale internal file watches (e.g. kqueue child fds left
+			// orphaned after a watched directory was renamed away) before re-adding.
+			w.removeStaleChildFileWatches(path)
+		}
+		// Add is idempotent and also rearms watches removed by the OS. On kqueue
+		// backends, watchDirectoryFiles can return ENOENT if an unrelated child
+		// vanishes while enumerating a busy ancestor (such as /var/folders/.../T)
+		// after the directory's NOTE_WRITE watch is already installed. Retry a
+		// clean rescan once; if churn persists while the directory itself still
+		// exists, finalize the already-installed directory watch without dropping it.
+		addErr := w.watcher.Add(path)
+		if addErr != nil && errors.Is(addErr, os.ErrNotExist) {
+			if _, statErr := os.Stat(path); errors.Is(statErr, os.ErrNotExist) {
+				_ = w.watcher.Remove(path)
+				return false, nil
+			}
+			_ = w.watcher.Remove(path)
+			addErr = w.watcher.Add(path)
+			if addErr != nil && errors.Is(addErr, os.ErrNotExist) {
+				if _, statErr := os.Stat(path); errors.Is(statErr, os.ErrNotExist) {
+					_ = w.watcher.Remove(path)
+					return false, nil
+				}
+				addErr = w.watcher.Add(path)
+			}
+		}
+		if addErr != nil {
+			if errors.Is(addErr, os.ErrNotExist) {
+				if _, statErr := os.Stat(path); errors.Is(statErr, os.ErrNotExist) {
+					_ = w.watcher.Remove(path)
+					return false, nil
+				}
+			}
+			return true, addErr
 		}
 		desired[path] = true
+		desiredInfos = append(desiredInfos, info)
 		w.dirs[path] = info
-		return nil
+		return true, nil
 	}
+	kqueuePlatform := isKqueuePlatform()
 	for _, source := range active {
 		// Watching parents handles atomic file replacement. Ancestors also
 		// cover absent sources and whole-directory replacement without a poll.
+		// On kqueue platforms (macOS/BSD), fsnotify opens an fd per entry in
+		// every watched directory, so bound ancestor watches to the nearest
+		// existing parent and grandparent rather than scanning shared system
+		// temp/root directories such as /var/folders/.../T or /.
+		existingAncestors := 0
 		for parent := filepath.Dir(source.path); ; parent = filepath.Dir(parent) {
-			if err := add(parent); err != nil {
+			if kqueuePlatform && existingAncestors >= 1 && isSharedKqueueAncestor(parent) {
+				break
+			}
+			exists, err := add(parent)
+			if err != nil {
 				return err
+			}
+			if exists {
+				existingAncestors++
+				if kqueuePlatform && existingAncestors >= 2 {
+					break
+				}
 			}
 			if filepath.Dir(parent) == parent {
 				break
@@ -515,7 +579,8 @@ func (w *stateChangeWatcher) reconcile() error {
 			if !source.contains(path, true) {
 				return filepath.SkipDir
 			}
-			return add(path)
+			_, err = add(path)
+			return err
 		})
 		if err != nil {
 			return err
@@ -523,18 +588,83 @@ func (w *stateChangeWatcher) reconcile() error {
 	}
 	for path := range w.dirs {
 		if !desired[path] {
-			_ = w.watcher.Remove(path)
-			delete(w.dirs, path)
+			w.removeWatchedDir(path)
 		}
 	}
 	return nil
 }
 
+func isKqueuePlatform() bool {
+	switch runtime.GOOS {
+	case "darwin", "freebsd", "openbsd", "netbsd", "dragonfly":
+		return true
+	default:
+		return false
+	}
+}
+
+// isSharedKqueueAncestor identifies high-fanout system parent directories
+// (such as macOS TMPDIR /var/folders/.../T, /tmp, /Users, or /) that must not
+// be added as speculative grandparent watches on kqueue once a closer existing
+// ancestor is already watched.
+func isSharedKqueueAncestor(path string) bool {
+	clean := filepath.Clean(path)
+	if filepath.Dir(clean) == clean {
+		return true
+	}
+	for _, candidate := range []string{os.TempDir(), "/tmp", "/private/tmp", "/var", "/private/var", "/private", "/Users", "/home"} {
+		if candidate == "" {
+			continue
+		}
+		cleanedCandidate := filepath.Clean(candidate)
+		if clean == cleanedCandidate {
+			return true
+		}
+		if resolved, err := filepath.EvalSymlinks(cleanedCandidate); err == nil && clean == filepath.Clean(resolved) {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *stateChangeWatcher) removeWatchedDir(path string) {
+	_ = w.watcher.Remove(path)
+	delete(w.dirs, path)
+	w.removeStaleChildFileWatches(path)
+}
+
+// removeStaleChildFileWatches drops orphaned direct child file watches under a
+// removed or replaced directory. On kqueue backends, fsnotify removes a renamed
+// directory watch without unwatching its internal child file descriptors, so a
+// recreated directory at the same path would otherwise keep pointing at old
+// inodes instead of observing new files. Only direct children of dir are
+// removed so watching an ancestor never unregisters a descendant's file watch.
+func (w *stateChangeWatcher) removeStaleChildFileWatches(dir string) {
+	for _, source := range w.active {
+		if filepath.Dir(source.path) == dir && !source.tree && !source.registrations {
+			_ = w.watcher.Remove(source.path)
+		}
+		if (source.tree || source.registrations) && source.contains(dir, true) {
+			if entries, err := os.ReadDir(dir); err == nil {
+				for _, entry := range entries {
+					if !entry.IsDir() {
+						_ = w.watcher.Remove(filepath.Join(dir, entry.Name()))
+					}
+				}
+			}
+		}
+	}
+}
+
 func (w *stateChangeWatcher) forget(path string) {
 	for watched := range w.dirs {
 		if withinStatePath(path, watched) {
-			_ = w.watcher.Remove(watched)
-			delete(w.dirs, watched)
+			w.removeWatchedDir(watched)
+		}
+	}
+	for _, source := range w.active {
+		if source.path != path && withinStatePath(path, source.path) && !source.tree && !source.registrations {
+			_ = w.watcher.Remove(source.path)
 		}
 	}
 }

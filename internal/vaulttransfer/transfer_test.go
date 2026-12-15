@@ -33,6 +33,26 @@ func requireProfileFile(t *testing.T, directory, name, expected string) {
 	}
 }
 
+type memoryCredentialFiles struct {
+	files map[string][]byte
+}
+
+func (m memoryCredentialFiles) Entries() []Entry {
+	entries := make([]Entry, 0, len(m.files))
+	for name, data := range m.files {
+		entries = append(entries, Entry{Name: name, Mode: 0600, Size: int64(len(data))})
+	}
+	return entries
+}
+
+func (m memoryCredentialFiles) ReadFile(name string) ([]byte, bool, error) {
+	data, ok := m.files[name]
+	if !ok {
+		return nil, false, nil
+	}
+	return append([]byte(nil), data...), true, nil
+}
+
 func captureTestProfile(t *testing.T, path string) *Snapshot {
 	t.Helper()
 	snapshot, err := Capture(path)
@@ -615,7 +635,28 @@ func TestCursorTransferInspectsOnlySelectedCapturedCredentials(t *testing.T) {
 				writeProfileFile(t, dir, name, data)
 			}
 			snapshot := captureTestProfile(t, dir)
-			observed, err := InspectCursor(snapshot)
+			var source CredentialFiles = snapshot
+			if tc.name == "ambiguous native filename" {
+				hasUpper := false
+				for _, e := range snapshot.Entries() {
+					if e.Name == "AUTH.JSON" {
+						hasUpper = true
+						break
+					}
+				}
+				if !hasUpper {
+					// On case-insensitive filesystems (e.g. macOS APFS), creating
+					// both auth.json and AUTH.JSON collapses onto a single inode;
+					// still verify InspectCursor rejects both entries together.
+					source = memoryCredentialFiles{
+						files: map[string][]byte{
+							"auth.json": []byte(tc.auth),
+							"AUTH.JSON": []byte(tc.files["AUTH.JSON"]),
+						},
+					}
+				}
+			}
+			observed, err := InspectCursor(source)
 			if tc.method == "" {
 				if err == nil {
 					t.Fatal("invalid or uncaptured native selection was admitted")

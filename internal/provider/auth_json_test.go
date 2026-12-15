@@ -20,7 +20,11 @@ import (
 
 func TestOpenCodeIsolatesServerAndDatabase(t *testing.T) {
 	p := opencode.New()
-	prof := &profile.Profile{Name: "work", Provider: p.ID(), BasePath: t.TempDir()}
+	base := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(base); err == nil {
+		base = resolved
+	}
+	prof := &profile.Profile{Name: "work", Provider: p.ID(), BasePath: base}
 	ctx := context.Background()
 	if err := p.PrepareProfile(ctx, prof); err != nil {
 		t.Fatal(err)

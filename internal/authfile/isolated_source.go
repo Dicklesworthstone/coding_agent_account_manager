@@ -155,8 +155,10 @@ func MatchesIsolatedRegistrationPath(dir, recorded string) bool {
 	}
 	// Only resolve the selected directory. Never follow metadata to another
 	// location to try to establish equivalence.
-	if real, err := filepath.EvalSymlinks(current); err == nil && real == stored {
-		return true
+	if real, err := filepath.EvalSymlinks(current); err == nil {
+		if real == stored || matchesCanonicalStoreParent(real, stored) {
+			return true
+		}
 	}
 	home := os.Getenv("CAAM_HOME")
 	if home == "" {
@@ -169,6 +171,34 @@ func MatchesIsolatedRegistrationPath(dir, recorded string) bool {
 	}
 	legacy, err := filepath.Abs(filepath.Join(config.LegacyDataPath(), account))
 	return err == nil && legacy == stored
+}
+
+// matchesCanonicalStoreParent allows a profile's recorded base_path to match
+// the canonical selected path when only an ancestor above the profile store
+// root sits behind a host symlink (for example macOS /var -> /private/var),
+// while still rejecting any symlink at the store root, provider, or profile
+// directory components.
+func matchesCanonicalStoreParent(canonicalSelected, stored string) bool {
+	if filepath.Base(stored) != filepath.Base(canonicalSelected) {
+		return false
+	}
+	storedProvider := filepath.Dir(stored)
+	canonicalProvider := filepath.Dir(canonicalSelected)
+	if filepath.Base(storedProvider) != filepath.Base(canonicalProvider) {
+		return false
+	}
+	storedBase := filepath.Dir(storedProvider)
+	for _, component := range []string{stored, storedProvider, storedBase} {
+		info, err := os.Lstat(component)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return false
+		}
+	}
+	storedRoot, err := filepath.EvalSymlinks(storedBase)
+	if err != nil {
+		return false
+	}
+	return storedRoot == filepath.Dir(canonicalProvider)
 }
 
 type isolatedSourceDir struct {

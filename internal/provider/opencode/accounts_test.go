@@ -174,7 +174,11 @@ test -z "${OPENCODE_DB+set}"
 echo '[]'`)
 	t.Setenv("PATH", fixture.home)
 	t.Setenv("OPENCODE_DB", "/outside")
-	p := &profile.Profile{Name: "saved", Provider: "opencode", BasePath: t.TempDir()}
+	base := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(base); err == nil {
+		base = resolved
+	}
+	p := &profile.Profile{Name: "saved", Provider: "opencode", BasePath: base}
 	if err := New().PrepareProfile(t.Context(), p); err != nil {
 		t.Fatal(err)
 	}

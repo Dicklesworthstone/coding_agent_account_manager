@@ -146,6 +146,9 @@ printf '%s' "$PWD" > "$CAAM_TEST_MARKERS/directory"
 exit "$CAAM_TEST_EXIT"
 `)
 				workDir := t.TempDir()
+				if resolved, err := filepath.EvalSymlinks(workDir); err == nil {
+					workDir = resolved
+				}
 				runner := NewRunner(provider.NewRegistry())
 				run := runner.Run
 				if smart {
@@ -295,6 +298,9 @@ func TestRunnersUseCapturedGeminiAPIKey(t *testing.T) {
 				}
 				marker := filepath.Join(t.TempDir(), "child-environment")
 				workDir := t.TempDir()
+				if resolved, err := filepath.EvalSymlinks(workDir); err == nil {
+					workDir = resolved
+				}
 				workspace := filepath.Join(workDir, ".gemini", "settings.json")
 				writeWorkspace := func(settings string) {
 					if err := os.MkdirAll(filepath.Dir(workspace), 0700); err != nil {

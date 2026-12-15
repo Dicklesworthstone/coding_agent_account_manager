@@ -22,6 +22,9 @@ func setupOpenCodeRun(t *testing.T, script string) (*cobra.Command, *bytes.Buffe
 		t.Skip("POSIX native CLI fixture")
 	}
 	root := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
 	oldStore, oldVault, oldDB, oldGetWd := profileStore, vault, globalDB, getWd
 	t.Cleanup(func() {
 		if globalDB != nil && globalDB != oldDB {

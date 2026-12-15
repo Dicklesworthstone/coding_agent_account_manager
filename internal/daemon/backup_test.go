@@ -519,6 +519,9 @@ func TestFormatBackupInterval(t *testing.T) {
 func newScheduledBackupFixture(t *testing.T, keep int) (*BackupScheduler, string) {
 	t.Helper()
 	root := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
 	t.Setenv("CAAM_HOME", filepath.Join(root, "caam"))
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
 	vault := filepath.Join(root, "vault")

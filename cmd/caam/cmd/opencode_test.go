@@ -145,6 +145,9 @@ esac`
 	for _, mode := range []string{"targeted", "picker", "cancel", "replaced", "other", "unsafe"} {
 		t.Run(mode, func(t *testing.T) {
 			root := t.TempDir()
+			if resolved, err := filepath.EvalSymlinks(root); err == nil {
+				root = resolved
+			}
 			oldStore, oldRegistry := profileStore, registry
 			t.Cleanup(func() { profileStore, registry = oldStore, oldRegistry })
 			profileStore = profile.NewStore(filepath.Join(root, "profiles"))
