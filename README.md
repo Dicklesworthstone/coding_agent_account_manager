@@ -102,6 +102,12 @@ Robot refresh reports `REFRESH_UNSUPPORTED` when renewal belongs to the native
 CLI or requires a new login, and `REFRESH_SKIPPED` when a stale snapshot cannot
 safely be refreshed. Neither outcome claims that credentials were renewed.
 
+### Companion skill
+
+The [caam skill](https://jeffreys-skills.md/skills/caam?utm_source=github&utm_campaign=coding_agent_account_manager) on Jeffrey's Skills.md teaches Claude Code, Codex and other coding
+agents to switch between AI coding accounts with caam when one hits its limit.
+It needs a paid subscription; caam works without it.
+
 ---
 
 ## The Problem
