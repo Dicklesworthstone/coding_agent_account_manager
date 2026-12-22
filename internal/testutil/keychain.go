@@ -56,6 +56,9 @@ fi
 # Items are keyed by service; the account is stored alongside so a
 # service-only lookup still resolves one.
 slug=$(printf '%s' "$service" | tr -c 'A-Za-z0-9' '_')
+if [ "$account" = "antigravity-unified" ]; then
+  slug="${slug}_unified"
+fi
 item="$dir/$slug.secret"
 acctfile="$dir/$slug.account"
 

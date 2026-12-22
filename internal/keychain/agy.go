@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"unicode/utf8"
 )
@@ -17,6 +18,8 @@ const (
 	// the Antigravity CLI (agy) stores its OAuth credential via go-keyring.
 	AgyService = "gemini"
 	AgyAccount = "antigravity"
+
+	agyUnifiedAccount = "antigravity-unified"
 
 	goKeyringBase64Prefix = "go-keyring-base64:"
 )
@@ -105,37 +108,106 @@ func validAgyPayload(data []byte) bool {
 	return true
 }
 
+func agyUnifiedSessionFlag() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("keychain: locate Antigravity session flag: %w", err)
+	}
+	return filepath.Join(home, ".gemini", "antigravity-unified-session"), nil
+}
+
+func ActiveAgyAccount() (string, error) {
+	flag, err := agyUnifiedSessionFlag()
+	if err != nil {
+		return "", err
+	}
+	switch _, err := os.Stat(flag); {
+	case err == nil:
+		return agyUnifiedAccount, nil
+	case errors.Is(err, os.ErrNotExist):
+		return AgyAccount, nil
+	default:
+		return "", fmt.Errorf("keychain: inspect Antigravity session flag: %w", err)
+	}
+}
+
+func isUnifiedAgyPayload(blob []byte) bool {
+	var payload struct {
+		Unified bool `json:"unified"`
+	}
+	return json.Unmarshal(blob, &payload) == nil && payload.Unified
+}
+
 // ReadAgy returns the decoded Antigravity CLI (agy) OAuth token payload from
-// the macOS login keychain (service "gemini", account "antigravity").
+// the macOS login keychain item agy currently reads.
 func ReadAgy() ([]byte, error) {
-	raw, err := Get(AgyService, AgyAccount)
+	account, err := ActiveAgyAccount()
+	if err != nil {
+		return nil, err
+	}
+	raw, err := Get(AgyService, account)
 	if err != nil {
 		return nil, err
 	}
 	secret, err := DecodeGoKeyringSecret(raw)
 	if err != nil {
-		return nil, fmt.Errorf("keychain: item %q/%q: %w", AgyService, AgyAccount, err)
+		return nil, fmt.Errorf("keychain: item %q/%q: %w", AgyService, account, err)
 	}
 	if !validAgyPayload(secret) {
-		return nil, fmt.Errorf("keychain: item %q/%q does not hold a valid credential", AgyService, AgyAccount)
+		return nil, fmt.Errorf("keychain: item %q/%q does not hold a valid credential", AgyService, account)
 	}
 	return secret, nil
 }
 
-// WriteAgy stores blob in the macOS login keychain under agy's service/account
-// in go-keyring's base64 format, replacing any existing item in place.
+// WriteAgy stores blob in the macOS login keychain item matching its login
+// type, in go-keyring's base64 format, and makes agy read that item.
 func WriteAgy(blob []byte) error {
 	if !validAgyPayload(blob) {
 		return errors.New("keychain: refusing to store an empty or malformed Antigravity credential")
 	}
-	return Set(AgyService, AgyAccount, EncodeGoKeyringSecret(blob))
+	flag, err := agyUnifiedSessionFlag()
+	if err != nil {
+		return err
+	}
+	if !isUnifiedAgyPayload(blob) {
+		if err := Set(AgyService, AgyAccount, EncodeGoKeyringSecret(blob)); err != nil {
+			return err
+		}
+		return removeAgyUnifiedSessionFlag(flag)
+	}
+	if err := Set(AgyService, agyUnifiedAccount, EncodeGoKeyringSecret(blob)); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(flag), 0o700); err != nil {
+		return fmt.Errorf("keychain: select unified Antigravity login: %w", err)
+	}
+	if err := os.WriteFile(flag, nil, 0o600); err != nil {
+		return fmt.Errorf("keychain: select unified Antigravity login: %w", err)
+	}
+	return nil
 }
 
-// DeleteAgy removes the Antigravity CLI item from the login keychain. A missing
-// item, or no keychain at all, is not an error.
+func removeAgyUnifiedSessionFlag(flag string) error {
+	if err := os.Remove(flag); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("keychain: deselect unified Antigravity login: %w", err)
+	}
+	return nil
+}
+
+// DeleteAgy removes the Antigravity CLI items from the login keychain. A
+// missing item, or no keychain at all, is not an error.
 func DeleteAgy() error {
 	ForgetMirrors()
-	return Delete(AgyService, AgyAccount)
+	flag, err := agyUnifiedSessionFlag()
+	if err != nil {
+		return err
+	}
+	for _, account := range []string{AgyAccount, agyUnifiedAccount} {
+		if err := Delete(AgyService, account); err != nil {
+			return err
+		}
+	}
+	return removeAgyUnifiedSessionFlag(flag)
 }
 
 // EnsureAgyMirror refreshes tokenPath from the macOS login keychain so

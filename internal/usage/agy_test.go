@@ -58,6 +58,29 @@ func TestAgyQuotaIndependentModelPools(t *testing.T) {
 	}
 }
 
+func TestAgyQuotaAcceptsOmittedResetTime(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	good := agyQuotaFixture(now)
+	for _, tc := range []struct{ name, from, to string }{
+		{"untouched", `"remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"`, `"remaining_fraction":1`},
+		{"used", `"remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"`, `"remaining_fraction":0.09`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u := parseAgyQuota([]byte(strings.Replace(good, tc.from, tc.to, 1)), now)
+			if !u.NumericQuotaKnown() || u.AvailabilityScoreForModel("gemini") != 40 {
+				t.Fatalf("omitted reset time discarded the reading: %+v", u)
+			}
+			if !u.ScopedWindows[2].ResetsAt.IsZero() {
+				t.Fatalf("omitted reset time became %s", u.ScopedWindows[2].ResetsAt)
+			}
+		})
+	}
+	garbled := strings.Replace(good, "1970-01-01T00:00:00Z", "soon", 1)
+	if u := parseAgyQuota([]byte(garbled), now); u.NumericQuotaKnown() || u.Error == "" {
+		t.Fatalf("garbled reset time became selectable: %+v", u)
+	}
+}
+
 func TestAgyQuotaRejectsIncompleteOrNonReadOnlyResponses(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	good := agyQuotaFixture(now)
@@ -139,7 +162,7 @@ func TestAgyQuotaVersionGateNeverSendsAnUnknownPrompt(t *testing.T) {
 
 func TestAgyQuotaStagesOnlyAccessGrant(t *testing.T) {
 	now := time.Now()
-	input := fmt.Sprintf(`{"token":{"access_token":"synthetic-access","refresh_token":"synthetic-renewal","client_secret":"synthetic-client","expiry":%q,"token":{"refresh_token":"hidden-renewal"},"idToken":{"refresh_token":"hidden-identity-renewal"}},"auth_method":"oauth-personal","id_token_email":"seat@example.invalid","hooks":{"secret":"not-copied"},"refreshToken":"outer-renewal"}`, now.Add(time.Hour).Format(time.RFC3339))
+	input := fmt.Sprintf(`{"token":{"access_token":"synthetic-access","refresh_token":"synthetic-renewal","client_secret":"synthetic-client","expiry":%q,"token":{"refresh_token":"hidden-renewal"},"idToken":{"refresh_token":"hidden-identity-renewal"}},"auth_method":"oauth-personal","unified":true,"id_token_email":"seat@example.invalid","hooks":{"secret":"not-copied"},"refreshToken":"outer-renewal"}`, now.Add(time.Hour).Format(time.RFC3339))
 	clean, err := agyAccessOnlyAuth([]byte(input), now)
 	if err != nil {
 		t.Fatal(err)
@@ -149,7 +172,7 @@ func TestAgyQuotaStagesOnlyAccessGrant(t *testing.T) {
 			t.Errorf("staged auth contains forbidden %q", forbidden)
 		}
 	}
-	if !strings.Contains(string(clean), "synthetic-access") || !strings.Contains(string(clean), "seat@example.invalid") || !strings.Contains(string(clean), "oauth-personal") {
+	if !strings.Contains(string(clean), "synthetic-access") || !strings.Contains(string(clean), "seat@example.invalid") || !strings.Contains(string(clean), "oauth-personal") || !strings.Contains(string(clean), `"unified":true`) {
 		t.Fatal("selected native grant was not retained")
 	}
 	for _, body := range []string{`{}`, `{"token":null}`, `{"token":{"access_token":"first","accessToken":"different"}}`, fmt.Sprintf(`{"token":{"access_token":"synthetic-access","refresh_token":"renewal","expiry":%q}}`, now.Add(-time.Minute).Format(time.RFC3339))} {

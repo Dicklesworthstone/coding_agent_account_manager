@@ -2037,12 +2037,13 @@ func toolKeychainPathStatus(tool string) (status, label, desc string) {
 			return "", "", ""
 		}
 		_, err := keychain.ReadAgy()
+		account, _ := keychain.ActiveAgyAccount()
 		switch {
 		case err == nil:
-			return "exists", fmt.Sprintf("macOS login keychain (service %q, account %q)", keychain.AgyService, keychain.AgyAccount),
+			return "exists", fmt.Sprintf("macOS login keychain (service %q, account %q)", keychain.AgyService, account),
 				"Antigravity CLI OAuth token (authoritative on macOS desktop; mirrored to antigravity-oauth-token)"
 		case errors.Is(err, keychain.ErrDenied):
-			return "denied", fmt.Sprintf("macOS login keychain (service %q, account %q)", keychain.AgyService, keychain.AgyAccount),
+			return "denied", fmt.Sprintf("macOS login keychain (service %q, account %q)", keychain.AgyService, account),
 				"Unlock the macOS login keychain for this session. For an existing file-backed login, set AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 for both agy and caam."
 		}
 	}

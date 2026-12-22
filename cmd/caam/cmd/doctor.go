@@ -1127,7 +1127,8 @@ func checkAgyKeychain() *CheckResult {
 	switch _, err := keychain.ReadAgy(); {
 	case err == nil:
 		check.Status = "pass"
-		check.Message = fmt.Sprintf("%q/%q readable in the login keychain", keychain.AgyService, keychain.AgyAccount)
+		account, _ := keychain.ActiveAgyAccount()
+		check.Message = fmt.Sprintf("%q/%q readable in the login keychain", keychain.AgyService, account)
 	case errors.Is(err, keychain.ErrNoKeychain):
 		return nil
 	case errors.Is(err, keychain.ErrNotFound):
