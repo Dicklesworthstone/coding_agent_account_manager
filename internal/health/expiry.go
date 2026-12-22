@@ -851,7 +851,11 @@ func ParseAgyExpiry(path string) (*ExpiryInfo, error) {
 			if parseErr != nil {
 				return nil, parseErr
 			}
-			info.Source = "keychain:" + keychain.AgyService + "/" + keychain.AgyAccount
+			account, accountErr := keychain.ActiveAgyAccount()
+			if accountErr != nil {
+				return nil, accountErr
+			}
+			info.Source = "keychain:" + keychain.AgyService + "/" + account
 			return info, nil
 		}
 		if !errors.Is(err, keychain.ErrNotFound) && !errors.Is(err, keychain.ErrNoKeychain) {

@@ -104,6 +104,59 @@ func TestAgyKeychainRoundTrip(t *testing.T) {
 	}
 }
 
+func TestAgyKeychainFollowsNativeSlot(t *testing.T) {
+	testutil.FakeKeychain(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	flag := filepath.Join(home, ".gemini", "antigravity-unified-session")
+	const unifiedAccount = "antigravity-unified"
+	legacy := `{"auth_method":"consumer","token":"SYNTHETIC-LEGACY"}`
+	unified := `{"auth_method":"consumer","token":"SYNTHETIC-UNIFIED","unified":true}`
+
+	assertActive := func(want string, wantFlag bool) {
+		t.Helper()
+		if got, err := keychain.ReadAgy(); err != nil || string(got) != want {
+			t.Fatalf("ReadAgy() = (%q, %v), want %q", got, err, want)
+		}
+		if _, err := os.Stat(flag); (err == nil) != wantFlag {
+			t.Fatalf("unified session flag stat = %v, want present=%v", err, wantFlag)
+		}
+	}
+
+	if err := keychain.WriteAgy([]byte(legacy)); err != nil {
+		t.Fatal(err)
+	}
+	assertActive(legacy, false)
+
+	if err := keychain.WriteAgy([]byte(unified)); err != nil {
+		t.Fatal(err)
+	}
+	assertActive(unified, true)
+	if _, err := keychain.Get(keychain.AgyService, unifiedAccount); err != nil {
+		t.Fatalf("unified login missing from agy's unified item: %v", err)
+	}
+
+	if err := keychain.WriteAgy([]byte(legacy)); err != nil {
+		t.Fatal(err)
+	}
+	assertActive(legacy, false)
+
+	if err := keychain.WriteAgy([]byte(unified)); err != nil {
+		t.Fatal(err)
+	}
+	if err := keychain.DeleteAgy(); err != nil {
+		t.Fatal(err)
+	}
+	for _, account := range []string{keychain.AgyAccount, unifiedAccount} {
+		if _, err := keychain.Get(keychain.AgyService, account); !errors.Is(err, keychain.ErrNotFound) {
+			t.Fatalf("Get(%q) after DeleteAgy = %v, want ErrNotFound", account, err)
+		}
+	}
+	if _, err := os.Stat(flag); !os.IsNotExist(err) {
+		t.Fatalf("unified session flag survived logout: %v", err)
+	}
+}
+
 func TestAgyKeychainInteractionWithoutDiagnostic(t *testing.T) {
 	testutil.FakeKeychain(t)
 	bin := filepath.Join(t.TempDir(), "security")
