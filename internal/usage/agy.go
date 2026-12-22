@@ -256,7 +256,7 @@ func agyAccessOnlyAuth(data []byte, now time.Time) ([]byte, error) {
 	// renewal secrets, endpoint configuration or arbitrary saved metadata.
 	filter := func(fields map[string]json.RawMessage) map[string]json.RawMessage {
 		out := make(map[string]json.RawMessage)
-		for _, key := range []string{"access_token", "accessToken", "token_type", "tokenType", "auth_method", "scope", "expiry", "expires_at", "expiresAt", "expiry_date", "id_token", "idToken", "id_token_email", "email"} {
+		for _, key := range []string{"access_token", "accessToken", "token_type", "tokenType", "auth_method", "scope", "expiry", "expires_at", "expiresAt", "expiry_date", "id_token", "idToken", "id_token_email", "email", "unified"} {
 			if value, present := fields[key]; present {
 				var scalar any
 				if json.Unmarshal(value, &scalar) != nil {
@@ -267,6 +267,10 @@ func agyAccessOnlyAuth(data []byte, now time.Time) ([]byte, error) {
 					out[key] = value
 				case float64:
 					if key == "expiry" || key == "expires_at" || key == "expiresAt" || key == "expiry_date" {
+						out[key] = value
+					}
+				case bool:
+					if key == "unified" {
 						out[key] = value
 					}
 				}
@@ -426,16 +430,20 @@ func parseAgyQuota(data []byte, now time.Time) *UsageInfo {
 			}
 			groupPool = pool
 			windows[bucket.Window] = true
-			reset, err := time.Parse(time.RFC3339Nano, bucket.Reset)
-			if err != nil {
-				return fail("agy returned an invalid quota reset time")
-			}
-			// The native CLI reports the Unix epoch for an untouched bucket
-			// whose rolling window has not started. It is not a past reset.
-			if reset.Equal(time.Unix(0, 0)) && *bucket.Remaining == 1 {
-				reset = time.Time{}
-			} else if !reset.After(now) {
-				return fail("agy quota crossed its reset time; refresh before selecting an account")
+			var reset time.Time
+			if bucket.Reset != "" {
+				var err error
+				reset, err = time.Parse(time.RFC3339Nano, bucket.Reset)
+				if err != nil {
+					return fail("agy returned an invalid quota reset time")
+				}
+				// The native CLI reports the Unix epoch for an untouched bucket
+				// whose rolling window has not started. It is not a past reset.
+				if reset.Equal(time.Unix(0, 0)) && *bucket.Remaining == 1 {
+					reset = time.Time{}
+				} else if !reset.After(now) {
+					return fail("agy quota crossed its reset time; refresh before selecting an account")
+				}
 			}
 			used := 1 - *bucket.Remaining
 			label := pool
