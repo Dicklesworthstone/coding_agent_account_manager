@@ -845,13 +845,13 @@ func ParseGrokExpiry(authPath string) (*ExpiryInfo, error) {
 // agy itself, so a short access TTL is not a fault. caam does not refresh agy.
 func ParseAgyExpiry(path string) (*ExpiryInfo, error) {
 	if path == "" && keychain.AgyEnabled() {
-		data, err := keychain.ReadAgy()
+		data, account, err := keychain.ReadAgyItem()
 		if err == nil {
 			info, parseErr := ParseAgyToken(data)
 			if parseErr != nil {
 				return nil, parseErr
 			}
-			info.Source = "keychain:" + keychain.AgyService + "/" + keychain.AgyAccount
+			info.Source = "keychain:" + keychain.AgyService + "/" + account
 			return info, nil
 		}
 		if !errors.Is(err, keychain.ErrNotFound) && !errors.Is(err, keychain.ErrNoKeychain) {

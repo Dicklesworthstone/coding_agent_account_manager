@@ -137,6 +137,66 @@ func TestAgyQuotaVersionGateNeverSendsAnUnknownPrompt(t *testing.T) {
 	}
 }
 
+// agy leaves reset_time out of a bucket with no reset to report. That bucket
+// must not discard the whole reading; a malformed or past reset still must.
+func TestAgyQuotaBucketWithoutResetTime(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	good := agyQuotaFixture(now)
+	untouched := `"remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"`
+	for _, remaining := range []string{"1", "0.09"} {
+		doc := strings.Replace(good, untouched, `"remaining_fraction":`+remaining, 1)
+		u := parseAgyQuota([]byte(doc), now)
+		if !u.NumericQuotaKnown() || len(u.ScopedWindows) != 4 {
+			t.Fatalf("remaining %s without reset_time discarded the reading: %+v", remaining, u)
+		}
+		w := u.ScopedWindows[2]
+		if w.ModelID != "3p" || w.WindowDuration != 5*time.Hour || !w.ResetsAt.IsZero() {
+			t.Fatalf("remaining %s without reset_time became %+v", remaining, w)
+		}
+		if score := u.AvailabilityScoreForModel("gemini"); score != 40 {
+			t.Fatalf("remaining %s without reset_time changed the Gemini pool's score to %d", remaining, score)
+		}
+	}
+	for name, doc := range map[string]string{
+		"malformed": strings.Replace(good, "1970-01-01T00:00:00Z", "soon", 1),
+		"past":      strings.Replace(good, untouched, `"remaining_fraction":0.5,"reset_time":"1970-01-01T00:00:00Z"`, 1),
+	} {
+		if u := parseAgyQuota([]byte(doc), now); u.NumericQuotaKnown() || u.Error == "" {
+			t.Fatalf("%s reset_time was accepted: %+v", name, u)
+		}
+	}
+}
+
+// A unified login's marker survives staging, since agy refuses a unified
+// grant without it. Only a boolean true is a marker.
+func TestAgyQuotaStagingKeepsTheUnifiedMarker(t *testing.T) {
+	now := time.Now()
+	expiry := now.Add(time.Hour).Format(time.RFC3339)
+	for _, tc := range []struct {
+		marker string
+		kept   bool
+	}{{`true`, true}, {`false`, false}, {`"true"`, false}, {`{"secret":"not-copied"}`, false}} {
+		input := fmt.Sprintf(`{"token":{"access_token":"synthetic-access","refresh_token":"synthetic-renewal","expiry":%q},"auth_method":"consumer","unified":%s}`, expiry, tc.marker)
+		clean, err := agyAccessOnlyAuth([]byte(input), now)
+		if err != nil {
+			t.Fatalf("marker %s: %v", tc.marker, err)
+		}
+		var staged map[string]json.RawMessage
+		if err := json.Unmarshal(clean, &staged); err != nil {
+			t.Fatal(err)
+		}
+		got, present := staged["unified"]
+		if present != tc.kept || (present && string(got) != "true") {
+			t.Fatalf("marker %s staged as %s (present=%v), want kept=%v", tc.marker, got, present, tc.kept)
+		}
+		for _, forbidden := range []string{"renewal", "not-copied"} {
+			if strings.Contains(string(clean), forbidden) {
+				t.Fatalf("marker %s: staged auth contains %q: %s", tc.marker, forbidden, clean)
+			}
+		}
+	}
+}
+
 func TestAgyQuotaStagesOnlyAccessGrant(t *testing.T) {
 	now := time.Now()
 	input := fmt.Sprintf(`{"token":{"access_token":"synthetic-access","refresh_token":"synthetic-renewal","client_secret":"synthetic-client","expiry":%q,"token":{"refresh_token":"hidden-renewal"},"idToken":{"refresh_token":"hidden-identity-renewal"}},"auth_method":"oauth-personal","id_token_email":"seat@example.invalid","hooks":{"secret":"not-copied"},"refreshToken":"outer-renewal"}`, now.Add(time.Hour).Format(time.RFC3339))

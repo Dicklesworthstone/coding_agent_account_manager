@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -101,6 +102,142 @@ func TestAgyKeychainRoundTrip(t *testing.T) {
 	}
 	if _, err := keychain.ReadAgy(); !errors.Is(err, keychain.ErrNotFound) {
 		t.Fatalf("ReadAgy() after DeleteAgy = %v, want ErrNotFound", err)
+	}
+}
+
+// agy keeps a unified login in gemini/antigravity-unified and reads that item
+// while ~/.gemini/antigravity-unified-session exists. caam must read the item
+// agy reads, store each login where agy will look for it, and leave no login
+// behind on logout. The item and flag names are agy's, so they are spelled
+// out here rather than taken from caam.
+func TestAgyKeychainFollowsTheUnifiedSessionFlag(t *testing.T) {
+	const unifiedAccount = "antigravity-unified"
+	items := testutil.FakeKeychain(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	flag := filepath.Join(home, ".gemini", "antigravity-unified-session")
+	encode := func(blob string) string { return string(keychain.EncodeGoKeyringSecret([]byte(blob))) }
+	item := func(account string) string {
+		t.Helper()
+		raw, err := keychain.Get(keychain.AgyService, account)
+		if errors.Is(err, keychain.ErrNotFound) {
+			return ""
+		}
+		if err != nil {
+			t.Fatalf("Get(%q): %v", account, err)
+		}
+		blob, err := keychain.DecodeGoKeyringSecret(raw)
+		if err != nil {
+			t.Fatalf("decode %q: %v", account, err)
+		}
+		return string(blob)
+	}
+	flagged := func() bool {
+		_, err := os.Stat(flag)
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		return err == nil
+	}
+	read := func() string {
+		t.Helper()
+		blob, err := keychain.ReadAgy()
+		if err != nil {
+			t.Fatalf("ReadAgy(): %v", err)
+		}
+		return string(blob)
+	}
+	oldLegacy := `{"auth_method":"consumer","token":"SYNTHETIC-OLD-LEGACY"}`
+	oldUnified := `{"auth_method":"consumer","token":{"access_token":"SYNTHETIC-OLD-UNIFIED"},"unified":true}`
+	legacy := `{"auth_method":"consumer","token":"SYNTHETIC-LEGACY"}`
+	unified := `{"auth_method":"consumer","token":{"access_token":"SYNTHETIC-UNIFIED"},"unified":true}`
+
+	// agy's own unified login is the live one, not the stale original item.
+	testutil.FakeKeychainStore(t, items, keychain.AgyService, keychain.AgyAccount, encode(oldLegacy))
+	testutil.FakeKeychainStore(t, items, keychain.AgyService, unifiedAccount, encode(oldUnified))
+	if err := os.MkdirAll(filepath.Dir(flag), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(flag, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(); got != oldUnified {
+		t.Fatalf("with the flag, ReadAgy() = %q, want the unified login", got)
+	}
+	if err := os.Remove(flag); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(); got != oldLegacy {
+		t.Fatalf("without the flag, ReadAgy() = %q, want the original item", got)
+	}
+
+	// Activating a unified profile fills the unified item and selects it.
+	if err := keychain.WriteAgy([]byte(unified)); err != nil {
+		t.Fatal(err)
+	}
+	if !flagged() || item(unifiedAccount) != unified || item(keychain.AgyAccount) != oldLegacy || read() != unified {
+		t.Fatalf("unified activation: flag=%v unified=%q original=%q", flagged(), item(unifiedAccount), item(keychain.AgyAccount))
+	}
+
+	// Activating an ordinary profile fills the original item and selects it.
+	if err := keychain.WriteAgy([]byte(legacy)); err != nil {
+		t.Fatal(err)
+	}
+	if flagged() || item(keychain.AgyAccount) != legacy || item(unifiedAccount) != unified || read() != legacy {
+		t.Fatalf("ordinary activation: flag=%v unified=%q original=%q", flagged(), item(unifiedAccount), item(keychain.AgyAccount))
+	}
+
+	// Only a boolean true marks a unified login.
+	notMarked := `{"auth_method":"consumer","token":"SYNTHETIC-STRING-MARKER","unified":"true"}`
+	if err := keychain.WriteAgy([]byte(notMarked)); err != nil {
+		t.Fatal(err)
+	}
+	if flagged() || item(keychain.AgyAccount) != notMarked || item(unifiedAccount) != unified {
+		t.Fatalf("string marker: flag=%v unified=%q original=%q", flagged(), item(unifiedAccount), item(keychain.AgyAccount))
+	}
+
+	// Logout leaves neither login nor the flag.
+	if err := keychain.WriteAgy([]byte(unified)); err != nil {
+		t.Fatal(err)
+	}
+	if err := keychain.DeleteAgy(); err != nil {
+		t.Fatal(err)
+	}
+	if flagged() || item(keychain.AgyAccount) != "" || item(unifiedAccount) != "" {
+		t.Fatalf("after DeleteAgy: flag=%v unified=%q original=%q", flagged(), item(unifiedAccount), item(keychain.AgyAccount))
+	}
+
+	// A flag that cannot be checked is an error, never a quiet fallback to
+	// the original item.
+	testutil.FakeKeychainStore(t, items, keychain.AgyService, keychain.AgyAccount, encode(legacy))
+	if err := os.RemoveAll(filepath.Dir(flag)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Dir(flag), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if blob, err := keychain.ReadAgy(); err == nil {
+		t.Fatalf("ReadAgy() with an unreadable flag = %q, want an error", blob)
+	}
+}
+
+// The fake keychain must keep agy's flag file away from the real home, and
+// keep a scratch home a test chose itself.
+func TestFakeKeychainNeverUsesTheRealHome(t *testing.T) {
+	account, err := user.Current()
+	if err != nil || account.HomeDir == "" {
+		t.Skip("no account home to compare with")
+	}
+	t.Setenv("HOME", account.HomeDir)
+	testutil.FakeKeychain(t)
+	if home, err := os.UserHomeDir(); err != nil || filepath.Clean(home) == filepath.Clean(account.HomeDir) {
+		t.Fatalf("HOME under the fake keychain = %q (%v), want a scratch home", home, err)
+	}
+	scratch := t.TempDir()
+	t.Setenv("HOME", scratch)
+	testutil.FakeKeychain(t)
+	if home, _ := os.UserHomeDir(); home != scratch {
+		t.Fatalf("HOME under the fake keychain = %q, want the test's own %q", home, scratch)
 	}
 }
 

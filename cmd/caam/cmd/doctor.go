@@ -1118,16 +1118,17 @@ func checkClaudeKeychain() *CheckResult {
 
 // checkAgyKeychain reports on the macOS login-keychain bridge for Antigravity
 // CLI (agy). On macOS desktop sessions agy stores its OAuth token under
-// service "gemini" / account "antigravity" rather than on disk (issue #140).
+// service "gemini" rather than on disk (issue #140): account "antigravity", or
+// "antigravity-unified" for a unified login.
 func checkAgyKeychain() *CheckResult {
 	if !keychain.AgyEnabled() {
 		return nil
 	}
 	check := &CheckResult{Name: "agy keychain"}
-	switch _, err := keychain.ReadAgy(); {
+	switch _, account, err := keychain.ReadAgyItem(); {
 	case err == nil:
 		check.Status = "pass"
-		check.Message = fmt.Sprintf("%q/%q readable in the login keychain", keychain.AgyService, keychain.AgyAccount)
+		check.Message = fmt.Sprintf("%q/%q readable in the login keychain", keychain.AgyService, account)
 	case errors.Is(err, keychain.ErrNoKeychain):
 		return nil
 	case errors.Is(err, keychain.ErrNotFound):

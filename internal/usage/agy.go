@@ -275,6 +275,12 @@ func agyAccessOnlyAuth(data []byte, now time.Time) ([]byte, error) {
 		return out
 	}
 	out := filter(root)
+	// A unified login is marked with a top-level "unified": true, and agy
+	// refuses the grant without it. The marker is not a secret.
+	var unified bool
+	if json.Unmarshal(root["unified"], &unified) == nil && unified {
+		out["unified"] = json.RawMessage("true")
+	}
 	if nestedGrant != nil {
 		// A nested grant is authoritative; do not carry ignored outer access
 		// aliases into a native reader that may use a different precedence.
@@ -426,16 +432,24 @@ func parseAgyQuota(data []byte, now time.Time) *UsageInfo {
 			}
 			groupPool = pool
 			windows[bucket.Window] = true
-			reset, err := time.Parse(time.RFC3339Nano, bucket.Reset)
-			if err != nil {
-				return fail("agy returned an invalid quota reset time")
-			}
-			// The native CLI reports the Unix epoch for an untouched bucket
-			// whose rolling window has not started. It is not a past reset.
-			if reset.Equal(time.Unix(0, 0)) && *bucket.Remaining == 1 {
-				reset = time.Time{}
-			} else if !reset.After(now) {
-				return fail("agy quota crossed its reset time; refresh before selecting an account")
+			// agy leaves reset_time out of a bucket with no reset to report
+			// (the field is omitempty). The measurement still stands, with no
+			// known reset, as for an untouched bucket.
+			var reset time.Time
+			if bucket.Reset != "" {
+				parsed, err := time.Parse(time.RFC3339Nano, bucket.Reset)
+				if err != nil {
+					return fail("agy returned an invalid quota reset time")
+				}
+				// The native CLI reports the Unix epoch for an untouched bucket
+				// whose rolling window has not started. It is not a past reset.
+				untouched := parsed.Equal(time.Unix(0, 0)) && *bucket.Remaining == 1
+				if !untouched && !parsed.After(now) {
+					return fail("agy quota crossed its reset time; refresh before selecting an account")
+				}
+				if !untouched {
+					reset = parsed
+				}
 			}
 			used := 1 - *bucket.Remaining
 			label := pool

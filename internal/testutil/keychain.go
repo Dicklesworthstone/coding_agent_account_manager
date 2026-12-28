@@ -2,6 +2,7 @@ package testutil
 
 import (
 	"os"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -53,11 +54,20 @@ if [ "$CAAM_FAKE_KEYCHAIN_LOCKED" = "1" ]; then
   exit 36
 fi
 
-# Items are keyed by service; the account is stored alongside so a
-# service-only lookup still resolves one.
+# One item per service and account, as in the real keychain. The first
+# account stored for a service owns $slug.secret, with the account stored
+# alongside, so a service-only lookup still resolves one. Any other account
+# of that service lives in $slug@<account>.secret.
 slug=$(printf '%s' "$service" | tr -c 'A-Za-z0-9' '_')
 item="$dir/$slug.secret"
 acctfile="$dir/$slug.account"
+if [ -n "$account" ]; then
+  other="$dir/$slug@$(printf '%s' "$account" | tr -c 'A-Za-z0-9' '_').secret"
+  if [ -f "$other" ] || { [ -f "$acctfile" ] && [ "$account" != "$(cat "$acctfile")" ]; }; then
+    item="$other"
+    acctfile=""
+  fi
+fi
 
 case "$cmd" in
   find-generic-password)
@@ -77,7 +87,7 @@ case "$cmd" in
     ;;
   add-generic-password)
     printf '%s' "$secret" > "$item"
-    printf '%s' "$account" > "$acctfile"
+    [ -z "$acctfile" ] || printf '%s' "$account" > "$acctfile"
     exit 0
     ;;
   delete-generic-password)
@@ -89,7 +99,8 @@ case "$cmd" in
       echo "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain." >&2
       exit 44
     fi
-    rm -f "$item" "$acctfile"
+    rm -f "$item"
+    [ -z "$acctfile" ] || rm -f "$acctfile"
     exit 0
     ;;
 esac
@@ -123,6 +134,13 @@ func FakeKeychain(t *testing.T) string {
 	t.Setenv("CAAM_KEYCHAIN_BIN", bin)
 	t.Setenv("CAAM_FAKE_KEYCHAIN_DIR", items)
 
+	// The agy bridge also keeps a flag file in the agy home. A test that left
+	// HOME at the account's real home would switch the developer's own agy
+	// login, so it gets a scratch home instead.
+	if home, err := os.UserHomeDir(); err != nil || isAccountHome(home) {
+		t.Setenv("HOME", t.TempDir())
+	}
+
 	// EnsureMirror memoizes a refresh for a few seconds; without this one
 	// test's keychain would answer for the next.
 	keychain.ForgetMirrors()
@@ -130,16 +148,45 @@ func FakeKeychain(t *testing.T) string {
 	return items
 }
 
+// isAccountHome reports whether home is the current account's real home
+// directory, or cannot be told apart from it.
+func isAccountHome(home string) bool {
+	u, err := user.Current()
+	if err != nil || u.HomeDir == "" {
+		return true
+	}
+	return filepath.Clean(home) == filepath.Clean(u.HomeDir)
+}
+
+// fakeKeychainFiles returns the files holding service/account's item, chosen
+// the way the fake binary chooses them. accountFile is empty for an item that
+// is not the service's first.
+func fakeKeychainFiles(dir, service, account string) (secretFile, accountFile string) {
+	base := filepath.Join(dir, slugify(service))
+	if account != "" {
+		other := base + "@" + slugify(account) + ".secret"
+		if _, err := os.Stat(other); err == nil {
+			return other, ""
+		}
+		if owner, err := os.ReadFile(base + ".account"); err == nil && string(owner) != account {
+			return other, ""
+		}
+	}
+	return base + ".secret", base + ".account"
+}
+
 // FakeKeychainStore writes an item into the fake keychain as if the tool that
 // owns it had put it there.
 func FakeKeychainStore(t *testing.T, dir, service, account, secret string) {
 	t.Helper()
-	base := filepath.Join(dir, slugify(service))
-	if err := os.WriteFile(base+".secret", []byte(secret), 0o600); err != nil {
+	secretFile, accountFile := fakeKeychainFiles(dir, service, account)
+	if err := os.WriteFile(secretFile, []byte(secret), 0o600); err != nil {
 		t.Fatalf("seed fake keychain item: %v", err)
 	}
-	if err := os.WriteFile(base+".account", []byte(account), 0o600); err != nil {
-		t.Fatalf("seed fake keychain account: %v", err)
+	if accountFile != "" {
+		if err := os.WriteFile(accountFile, []byte(account), 0o600); err != nil {
+			t.Fatalf("seed fake keychain account: %v", err)
+		}
 	}
 	// The item changed behind caam's back, as a `claude` login would change it.
 	keychain.ForgetMirrors()
