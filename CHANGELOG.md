@@ -10,6 +10,10 @@ Repository: <https://github.com/Dicklesworthstone/coding_agent_account_manager>
 
 ## [Unreleased]
 
+### Fixed
+
+- **`install.sh` no longer needs GitHub's API to find the newest release.** The API refuses an address after 60 anonymous requests an hour, and then the installer stopped with "Failed to fetch release information" (or tried a source build). It now takes the release from github.com and its `SHA256SUMS`; the archive still has to pass the signature and checksum checks. Installer change only, usable with released binaries.
+
 ## [0.1.28] - 2026-12-14
 
 ### Added

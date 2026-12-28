@@ -557,6 +557,29 @@ detect_platform() {
     echo "${os}_${arch}"
 }
 
+# latest_release_from_website prints the newest stable release in the API's
+# format, but without the API, which refuses an address after 60 anonymous
+# requests an hour. The website redirects to the release's tag, and SHA256SUMS
+# names its archives. The archive still has to pass verify_release_assets.
+latest_release_from_website() {
+    local repo_url="https://github.com/${REPO_OWNER}/${REPO_NAME}"
+    local release_url tag checksums name assets=""
+
+    release_url=$(curl -fsSL -o /dev/null -w '%{url_effective}' "$repo_url/releases/latest" 2>/dev/null) || return 1
+    tag="${release_url##*/releases/tag/}"
+    [[ "$tag" =~ ^v[0-9][0-9A-Za-z.-]*$ ]] || return 1
+    checksums=$(curl -fsSL "$repo_url/releases/download/$tag/SHA256SUMS" 2>/dev/null) || return 1
+    while read -r _ name; do
+        name="${name#\*}"
+        [[ "$name" =~ ^[0-9A-Za-z._-]+$ ]] || continue
+        assets+="{\"name\":\"$name\",\"browser_download_url\":\"$repo_url/releases/download/$tag/$name\"},"
+    done <<< "$checksums"
+    [ -n "$assets" ] || return 1
+    printf '{"tag_name":"%s","assets":[%s' "$tag" "$assets"
+    printf '{"name":"SHA256SUMS","browser_download_url":"%s"},' "$repo_url/releases/download/$tag/SHA256SUMS"
+    printf '{"name":"SHA256SUMS.minisig","browser_download_url":"%s"}]}\n' "$repo_url/releases/download/$tag/SHA256SUMS.minisig"
+}
+
 get_release() {
     local version="${1:-}"
     local url
@@ -576,7 +599,13 @@ get_release() {
 
     local response
     if command -v curl >/dev/null 2>&1; then
-        response=$(curl -fsSL "$url" 2>/dev/null) || return 1
+        if ! response=$(curl -fsSL "$url" 2>/dev/null); then
+            if [ -n "$version" ] || [ "$INSTALL_CHANNEL" = "beta" ]; then
+                return 1
+            fi
+            latest_release_from_website
+            return
+        fi
     elif command -v wget >/dev/null 2>&1; then
         response=$(wget -qO- "$url" 2>/dev/null) || return 1
     else

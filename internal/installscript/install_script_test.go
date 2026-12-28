@@ -138,6 +138,49 @@ func TestSelectReleaseAssetBackendsAgree(t *testing.T) {
 	}
 }
 
+// GitHub's API refuses an address after 60 anonymous requests an hour, and a
+// machine that installs many tools at once gets there. The website still names
+// the newest stable release then, and SHA256SUMS its archives. A requested
+// version and the beta channel keep failing instead of getting another release.
+func TestLatestReleaseWithoutTheAPI(t *testing.T) {
+	const curlStub = `
+curl() {
+    case " $* " in
+        *api.github.com*) return 22 ;;
+        *"/releases/latest "*) printf '%s' "$RELEASE_URL" ;;
+        *"/releases/download/v9.9.9/SHA256SUMS "*) printf '%s' "$CHECKSUMS" ;;
+        *) echo "unexpected request: $*" >&2; return 22 ;;
+    esac
+}`
+	const repo = "https://github.com/Dicklesworthstone/coding_agent_account_manager/releases/"
+	const checksums = "aa11  caam\nbb22 *caam_9.9.9_linux_amd64.tar.gz\ncc33  caam_9.9.9_windows_amd64.zip\n"
+	const want = "v9.9.9\n" + repo + "download/v9.9.9/caam_9.9.9_linux_amd64.tar.gz\ncaam_9.9.9_linux_amd64.tar.gz\n" +
+		repo + "download/v9.9.9/SHA256SUMS\n" + repo + "download/v9.9.9/SHA256SUMS.minisig\n"
+	cases := []struct {
+		name, setup, version, releaseURL, checksums, want string
+		code                                              int
+	}{
+		{"stable", "", "", repo + "tag/v9.9.9", checksums, want, 0},
+		{"requested version", "", "v9.9.8", repo + "tag/v9.9.9", checksums, "", 1},
+		{"beta", "INSTALL_CHANNEL=beta", "", repo + "tag/v9.9.9", checksums, "", 1},
+		{"no release yet", "", "", repo[:len(repo)-1], checksums, "", 1},
+		{"unusable tag", "", "", repo + `tag/v9"x`, checksums, "", 1},
+		{"no archives", "", "", repo + "tag/v9.9.9", "<html>\n", "", 1},
+	}
+	for backend, setup := range backends(t) {
+		for _, tc := range cases {
+			out, stderr, code := runInstallFunc(t, []string{"RELEASE_URL=" + tc.releaseURL, "CHECKSUMS=" + tc.checksums},
+				setup+curlStub+"\n"+tc.setup, `release=$(get_release "`+tc.version+`") || exit 1
+printf '%s' "$release" | select_release_asset linux_amd64 &&
+printf '%s' "$release" | select_named_asset SHA256SUMS &&
+printf '%s' "$release" | select_named_asset SHA256SUMS.minisig`, "")
+			if out != tc.want || code != tc.code {
+				t.Errorf("%s/%s: got (%q, exit %d), want (%q, exit %d); stderr=%s", backend, tc.name, out, code, tc.want, tc.code, stderr)
+			}
+		}
+	}
+}
+
 func TestSelectNamedAssetBackendsAgree(t *testing.T) {
 	cases := []struct {
 		asset string
